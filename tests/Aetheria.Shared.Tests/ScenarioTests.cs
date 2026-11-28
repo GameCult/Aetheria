@@ -742,9 +742,12 @@ public sealed partial class RunStartTests
     public void InfluenceScaleRoundTripsAndOldSavesAreRefused()
     {
         var arena = Arena(true);
+        LiveRegion.Fill(_items, _galaxy);
         var (demo, _) = RunSave.Capture(_cache, _galaxy, arena, null, new SavedActionBarBinding[0], 0);
         Assert.Equal(.5f, demo.InfluenceScale);
-        var (main, _) = RunSave.Capture(_cache, MainSectorGalaxy(), arena, null, new SavedActionBarBinding[0], 0);
+        var mainGalaxy = MainSectorGalaxy();
+        LiveRegion.Fill(_items, mainGalaxy);
+        var (main, _) = RunSave.Capture(_cache, mainGalaxy, arena, null, new SavedActionBarBinding[0], 0);
         Assert.Equal(1f, main.InfluenceScale);
 
         var old = Assert.Throws<InvalidOperationException>(() => new Galaxy(_cache, new SavedGame

@@ -114,7 +114,9 @@ public sealed partial class RunStartTests
     {
         var (fresh, _, _) = RegionRun(1);
         var (saved, arena, staged) = RegionRun(1, materialize: false); // a save from before the region was live
+        LiveRegion.Fill(_items, saved);
         var (game, zones) = RunSave.Capture(_cache, saved, arena, staged.Player, new SavedActionBarBinding[0], 0);
+        for (var i = 0; i < zones.Length; i++) if (saved.Zones[i] != saved.Entrance) zones[i].Contents = null; // as that save held them
         RunSave.Commit(_cache, game, zones, _items.Lots);
         var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });
         var absent = restored.Zones.Select((zone, i) => (zone, i)).Where(x => x.zone.PackedContents == null).Select(x => x.i).ToArray();
@@ -180,7 +182,9 @@ public sealed partial class RunStartTests
     public void ASaveWithoutVisitsReadsItsPacksAsVisits()
     {
         var (galaxy, arena, staged) = RegionRun(1, materialize: false);
+        LiveRegion.Fill(_items, galaxy);
         var (game, zones) = RunSave.Capture(_cache, galaxy, arena, staged.Player, new SavedActionBarBinding[0], 0);
+        for (var i = 0; i < zones.Length; i++) if (galaxy.Zones[i] != galaxy.Entrance) zones[i].Contents = null; // as that save held them
         game.VisitedZones = null;
         RunSave.Commit(_cache, game, zones, _items.Lots);
         var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });

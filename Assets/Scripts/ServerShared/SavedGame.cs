@@ -145,14 +145,14 @@ public static class RunSave
             Seed = galaxy.Seed
         };
 
-        // A zone generated earlier but not loaded this session has no live Contents; its packed contents carry over.
+        // Every zone of a run is live, and a save holds a copy of each: the live stacks and runs keep changing after it.
         var zones = galaxy.Zones.Select(zone => new SavedZone
         {
             Name = zone.Name,
             Position = zone.Position,
             AdjacentZones = zone.AdjacentZones.Select(az => Array.IndexOf(galaxy.Zones, az)).ToArray(),
             Factions = zone.Factions.Select(f => Array.IndexOf(factions, f)).ToArray(),
-            Contents = zone.Contents?.PackZone() ?? zone.PackedContents,
+            Contents = (zone.Contents ?? throw new InvalidOperationException($"Zone {zone.Name} has no live contents to save.")).Snapshot(),
             Owner = zone.Owner == null ? -1 : Array.IndexOf(factions, zone.Owner),
             Province = Array.IndexOf(galaxy.Zones, zone.Province.Seed)
         }).ToArray();

@@ -3,11 +3,18 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using GameCult.Caching;
+using GameCult.Caching.MessagePack;
 using MessagePack;
 using CultMath;
 
 public static class EntitySerializer
 {
+    private static readonly MessagePackSerializerOptions Wire = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
+
+    // A value as the bytes a save would hold, read back: nothing of the copy is the original's. Pack alone shares the live
+    // stack objects (a live stack's Quantity is seen through a pack), so a sighting or a save takes this copy instead.
+    public static T Copy<T>(T value) => MessagePackSerializer.Deserialize<T>(MessagePackSerializer.Serialize(value, Wire), Wire);
+
     public static EntityPack Pack(Entity entity)
     {
         EntityPack pack;

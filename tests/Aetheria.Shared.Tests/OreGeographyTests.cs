@@ -187,6 +187,7 @@ public sealed class OreGeographyTests : IDisposable
     {
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), Authored.Read<GameplaySettings>("GameplaySettings"), _ => { });
         var zone = new Zone(items, RestoredHullsTests.AuthoredPlanetSettings(), new ZonePack(), galaxy.Entrance, galaxy);
+        LiveRegion.Fill(items, galaxy);
         return RunSave.Capture(cache, galaxy, zone, null, new SavedActionBarBinding[0], 0);
     }
 

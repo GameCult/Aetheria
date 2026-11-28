@@ -358,6 +358,9 @@ public class Zone
         };
     }
 
+    // The zone as it stands, owned by no live object: what a save stores and what the player saw leaving.
+    public ZonePack Snapshot() => EntitySerializer.Copy(PackZone());
+
     private bool IsExpired(ChunkWear wear) => wear.Damage <= 0f && (!wear.BrokenUntil.HasValue || wear.BrokenUntil.Value <= _time);
 
     public void Update(float deltaTime)

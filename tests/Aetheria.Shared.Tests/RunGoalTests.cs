@@ -474,6 +474,7 @@ public sealed partial class RunStartTests
         var before = Assert.Single(galaxy.Exit.Contents.Entities, entity => entity.IsBoss);
         Assert.False(RunGoal.ExitOpen(galaxy.Exit.Contents));
 
+        LiveRegion.Fill(_items, galaxy);
         var (game, zones) = RunSave.Capture(_cache, galaxy, arena, staged.Player, new SavedActionBarBinding[0], 0);
         RunSave.Commit(_cache, game, zones, _items.Lots);
         var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });

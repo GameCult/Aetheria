@@ -113,6 +113,7 @@ public sealed class RunSaveTests : IDisposable
             var player = Make("Barge", 2);
             zone.Admit(other, piloted: false);
             zone.Admit(player, piloted: false);
+            LiveRegion.Fill(items, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, zone, player, new SavedActionBarBinding[0], 0);
             RunSave.Commit(cache, game, zones, items.Lots);
         }
@@ -137,6 +138,7 @@ public sealed class RunSaveTests : IDisposable
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
+            LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
             RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
         }
@@ -181,6 +183,7 @@ public sealed class RunSaveTests : IDisposable
             foreach (var faction in galaxy.Factions) galaxy.FactionRelationships[faction] = expected[faction.Name];
             var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
+            LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
             RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
         }
@@ -204,6 +207,7 @@ public sealed class RunSaveTests : IDisposable
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
+            LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 4242);
             RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
         }
@@ -232,6 +236,7 @@ public sealed class RunSaveTests : IDisposable
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             // The zone's drop dice are its name's seed mixed with the run's.
             Assert.Equal("Zone 0".StableHash() ^ SimulationDice.Mix(0xC0FFEE42u), galaxy.Zones[0].Contents.DropSeed);
+            LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
             Assert.Equal(0xC0FFEE42u, game.Seed);
             RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
