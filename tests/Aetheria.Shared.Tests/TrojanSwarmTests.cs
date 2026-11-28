@@ -134,14 +134,16 @@ public class TrojanSwarmTests
     // swarms is the base zone plus them. The per-zone comparison leaves PopulatedRadius out, since a swarm's outer rock may grow it.
     private static readonly Dictionary<uint, string> LinuxBaseDigest = new Dictionary<uint, string>
     {
-        [1] = "1873400d50d11b27913a67daca460f0829629aa21dacabac2cfc97a66537a700",
-        [2] = "5872680ee91c2019b345925f54c2113303cc2817ee9ea28d26ba839e43d1944e",
-        [3] = "e92cc32010f01b7962a2a58b6ea91c9c39ee3d915301164f176d0ebad218837c",
-        [4] = "61db9bdae2ca8704a7946debb4fe63ae3e649112fcda19d293ba2fddcaf45674",
-        [5] = "69ca46ebfae646b3a09faf9d636f3c706e5f6b7146f111a0ea06196332ae58b9",
-        [6] = "307dc4b38ff341670a5b5179ab977b6c7c59ba682d529d80dcaf9c4852c21fe2",
+        [1] = "dcebeb47ac1c59bb0f8f73e8504014bdb363f78ad08eabc7796a0208de438b96",
+        [2] = "bd7c5a3ea11fc31d52c0b215a707e0a8b974f3f2f8638bc8ec63dccbe7aa9b3c",
+        [3] = "a4fc1f097e32f6fb6c5a4ed561bfad9d6d637fc525cc64c08a52dbb4c52543f5",
+        [4] = "a80282050567f0adf367f49b17f21ad2830452b830aa7eff503bc7c51e8afd42",
+        [5] = "373cc2c52f4def302a97969db571af32334676978e26998166cd0cfb282208dc",
+        [6] = "332b3a84ca40898681506c6cdb208d625739408f5552519160e1945112b79353",
     };
 
+    // Re-pinned at region-chain-deck (the deal removed the zone-stream count draw and seats every dealt station, so each swarmless zone's stations and
+    // every later draw moved): linux-x64 seeds 1-6 measured on Yggdrasil, windows-x64 on Starfire; the old and new readings are in that commit.
     // The generator's zones come out different on Windows than on Linux (measured; the cause is not traced), so the swarmless zones' digests are
     // per host class (ruling replays-per-host-class); the linux table above was computed on Yggdrasil. The windows table is the
     // same cut's tree measured on windows-x64 (at d0fc8adb7, where the linux table was set, it measured identically).
@@ -150,12 +152,12 @@ public class TrojanSwarmTests
         ["linux-x64"] = LinuxBaseDigest,
         ["windows-x64"] = new Dictionary<uint, string>
         {
-            [1] = "8ab09122f6c97cbbd24beebb9fab239302a947e039fa6271c2fec32260eeda2b",
-            [2] = "c7471235420889fc8267b14c54cfa91940bd53e9f76b289b7a57f31cef2d5504",
-            [3] = "1b9b7dcf9c4635c0a1efbc2781df4497192fd54488d76bcc312b309b03876e4b",
-            [4] = "72aea7f038281d7188900ccd7c31df409c62020e0fe2c64be1bde17ed08ca919",
-            [5] = "679b83ac406c1eee9c9f8a1c1733fa967a53fbbcce206172dce113abe599a90b",
-            [6] = "5da9181eef4c46a9c41a67936cbb2042e169016e6446477e008ace5ce446d8f0",
+            [1] = "74ffae158aa8e3ab9a10239f3d97cfce352c0f622836d393768ef0b801be22c2",
+            [2] = "c18990e53277e8f5c240ce10828dc693777670be082f7e149e51a75a96acf5ae",
+            [3] = "8da34a1f58f5977e31bfd0beb5dd7b2da3715ca908d2f1b19559ff2ee8f93744",
+            [4] = "2469eacc7e0b2058dd391653b45169624f6ad66e558a602aa26ee3ba56fd9b20",
+            [5] = "e7ff9fd51d3bde839bc4a9b8d1dca05bcc4b1a467b99f29796d01ef102af54d7",
+            [6] = "42298028cf78a5e5428418cb4017278a0260e515d9e2b11bad50f48e83ccf91a",
         },
     };
 
