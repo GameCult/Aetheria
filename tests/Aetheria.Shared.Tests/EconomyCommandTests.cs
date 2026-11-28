@@ -334,6 +334,24 @@ public sealed class EconomyCommandTests
         Assert.Contains("economy report | author", output.ToString());
     }
 
+    // --region is a stage of its own, like --loop and --drain, with its seeds last; --hours belongs to it alone.
+    [Theory]
+    [InlineData("--region", "--drain")]
+    [InlineData("--drain", "--region")]
+    [InlineData("--region", "--loop")]
+    [InlineData("--loop", "--region")]
+    [InlineData("--region", "--hours")]
+    [InlineData("--region", "--hours", "0")]
+    [InlineData("--hours", "2")]
+    [InlineData("--region", "x")]
+    [InlineData("--region", "1", "--supply")]
+    public void RegionStageArgs(params string[] words)
+    {
+        var output = new StringWriter();
+        Assert.Equal(1, EconomyCommand.Run(new[] { "balance" }.Concat(words).ToArray(), output));
+        Assert.Contains("balance --region [<seed>...] [--hours <sim hours>]", output.ToString());
+    }
+
     [Fact]
     public void BalanceOnTheShippedCatalogPrintsEveryLinkAndBeltRow()
     {

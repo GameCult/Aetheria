@@ -1,0 +1,224 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using GameCult.Caching;
+
+// What the demo's whole region does with simulation time, on the path the game ships (ruling demo-chain-spans-the-region): the demo
+// region is booted as a run boots it (every zone generated and live), the hauler parked, and every zone, the entrance included, is
+// advanced with Zone.AdvanceTo at each multiple of RegionClock.Span up to the horizon. No zone steps and no player flies; the harness
+// drives RegionClock's off-screen step and reads what it left. Measurement only: it reads a booted scratch copy of the catalog and
+// writes none.
+//
+// The region view moves no cargo between stations (haul legs are region-haul-legs), so a station that needs a good it does not hold
+// stalls Inputs, and the report says so instead of hiding it.
+
+// One facility of a station: the Stall it ended each span in, counted.
+public sealed class RegionFacility
+{
+    public string Name;
+    public SortedDictionary<Stall, int> Stalls = new SortedDictionary<Stall, int>();
+    // The recipe outputs of this facility's run list (good names).
+    public List<string> Outputs = new List<string>();
+}
+
+public sealed class RegionStation
+{
+    public string Zone, Name, Faction, Kind;
+    public bool Entrance;
+    public float Depth;
+    public List<RegionFacility> Facilities = new List<RegionFacility>();
+    // Units held of each good any facility here makes, at the start and at the end of the horizon.
+    public SortedDictionary<string, (int Start, int End)> Held = new SortedDictionary<string, (int, int)>(StringComparer.Ordinal);
+}
+
+// One (faction, kind) of the region's non-entrance stations: how many, and the depth toward the gate they sit at.
+public sealed class RegionKind
+{
+    public string Faction, Kind;
+    public int Stations;
+    public float DepthMin = float.MaxValue, DepthMax = float.MinValue;
+}
+
+// One recipe of a facility the region holds: every station that holds a facility running it, the units its output rose by across
+// the spans (the most the harness can see of what was made: a unit another recipe takes in the same span is not counted), and
+// whether a cycle of it was ever seen running.
+public sealed class RegionRecipe
+{
+    public string Output;
+    public int Stations;
+    public long Made;
+    public bool Ran => Made > 0 || Started;
+    public bool Started;
+}
+
+public sealed class RegionSample
+{
+    public uint Seed;
+    public double Hours;
+    public int Zones, Spans;
+    public int Parked;
+    public List<RegionKind> Kinds = new List<RegionKind>();
+    public List<RegionStation> Stations = new List<RegionStation>();
+    public List<RegionRecipe> Recipes = new List<RegionRecipe>();
+    // Per faction holding a non-entrance station: the kinds it fields (StationKinds.FieldableKindsOf) that no such station of it is.
+    public List<(string Faction, string Kind)> MissingLinks = new List<(string, string)>();
+}
+
+public static class EconomyRegion
+{
+    public const string HIdle = "H-region-idle", HMissingLink = "H-region-missing-link";
+    public const double DefaultHours = 24;
+
+    // Boots the demo region of this seed, runs it to the horizon and reads it. beforeRun sees the booted region before any zone
+    // advances (a test removes a station there); atEnd sees it after the last span.
+    public static RegionSample Run(string root, uint seed, double hours, Action<DemoArena> beforeRun = null, Action<DemoArena> atEnd = null)
+    {
+        if (!double.IsFinite(hours) || hours <= 0) throw new ArgumentOutOfRangeException(nameof(hours), "the horizon must be a positive, finite number of sim hours");
+        using var demo = EconomyLoop.Boot(root, seed, region: true);
+        var catalog = demo.Cache;
+        var sample = new RegionSample { Seed = seed, Hours = hours, Parked = demo.ParkHaulers() };
+        beforeRun?.Invoke(demo);
+        var galaxy = demo.Galaxy;
+        var zones = galaxy.Zones.Where(zone => zone.Contents != null).ToArray();
+        sample.Zones = zones.Length;
+
+        // The stations: every orbital that is some kind of station, in zone index order and entity order.
+        string Good(CultRecordKey key) => catalog.Get<ItemData>(key)?.Name ?? key.Value;
+        var tracked = new List<(RegionStation station, Entity entity, (EquippedItem unit, Facility facility)[] facilities, CultRecordKey[] outputs)>();
+        foreach (var zone in zones)
+            foreach (var entity in zone.Contents.Entities.OfType<OrbitalEntity>().Where(e => e.Kind.IsSet()))
+            {
+                var station = new RegionStation
+                {
+                    Zone = zone.Name, Name = entity.Name, Entrance = zone == galaxy.Entrance,
+                    Faction = entity.Faction?.Name ?? "none", Kind = catalog.Get(entity.Kind)?.Name ?? entity.Kind.Key.Value,
+                    Depth = DemoPressure.Depth(galaxy, zone)
+                };
+                var facilities = entity.Equipment.SelectMany(unit => unit.Behaviors.OfType<Facility>().Select(facility => (unit, facility))).ToArray();
+                var outputs = facilities.SelectMany(f => Production.RunList(catalog, f.unit.EquippableItem.Data.Key)).Select(recipe => recipe.Output.Key).Distinct().ToArray();
+                foreach (var (unit, _) in facilities)
+                {
+                    var run = Production.RunList(catalog, unit.EquippableItem.Data.Key);
+                    station.Facilities.Add(new RegionFacility { Name = demo.Items.GetData(unit.EquippableItem).Name, Outputs = run.Select(recipe => Good(recipe.Output.Key)).ToList() });
+                    foreach (var recipe in run)
+                    {
+                        var entry = sample.Recipes.FirstOrDefault(r => r.Output == Good(recipe.Output.Key));
+                        if (entry == null) sample.Recipes.Add(entry = new RegionRecipe { Output = Good(recipe.Output.Key) });
+                        entry.Stations++;
+                    }
+                }
+                var hold = new EntityHold(entity);
+                foreach (var output in outputs) station.Held[Good(output)] = (hold.Held(output), 0);
+                sample.Stations.Add(station);
+                tracked.Add((station, entity, facilities, outputs));
+            }
+
+        var heldLast = tracked.Select(t => t.outputs.Select(output => new EntityHold(t.entity).Held(output)).ToArray()).ToArray();
+        var made = new Dictionary<string, long>(StringComparer.Ordinal);
+        var started = new HashSet<string>(StringComparer.Ordinal);
+        var ticks = (int) Math.Floor(hours * 3600 / RegionClock.Span + 1e-9);
+        for (var tick = 1; tick <= ticks; tick++)
+        {
+            var time = tick * RegionClock.Span;
+            foreach (var zone in zones) zone.Contents.AdvanceTo(time);
+            for (var s = 0; s < tracked.Count; s++)
+            {
+                var (station, entity, facilities, outputs) = tracked[s];
+                for (var f = 0; f < facilities.Length; f++)
+                {
+                    var stall = facilities[f].facility.Stall;
+                    var tally = station.Facilities[f].Stalls;
+                    tally[stall] = tally.TryGetValue(stall, out var n) ? n + 1 : 1;
+                    var run = facilities[f].unit.EquippableItem.Run;
+                    if (run != null && run.Progress > 0) started.Add(Good(RecipeOutput(catalog, run)));
+                }
+                var hold = new EntityHold(entity);
+                for (var o = 0; o < outputs.Length; o++)
+                {
+                    var now = hold.Held(outputs[o]);
+                    if (now > heldLast[s][o]) made[Good(outputs[o])] = (made.TryGetValue(Good(outputs[o]), out var m) ? m : 0) + now - heldLast[s][o];
+                    heldLast[s][o] = now;
+                }
+            }
+        }
+        sample.Spans = ticks;
+        for (var s = 0; s < tracked.Count; s++)
+            for (var o = 0; o < tracked[s].outputs.Length; o++)
+            {
+                var name = Good(tracked[s].outputs[o]);
+                tracked[s].station.Held[name] = (tracked[s].station.Held[name].Start, heldLast[s][o]);
+            }
+        foreach (var recipe in sample.Recipes)
+        {
+            recipe.Made = made.TryGetValue(recipe.Output, out var units) ? units : 0;
+            recipe.Started = started.Contains(recipe.Output);
+        }
+
+        // Kinds by faction over the non-entrance stations: the count, and the depth range of the zones they sit in.
+        var outside = sample.Stations.Where(station => !station.Entrance).ToList();
+        foreach (var group in outside.GroupBy(station => (station.Faction, station.Kind)).OrderBy(g => g.Key.Faction, StringComparer.Ordinal).ThenBy(g => g.Key.Kind, StringComparer.Ordinal))
+            sample.Kinds.Add(new RegionKind { Faction = group.Key.Faction, Kind = group.Key.Kind, Stations = group.Count(), DepthMin = group.Min(s => s.Depth), DepthMax = group.Max(s => s.Depth) });
+
+        // A faction's link set is the kinds it can field (StationKinds.FieldableKindsOf), read from the catalog and not from the
+        // stations: a kind it fields that none of its non-entrance stations is, is a link the region lacks.
+        var factions = zones.Where(zone => zone != galaxy.Entrance)
+            .SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>().Where(e => e.Kind.IsSet() && e.Faction != null))
+            .Select(entity => entity.Faction).Distinct().OrderBy(faction => faction.Name, StringComparer.Ordinal);
+        foreach (var faction in factions)
+        {
+            var held = outside.Where(station => station.Faction == faction.Name).Select(station => station.Kind).ToHashSet(StringComparer.Ordinal);
+            foreach (var kind in StationKinds.FieldableKindsOf(catalog, faction))
+            {
+                var name = catalog.Get(kind)?.Name ?? kind.Key.Value;
+                if (!held.Contains(name)) sample.MissingLinks.Add((faction.Name, name));
+            }
+        }
+        atEnd?.Invoke(demo);
+        return sample;
+    }
+
+    private static CultRecordKey RecipeOutput(CultCache catalog, FacilityRun run) => catalog.Get<RecipeData>(run.Recipe.Key)?.Output.Key ?? run.Recipe.Key;
+
+    // The faults of a set of samples: a recipe of a held facility that made nothing in the horizon, and a kind a faction fields that
+    // none of its non-entrance stations is.
+    public static List<EconomyFault> Report(IReadOnlyList<RegionSample> samples)
+    {
+        var faults = new List<EconomyFault>();
+        foreach (var sample in samples)
+        {
+            foreach (var recipe in sample.Recipes.Where(r => !r.Ran))
+                faults.Add(new EconomyFault(HIdle, $"seed {sample.Seed} {recipe.Output}", $"{recipe.Output} is a recipe of {recipe.Stations} facilities the region holds and none made a unit in {sample.Hours:0.##} sim h: no cycle of it ran. A station that needs a good it does not hold stalls Inputs here: this view moves no cargo (region-haul-legs)."));
+            foreach (var (faction, kind) in sample.MissingLinks)
+                faults.Add(new EconomyFault(HMissingLink, $"seed {sample.Seed} {faction}", $"{faction} fields {kind}, and no station of it outside the entrance zone is one: the chain has no such link."));
+        }
+        return faults;
+    }
+
+    public static void Print(RegionSample sample, TextWriter output)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        output.WriteLine(string.Format(inv, "\nRegion, seed {0} ({1} zones advanced to {2:0.##} sim h in {3} spans of {4:0} s by Zone.AdvanceTo; no zone steps, no player flies; hauler parked: {5})", sample.Seed, sample.Zones, sample.Hours, sample.Spans, RegionClock.Span, sample.Parked));
+        output.WriteLine("  no cargo moves between stations in this view (region-haul-legs): a station that needs a good it does not hold reads Inputs");
+        output.WriteLine("  stations outside the entrance zone by faction and kind (count | depth toward the gate, min to max)");
+        foreach (var kind in sample.Kinds)
+            output.WriteLine(string.Format(inv, "    {0} {1}: {2} | {3:0.##} to {4:0.##}", kind.Faction, kind.Kind, kind.Stations, kind.DepthMin, kind.DepthMax));
+        output.WriteLine(sample.MissingLinks.Count == 0
+            ? "  missing links: none"
+            : "  missing links: " + string.Join("; ", sample.MissingLinks.Select(link => $"{link.Faction} {link.Kind}")));
+        foreach (var station in sample.Stations.Where(s => s.Facilities.Count > 0))
+        {
+            output.WriteLine($"  {station.Zone} | {station.Name} ({station.Faction} {station.Kind}{(station.Entrance ? ", entrance" : "")})");
+            foreach (var facility in station.Facilities)
+            {
+                var total = facility.Stalls.Values.Sum();
+                output.WriteLine($"    facility {facility.Name}: {(total == 0 ? "no spans" : string.Join(", ", facility.Stalls.Select(kv => string.Format(inv, "{0} {1:0.#}%", kv.Key, 100.0 * kv.Value / total))))}");
+            }
+            output.WriteLine("    held at start -> end: " + string.Join("; ", station.Held.Select(kv => $"{kv.Key} {kv.Value.Start} -> {kv.Value.End}")));
+        }
+        output.WriteLine("  recipes of the facilities the region holds (output | stations | units the output rose by, the most seen made | ran)");
+        foreach (var recipe in sample.Recipes.OrderBy(r => r.Output, StringComparer.Ordinal))
+            output.WriteLine($"    {recipe.Output} | {recipe.Stations} | {recipe.Made} | {(recipe.Ran ? "yes" : "NO")}");
+    }
+}

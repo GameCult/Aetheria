@@ -1,0 +1,97 @@
+using System;
+using System.IO;
+using System.Linq;
+using GameCult.Caching;
+using Xunit;
+
+// The region stage of `economy balance --region` (EconomyRegion): the demo region of seed 1 booted as a run boots it and advanced by
+// RegionClock's off-screen step. The harness drives and reads; what sim time does off screen is RegionClock's and Zone.AdvanceTo's.
+public sealed class EconomyRegionTests
+{
+    private static string Root => RunStartTests.FindRepoRoot();
+
+    private const double Hours = 2;
+
+    [Fact]
+    public void EveryZoneAdvancesToTheHorizon()
+    {
+        var advanced = 0;
+        var moved = false;
+        var sample = EconomyRegion.Run(Root, 1, Hours, atEnd: demo =>
+        {
+            var zones = demo.Galaxy.Zones.Where(zone => zone.Contents != null).ToList();
+            advanced = zones.Count;
+            Assert.Equal(demo.Galaxy.Zones.Length, zones.Count);
+            // The entrance included: Zone.AdvanceTo sets each zone's clock to the span boundary, none steps by itself.
+            Assert.All(zones, zone => Assert.Equal(Hours * 3600, zone.Contents.ExactTime));
+            // Something off the entrance did more than sit: a facility there stalled for a reason or has a cycle under way.
+            moved = zones.Where(zone => zone != demo.Galaxy.Entrance)
+                .SelectMany(zone => zone.Contents.Entities)
+                .SelectMany(entity => entity.Equipment)
+                .Any(unit => unit.Behaviors.OfType<Facility>().Any(facility => facility.Stall != Stall.None) || (unit.EquippableItem.Run?.Progress ?? 0) > 0);
+        });
+        Assert.Equal(advanced, sample.Zones);
+        Assert.Equal((int) (Hours * 3600 / RegionClock.Span), sample.Spans);
+        Assert.True(moved, "no facility outside the entrance zone has a Stall or a run: only the entrance advanced");
+    }
+
+    // A station kind of a faction, taken from the stations outside the entrance that its faction can field, and every station of
+    // that faction and kind taken out before the run.
+    private static (string Faction, string Kind) Remove(DemoArena demo)
+    {
+        var stations = demo.Galaxy.Zones.Where(zone => zone != demo.Galaxy.Entrance && zone.Contents != null)
+            .SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>().Where(e => e.Kind.IsSet() && e.Faction != null).Select(e => (zone, entity: e)))
+            .ToList();
+        var pick = stations.First(s => StationKinds.FieldableKindsOf(demo.Cache, s.entity.Faction).Any(kind => kind.Key.Equals(s.entity.Kind.Key))).entity;
+        foreach (var (zone, entity) in stations.Where(s => s.entity.Faction == pick.Faction && s.entity.Kind.Key.Equals(pick.Kind.Key)))
+            Assert.True(zone.Contents.Remove(entity));
+        return (pick.Faction.Name, demo.Cache.Get(pick.Kind).Name);
+    }
+
+    [Fact]
+    public void MissingLinkIsReported()
+    {
+        var baseline = EconomyRegion.Run(Root, 1, 0.05);
+        (string Faction, string Kind) removed = default;
+        var sample = EconomyRegion.Run(Root, 1, 0.05, beforeRun: demo => removed = Remove(demo));
+        Assert.DoesNotContain(removed, baseline.MissingLinks);
+        // Exactly the removed link is new: the link set is read from the catalog, not from the stations left.
+        Assert.Equal(new[] { removed }, sample.MissingLinks.Except(baseline.MissingLinks).ToArray());
+        var named = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HMissingLink && fault.Message.Contains($"{removed.Faction} fields {removed.Kind},")).ToList();
+        Assert.Single(named);
+        Assert.Empty(EconomyRegion.Report(new[] { baseline }).Where(fault => fault.Message.Contains($"{removed.Faction} fields {removed.Kind},")));
+    }
+
+    [Fact]
+    public void IdleRecipeIsReported()
+    {
+        var baseline = EconomyRegion.Run(Root, 1, Hours);
+        // The entrance refinery handed one stack of each ore it wants: the recipes that draw them run, the rest of the region reads Inputs.
+        var stored = 0;
+        var fed = EconomyRegion.Run(Root, 1, Hours, beforeRun: demo =>
+        {
+            var station = demo.Processing;
+            foreach (var ore in StationWants.Of(station).Where(key => FieldKinds.IsOre(demo.Cache, demo.Cache.Get<ItemData>(key))))
+            {
+                var stack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(ore), Quantity = demo.Cache.Get<SimpleCommodityData>(ore).MaxStack };
+                if (StationWants.Bays(station, ore).Any(bay => bay.TryStore(stack))) stored++;
+            }
+        });
+        Assert.True(stored > 0, "the refinery took no ore");
+        var ranFed = fed.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output).ToList();
+        Assert.NotEmpty(ranFed.Except(baseline.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output)));
+        var idle = EconomyRegion.Report(new[] { fed }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Record).OrderBy(record => record, StringComparer.Ordinal).ToArray();
+        Assert.Equal(fed.Recipes.Where(recipe => !recipe.Ran).Select(recipe => $"seed 1 {recipe.Output}").OrderBy(record => record, StringComparer.Ordinal), idle);
+        Assert.All(ranFed, output => Assert.DoesNotContain($"seed 1 {output}", idle));
+    }
+
+    [Fact]
+    public void PrintNamesTheRegionAndWhatItDoesNotMove()
+    {
+        var sample = EconomyRegion.Run(Root, 1, 0.05);
+        var text = new StringWriter();
+        EconomyRegion.Print(sample, text);
+        Assert.Contains("Region, seed 1 (", text.ToString());
+        Assert.Contains("no cargo moves between stations", text.ToString());
+    }
+}

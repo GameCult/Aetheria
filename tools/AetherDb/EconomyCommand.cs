@@ -71,7 +71,7 @@ public static class EconomyCommand
         { EconomyChecks.LRecipe, EconomyChecks.LLore, EconomyChecks.LProductive, EconomyChecks.LOneKindList, EconomyChecks.LWeights, EconomyChecks.LShape, EconomyChecks.LPrice };
 
     // A batch is compiled code under tools/AetherDb/Economy/ and runs with the operator's authority: reviewed code, never an input.
-    private const string Usage = "economy report | author [<batch>...] [apply] | " + EconomyPrices.Usage + " | balance [--loop [<seed>...]] [--cap <sim seconds>] | balance --drain [<seed>...] [--window <sim seconds>] [--horizon <sim hours>] [--supply]\nbalance reads the chain and changes nothing; --loop adds the player loop (a mining sortie per seed, default seeds 1 2 3 69 97, every belt of each, cap 150 sim seconds a sortie) and the offered gear ladders; --drain, not in the same call, adds a station block per seed: sorties to fill, the window (default 600 sim s) on screen and by spans, and the horizon (default 24 sim h) by spans; --supply tops the wanted ores up through the landing rule every 600 sim s of the horizon (a long --horizon, such as 300, shows a station whose products fill with no outflow: H-drain-saturated). A batch is reviewed code: it runs on a trial copy and must write only through EconomyAuthor. After the batches, author reprices every made good (a commodity, or a design with a recipe) to the price its chain derives; with no batch it reprices alone.";
+    private const string Usage = "economy report | author [<batch>...] [apply] | " + EconomyPrices.Usage + " | balance [--loop [<seed>...]] [--cap <sim seconds>] | balance --drain [<seed>...] [--window <sim seconds>] [--horizon <sim hours>] [--supply] | balance --region [<seed>...] [--hours <sim hours>]\nbalance reads the chain and changes nothing; --loop adds the player loop (a mining sortie per seed, default seeds 1 2 3 69 97, every belt of each, cap 150 sim seconds a sortie) and the offered gear ladders; --drain, not in the same call, adds a station block per seed: sorties to fill, the window (default 600 sim s) on screen and by spans, and the horizon (default 24 sim h) by spans; --supply tops the wanted ores up through the landing rule every 600 sim s of the horizon (a long --horizon, such as 300, shows a station whose products fill with no outflow: H-drain-saturated). --region, a stage of its own, boots the demo region as a run does and advances every zone, the entrance included, with Zone.AdvanceTo each RegionClock span (default 24 sim h; no zone steps, no cargo moves between stations): per seed the stations by faction and kind with their depth toward the gate, each facility's Stall shares, units held of what it makes, units made per recipe, H-region-idle for a recipe that made nothing and H-region-missing-link for a kind a faction fields that none of its stations outside the entrance zone is.  A batch is reviewed code: it runs on a trial copy and must write only through EconomyAuthor. After the batches, author reprices every made good (a commodity, or a design with a recipe) to the price its chain derives; with no batch it reprices alone.";
 
     public static int Run(string[] args, TextWriter output)
     {
@@ -96,9 +96,9 @@ public static class EconomyCommand
                 rest.RemoveRange(at, 2);
                 return true;
             }
-            double cap, window, horizon;
-            bool capped, windowed, horizoned;
-            try { (capped, windowed, horizoned) = (Option("--cap", out cap), Option("--window", out window), Option("--horizon", out horizon)); }
+            double cap, window, horizon, hours;
+            bool capped, windowed, horizoned, houred;
+            try { (capped, windowed, horizoned, houred) = (Option("--cap", out cap), Option("--window", out window), Option("--horizon", out horizon), Option("--hours", out hours)); }
             catch (FormatException)
             {
                 output.WriteLine(Usage);
@@ -113,19 +113,21 @@ public static class EconomyCommand
             if (!capped) cap = EconomyLoop.DefaultCap;
             if (!windowed) window = EconomyDrain.DefaultWindowSeconds;
             if (!horizoned) horizon = EconomyDrain.DefaultHorizonHours;
+            if (!houred) hours = EconomyRegion.DefaultHours;
             var supplied = rest.Remove("--supply");
             var loopAt = rest.IndexOf("--loop");
             var drainAt = rest.IndexOf("--drain");
+            var regionAt = rest.IndexOf("--region");
             var seeds = new List<uint>();
-            var flagAt = Math.Max(loopAt, drainAt);
+            var flagAt = Math.Max(Math.Max(loopAt, drainAt), regionAt);
             if (flagAt >= 0)
                 foreach (var word in rest.Skip(flagAt + 1))
                 {
                     if (!uint.TryParse(word, out var seed)) { output.WriteLine(Usage); return 1; }
                     seeds.Add(seed);
                 }
-            // One of the two stages a call, its seeds last; each option belongs to its own stage.
-            if ((flagAt >= 0 ? rest.Count - 1 - seeds.Count : rest.Count) != 0 || (loopAt >= 0 && drainAt >= 0) || (capped && loopAt < 0) || ((windowed || horizoned || supplied) && drainAt < 0))
+            // One of the three stages a call, its seeds last; each option belongs to its own stage.
+            if ((flagAt >= 0 ? rest.Count - 1 - seeds.Count : rest.Count) != 0 || new[] { loopAt, drainAt, regionAt }.Count(at => at >= 0) > 1 || (capped && loopAt < 0) || ((windowed || horizoned || supplied) && drainAt < 0) || (houred && regionAt < 0))
             {
                 output.WriteLine(Usage);
                 return 1;
@@ -137,7 +139,10 @@ public static class EconomyCommand
             List<DrainSample> drain = null;
             if (drainAt >= 0)
                 drain = seedList.Select(seed => EconomyDrain.Run(db.Root, seed, window, horizon, EconomyLoop.Sorties(db.Root, seed, EconomyLoop.DefaultCap), supplied: supplied)).ToList();
-            return Balance(db.Cache, settings.EconomyWageSpread, output, loop, drain);
+            List<RegionSample> region = null;
+            if (regionAt >= 0)
+                region = seedList.Select(seed => EconomyRegion.Run(db.Root, seed, hours)).ToList();
+            return Balance(db.Cache, settings.EconomyWageSpread, output, loop, drain, region);
         }
         if (args.Length > 0 && args[0] == "author")
         {
@@ -160,10 +165,10 @@ public static class EconomyCommand
 
     // The static balance: the median implied wage, the H faults, one line per chain link by wage over the median, then the belts.
     // Report-only: nothing here is a Shape invariant. Exit 1 when any fault.
-    public static int Balance(CultCache catalog, double wageSpread, TextWriter output, LoopReport loop = null, IReadOnlyList<DrainSample> drain = null)
+    public static int Balance(CultCache catalog, double wageSpread, TextWriter output, LoopReport loop = null, IReadOnlyList<DrainSample> drain = null, IReadOnlyList<RegionSample> region = null)
     {
         var report = EconomyBalance.Balance(catalog, wageSpread);
-        var faults = report.Faults.Concat(loop?.Faults ?? new List<EconomyFault>()).Concat(drain == null ? new List<EconomyFault>() : EconomyDrain.Report(drain)).ToList();
+        var faults = report.Faults.Concat(loop?.Faults ?? new List<EconomyFault>()).Concat(drain == null ? new List<EconomyFault>() : EconomyDrain.Report(drain)).Concat(region == null ? new List<EconomyFault>() : EconomyRegion.Report(region)).ToList();
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         output.WriteLine($"median implied wage {report.WageReference.ToString("0.#####", inv)} per worker-second, spread {wageSpread.ToString(inv)}, {report.Links.Count} links, {report.Links.Count(l => l.Wage == null)} unpriced");
         output.WriteLine($"{faults.Count} faults");
@@ -185,6 +190,7 @@ public static class EconomyCommand
         }
         if (loop != null) PrintLoop(loop, output);
         if (drain != null) foreach (var sample in drain) EconomyDrain.Print(sample, output);
+        if (region != null) foreach (var sample in region) EconomyRegion.Print(sample, output);
         return faults.Count == 0 ? 0 : 1;
     }
 
