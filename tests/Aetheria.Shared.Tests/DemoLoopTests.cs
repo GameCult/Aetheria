@@ -73,8 +73,9 @@ public sealed partial class RunStartTests
         if (left == 0) Assert.Equal(value, credits);
         else Assert.True(credits > 0 && credits < value);
 
-        // Zenith's silo wants the ores of the haul order to the refinery: it buys what the hold still carries, and a fresh stack too.
-        var zenithWants = StationWants.Of(zenith);
+        // Zenith's silo wants the ores of the haul order to the refinery (and its crew quarters the goods of their table): it buys what the hold still carries, and a fresh stack too.
+        var crewEats = zenith.Equipment.SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>()).SelectMany(data => data.Table.Select(row => row.Commodity.Key)).ToArray();
+        var zenithWants = StationWants.Of(zenith).Except(crewEats).ToArray();
         Assert.NotEmpty(zenithWants);
         Assert.All(zenithWants, good => Assert.True(FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(good)))));
         var silo = zenith.CargoBays.Single(bay => bay.Data is SiloData);

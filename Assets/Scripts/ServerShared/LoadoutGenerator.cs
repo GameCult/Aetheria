@@ -137,6 +137,21 @@ public class LoadoutGenerator
         if (!entity.TryEquip(heater, heaterPosition))
             throw new InvalidLoadoutException("Failed to equip selected heater!");
 
+        // Every station carries Crew Quarters (ruling installed-gear-decides-what-a-station-buys): its crew is what buys it food, water
+        // and air. Placed as the heater is, before the interior fills. Installed plant has a not-offered product, which a random draw
+        // never reaches, so the design is chosen as EquipFacilities chooses a facility: the largest that fits, by name.
+        emptyShape = entity.UnoccupiedSpace;
+        var crewQuarters = ItemManager.ItemData.GetAll<GearData>().Where(item => IsCrewQuarters(item) && item.Shape.FitsWithin(emptyShape, out _, out _))
+            .OrderByDescending(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, StringComparer.Ordinal).FirstOrDefault();
+        var crewProduct = crewQuarters == null ? null : InstalledProduct(crewQuarters);
+        if (crewProduct == null) throw new InvalidLoadoutException("No compatible crew quarters found for station!");
+
+        crewQuarters.Shape.FitsWithin(emptyShape, out var crewRotation, out var crewPosition);
+        var crew = ItemManager.CreateInstance(crewProduct) as EquippableItem;
+        crew.Rotation = crewRotation;
+        if (!entity.TryEquip(crew, crewPosition))
+            throw new InvalidLoadoutException("Failed to equip selected crew quarters!");
+
         FillInterior(entity);
 
         // The consumable goes in before the gear stock: sixteen gear picks drawn with replacement can fill a real hold,
@@ -189,6 +204,10 @@ public class LoadoutGenerator
         item.HardpointType == HardpointType.Tool &&
         item.Behaviors.Any(b => b is ThermotoggleData { HighPass: false }) &&
         item.Behaviors.Any(b => b is HeatData);
+
+    // Interior gear that houses a population: the station's Crew Quarters.
+    internal static bool IsCrewQuarters(GearData item) =>
+        item.HardpointType == HardpointType.Tool && item.Behaviors.Any(b => b is HabitationData);
 
     // Every entity needs a hull, so hulls are always required
     public (FactionProductData product, HullData design) RandomHull(HullType type, Predicate<HullData> hullFilter = null)
@@ -388,16 +407,23 @@ public class LoadoutGenerator
             .OrderByDescending(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, StringComparer.Ordinal);
         foreach (var design in designs)
         {
-            var key = ItemManager.ItemData.RefOf(design).Key;
-            var products = ItemManager.ItemData.GetAll<FactionProductData>()
-                .Where(product => product.Design.Key.Equals(key)).OrderBy(product => product.Name, StringComparer.Ordinal).ToArray();
-            var product = products.FirstOrDefault(p => ItemManager.ItemData.Get(p.Manufacturer) == Faction) ?? products.FirstOrDefault();
             var hullName = ItemManager.GetData(entity.Hull).Name;
+            var product = InstalledProduct(design);
             if (product == null)
                 throw new InvalidLoadoutException($"Station hull '{hullName}' of kind '{kindData.Name}' has no product of facility {design.Name}.");
             if (!entity.TryEquip(ItemManager.CreateInstance(product) as EquippableItem))
                 throw new InvalidLoadoutException($"Station hull '{hullName}' has no free Facility row that takes {design.Name}, a facility of station kind '{kindData.Name}'.");
         }
+    }
+
+    // The product an installed design is made through, which may be not offered: this faction's own when it has one, else the first by
+    // name. Null when no product makes it. The one choice of product for gear that is installed rather than drawn.
+    private FactionProductData InstalledProduct(CraftedItemData design)
+    {
+        var key = ItemManager.ItemData.RefOf(design).Key;
+        var products = ItemManager.ItemData.GetAll<FactionProductData>()
+            .Where(product => product.Design.Key.Equals(key)).OrderBy(product => product.Name, StringComparer.Ordinal).ToArray();
+        return products.FirstOrDefault(p => ItemManager.ItemData.Get(p.Manufacturer) == Faction) ?? products.FirstOrDefault();
     }
 
     private void EquipHardpoints(Entity entity)

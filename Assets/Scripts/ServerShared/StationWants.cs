@@ -6,8 +6,8 @@ using MessagePack;
 using Newtonsoft.Json;
 
 // What a station buys (aetheria-living-world:ruling:installed-gear-decides-what-a-station-buys): the goods its installed
-// recipe facilities draw, and, when it carries a silo, the goods of the haul orders that start at its orbit
-// (ruling transit-depots-buy-for-onward-haul). Derived on every call from the station's gear and the catalog, stored nowhere.
+// recipe facilities draw, the goods its installed habitation modules' tables name (the crew eats), and, when it carries a silo,
+// the goods of the haul orders that start at its orbit (ruling transit-depots-buy-for-onward-haul). Derived on every call from the station's gear and the catalog, stored nowhere.
 // StationServices.TrySellPart is gated by it and limited by the bays' room.
 //
 // Where goods land and how much of a product a station holds (cut facility-output-room). A station with a silo keeps what its
@@ -87,6 +87,11 @@ public static class StationWants
         foreach (var recipe in FacilityRecipes(station).Where(recipe => CanStart(station, recipe)))
             foreach (var draw in Production.Draws(catalog, recipe))
                 wants.Add(draw);
+        // What its crew eats: the table of every habitation unit that runs (the module defines what and how much it consumes).
+        foreach (var unit in station.Equipment.Where(unit => unit.Enabled.Value && !unit.EquippableItem.IsDestroyed))
+            foreach (var habitation in unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
+                foreach (var row in habitation.Table.Where(row => row.Commodity.IsSet()))
+                    wants.Add(row.Commodity.Key);
         return wants;
     }
 

@@ -250,3 +250,42 @@ public sealed class HabitationTests : IDisposable
         Assert.Null(MessagePackSerializer.Deserialize<EquippableItem>(precut, options).Habitants);
     }
 }
+
+// Every station is a population (cut habitation-gear): a Crew Quarters in each station's interior, and what it eats is what the
+// station buys. These read the generated region and the demo's arena, so they belong to the run-start fixture.
+public sealed partial class RunStartTests
+{
+    private static bool IsCrewQuartersUnit(EquippedItem unit) => unit.Behaviors.OfType<Habitation>().Any();
+
+    [Fact]
+    public void EveryStationCarriesCrewQuarters()
+    {
+        var stations = 0;
+        foreach (var seed in RegionSeeds)
+        {
+            var (galaxy, _, _) = RegionRun(seed);
+            foreach (var station in galaxy.Zones.SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>())
+                         .Where(entity => (_items.GetData(entity.Hull) as HullData)?.HullType == HullType.Station))
+            {
+                stations++;
+                Assert.True(station.Equipment.Count(IsCrewQuartersUnit) == 1, $"seed {seed}: {station.Name} carries {station.Equipment.Count(IsCrewQuartersUnit)} crew quarters");
+            }
+        }
+        Assert.True(stations > 0, "a region with no station proves nothing");
+    }
+
+    [Fact]
+    public void StationBuysWhatItsCrewEats()
+    {
+        var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        var zenith = arena.Entities.OfType<OrbitalEntity>().Single(entity => entity.Kind.Key.Equals(StationKindData.KeyOf("trade-hub")));
+        CultRecordKey Good(string name) => _cache.RefOf<ItemData>(_cache.GetByName<SimpleCommodityData>(name)).Key;
+        var eaten = new[] { Good("Water"), Good("Oxygen"), Good("Algae") };
+        Assert.All(eaten, good => Assert.Contains(good, StationWants.Of(zenith)));
+
+        var quarters = zenith.Equipment.Single(IsCrewQuartersUnit);
+        Assert.NotNull(zenith.TryUnequip(quarters));
+        Assert.All(eaten, good => Assert.DoesNotContain(good, StationWants.Of(zenith)));
+    }
+}
