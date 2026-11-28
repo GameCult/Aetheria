@@ -363,7 +363,7 @@ public class Zone
 
     private bool IsExpired(ChunkWear wear) => wear.Damage <= 0f && (!wear.BrokenUntil.HasValue || wear.BrokenUntil.Value <= _time);
 
-    // A zone the player is not in, brought to `time` (RegionClock.Step and Enter only): its installed plant runs the span it missed,
+    // A zone the player is not in, brought to `time` (RegionClock.Step and Enter only): its facilities and populations run the span it missed,
     // its clock moves, and every orbit is placed at the new time so the next Update differences from it, not from where the
     // zone was left.
     public void AdvanceTo(double time)

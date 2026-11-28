@@ -100,6 +100,10 @@ public class EquippableItem : CraftedItemInstance
     // A facility's cycle in progress: per-unit installation state like PowerTier, null on everything but a facility that has started
     // a cycle. Its one writer is Facility.Execute, storing Production.Advance's result. 13 is CompoundCommodity's, so 14.
     [JsonProperty("run"), Key(14)] public FacilityRun Run;
+
+    // The population a habitation unit houses: per-unit installation state like Run, null on everything but a habitation unit that has
+    // stepped. Its one writer is Habitation.Execute, storing Upkeep.Advance's result. 13 is CompoundCommodity's and 14 is Run, so 15.
+    [JsonProperty("habitants"), Key(15)] public Habitants Habitants;
 }
 
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]

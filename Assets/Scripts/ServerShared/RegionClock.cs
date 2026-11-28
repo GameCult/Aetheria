@@ -49,16 +49,16 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, Zone current) =>
         zone.Contents != null && zone.Contents == current ? current.PackZone() : zone.LastSeen;
 
-    // The entity's installed plant runs `seconds`, as EquippedItem.Update runs it each step: a unit that is enabled and not
-    // destroyed (Active also needs ThermalOnline, which only a stepped entity sets, so it is not the off-screen gate). The
-    // units in Equipment order, each unit's Facility behaviours in order.
+    // The entity's installed plant and populations run `seconds`, as EquippedItem.Update runs them each step: a unit that is enabled
+    // and not destroyed (Active also needs ThermalOnline, which only a stepped entity sets, so it is not the off-screen gate). The
+    // units in Equipment order, each unit's Facility and Habitation behaviours in order.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         foreach (var unit in entity.Equipment)
         {
             if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) continue;
             foreach (var behavior in unit.Behaviors)
-                if (behavior is Facility facility) facility.Execute((float) seconds);
+                if (behavior is Facility || behavior is Habitation) behavior.Execute((float) seconds);
         }
     }
 }
