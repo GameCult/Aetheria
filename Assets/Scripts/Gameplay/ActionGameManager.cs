@@ -850,6 +850,7 @@ public class ActionGameManager : MonoBehaviour
         if (galaxyZone == null) throw new ArgumentNullException(nameof(galaxyZone));
         
         // RunStart.Materialize owns every zone's existence; entering only reads it.
+        CurrentGalaxy.VisitedZones.Add(galaxyZone);
         Zone = galaxyZone.Contents ?? throw new InvalidOperationException($"Zone {galaxyZone.Name} has no live contents.");
         _zoneEntered = true; // the clock forgets its lead between frames, never inside a step
         PlayMusic(MusicType.Overworld);
@@ -967,12 +968,8 @@ public class ActionGameManager : MonoBehaviour
         RunSave.Simulation simulation = null;
         Func<RunStart.Staged> start = () =>
         {
-            RunStart.GenerateArena(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy, scenario);
-            RunStart.BuildArena(ItemManager, Settings.PlanetSettings, CurrentGalaxy);
-            PopulateLevel(CurrentGalaxy.Entrance);
-            var placed = RunStart.Stage(ItemManager, Zone, scenario, Settings.StartingHullName, failures);
-            if (placed != null) RunStart.Materialize(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy);
-            return placed;
+            return RunStart.Begin(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy, scenario,
+                Settings.StartingHullName, failures, () => PopulateLevel(CurrentGalaxy.Entrance));
         };
         var staged = RunStart.Launch(() =>
         {

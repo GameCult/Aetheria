@@ -72,7 +72,7 @@ public class SectorRenderer : MonoBehaviour, IBeginDragHandler, IDragHandler, IS
             var mass = GameManager.Settings.ZoneSettings.ZoneMass.Evaluate(density);
             Properties.AddProperty("Mass", () => ActionGameManager.PlayerSettings.Format(mass));
             Properties.AddProperty("Radius", () => ActionGameManager.PlayerSettings.Format(radius));
-            if (zone.PackedContents == null)
+            if (!ActionGameManager.CurrentGalaxy.VisitedZones.Contains(zone))
             {
                 Properties.AddProperty(() => "Has not been visited");
             }

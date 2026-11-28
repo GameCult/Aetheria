@@ -18,6 +18,10 @@ public class Galaxy
     public Dictionary<Faction, GalaxyZone> HomeZones = new Dictionary<Faction, GalaxyZone>();
     public Dictionary<Faction, GalaxyZone> BossZones = new Dictionary<Faction, GalaxyZone>();
     public HashSet<GalaxyZone> DiscoveredZones = new HashSet<GalaxyZone>();
+
+    // The zones the player has entered: what the player knows of a zone's contents (the sector map shows them for these
+    // and for no other). Every zone has contents from the start of a run, so contents say nothing of a visit.
+    public HashSet<GalaxyZone> VisitedZones = new HashSet<GalaxyZone>();
     
     public SectorBackgroundSettings Background { get; }
     public Faction[] Factions { get; }
@@ -88,6 +92,11 @@ public class Galaxy
             };
         }).ToArray();
         foreach (var i in savedGame.DiscoveredZones) DiscoveredZones.Add(Zones[i]);
+        // A save from before visits were recorded generated a zone only on entering it: its packs are its visits.
+        if (savedGame.VisitedZones != null)
+            foreach (var i in savedGame.VisitedZones) VisitedZones.Add(Zones[i]);
+        else
+            foreach (var zone in Zones.Where(zone => zone.PackedContents != null)) VisitedZones.Add(zone);
         for (var i = 0; i < Zones.Length; i++)
         {
             Zones[i].AdjacentZones = savedZones[i].AdjacentZones.Select(azi => Zones[azi]).ToList();

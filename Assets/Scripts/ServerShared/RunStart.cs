@@ -39,6 +39,10 @@ public static class RunStart
     // in, or whether the rest were generated at all, moves none of them. A fresh run generates every zone but its arena
     // (GenerateArena's); a saved run generates only a zone its save holds no pack for. Idempotent, and ambient: only the
     // arena takes the scenario's orders and Ambient rule. Nothing steps but the player's zone, so the others stay frozen.
+    // SCAFFOLDING (ruling economy-is-never-faked): GenerateZone conjures every zone's station stock and loadouts (the
+    // generated station gear, hardpoint fit, facilities, consumable stock, and the ships and turrets of its ambient
+    // populace). This makes them exist across the whole region from tick zero; they stay until the production that should
+    // supply them exists, and follow-up conjuring-site-deletions deletes them.
     public static void Materialize(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings, Galaxy galaxy)
     {
         for (var i = 0; i < galaxy.Zones.Length; i++)
@@ -55,6 +59,20 @@ public static class RunStart
 
     private static Zone Live(ItemManager itemManager, PlanetSettings planetSettings, Galaxy galaxy, GalaxyZone zone) =>
         zone.Contents ??= new Zone(itemManager, planetSettings, zone.PackedContents, zone, galaxy);
+
+    // What a new run does, in order, for the game and for tests alike: the arena is generated and given its Zone, `enter`
+    // makes it the player's zone, the scenario stages, and only a staged scenario has the rest of the region materialized,
+    // so a refused start leaves no zone but the arena. Returns null, with the failures listed, when staging fails.
+    public static Staged Begin(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings,
+        Galaxy galaxy, Scenario scenario, string startingHull, List<string> failures, Action enter)
+    {
+        GenerateArena(itemManager, zoneSettings, planetSettings, galaxy, scenario);
+        var arena = BuildArena(itemManager, planetSettings, galaxy);
+        enter();
+        var staged = Stage(itemManager, arena, scenario, startingHull, failures);
+        if (staged != null) Materialize(itemManager, zoneSettings, planetSettings, galaxy);
+        return staged;
+    }
 
     // Runs a start and answers whether it produced a run: null, with the reason in `failures`, when `start` throws or
     // returns nothing. The caller shows the failure and clears its run; nothing past a null may run the game.
@@ -101,7 +119,7 @@ public static class RunStart
     public const uint ContinueStep = 3;
 
     // Zone i of the region draws its items from ItemSeed(galaxy, RegionStep + i). It sits clear of the steps above, since
-
+    // zone indices start at 0 and the steps end at ContinueStep (3): no zone's stream is another step's.
     public const uint RegionStep = 0x100;
 
     // The item seed of an ActionGameManager scene opened with no galaxy. No run is loaded, so nothing a run decides

@@ -78,6 +78,11 @@ public class SavedGame
     // no gate antagonist, set but not one of Factions refuses Continue. Keyed by the record, as Standings is.
     [Key(18)]
     public CultRecordRef<Faction> Antagonist;
+
+    // The zones the player has entered (Galaxy.VisitedZones), as indices into Zones. Written only by RunSave.Capture and
+    // read only by Galaxy's save constructor; null in a save written before it, which read a pack as a visit.
+    [Key(19)]
+    public int[] VisitedZones;
 }
 
 [MessagePackObject]
@@ -118,6 +123,7 @@ public static class RunSave
         var game = new SavedGame
         {
             DiscoveredZones = galaxy.DiscoveredZones.Select(dz => Array.IndexOf(galaxy.Zones, dz)).ToArray(),
+            VisitedZones = galaxy.VisitedZones.Select(vz => Array.IndexOf(galaxy.Zones, vz)).ToArray(),
             Background = galaxy.Background,
             Factions = factions.Select(f => cache.RefOf(f)).ToArray(),
             Standings = galaxy.Factions.Select(f => new SavedStanding
@@ -165,7 +171,7 @@ public static class RunSave
         {
             var where = zoneRef.Key.Value;
             var zone = cache.Get(zoneRef) ?? throw MalformedSave($"zone {where} has no record");
-            // A zone never visited has no contents: legitimately null.
+            // A zone's contents are null only in a save from before the region was live (RunStart.Materialize fills it).
             foreach (var pack in zone.Contents?.Entities ?? new List<EntityPack>())
                 foreach (var item in EntitySerializer.Items(pack))
                     designs.Add((item ?? throw MalformedSave($"an item in {where} is null")).Data.Key);

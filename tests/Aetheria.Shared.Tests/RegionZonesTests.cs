@@ -98,7 +98,7 @@ public sealed partial class RunStartTests
         var (game, zones) = RunSave.Capture(_cache, galaxy, arena, staged.Player, new SavedActionBarBinding[0], 0);
         RunSave.Commit(_cache, game, zones, _items.Lots);
         var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });
-        Assert.All(restored.Zones, zone => Assert.Null(zone.Contents));
+        Assert.True(restored.Zones.All(zone => zone.Contents == null));
         RunStart.Materialize(_items, _zoneSettings, _planetSettings, restored);
         Assert.Equal(galaxy.Zones.Length, restored.Zones.Length);
         for (var i = 0; i < galaxy.Zones.Length; i++)
@@ -127,18 +127,64 @@ public sealed partial class RunStartTests
         }
     }
 
-    // Materialize follows a staged scenario (MainMenu.Launch); staging that fails leaves the rest of the region ungenerated.
+    // The real start, as the game runs it: only a staged scenario has the region materialized (RunStart.Begin).
+    private (Galaxy galaxy, RunStart.Staged staged, List<string> failures) Begun(Scenario scenario, uint seed)
+    {
+        var galaxy = RunStart.Generate(scenario, Inputs(() => seed));
+        var failures = new List<string>();
+        var staged = RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures,
+            () => galaxy.VisitedZones.Add(galaxy.Entrance)); // PopulateLevel's entry
+        return (galaxy, staged, failures);
+    }
+
+    [Fact]
+    public void ABegunStartMaterializesTheRegion()
+    {
+        var (galaxy, staged, failures) = Begun(new DemoTerminus(), 1);
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        Assert.NotNull(staged);
+        Assert.True(galaxy.Zones.All(zone => zone.Contents != null));
+    }
+
     [Fact]
     public void AFailedStartMaterializesNothing()
     {
         var scenario = new Scripted(true, _ => { }, generate: stage => new DemoTerminus().Generate(stage));
-        var (galaxy, _, staged, failures) = Launch(scenario, Inputs(() => 1));
+        var (galaxy, staged, failures) = Begun(scenario, 1);
         Assert.Null(staged);
         Assert.NotEmpty(failures);
-        Assert.All(galaxy.Zones.Where(zone => zone != galaxy.Entrance), zone =>
-        {
-            Assert.Null(zone.Contents);
-            Assert.Null(zone.PackedContents);
-        });
+        // indices and bools: xunit formats a failing zone into its message and a zone drags the galaxy with it
+        for (var i = 0; i < galaxy.Zones.Length; i++)
+            if (galaxy.Zones[i] != galaxy.Entrance)
+                Assert.True(galaxy.Zones[i].Contents == null && galaxy.Zones[i].PackedContents == null, $"a refused start generated zone {i}");
+    }
+
+    // Every zone has contents, so contents are no sign of a visit: the player has visited what the run recorded.
+    [Fact]
+    public void OnlyAZoneThePlayerEnteredIsVisited()
+    {
+        var (galaxy, staged, _) = Begun(new DemoTerminus(), 1);
+        Assert.Equal(new[] { galaxy.Entrance }, galaxy.VisitedZones);
+        var neighbour = galaxy.Entrance.AdjacentZones[0];
+        galaxy.VisitedZones.Add(neighbour);
+        var (game, zones) = RunSave.Capture(_cache, galaxy, galaxy.Entrance.Contents, staged.Player, new SavedActionBarBinding[0], 0);
+        RunSave.Commit(_cache, game, zones, _items.Lots);
+        var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });
+        Assert.Equal(new[] { Array.IndexOf(galaxy.Zones, galaxy.Entrance), Array.IndexOf(galaxy.Zones, neighbour) }.OrderBy(i => i),
+            restored.VisitedZones.Select(zone => Array.IndexOf(restored.Zones, zone)).OrderBy(i => i));
+        Assert.True(restored.Zones.Length > 2);
+    }
+
+    // A save from before visits were recorded generated a zone only when entered: its packs are its visits.
+    [Fact]
+    public void ASaveWithoutVisitsReadsItsPacksAsVisits()
+    {
+        var (galaxy, arena, staged) = RegionRun(1, materialize: false);
+        var (game, zones) = RunSave.Capture(_cache, galaxy, arena, staged.Player, new SavedActionBarBinding[0], 0);
+        game.VisitedZones = null;
+        RunSave.Commit(_cache, game, zones, _items.Lots);
+        var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });
+        Assert.Equal(new[] { Array.IndexOf(restored.Zones, restored.Entrance) },
+            restored.VisitedZones.Select(zone => Array.IndexOf(restored.Zones, zone)));
     }
 }
