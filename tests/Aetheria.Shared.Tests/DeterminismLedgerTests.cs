@@ -67,11 +67,14 @@ public sealed partial class RunStartTests
     // which moves its gear; linux-x64 99e358a0 -> d80cc78c (Yggdrasil), windows-x64 5201ca08 -> 77e8a2f3 (Starfire).
     // Hull conductivity from construction (Entity.MapEntity): the fight's hand-fitted ships and the zone's stations now conduct heat, which Snapshot
     // hashes; linux-x64 d80cc78c -> 42729ca4 (Yggdrasil), windows-x64 77e8a2f3 -> e0f230c3 (Starfire).
+    // Facility output room (cut facility-output-room): a Facility row is no free cell for general gear (Entity.UnoccupiedSpace and ItemFits), so Zenith
+    // draws its docking bay, heater and cargo bay from a smaller free space; with the conduction change in, linux-x64 42729ca4 -> 57303576 (Yggdrasil),
+    // windows-x64 e0f230c3 -> 344fec28 (Starfire).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "42729ca4367b1e06a9aef25192cc93e6c3f9fb54b03b95e3a1366b033273952f",
+        ["linux-x64"] = "57303576c5fc3d98288e973996efcc5a9a710862eda61259ea80cc3e59604ca5",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "e0f230c32de44d41d670e1ecd996063af293511ee9ebfbbf8e84bbc7716cfc72",
+        ["windows-x64"] = "344fec281a3524c88f212df37a66dfb193cd145395b2906fb83847d77e169b75",
     };
     private const float TwoAiSeconds = 60f;
 
