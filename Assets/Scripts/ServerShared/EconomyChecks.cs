@@ -294,8 +294,8 @@ public static class EconomyChecks
             .Select(weapon => weapon.AmmoType.Key.Value), StringComparer.Ordinal);
 
     // Every commodity has a source (a grounded chain, or a gate that sells it) and a sink (a recipe takes it or a role it fills, a role
-    // some design (offered, or made by a recipe) names, a weapon some offered design carries draws it, or a gate that buys it). A consumer good's sink is judged once needs
-    // tables exist.
+    // some design (offered, or made by a recipe) names, a weapon some offered design carries draws it, a habitation module of any
+    // design names it in its table, or a gate that buys it). A consumer good is judged as every good is: it has a sink only when a module table names it.
     public static List<EconomyFault> SourceSink(CultCache catalog)
     {
         var faults = new List<EconomyFault>();
@@ -304,6 +304,8 @@ public static class EconomyChecks
         var grounded = Depths(catalog, sells);
         var recipes = AllRecipes(catalog).ToList();
         var used = new HashSet<string>(recipes.SelectMany(p => p.Recipe.Inputs.Concat(p.Recipe.Upkeep)).Select(c => c.Commodity.Key.Value), StringComparer.Ordinal);
+        used.UnionWith(catalog.GetAll<EquippableItemData>().Where(design => design.Behaviors != null).SelectMany(design => design.Behaviors.OfType<HabitationData>())
+            .SelectMany(habitation => habitation.Table).Where(row => row.Commodity.IsSet()).Select(row => row.Commodity.Key.Value));
         var rolesNamed = DesignRoles(catalog);
         rolesNamed.UnionWith(recipes.SelectMany(p => Recipes.RoleInputsOf(catalog, p.Recipe)).Select(r => r.Name));
         foreach (var (key, recipe) in recipes)
@@ -313,7 +315,6 @@ public static class EconomyChecks
             var outputKey = recipe.Output.Key.Value;
             if (!grounded.TryGetValue(outputKey, out var depth) || depth == null)
                 faults.Add(new EconomyFault(LSource, key, $"'{output.Name}' has no source: no chain of recipes reaches raw goods and no gate sells it."));
-            if (Recipes.IsConsumerGood(catalog, recipe)) continue;
             if (!used.Contains(outputKey) && !recipe.Fills.Any(rolesNamed.Contains) && !drawn.Contains(outputKey) && !buys.Contains(outputKey))
                 faults.Add(new EconomyFault(LSource, key, $"'{output.Name}' has no sink: no recipe takes it or a role it fills, no design names a role it fills, no weapon draws it, no gate buys it."));
         }

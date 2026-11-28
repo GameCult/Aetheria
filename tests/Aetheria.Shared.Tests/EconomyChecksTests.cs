@@ -229,11 +229,30 @@ public sealed class EconomyChecksTests
     }
 
     [Fact]
-    public void SourceSinkLeavesAConsumerGoodWithoutASink()
+    public void ModuleTableIsASink()
     {
+        // A consumer good is judged as every good is (ruling installed-gear-decides-what-a-station-buys): it has a sink only while
+        // some design's habitation table names it, offered or not.
         using var f = EconomyFixture.Healthy();
         f.Good("kettle", roles: new[] { ("Plate", 1) });
-        Assert.Empty(EconomyChecks.SourceSink(f.Cache));
+        var key = new CultRecordKey("gear:quarters");
+        var kettle = EconomyFixture.Item(EconomyFixture.Key("kettle"));
+        IEnumerable<string> NoSink() => EconomyChecks.SourceSink(f.Cache).Where(x => x.Message.Contains("no sink")).Select(x => x.Record);
+        Assert.Equal(new[] { "recipe:commodity:kettle" }, NoSink());
+
+        f.Cache.Upsert(typeof(GearData), new GearData
+        {
+            Name = "Quarters", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1,
+            Behaviors = { new HabitationData { Capacity = 5, Table = { new HabitationRow { Commodity = kettle, PerOccupantHour = 1 } } } }
+        }, key);
+        Assert.Empty(NoSink());
+
+        f.Cache.Upsert(typeof(GearData), new GearData
+        {
+            Name = "Quarters", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1,
+            Behaviors = { new HabitationData { Capacity = 5 } }
+        }, key);
+        Assert.Equal(new[] { "recipe:commodity:kettle" }, NoSink());
     }
 
     [Fact]
