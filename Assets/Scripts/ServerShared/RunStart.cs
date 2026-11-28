@@ -37,8 +37,8 @@ public static class RunStart
     // The one owner of whether a zone of the run exists: every zone, in index order, has a generation snapshot and a live
     // Zone. A zone draws its items from the run seed and its index alone (RegionStep), so the order zones are generated
     // in, or whether the rest were generated at all, moves none of them. A fresh run generates every zone but its arena
-    // (GenerateArena's); a saved run generates only a zone its save holds no pack for. Idempotent, and ambient: only the
-    // arena takes the scenario's orders and Ambient rule. Nothing steps but the player's zone, so the others stay frozen.
+    // (GenerateArena's); a saved run generates only a zone it holds neither a Zone nor a pack for. Idempotent, and ambient: only the
+    // arena takes the scenario's orders and Ambient rule. RegionClock advances the zones the player is not in.
     // SCAFFOLDING (ruling economy-is-never-faked): GenerateZone conjures every zone's station stock and loadouts (the
     // generated station gear, hardpoint fit, facilities, consumable stock, and the ships and turrets of its ambient
     // populace). This makes them exist across the whole region from tick zero; they stay until the production that should
@@ -51,7 +51,7 @@ public static class RunStart
         {
             progress?.Invoke($"Materializing zones: {i + 1} of {galaxy.Zones.Length}");
             var zone = galaxy.Zones[i];
-            if (zone.PackedContents == null)
+            if (zone.Contents == null && zone.PackedContents == null)
             {
                 SeedItems(itemManager, galaxy, RegionStep + (uint) i);
                 zone.PackedContents = ZoneGenerator.GenerateZone(itemManager, zoneSettings, planetSettings, galaxy, zone);
@@ -60,8 +60,15 @@ public static class RunStart
         }
     }
 
-    private static Zone Live(ItemManager itemManager, PlanetSettings planetSettings, Galaxy galaxy, GalaxyZone zone) =>
-        zone.Contents ??= new Zone(itemManager, planetSettings, zone.PackedContents, zone, galaxy);
+    // The pack is the Zone's construction input: once the Zone exists the pack is cleared, so nothing reads a stale copy of a
+    // zone that has since moved on.
+    private static Zone Live(ItemManager itemManager, PlanetSettings planetSettings, Galaxy galaxy, GalaxyZone zone)
+    {
+        if (zone.Contents != null) return zone.Contents;
+        zone.Contents = new Zone(itemManager, planetSettings, zone.PackedContents, zone, galaxy);
+        zone.PackedContents = null;
+        return zone.Contents;
+    }
 
     // What a new run does, in order, for the game and for tests alike: the arena is generated and given its Zone, `enter`
     // makes it the player's zone, the scenario stages, and only a staged scenario has the rest of the region materialized,

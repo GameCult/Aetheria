@@ -19,13 +19,14 @@ public sealed partial class RunStartTests
         var (galaxy, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
         Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
         galaxy.Entrance.Contents = arena;
+        galaxy.Entrance.PackedContents = null; // the pack is the Zone's construction input, which RunStart.Live clears
         if (materialize) RunStart.Materialize(_items, _zoneSettings, _planetSettings, galaxy);
         return (galaxy, arena, staged);
     }
 
     // What a zone's generation drew, as a person reads it: each entity's hull, faction, kind, equipment and cargo designs.
     // A lot's workmanship is a draw; its serial counts the run's mints, which no zone's draws decide, so it is left out.
-    private string[] Drawn(GalaxyZone zone) => zone.PackedContents.Entities.Select(entity =>
+    private string[] Drawn(GalaxyZone zone) => zone.Contents.PackZone().Entities.Select(entity =>
     {
         string Design(ItemInstance item) => _items.GetData(item).Name
             + (item is ICommodityStack stack ? "x" + stack.Quantity : "")
@@ -46,10 +47,10 @@ public sealed partial class RunStartTests
             for (var i = 0; i < galaxy.Zones.Length; i++)
             {
                 Assert.True(galaxy.Zones[i].Contents != null, $"seed {seed}: zone {i} has no Contents");
-                Assert.True(galaxy.Zones[i].PackedContents != null, $"seed {seed}: zone {i} has no pack");
+                Assert.True(galaxy.Zones[i].PackedContents == null, $"seed {seed}: zone {i} still holds its construction pack");
             }
             Assert.Same(arena, galaxy.Entrance.Contents);
-            Assert.Contains(galaxy.Zones, zone => zone != galaxy.Entrance && zone.PackedContents.Entities.Count > 0);
+            Assert.Contains(galaxy.Zones, zone => zone != galaxy.Entrance && zone.Contents.Entities.Count > 0);
         }
     }
 
@@ -78,13 +79,11 @@ public sealed partial class RunStartTests
     {
         var (galaxy, _, _) = RegionRun(1);
         var contents = galaxy.Zones.Select(zone => zone.Contents).ToArray();
-        var packs = galaxy.Zones.Select(zone => zone.PackedContents).ToArray();
         _items.Random = new CultMath.Random(12345u); // a canary: any reseed in Materialize replaces it
         RunStart.Materialize(_items, _zoneSettings, _planetSettings, galaxy);
         for (var i = 0; i < galaxy.Zones.Length; i++)
         {
             Assert.Same(contents[i], galaxy.Zones[i].Contents);
-            Assert.Same(packs[i], galaxy.Zones[i].PackedContents);
         }
         Assert.Equal(new CultMath.Random(12345u).NextUInt(), _items.Random.NextUInt()); // nothing reseeded, so nothing generated
     }
@@ -135,7 +134,7 @@ public sealed partial class RunStartTests
         var galaxy = RunStart.Generate(scenario, Inputs(() => seed));
         var failures = new List<string>();
         var staged = RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures,
-            () => galaxy.VisitedZones.Add(galaxy.Entrance)); // PopulateLevel's entry
+            () => RegionClock.Enter(galaxy, null, galaxy.Entrance)); // PopulateLevel's entry
         return (galaxy, staged, failures);
     }
 
@@ -168,7 +167,7 @@ public sealed partial class RunStartTests
         var (galaxy, staged, _) = Begun(new DemoTerminus(), 1);
         Assert.Equal(new[] { galaxy.Entrance }, galaxy.VisitedZones);
         var neighbour = galaxy.Entrance.AdjacentZones[0];
-        galaxy.VisitedZones.Add(neighbour);
+        RegionClock.Enter(galaxy, galaxy.Entrance.Contents, neighbour);
         var (game, zones) = RunSave.Capture(_cache, galaxy, galaxy.Entrance.Contents, staged.Player, new SavedActionBarBinding[0], 0);
         RunSave.Commit(_cache, game, zones, _items.Lots);
         var restored = new Galaxy(_cache, _cache.GetGlobal<SavedGame>(), _ => { });
@@ -202,7 +201,7 @@ public sealed partial class RunStartTests
         Assert.DoesNotContain("Done!", heard);
         var failures = new List<string>();
         var staged = RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures,
-            () => galaxy.VisitedZones.Add(galaxy.Entrance));
+            () => RegionClock.Enter(galaxy, null, galaxy.Entrance));
         Assert.NotNull(staged);
         var count = galaxy.Zones.Length;
         var zones = heard.Where(line => line.StartsWith("Materializing zones: ")).ToList();

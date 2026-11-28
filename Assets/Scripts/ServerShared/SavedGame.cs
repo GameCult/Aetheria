@@ -154,6 +154,7 @@ public static class RunSave
             Factions = zone.Factions.Select(f => Array.IndexOf(factions, f)).ToArray(),
             Contents = (zone.Contents ?? throw new InvalidOperationException($"Zone {zone.Name} has no live contents to save.")).Snapshot(),
             Owner = zone.Owner == null ? -1 : Array.IndexOf(factions, zone.Owner),
+            LastSeen = zone.LastSeen, // never mutated, so the save may share it
             Province = Array.IndexOf(galaxy.Zones, zone.Province.Seed)
         }).ToArray();
         game.Provinces = galaxy.Provinces.Select(province => new SavedProvince
@@ -172,7 +173,7 @@ public static class RunSave
             var where = zoneRef.Key.Value;
             var zone = cache.Get(zoneRef) ?? throw MalformedSave($"zone {where} has no record");
             // A zone's contents are null only in a save from before the region was live (RunStart.Materialize fills it).
-            foreach (var pack in zone.Contents?.Entities ?? new List<EntityPack>())
+            foreach (var pack in (zone.Contents?.Entities ?? new List<EntityPack>()).Concat(zone.LastSeen?.Entities ?? new List<EntityPack>()))
                 foreach (var item in EntitySerializer.Items(pack))
                     designs.Add((item ?? throw MalformedSave($"an item in {where} is null")).Data.Key);
         }
@@ -242,7 +243,7 @@ public static class RunSave
         // Every crafted item roots, Lot 0 included: a crafted item with no lot is corruption and Reachable throws on it.
         // A simple commodity has no lot.
         var roots = zones
-            .SelectMany(zone => zone.Contents?.Entities ?? new List<EntityPack>())
+            .SelectMany(zone => (zone.Contents?.Entities ?? new List<EntityPack>()).Concat(zone.LastSeen?.Entities ?? new List<EntityPack>()))
             .SelectMany(EntitySerializer.Items)
             .OfType<CraftedItemInstance>()
             .Select(item => item.Lot);
@@ -345,6 +346,11 @@ public class SavedZone
     // constructor; meaningful only when SavedGame.Provinces is present.
     [Key(6)]
     public int Province;
+
+    // What the player saw of the zone when he last left it (GalaxyZone.LastSeen). Written only by RunSave.Capture and read
+    // only by Galaxy's save constructor; null in a save from before it, and for a zone never left.
+    [Key(7)]
+    public ZonePack LastSeen;
 }
 
 [MessagePackObject,

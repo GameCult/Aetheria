@@ -363,6 +363,20 @@ public class Zone
 
     private bool IsExpired(ChunkWear wear) => wear.Damage <= 0f && (!wear.BrokenUntil.HasValue || wear.BrokenUntil.Value <= _time);
 
+    // A zone the player is not in, brought to `time` (RegionClock.Step and Enter only): its facilities run the span it missed,
+    // its clock moves, and every orbit is placed at the new time so the next Update differences from it, not from where the
+    // zone was left.
+    public void AdvanceTo(double time)
+    {
+        var span = time - _time;
+        if (!(span > 0)) return;
+        foreach (var entity in Entities.ToArray()) RegionClock.AdvanceFacilities(entity, span);
+        _time = time;
+        _updatedOrbits.Clear();
+        foreach (var orbit in Orbits) GetOrbitPosition(orbit.Key);
+    }
+
+    // The tactical step: one game step of this zone. A run's zones step through RegionClock.Step, its one driver.
     public void Update(float deltaTime)
     {
         _time += deltaTime;

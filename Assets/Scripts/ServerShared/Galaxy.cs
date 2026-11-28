@@ -92,7 +92,10 @@ public class Galaxy
             {
                 Name = zone.Name,
                 Position = zone.Position,
-                PackedContents = zone.Contents
+                // The cache's record is the save: the Zone built from this pack must not be able to change it, so a Continue
+                // after play in the same process reads the save as it was written.
+                PackedContents = zone.Contents == null ? null : EntitySerializer.Copy(zone.Contents),
+                LastSeen = zone.LastSeen
             };
         }).ToArray();
         foreach (var i in savedGame.DiscoveredZones) DiscoveredZones.Add(Zones[i]);
@@ -101,6 +104,11 @@ public class Galaxy
             foreach (var i in savedGame.VisitedZones) VisitedZones.Add(Zones[i]);
         else
             foreach (var zone in Zones.Where(zone => zone.PackedContents != null)) VisitedZones.Add(zone);
+        // A save from before sightings froze every zone but the player's, so a visited zone it holds is exactly as the
+        // player left it.
+        for (var i = 0; i < Zones.Length; i++)
+            if (i != savedGame.CurrentZone && Zones[i].LastSeen == null && savedZones[i].Contents != null && VisitedZones.Contains(Zones[i]))
+                Zones[i].LastSeen = EntitySerializer.Copy(savedZones[i].Contents);
         for (var i = 0; i < Zones.Length; i++)
         {
             Zones[i].AdjacentZones = savedZones[i].AdjacentZones.Select(azi => Zones[azi]).ToList();
@@ -678,7 +686,12 @@ public class GalaxyZone
     public Faction[] Factions;
     public Faction Owner;
     public Zone Contents;
+    // A zone's construction input: RunStart.Materialize generates it or the save supplies it, and the Zone built from it
+    // clears it. Nothing reads it in play.
     public ZonePack PackedContents;
+    // What the player saw of this zone when he last left it: a copy no later step touches, display-only (the sector map).
+    // Written only by RegionClock.Enter and Galaxy's save constructor; read by RegionClock.Seen and RunSave.Capture.
+    public ZonePack LastSeen;
     public GalaxyProvince Province;
     public bool NamedZone;
     public List<LocationStory> Locations = new List<LocationStory>();
