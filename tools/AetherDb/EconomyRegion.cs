@@ -51,6 +51,9 @@ public sealed class RegionRecipe
     public long Made;
     public bool Ran => Made > 0 || Started;
     public bool Started;
+    // The cycle of the recipe, and the Stall each facility holding it ended the horizon in.
+    public double Cycle;
+    public SortedDictionary<Stall, int> Final = new SortedDictionary<Stall, int>();
 }
 
 public sealed class RegionSample
@@ -62,6 +65,10 @@ public sealed class RegionSample
     public List<RegionKind> Kinds = new List<RegionKind>();
     public List<RegionStation> Stations = new List<RegionStation>();
     public List<RegionRecipe> Recipes = new List<RegionRecipe>();
+    // Facilities whose run list is empty (extraction rigs and skimmers: extraction recipes do not run yet, follow-up facility-extraction)
+    // and how many of those did anything: nothing enters the region from the ground unless some did.
+    public int Extractors, ExtractorsRunning;
+    public bool NoExtraction => Extractors > 0 && ExtractorsRunning == 0;
     // Per faction holding a non-entrance station: the kinds it fields (StationKinds.FieldableKindsOf) that no such station of it is.
     public List<(string Faction, string Kind)> MissingLinks = new List<(string, string)>();
 }
@@ -107,6 +114,7 @@ public static class EconomyRegion
                         var entry = sample.Recipes.FirstOrDefault(r => r.Output == Good(recipe.Output.Key));
                         if (entry == null) sample.Recipes.Add(entry = new RegionRecipe { Output = Good(recipe.Output.Key) });
                         entry.Stations++;
+                        entry.Cycle = recipe.Cycle;
                     }
                 }
                 var hold = new EntityHold(entity);
@@ -144,6 +152,20 @@ public static class EconomyRegion
             }
         }
         sample.Spans = ticks;
+        for (var s = 0; s < tracked.Count; s++)
+            for (var f = 0; f < tracked[s].facilities.Length; f++)
+            {
+                var (unit, facility) = tracked[s].facilities[f];
+                var outputs = tracked[s].station.Facilities[f].Outputs;
+                if (outputs.Count == 0)
+                {
+                    sample.Extractors++;
+                    if (facility.Stall != Stall.Unrunnable || (unit.EquippableItem.Run?.Progress ?? 0) > 0) sample.ExtractorsRunning++;
+                    continue;
+                }
+                foreach (var recipe in sample.Recipes.Where(r => outputs.Contains(r.Output)))
+                    recipe.Final[facility.Stall] = recipe.Final.TryGetValue(facility.Stall, out var n) ? n + 1 : 1;
+            }
         for (var s = 0; s < tracked.Count; s++)
             for (var o = 0; o < tracked[s].outputs.Length; o++)
             {
@@ -189,18 +211,31 @@ public static class EconomyRegion
         foreach (var sample in samples)
         {
             foreach (var recipe in sample.Recipes.Where(r => !r.Ran))
-                faults.Add(new EconomyFault(HIdle, $"seed {sample.Seed} {recipe.Output}", $"{recipe.Output} is a recipe of {recipe.Stations} facilities the region holds and none made a unit in {sample.Hours:0.##} sim h: no cycle of it ran. A station that needs a good it does not hold stalls Inputs here: this view moves no cargo (region-haul-legs)."));
+                faults.Add(new EconomyFault(HIdle, $"seed {sample.Seed} {recipe.Output}", $"{recipe.Output} is a recipe of {recipe.Stations} facilities the region holds and no cycle of it ran in {sample.Hours:0.##} sim h: {Cause(sample, recipe)}"));
             foreach (var (faction, kind) in sample.MissingLinks)
                 faults.Add(new EconomyFault(HMissingLink, $"seed {sample.Seed} {faction}", $"{faction} fields {kind}, and no station of it outside the entrance zone is one: the chain has no such link."));
         }
         return faults;
     }
 
+    // Why a recipe made nothing, from the Stall its facilities ended in and from what lies upstream of it.
+    private static string Cause(RegionSample sample, RegionRecipe recipe)
+    {
+        var ends = recipe.Final.Count == 0 ? "no facility Stall was read" : "its facilities ended " + string.Join(", ", recipe.Final.Select(kv => $"{kv.Key} x{kv.Value}"));
+        if (recipe.Final.ContainsKey(Stall.Room) && !recipe.Final.ContainsKey(Stall.Inputs)) return ends + ": the hold has no room for its output.";
+        if (sample.NoExtraction)
+            return ends + ": its inputs are not held, and no raw ore enters the region because no extraction runs (extraction recipes do not run yet, follow-up facility-extraction).";
+        return ends + ": its inputs are not held where it is made, and no haul leg brings them (region-haul-legs).";
+    }
+
     public static void Print(RegionSample sample, TextWriter output)
     {
         var inv = CultureInfo.InvariantCulture;
         output.WriteLine(string.Format(inv, "\nRegion, seed {0} ({1} zones advanced to {2:0.##} sim h in {3} spans of {4:0} s by Zone.AdvanceTo; no zone steps, no player flies; hauler parked: {5})", sample.Seed, sample.Zones, sample.Hours, sample.Spans, RegionClock.Span, sample.Parked));
-        output.WriteLine("  no cargo moves between stations in this view (region-haul-legs): a station that needs a good it does not hold reads Inputs");
+        output.WriteLine("  no cargo moves between stations in this view (region-haul-legs)");
+        output.WriteLine(sample.NoExtraction
+            ? $"  no extraction runs in the region: every downstream recipe starves ({sample.Extractors} extraction facilities, none running; extraction recipes do not run yet, follow-up facility-extraction)"
+            : $"  extraction runs in {sample.ExtractorsRunning} of {sample.Extractors} extraction facilities");
         output.WriteLine("  stations outside the entrance zone by faction and kind (count | depth toward the gate, min to max)");
         foreach (var kind in sample.Kinds)
             output.WriteLine(string.Format(inv, "    {0} {1}: {2} | {3:0.##} to {4:0.##}", kind.Faction, kind.Kind, kind.Stations, kind.DepthMin, kind.DepthMax));
@@ -217,8 +252,12 @@ public static class EconomyRegion
             }
             output.WriteLine("    held at start -> end: " + string.Join("; ", station.Held.Select(kv => $"{kv.Key} {kv.Value.Start} -> {kv.Value.End}")));
         }
-        output.WriteLine("  recipes of the facilities the region holds (output | stations | units the output rose by, the most seen made | ran)");
+        output.WriteLine("  recipes of the facilities the region holds (output | facilities | made: a lower bound, at least N from held-unit rises, so a unit another recipe takes in the same span is missed | ran | facility ends | cycle)");
         foreach (var recipe in sample.Recipes.OrderBy(r => r.Output, StringComparer.Ordinal))
-            output.WriteLine($"    {recipe.Output} | {recipe.Stations} | {recipe.Made} | {(recipe.Ran ? "yes" : "NO")}");
+        {
+            var multiple = recipe.Cycle > 0 && Math.Abs(recipe.Cycle / RegionClock.Span - Math.Round(recipe.Cycle / RegionClock.Span)) < 1e-9;
+            output.WriteLine(string.Format(inv, "    {0} | {1} | at least {2} made | {3} | {4} | cycle {5:0.##} s{6}", recipe.Output, recipe.Stations, recipe.Made, recipe.Ran ? "yes" : "NO",
+                string.Join(", ", recipe.Final.Select(kv => $"{kv.Key} x{kv.Value}")), recipe.Cycle, multiple ? "" : $", not a multiple of the {RegionClock.Span:0} s span: a cycle can end between boundaries and its unit reads one span late"));
+        }
     }
 }

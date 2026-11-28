@@ -22,8 +22,10 @@ public sealed class EconomyRegionTests
             var zones = demo.Galaxy.Zones.Where(zone => zone.Contents != null).ToList();
             advanced = zones.Count;
             Assert.Equal(demo.Galaxy.Zones.Length, zones.Count);
-            // The entrance included: Zone.AdvanceTo sets each zone's clock to the span boundary, none steps by itself.
-            Assert.All(zones, zone => Assert.Equal(Hours * 3600, zone.Contents.ExactTime));
+            // The entrance included: Zone.AdvanceTo sets each zone's clock to the span boundary, none steps by itself. Plain values only: a
+            // failed assert formats its arguments, and a Zone, Galaxy or Entity formatted walks the whole object graph (stack overflow).
+            var late = zones.Where(zone => zone.Contents.ExactTime != Hours * 3600).Select(zone => $"{zone.Name} at {zone.Contents.ExactTime}").ToList();
+            Assert.True(late.Count == 0, "zones not at the horizon: " + string.Join("; ", late));
             // Something off the entrance did more than sit: a facility there stalled for a reason or has a cycle under way.
             moved = zones.Where(zone => zone != demo.Galaxy.Entrance)
                 .SelectMany(zone => zone.Contents.Entities)
@@ -58,8 +60,8 @@ public sealed class EconomyRegionTests
         // Exactly the removed link is new: the link set is read from the catalog, not from the stations left.
         Assert.Equal(new[] { removed }, sample.MissingLinks.Except(baseline.MissingLinks).ToArray());
         var named = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HMissingLink && fault.Message.Contains($"{removed.Faction} fields {removed.Kind},")).ToList();
-        Assert.Single(named);
-        Assert.Empty(EconomyRegion.Report(new[] { baseline }).Where(fault => fault.Message.Contains($"{removed.Faction} fields {removed.Kind},")));
+        Assert.Equal(1, named.Count);
+        Assert.Equal(0, EconomyRegion.Report(new[] { baseline }).Count(fault => fault.Message.Contains($"{removed.Faction} fields {removed.Kind},")));
     }
 
     [Fact]
@@ -85,6 +87,23 @@ public sealed class EconomyRegionTests
         Assert.All(ranFed, output => Assert.DoesNotContain($"seed 1 {output}", idle));
     }
 
+
+    // With no extraction running, an idle recipe's cause is upstream, and no line blames cargo movement for it.
+    [Fact]
+    public void IdleCauseIsNamedAndUpstreamWhenNothingIsExtracted()
+    {
+        var sample = EconomyRegion.Run(Root, 1, 0.05);
+        Assert.True(sample.Extractors > 0);
+        Assert.True(sample.NoExtraction, "an extraction facility ran: the premise of this test is gone");
+        var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
+        Assert.NotEmpty(idle);
+        Assert.All(idle, message => Assert.Contains("no extraction runs", message));
+        Assert.All(idle, message => Assert.DoesNotContain("moves no cargo", message));
+        var text = new StringWriter();
+        EconomyRegion.Print(sample, text);
+        Assert.Contains("no extraction runs in the region: every downstream recipe starves", text.ToString());
+        Assert.Contains("at least", text.ToString());
+    }
     [Fact]
     public void PrintNamesTheRegionAndWhatItDoesNotMove()
     {
