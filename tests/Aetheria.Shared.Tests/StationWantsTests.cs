@@ -167,25 +167,30 @@ public sealed partial class RunStartTests
         Assert.Equal(zenith.CargoBays.Count, restored.CargoBays.Count);
     }
 
-    // Zenith buys ore for its haul order: with the order removed, or the silo removed, it buys none.
+    // Zenith buys ore for its haul order and what its crew quarters eat: with the order removed, or the silo removed, it buys only the crew's goods, and with the quarters gone too, none.
     [Fact]
     public void ZenithBuysOnlyTheHaulOrdersGoods()
     {
         var zenith = DemoStation("trade-hub");
         var order = Assert.Single(_cache.GetAll<HaulOrderData>());
-        Assert.Equal(order.Goods.Select(good => good.Key).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(zenith).OrderBy(good => good.Value, StringComparer.Ordinal));
+        var crew = zenith.Equipment.SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>()).SelectMany(data => data.Table.Select(row => row.Commodity.Key)).ToArray();
+        Assert.NotEmpty(crew);
+        Assert.Equal(order.Goods.Select(good => good.Key).Concat(crew).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(zenith).OrderBy(good => good.Value, StringComparer.Ordinal));
         Assert.NotEmpty(order.Goods);
         Assert.All(order.Goods, good => Assert.True(FieldKinds.IsOre(_cache, _cache.Get(good))));
 
-        // The same station without its silo (a copy, since a placed station is active) wants nothing: its goods are its silo's.
+        // The same station without its silo (a copy, since a placed station is active) wants only what its crew eats: the ore was its silo's.
         var copy = (OrbitalEntity) EntitySerializer.Unpack(_items, zenith.Zone, EntitySerializer.Pack(zenith));
         Assert.Equal(StationWants.Of(zenith).Count, StationWants.Of(copy).Count);
+        var quarters = copy.Equipment.Single(unit => unit.Behaviors.OfType<Habitation>().Any());
         Assert.NotNull(copy.TryUnequip(copy.CargoBays.Single(bay => bay.Data is SiloData)));
+        Assert.Equal(crew.OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(copy).OrderBy(good => good.Value, StringComparer.Ordinal));
+        Assert.NotNull(copy.TryUnequip(quarters));
         Assert.Empty(StationWants.Of(copy));
 
         var key = _cache.AllStoredDocuments.Single(stored => stored.Descriptor.DocumentType == typeof(HaulOrderData)).Key;
         _cache.Commit(batch => batch.Remove(key));
-        Assert.Empty(StationWants.Of(zenith));
+        Assert.Equal(crew.OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(zenith).OrderBy(good => good.Value, StringComparer.Ordinal));
     }
 
     // The staged order is a run record: Clear and a discarded Simulation remove it, and a refused stage writes none.

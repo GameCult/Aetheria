@@ -154,7 +154,8 @@ public sealed partial class RunStartTests : IDisposable
     private string Maker(FactionProductData product) => product == null ? "nobody" : _cache.Get(product.Manufacturer)?.Name ?? "nobody";
 
     // Every faction's stations, in a main-sector galaxy, carry a heater and a reactor, and nothing, equipped or
-    // stocked, from a manufacturer that faction cannot reach (LoadoutGenerator.IsAvailable, the one reach rule).
+    // stocked, from a manufacturer that faction cannot reach (LoadoutGenerator.IsAvailable, the one reach rule). Installed plant, which a
+    // not-offered product makes (the Crew Quarters, as a facility), is no one's draw and so outside the rule.
     [Fact]
     public void EveryFactionsStationsCarryOnlyGearItCanReachIncludingAHeaterAndAReactor()
     {
@@ -169,7 +170,7 @@ public sealed partial class RunStartTests : IDisposable
                 var station = EntitySerializer.Unpack(_items, zone, generator.GenerateStationLoadout(TestStationKinds.TradeHub));
                 Assert.True(station.Equipment.Count(IsHeater) == 1, $"{faction.Name} station {i}: no heater");
                 Assert.True(station.Equipment.Any(item => item.Behaviors.OfType<Reactor>().Any()), $"{faction.Name} station {i}: no reactor");
-                var unreachable = Made(station).Where(made => made.product == null || !generator.IsAvailable(made.product)).ToList();
+                var unreachable = Made(station).Where(made => made.product == null || (LoadoutGenerator.IsOffered(_cache, made.product) && !generator.IsAvailable(made.product))).ToList();
                 Assert.True(unreachable.Count == 0,
                     $"{faction.Name} station {i} carries {string.Join(", ", unreachable.Select(u => u.item + " by " + Maker(u.product)))}");
             }
@@ -219,7 +220,7 @@ public sealed partial class RunStartTests : IDisposable
         {
             station = EntitySerializer.Unpack(_items, zone, generator.GenerateStationLoadout(TestStationKinds.TradeHub));
             Assert.True(station.Equipment.Any(item => item.Behaviors.OfType<Reactor>().Any()), $"station {i}: no reactor");
-            var foreign = Made(station).Where(made => made.product == null || !generator.IsAvailable(made.product) ||
+            var foreign = Made(station).Where(made => made.product == null || (LoadoutGenerator.IsOffered(_cache, made.product) && !generator.IsAvailable(made.product)) ||
                                                       made.product.Manufacturer.Key.Equals(_cache.RefOf(zhestokost).Key)).ToList();
             Assert.True(foreign.Count == 0, $"station {i} carries {string.Join(", ", foreign.Select(u => u.item + " by " + Maker(u.product)))}");
         }

@@ -284,8 +284,10 @@ public sealed partial class RunStartTests
         var eaten = new[] { Good("Water"), Good("Oxygen"), Good("Algae") };
         Assert.All(eaten, good => Assert.Contains(good, StationWants.Of(zenith)));
 
-        var quarters = zenith.Equipment.Single(IsCrewQuartersUnit);
-        Assert.NotNull(zenith.TryUnequip(quarters));
-        Assert.All(eaten, good => Assert.DoesNotContain(good, StationWants.Of(zenith)));
+        // Without its quarters (a copy, since a placed station is active).
+        var copy = (OrbitalEntity) EntitySerializer.Unpack(_items, arena, EntitySerializer.Pack(zenith));
+        var quarters = copy.Equipment.Single(IsCrewQuartersUnit);
+        Assert.NotNull(copy.TryUnequip(quarters));
+        Assert.All(eaten, good => Assert.DoesNotContain(good, StationWants.Of(copy)));
     }
 }
