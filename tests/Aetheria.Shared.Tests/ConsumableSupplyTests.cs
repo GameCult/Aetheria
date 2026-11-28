@@ -102,6 +102,9 @@ public sealed class ConsumableSupplyTests : IDisposable
                 Name = "Heater", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1,
                 Behaviors = { new ThermotoggleData { HighPass = false }, new HeatData() }
             });
+            // Every station carries Crew Quarters, installed through a not-offered product (one interior cell: the Outpost is a cell wider for it).
+            var quarters = seed.Upsert(new GearData { Name = "Quarters", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1, Behaviors = { new HabitationData { Capacity = 1 } } });
+            seed.Upsert(new FactionProductData { Name = "Quarters by Maker", Design = new CultRecordRef<CraftedItemData>(quarters.Key), Manufacturer = maker, NotOffered = true });
             // Hardpoint gear no hull in this catalog has a hardpoint for: it has no home.
             var orphan = seed.Upsert(new GearData { Name = "Orphan", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1 });
 
@@ -109,7 +112,7 @@ public sealed class ConsumableSupplyTests : IDisposable
             if (holds != Holds.Pinned)
             {
                 sold.Add(("Cutter", seed.Upsert(new HullData { Name = "Cutter", HullType = HullType.Ship, Shape = Solid(5, 3), Price = 100 }).Key));
-                sold.Add(("Outpost", seed.Upsert(new HullData { Name = "Outpost", HullType = HullType.Station, Kind = hub, Shape = Solid(4, 4), Price = 100 }).Key));
+                sold.Add(("Outpost", seed.Upsert(new HullData { Name = "Outpost", HullType = HullType.Station, Kind = hub, Shape = Solid(5, 4), Price = 100 }).Key));
                 sold.Add(("Plate", seed.Upsert(new GearData { Name = "Plate", Hardpoint = HardpointType.Tool, Shape = Solid(2, 2), Price = 1 }).Key));
             }
 
