@@ -187,4 +187,34 @@ public sealed partial class RunStartTests
         Assert.Equal(new[] { Array.IndexOf(restored.Zones, restored.Entrance) },
             restored.VisitedZones.Select(zone => Array.IndexOf(restored.Zones, zone)));
     }
+
+    // The loading screen hears every step: each zone as Materialize reaches it, and "Done!" once, after the last zone.
+    [Fact]
+    public void MaterializeReportsEachZoneAndDoneComesLast()
+    {
+        var heard = new List<string>();
+        var scenario = new DemoTerminus();
+        var galaxy = RunStart.Generate(scenario, Inputs(() => 1, heard.Add));
+        Assert.DoesNotContain("Done!", heard);
+        var failures = new List<string>();
+        var staged = RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures,
+            () => galaxy.VisitedZones.Add(galaxy.Entrance));
+        Assert.NotNull(staged);
+        var count = galaxy.Zones.Length;
+        var zones = heard.Where(line => line.StartsWith("Materializing zones: ")).ToList();
+        Assert.Equal(Enumerable.Range(1, count).Select(k => $"Materializing zones: {k} of {count}"), zones);
+        Assert.Equal(1, heard.Count(line => line == "Done!"));
+        Assert.Equal("Done!", heard[heard.Count - 1]);
+        Assert.True(heard.IndexOf(zones[0]) > heard.Count(line => line != "Done!" && !line.StartsWith("Materializing")) - 1, "generation reports precede materialization");
+    }
+
+    [Fact]
+    public void AFailedStartReportsNeitherZonesNorDone()
+    {
+        var heard = new List<string>();
+        var scenario = new Scripted(true, _ => { }, generate: stage => new DemoTerminus().Generate(stage));
+        var galaxy = RunStart.Generate(scenario, Inputs(() => 1, heard.Add));
+        Assert.Null(RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, new List<string>(), () => { }));
+        Assert.DoesNotContain(heard, line => line.StartsWith("Materializing") || line == "Done!");
+    }
 }

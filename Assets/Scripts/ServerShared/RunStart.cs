@@ -43,10 +43,13 @@ public static class RunStart
     // generated station gear, hardpoint fit, facilities, consumable stock, and the ships and turrets of its ambient
     // populace). This makes them exist across the whole region from tick zero; they stay until the production that should
     // supply them exists, and follow-up conjuring-site-deletions deletes them.
-    public static void Materialize(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings, Galaxy galaxy)
+    // `progress` hears "Materializing zones: k of n" as each zone is reached, the loading screen's last long step.
+    public static void Materialize(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings, Galaxy galaxy,
+        Action<string> progress = null)
     {
         for (var i = 0; i < galaxy.Zones.Length; i++)
         {
+            progress?.Invoke($"Materializing zones: {i + 1} of {galaxy.Zones.Length}");
             var zone = galaxy.Zones[i];
             if (zone.PackedContents == null)
             {
@@ -70,7 +73,9 @@ public static class RunStart
         var arena = BuildArena(itemManager, planetSettings, galaxy);
         enter();
         var staged = Stage(itemManager, arena, scenario, startingHull, failures);
-        if (staged != null) Materialize(itemManager, zoneSettings, planetSettings, galaxy);
+        if (staged == null) return null;
+        Materialize(itemManager, zoneSettings, planetSettings, galaxy, galaxy.Progress);
+        galaxy.Progress?.Invoke("Done!"); // generation's last word comes after the last zone exists
         return staged;
     }
 

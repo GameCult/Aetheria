@@ -21,6 +21,10 @@ public class Galaxy
 
     // The zones the player has entered: what the player knows of a zone's contents (the sector map shows them for these
     // and for no other). Every zone has contents from the start of a run, so contents say nothing of a visit.
+    // The run's progress sink, the one generation reports to. RunStart.Begin reports the run's last steps through it and
+    // ends with "Done!", so the loading screen's last word comes after every zone exists. Null for a restored galaxy.
+    public Action<string> Progress { get; }
+
     public HashSet<GalaxyZone> VisitedZones = new HashSet<GalaxyZone>();
     
     public SectorBackgroundSettings Background { get; }
@@ -139,6 +143,7 @@ public class Galaxy
         InfluenceScale = 1;
         Background = background;
         Log = log;
+        Progress = progressCallback;
         var factions = cache.GetAll<Faction>();
         Seed = seed != 0 ? seed : throw new ArgumentOutOfRangeException(nameof(seed), "a generated galaxy takes its run's seed from GalaxyStage, never zero");
         var random = new Random(Seed);
@@ -168,8 +173,6 @@ public class Galaxy
 
         NamePlaces(ref random, progressCallback);
 
-        progressCallback?.Invoke("Done!");
-        if(progressCallback!=null) Thread.Sleep(500); // Inserting Delay to make it seem like it's doing more work lmao
     }
     
     // Each zone's index and the links as indices: the graph Provinces reads.
@@ -244,6 +247,7 @@ public class Galaxy
 
         Background = background;
         Log = log;
+        Progress = progressCallback;
         Seed = seed != 0 ? seed : throw new ArgumentOutOfRangeException(nameof(seed), "a generated galaxy takes its run's seed from GalaxyStage, never zero");
         var random = new Random(Seed);
         
@@ -333,8 +337,6 @@ public class Galaxy
 
         NamePlaces(ref random, progressCallback);
         
-        progressCallback?.Invoke("Done!");
-        if(progressCallback!=null) Thread.Sleep(500); // Inserting Delay to make it seem like it's doing more work lmao
     }
 
     private GalaxyZone[] GenerateZones(int zoneCount, ref Random random, Action<string> progressCallback = null)

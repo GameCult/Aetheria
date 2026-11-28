@@ -48,14 +48,14 @@ public sealed partial class RunStartTests
     private static IEnumerable<Scenario> EveryScenario => Scenarios.Modes.Concat(Scenarios.Development).Concat(Scenarios.Tests);
 
     // The galaxy inputs the menu hands to RunStart, read from the authored settings.
-    private GalaxyStage Inputs(Func<uint> clock = null)
+    private GalaxyStage Inputs(Func<uint> clock = null, Action<string> progress = null)
     {
         var authored = AuthoredSettings.Load(FindRepoRoot());
         return new GalaxyStage(
             authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
             authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
             authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
-            _cache, _ => { }, null, clock);
+            _cache, _ => { }, progress, clock);
     }
 
     // What MainMenu.Launch and StartGame do with a scenario: its galaxy, its arena, then staging. beforeStaging stands in
