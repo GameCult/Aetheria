@@ -117,13 +117,10 @@ public static class EconomyDrain
         if (!double.IsFinite(horizonHours) || horizonHours <= 0) throw new ArgumentOutOfRangeException(nameof(horizonHours), "the horizon must be a positive, finite number of sim hours");
         using var demo = EconomyLoop.Boot(root, seed);
         var catalog = demo.Cache;
-        // The demo's hauler flies orders on screen and has no span-side model (follow-up drain-haul-throughput; off-screen hauling is
-        // region-haul-legs), so it is parked in both paths: taken out of the arena before the fill, the window and the spans.
-        var haulers = demo.Arena.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
-        foreach (var hauler in haulers)
-            if (demo.Arena.Remove(hauler)) hauler.Deactivate();
+        // Parked in both paths: taken out of the arena before the fill, the window and the spans (DemoArena.ParkHaulers).
+        var parked = demo.ParkHaulers();
         var usable = sorties.Where(s => s.Measured && s.Mined.Count > 0).ToList();
-        var sample = new DrainSample { Seed = seed, Parked = haulers.Count, Usable = usable.Count, Excluded = sorties.Except(usable).ToList(), WindowSeconds = windowSeconds, HorizonHours = horizonHours, Supplied = supplied };
+        var sample = new DrainSample { Seed = seed, Parked = parked, Usable = usable.Count, Excluded = sorties.Except(usable).ToList(), WindowSeconds = windowSeconds, HorizonHours = horizonHours, Supplied = supplied };
         var stations = new[] { ("processing", demo.Processing), ("trade-hub", demo.Zenith) };
         var runs = new List<StationRun>();
         foreach (var (role, station) in stations)
