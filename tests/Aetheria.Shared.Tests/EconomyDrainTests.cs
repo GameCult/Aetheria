@@ -149,6 +149,27 @@ public sealed class EconomyDrainTests
         Assert.Contains("Room", fault.Message);
     }
 
+    // Without outflow a supplied refinery saturates: products reach their share, the ores of full products are no longer bought, and the station
+    // ends Room-stalled with ore it cannot use. The harness names it, so the region work that adds outflow is measured against it.
+    [Fact]
+    public void ASaturatedRefineryIsNamed()
+    {
+        var supplied = EconomyDrain.Run(Root, 1, 30, 24, Seed1.Value, supplied: true);
+        var refinery = Station(supplied, "processing");
+        Assert.NotNull(refinery.FirstSaturated);
+        Assert.True(refinery.WantedEnd < refinery.WantedStart);
+        Assert.Equal(Stall.Room, refinery.Facilities.Single().HorizonEnd);
+        Assert.NotEmpty(refinery.Facilities.Single().Saturated);
+        var fault = Assert.Single(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HSaturated);
+        Assert.Contains("nothing taking them out", fault.Message);
+        Assert.DoesNotContain(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HStall && f.Record.EndsWith("processing"));
+
+        // One fill, no supply: nothing saturates, and the report names none.
+        var once = EconomyDrain.Run(Root, 1, 30, 24, Seed1.Value);
+        Assert.Null(Station(once, "processing").FirstSaturated);
+        Assert.DoesNotContain(EconomyDrain.Report(new[] { once }), f => f.Invariant == EconomyDrain.HSaturated);
+    }
+
     // A sortie the base loop faults is a fault of its own and no sortie of the fill count (Soul s1, fill-count-artifact).
     [Fact]
     public void AFaultedSortieIsReportedAndLeftOutOfTheFill()

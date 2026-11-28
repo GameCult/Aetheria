@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using GameCult.Caching;
@@ -11,7 +12,7 @@ using Newtonsoft.Json;
 //
 // Where goods land and how much of a product a station holds (cut facility-output-room). A station with a silo keeps what its
 // facilities make there, and each product holds an even share of the silo: Allocation, floor(silo cells / products) x the
-// product's MaxStack. A recipe starts only when its product has room (CanStart), and a station draws an ore only while some recipe
+// product's MaxStack (a good a haul order names has a share of the silo as a product has). A recipe starts only when its product has room (CanStart), and a station draws an ore only while some recipe
 // that takes it can start, so a full product stops its ores being bought while the station keeps running its other recipes. Prior
 // art: X4's per-ware storage allocation (a full ware stops that production, the station keeps running the rest) and Factorio's
 // per-product output slot. A station with no silo has no bound: outputs land in any bay and Room happens at the put.
@@ -24,42 +25,49 @@ public static class StationWants
         return wants;
     }
 
-    // The bays a bought or delivered good may land in: the non-silo bays when an installed recipe facility draws it (a drawn good
-    // is stock, never silo content), the silo bays when the station wants it through a haul order (a transit depot holds goods in
-    // its silo, never in its stock bay). The one owner of where a good lands; none when the station does not want it.
-    public static IEnumerable<EquippedCargoBay> Bays(Entity station, CultRecordKey good)
+    // Where a bought or delivered good may land and how much of it: the non-silo bays, unbounded, when an installed recipe facility
+    // draws it (a drawn good is stock, never silo content); the silo bays, up to the good's share of the silo (Room), when the station
+    // wants it through a haul order (a transit depot holds goods in its silo, never in its stock bay). The one owner of where a good
+    // lands; none when the station does not want it.
+    public static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> Landing(Entity station, CultRecordKey good)
     {
-        var bays = Enumerable.Empty<EquippedCargoBay>();
-        if (Drawn(station).Contains(good)) bays = bays.Concat(station.CargoBays.Where(bay => !(bay.Data is SiloData)));
-        if (Ordered(station).Contains(good)) bays = bays.Concat(station.CargoBays.Where(bay => bay.Data is SiloData));
-        return bays;
+        if (Drawn(station).Contains(good)) yield return (station.CargoBays.Where(bay => !(bay.Data is SiloData)).ToArray(), int.MaxValue);
+        if (Ordered(station).Contains(good)) yield return (station.CargoBays.Where(bay => bay.Data is SiloData).ToArray(), Room(station, good));
     }
+
+    public static IEnumerable<EquippedCargoBay> Bays(Entity station, CultRecordKey good) => Landing(station, good).SelectMany(landing => landing.Bays);
 
     // The bays a facility's output may land in: the silo bays when the station has one, else every bay. The one owner of where
     // a facility output lands.
     public static IEnumerable<EquippedCargoBay> OutputBays(Entity station, CultRecordKey good) =>
         station.CargoBays.Any(bay => bay.Data is SiloData) ? station.CargoBays.Where(bay => bay.Data is SiloData) : station.CargoBays;
 
-    // The units of a product the station may hold in its output bays: the silo's cells divided evenly among the distinct outputs of
-    // its recipe facilities, each share worth that many full stacks of the product. Null (no bound) without a silo or a recipe
-    // facility. Derived on every call, stored nowhere.
-    public static int? Allocation(Entity station, CultRecordKey product)
+    // The units of a good the station may hold in its silo: the silo's cells divided evenly among the distinct goods that land there,
+    // the outputs of its recipe facilities and the goods of its haul orders, each share worth that many full stacks of the good. Null
+    // (no bound) without a silo or a recipe facility (a depot with no facility holds what its orders name). Derived on every call,
+    // stored nowhere.
+    public static int? Allocation(Entity station, CultRecordKey good)
     {
         var silos = station.CargoBays.Where(bay => bay.Data is SiloData).ToArray();
         if (silos.Length == 0) return null;
-        var products = FacilityRecipes(station).Select(recipe => recipe.Output.Key).Distinct().Count();
-        if (products == 0) return null;
+        var outputs = FacilityRecipes(station).Select(recipe => recipe.Output.Key).ToArray();
+        if (outputs.Length == 0) return null;
+        var slots = outputs.Concat(Ordered(station)).Distinct().Count();
         var cells = silos.Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
-        var stack = station.ItemManager.ItemData.Get<SimpleCommodityData>(product)?.MaxStack ?? 0;
-        return cells / products * stack;
+        var stack = station.ItemManager.ItemData.Get<SimpleCommodityData>(good)?.MaxStack ?? 0;
+        return cells / slots * stack;
+    }
+
+    // The units of a good that may still be stored in the silo: its share less what the output bays hold, int.MaxValue with no bound.
+    // The one decision of room: a recipe starts on it (CanStart, EntityHold.Room) and a sale of an ordered good stops at it.
+    public static int Room(Entity station, CultRecordKey good)
+    {
+        var allocation = Allocation(station, good);
+        return allocation == null ? int.MaxValue : Math.Max(0, allocation.Value - OutputBays(station, good).Sum(bay => bay.Count(good)));
     }
 
     // Whether the recipe's product has room for one more cycle's output.
-    public static bool CanStart(Entity station, RecipeData recipe)
-    {
-        var allocation = Allocation(station, recipe.Output.Key);
-        return allocation == null || OutputBays(station, recipe.Output.Key).Sum(bay => bay.Count(recipe.Output.Key)) + recipe.OutputCount <= allocation;
-    }
+    public static bool CanStart(Entity station, RecipeData recipe) => Room(station, recipe.Output.Key) >= recipe.OutputCount;
 
     private static IEnumerable<RecipeData> FacilityRecipes(Entity station)
     {

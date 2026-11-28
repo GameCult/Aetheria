@@ -196,12 +196,8 @@ public sealed class EntityHold : IProductionHold
         return true;
     }
 
-    // The units the output bays may still take of the design: the station's allocation less what they hold, unbounded without one.
-    public int Room(CultRecordKey design)
-    {
-        var allocation = StationWants.Allocation(_entity, design);
-        return allocation == null ? int.MaxValue : Math.Max(0, allocation.Value - StationWants.OutputBays(_entity, design).Sum(bay => bay.Count(design)));
-    }
+    // The units the output bays may still take of the design (StationWants.Room, the one decision of room).
+    public int Room(CultRecordKey design) => StationWants.Room(_entity, design);
 
     public bool TryPut(CultRecordKey design, int units)
     {

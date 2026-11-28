@@ -85,6 +85,60 @@ public sealed partial class RunStartTests
         return StationOfKind(arena, kind);
     }
 
+    // A haul order from the refinery's orbit (a run record, as the demo's own order is), naming the goods.
+    private void OrderFrom(OrbitalEntity station, params CultRecordKey[] goods) =>
+        _cache.Upsert(typeof(HaulOrderData), new HaulOrderData
+        {
+            From = new CultRecordRef<OrbitData>(station.OrbitData), To = new CultRecordRef<OrbitData>(station.OrbitData),
+            Goods = goods.Select(good => new CultRecordRef<ItemData>(good)).ToList()
+        }, HaulOrderData.KeyOf("refinery-onward"));
+
+    // A good bought for an onward haul holds a share of the refinery's silo as a product does (cut facility-output-room): a sale of it stops at
+    // the share, the products' shares are not crowded, and the room of a product and of an ordered good is one rule.
+    [Fact]
+    public void AnOrderedGoodHoldsItsOwnShareOfTheSilo()
+    {
+        var (_, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        var refinery = StationOfKind(arena, "processing");
+        var steel = new CultRecordKey("commodity:steel");
+        var iron = new CultRecordKey("commodity:iron");
+        var before = StationWants.Allocation(refinery, iron);
+        OrderFrom(refinery, steel);
+        var slots = Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Refinery")).Key).Select(r => r.Output.Key).Union(new[] { steel }).Count();
+        var share = 64 / slots * _cache.Get<SimpleCommodityData>(steel).MaxStack;
+        Assert.Equal(share, StationWants.Allocation(refinery, steel));
+        Assert.Equal(StationWants.Allocation(refinery, steel), StationWants.Allocation(refinery, iron));
+        Assert.True(StationWants.Allocation(refinery, iron) <= before);
+
+        var hold = staged.Player.CargoBays[0];
+        var credits = 0;
+        var sold = 0;
+        for (var stack = 0; stack < 8; stack++)
+        {
+            var offered = new SimpleCommodity { Data = new CultRecordRef<ItemData>(steel), Quantity = _cache.Get<SimpleCommodityData>(steel).MaxStack };
+            if (!hold.TryStore(offered)) break;
+            sold += StationServices.TrySellPart(hold, refinery, offered, ref credits).Sold;
+        }
+        Assert.Equal(share, sold);
+        Assert.Equal(0, StationWants.Room(refinery, steel));
+        Assert.Equal(StationWants.Allocation(refinery, iron), StationWants.Room(refinery, iron));
+        Assert.Equal(share, refinery.CargoBays.Where(bay => bay.Data is SiloData).Sum(bay => bay.Count(steel)));
+    }
+
+    // A good both drawn and ordered lands in the stock bays and in the silo, each by its own rule.
+    [Fact]
+    public void ADrawnAndOrderedGoodLandsInBoth()
+    {
+        var refinery = DemoStation("processing");
+        var ore = StationWants.Of(refinery).First(key => FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
+        Assert.DoesNotContain(refinery.CargoBays.Where(bay => bay.Data is SiloData), bay => StationWants.Bays(refinery, ore).Contains(bay));
+        OrderFrom(refinery, ore);
+        var bays = StationWants.Bays(refinery, ore).ToArray();
+        Assert.Contains(bays, bay => bay.Data is SiloData);
+        Assert.Contains(bays, bay => !(bay.Data is SiloData));
+    }
+
     // Zenith's silo is a bay on its Facility row, in CargoBays and not in Equipment; it survives a pack and restore, takes ore and
     // refuses gear and consumables, and generated gear stock never lands in it.
     [Fact]

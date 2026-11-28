@@ -71,7 +71,7 @@ public static class EconomyCommand
         { EconomyChecks.LRecipe, EconomyChecks.LLore, EconomyChecks.LProductive, EconomyChecks.LOneKindList, EconomyChecks.LWeights, EconomyChecks.LShape, EconomyChecks.LPrice };
 
     // A batch is compiled code under tools/AetherDb/Economy/ and runs with the operator's authority: reviewed code, never an input.
-    private const string Usage = "economy report | author [<batch>...] [apply] | " + EconomyPrices.Usage + " | balance [--loop [<seed>...]] [--cap <sim seconds>] | balance --drain [<seed>...] [--window <sim seconds>] [--horizon <sim hours>]\nbalance reads the chain and changes nothing; --loop adds the player loop (a mining sortie per seed, default seeds 1 2 3 69 97, every belt of each, cap 150 sim seconds a sortie) and the offered gear ladders; --drain, not in the same call, adds a station block per seed: sorties to fill, the window (default 600 sim s) on screen and by spans, and the horizon (default 24 sim h) by spans. A batch is reviewed code: it runs on a trial copy and must write only through EconomyAuthor. After the batches, author reprices every made good (a commodity, or a design with a recipe) to the price its chain derives; with no batch it reprices alone.";
+    private const string Usage = "economy report | author [<batch>...] [apply] | " + EconomyPrices.Usage + " | balance [--loop [<seed>...]] [--cap <sim seconds>] | balance --drain [<seed>...] [--window <sim seconds>] [--horizon <sim hours>] [--supply]\nbalance reads the chain and changes nothing; --loop adds the player loop (a mining sortie per seed, default seeds 1 2 3 69 97, every belt of each, cap 150 sim seconds a sortie) and the offered gear ladders; --drain, not in the same call, adds a station block per seed: sorties to fill, the window (default 600 sim s) on screen and by spans, and the horizon (default 24 sim h) by spans; --supply tops the wanted ores up through the landing rule every 600 sim s of the horizon (a long --horizon, such as 300, shows a station whose products fill with no outflow: H-drain-saturated). A batch is reviewed code: it runs on a trial copy and must write only through EconomyAuthor. After the batches, author reprices every made good (a commodity, or a design with a recipe) to the price its chain derives; with no batch it reprices alone.";
 
     public static int Run(string[] args, TextWriter output)
     {
@@ -113,6 +113,7 @@ public static class EconomyCommand
             if (!capped) cap = EconomyLoop.DefaultCap;
             if (!windowed) window = EconomyDrain.DefaultWindowSeconds;
             if (!horizoned) horizon = EconomyDrain.DefaultHorizonHours;
+            var supplied = rest.Remove("--supply");
             var loopAt = rest.IndexOf("--loop");
             var drainAt = rest.IndexOf("--drain");
             var seeds = new List<uint>();
@@ -124,7 +125,7 @@ public static class EconomyCommand
                     seeds.Add(seed);
                 }
             // One of the two stages a call, its seeds last; each option belongs to its own stage.
-            if ((flagAt >= 0 ? rest.Count - 1 - seeds.Count : rest.Count) != 0 || (loopAt >= 0 && drainAt >= 0) || (capped && loopAt < 0) || ((windowed || horizoned) && drainAt < 0))
+            if ((flagAt >= 0 ? rest.Count - 1 - seeds.Count : rest.Count) != 0 || (loopAt >= 0 && drainAt >= 0) || (capped && loopAt < 0) || ((windowed || horizoned || supplied) && drainAt < 0))
             {
                 output.WriteLine(Usage);
                 return 1;
@@ -135,7 +136,7 @@ public static class EconomyCommand
                 loop = EconomyLoop.Report(db.Cache, settings, seedList.SelectMany(seed => EconomyLoop.Sorties(db.Root, seed, (float) cap)).ToList());
             List<DrainSample> drain = null;
             if (drainAt >= 0)
-                drain = seedList.Select(seed => EconomyDrain.Run(db.Root, seed, window, horizon, EconomyLoop.Sorties(db.Root, seed, EconomyLoop.DefaultCap))).ToList();
+                drain = seedList.Select(seed => EconomyDrain.Run(db.Root, seed, window, horizon, EconomyLoop.Sorties(db.Root, seed, EconomyLoop.DefaultCap), supplied: supplied)).ToList();
             return Balance(db.Cache, settings.EconomyWageSpread, output, loop, drain);
         }
         if (args.Length > 0 && args[0] == "author")

@@ -135,7 +135,9 @@ public static class StationServices
         var offered = stack.Quantity;
         if (!from.Cargo.ContainsKey(item)) return new SaleResult(0, offered, SaleRefusal.None);
         if (!StationWants.Of(station).Contains(item.Data.Key)) return new SaleResult(0, offered, SaleRefusal.NotWanted);
-        var stored = MoveParts(from, StationWants.Bays(station, item.Data.Key).ToArray(), stack, moved);
+        var stored = 0;
+        foreach (var (bays, room) in StationWants.Landing(station, item.Data.Key).ToArray())
+            stored += MoveParts(from, bays, stack, moved, room);
         return new SaleResult(stored, offered, stored < offered ? SaleRefusal.NoRoom : SaleRefusal.None);
     }
 
@@ -152,11 +154,11 @@ public static class StationServices
     }
 
     // Moves the stack into the bays, the whole quantity first and then fewer, until nothing more fits: the units moved.
-    private static int MoveParts(EquippedCargoBay from, IReadOnlyCollection<EquippedCargoBay> into, ICommodityStack stack, Action<ItemInstance> moved)
+    private static int MoveParts(EquippedCargoBay from, IReadOnlyCollection<EquippedCargoBay> into, ICommodityStack stack, Action<ItemInstance> moved, int limit = int.MaxValue)
     {
         var item = (ItemInstance) stack;
         var total = 0;
-        var remaining = stack.Quantity;
+        var remaining = Math.Min(stack.Quantity, limit);
         while (remaining > 0)
         {
             var count = 0;

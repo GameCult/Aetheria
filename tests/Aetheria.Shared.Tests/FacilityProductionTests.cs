@@ -56,12 +56,14 @@ public sealed class FacilityProductionTests : IDisposable
             Hardpoints =
             {
                 new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(2, 2), Transform = "Fa.1" },
-                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 0), Shape = Solid(2, 2), Transform = "Fa.2" }
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 0), Shape = Solid(2, 2), Transform = "Fa.2" },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 2), Shape = Solid(2, 2), Transform = "Fa.3" }
             }
         });
         cache.Upsert(new CargoBayData { Name = "Crate", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
         cache.Upsert(new CargoBayData { Name = "Pocket", Shape = new Shape(), InteriorShape = Solid(1, 1), Price = 5, Durability = 4 });
         cache.Upsert(new SimpleCommodityData { Name = "Slag", Shape = new Shape(), Price = 1, MaxStack = 100 });
+        cache.Upsert(new GearData { Name = "Lamp", Shape = Solid(1, 1), Price = 1, Durability = 4, Hardpoint = HardpointType.Tool });
         cache.Upsert(new ConsumableItemData { Name = "Facility Pill", Shape = new Shape(), Price = 1, Behaviors = { new FacilityData() } });
     }
 
@@ -87,7 +89,7 @@ public sealed class FacilityProductionTests : IDisposable
     }
 
     // A station of Test Yard with the named facility on its row and the named bay, and the shipped silo on its second row when asked.
-    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false)
+    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false)
     {
         var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
@@ -95,13 +97,14 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 0)));
         Assert.True(station.TryEquip(Mint(items, _cache, bay), new int2(4, 4)));
         if (silo) Assert.True(station.TryEquip(Mint(items, _cache, "Silo"), new int2(2, 0)));
+        if (twin) Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 2)));
         zone.Admit(station, piloted: false);
         return Wrap(items, zone, station);
     }
 
     private static World Wrap(ItemManager items, Zone zone, OrbitalEntity station)
     {
-        var item = station.Equipment.Single(equipped => equipped.Behaviors.Any(behavior => behavior is Facility));
+        var item = station.Equipment.First(equipped => equipped.Behaviors.Any(behavior => behavior is Facility));
         return new World
         {
             Items = items, Zone = zone, Station = station, Facility = item.Behaviors.OfType<Facility>().Single(),
@@ -374,6 +377,42 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.True(world.Hold.TryTake(new[] { (Iron, 2) }));
         Assert.Equal(2, world.Hold.Room(Iron));
         Assert.True(StationWants.CanStart(world.Station, _cache.Get<RecipeData>(RecipeData.KeyOf(Iron))));
+    }
+
+    [Fact]
+    public void AStartNeedsAWholeCycleOfRoom()
+    {
+        var world = Build(silo: true);
+        var cycle = _cache.Get<RecipeData>(RecipeData.KeyOf(Iron)).OutputCount;
+        Assert.True(cycle > 1);
+        Assert.True(world.Hold.TryPut(Iron, ShareOf(Iron) - cycle + 1));
+        Assert.Equal(cycle - 1, world.Hold.Room(Iron));
+        Stock(world, IronFillers[0], 3);
+        Assert.Equal(Stall.Room, Production.Advance(_cache, RefineryRuns, null, 1, world.Hold).stall);
+        Assert.Equal(3, Held(world, IronFillers[0]));
+        Assert.True(world.Hold.TryTake(new[] { (Iron, 1) }));
+        Assert.Equal(Stall.None, Production.Advance(_cache, RefineryRuns, null, 1, world.Hold).stall);
+        Assert.Equal(0, Held(world, IronFillers[0]));
+    }
+
+    [Fact]
+    public void TwoFacilitiesOfOneKindShareTheirProducts()
+    {
+        var world = Build(silo: true, twin: true);
+        Assert.Equal(ShareOf(Iron), StationWants.Allocation(world.Station, Iron));
+    }
+
+    [Fact]
+    public void GeneralGearNeverTakesAFacilityRow()
+    {
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
+        var station = new OrbitalEntity(items, zone, Mint(items, _cache, "Test Yard"), default, new EntitySettings());
+        // Fa.2 is empty: a lamp is refused there, taken beside it, and the row is not free space.
+        Assert.False(station.TryEquip(Mint(items, _cache, "Lamp"), new int2(2, 0)));
+        Assert.False(station.UnoccupiedSpace[new int2(2, 0)]);
+        Assert.True(station.UnoccupiedSpace[new int2(5, 5)]);
+        Assert.True(station.TryEquip(Mint(items, _cache, "Lamp"), new int2(5, 5)));
     }
 
     [Fact]

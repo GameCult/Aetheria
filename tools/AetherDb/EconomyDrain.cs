@@ -44,6 +44,8 @@ public sealed class FacilityDrain
     public Stall HorizonEnd;
     // The ores some recipe of this facility draws that the station still holds when the horizon ends.
     public List<string> OresLeft = new List<string>();
+    // The products of this facility that stand at their share of the silo when the horizon ends: no cycle of theirs can start.
+    public List<string> Saturated = new List<string>();
 }
 
 public sealed class OreDrain
@@ -74,6 +76,9 @@ public sealed class StationDrain
     public List<OutputPile> Outputs = new List<OutputPile>();
     // Sim seconds into the horizon at the end of the first span any facility ended stalled Room, or null.
     public double? FirstRoomStall;
+    // With the supply on: sim seconds into the horizon when a product first stood at its share, and the count of wanted ores at the start and end.
+    public double? FirstSaturated;
+    public int WantedStart, WantedEnd;
     // Where the window by steps and by spans part: units held of a design, a facility's run progress, the sim time of its first Room stall.
     public List<string> WindowDisagreements = new List<string>();
 }
@@ -87,15 +92,19 @@ public sealed class DrainSample
     // Haulers taken out of the arena before anything else: the harness measures facilities, so no haul moves on screen or in the spans.
     public int Parked;
     public double WindowSeconds, HorizonHours;
+    // The wanted ores were topped up through the landing rule every SupplySpan of the horizon.
+    public bool Supplied;
     public List<StationDrain> Stations = new List<StationDrain>();
 }
 
 public static class EconomyDrain
 {
-    public const string HStall = "H-drain-stall", HSim = "H-drain-sim", HSortie = "H-drain-sortie";
+    public const string HStall = "H-drain-stall", HSim = "H-drain-sim", HSortie = "H-drain-sortie", HSaturated = "H-drain-saturated";
     public const double DefaultWindowSeconds = 1200, DefaultHorizonHours = 24;
     // One span of the off-screen path, in sim seconds: the resolution of every time the horizon reports.
     public const double Span = 60;
+    // How often the supplied horizon brings the wanted ores again, in sim seconds (a multiple of Span): the resolution of the first-saturated time.
+    private const double SupplySpan = 600;
     private const int MaxSorties = 500;
     // Stepped and spanned run progress differ by float rounding only; a skew of one step (0.02 s) is far outside this. A cycle that ends on a
     // span boundary is met by the steps one or two steps later, as their sum falls just short of it.
@@ -106,7 +115,7 @@ public static class EconomyDrain
     // Report and is not a sortie of the fill count. beforeWindow sees the arena after the fill and before the window is read by steps
     // or by spans (a test makes room or switches a facility off there); onStep sees it before each on-screen step (a test skews time).
     public static DrainSample Run(string root, uint seed, double windowSeconds, double horizonHours, IReadOnlyList<LoopSample> sorties,
-        Action<DemoArena> beforeWindow = null, Action<DemoArena, int> onStep = null)
+        Action<DemoArena> beforeWindow = null, Action<DemoArena, int> onStep = null, bool supplied = false)
     {
         if (!double.IsFinite(windowSeconds) || windowSeconds <= 0) throw new ArgumentOutOfRangeException(nameof(windowSeconds), "the window must be a positive, finite number of sim seconds");
         if (!double.IsFinite(horizonHours) || horizonHours <= 0) throw new ArgumentOutOfRangeException(nameof(horizonHours), "the horizon must be a positive, finite number of sim hours");
@@ -118,7 +127,7 @@ public static class EconomyDrain
         foreach (var hauler in haulers)
             if (demo.Arena.Remove(hauler)) hauler.Deactivate();
         var usable = sorties.Where(s => s.Measured && s.Mined.Count > 0).ToList();
-        var sample = new DrainSample { Seed = seed, Parked = haulers.Count, Usable = usable.Count, Excluded = sorties.Except(usable).ToList(), WindowSeconds = windowSeconds, HorizonHours = horizonHours };
+        var sample = new DrainSample { Seed = seed, Parked = haulers.Count, Usable = usable.Count, Excluded = sorties.Except(usable).ToList(), WindowSeconds = windowSeconds, HorizonHours = horizonHours, Supplied = supplied };
         var stations = new[] { ("processing", demo.Processing), ("trade-hub", demo.Zenith) };
         var runs = new List<StationRun>();
         foreach (var (role, station) in stations)
@@ -191,7 +200,7 @@ public static class EconomyDrain
         }
 
         // The horizon by spans on a copy of the filled station, sampled each sim hour.
-        foreach (var run in runs) run.Horizon(horizonHours);
+        foreach (var run in runs) run.Horizon(horizonHours, supplied);
         return sample;
     }
 
@@ -207,7 +216,9 @@ public static class EconomyDrain
             foreach (var station in sample.Stations)
             {
                 var where = $"seed {sample.Seed} {station.Role}";
-                foreach (var facility in station.Facilities.Where(f => f.OresLeft.Count > 0 && (f.HorizonEnd == Stall.Room || f.HorizonEnd == Stall.Inputs)))
+                foreach (var facility in station.Facilities.Where(f => sample.Supplied && f.Saturated.Count > 0 && f.HorizonEnd == Stall.Room))
+                    faults.Add(new EconomyFault(HSaturated, where, $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled Room with {string.Join(", ", facility.Saturated)} at their share of the silo (first at {(station.FirstSaturated ?? 0) / 3600:0.##} h) and nothing taking them out: the station buys {station.WantedEnd} of the {station.WantedStart} goods it wanted and cannot use the ore it holds. Outflow is follow-up demo-fabricator-region and region-haul-legs."));
+                foreach (var facility in station.Facilities.Where(f => !(sample.Supplied && f.Saturated.Count > 0 && f.HorizonEnd == Stall.Room) && f.OresLeft.Count > 0 && (f.HorizonEnd == Stall.Room || f.HorizonEnd == Stall.Inputs)))
                     faults.Add(new EconomyFault(HStall, where, $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled {facility.HorizonEnd} with {string.Join(", ", facility.OresLeft)} still held: the station does not drain what it took."));
                 if (station.WindowDisagreements.Count > 0)
                     faults.Add(new EconomyFault(HSim, where, $"the {sample.WindowSeconds:0.##} s window by steps and by spans disagree: {string.Join("; ", station.WindowDisagreements)}."));
@@ -219,7 +230,7 @@ public static class EconomyDrain
     public static void Print(DrainSample sample, TextWriter output)
     {
         var inv = CultureInfo.InvariantCulture;
-        output.WriteLine(string.Format(inv, "\nStation drain, seed {0} (window {1:0.##} s on screen and by spans; horizon {2:0.##} h by spans of {3:0} s)", sample.Seed, sample.WindowSeconds, sample.HorizonHours, Span));
+        output.WriteLine(string.Format(inv, "\nStation drain, seed {0} (window {1:0.##} s on screen and by spans; horizon {2:0.##} h by spans of {3:0} s{4})", sample.Seed, sample.WindowSeconds, sample.HorizonHours, Span, sample.Supplied ? ", wanted ores topped up every 600 s" : ""));
         output.WriteLine($"  haulers parked: {sample.Parked} (no haul moves on screen or in the spans: this block measures facilities; haul throughput is follow-up drain-haul-throughput, off-screen hauling region-haul-legs)");        output.WriteLine("  window compares units held, run progress and first-Room time; a Room-stalled facility holds at its cycle whatever the time, so a skew there shows only as first-Room time within one span");
         output.WriteLine("  window compares units held, run progress and first-Room time; a Room-stalled facility holds at its cycle whatever the time, so a skew there shows only as first-Room time within one span");
         output.WriteLine($"  sorties usable {sample.Usable} of {sample.Usable + sample.Excluded.Count}" + string.Concat(sample.Excluded.Select(x => $"; excluded belt {x.Belt + 1}/{x.Belts} {x.BeltKind} {x.Outcome} at {x.SimSeconds:0.#} s")));
@@ -252,6 +263,11 @@ public static class EconomyDrain
                 output.WriteLine($"    output {pile.Metal}: units held per hour {string.Join(" ", pile.Hourly)}");
             var empty = station.Outputs.Where(p => p.Hourly.All(units => units == 0)).Select(p => p.Metal).ToList();
             if (empty.Count > 0) output.WriteLine($"    outputs held at 0 all horizon: {string.Join(", ", empty)}");
+            if (sample.Supplied && station.Outputs.Count > 0)
+                output.WriteLine(station.FirstSaturated.HasValue
+                    ? string.Format(inv, "    supplied: first product at its share at {0:0} sim s ({1:0.##} h); wanted goods {2} -> {3}; at the horizon saturated: {4}", station.FirstSaturated.Value, station.FirstSaturated.Value / 3600, station.WantedStart, station.WantedEnd,
+                        string.Join(", ", station.Facilities.SelectMany(f => f.Saturated).Distinct()))
+                    : string.Format(inv, "    supplied: no product reached its share in the horizon; wanted goods {0} -> {1}", station.WantedStart, station.WantedEnd));
             if (station.Outputs.Count > 0)
                 output.WriteLine(station.FirstRoomStall.HasValue
                     ? string.Format(inv, "    first Room stall at {0:0} sim s ({1:0.##} h)", station.FirstRoomStall.Value, station.FirstRoomStall.Value / 3600)
@@ -404,13 +420,16 @@ public static class EconomyDrain
             return last;
         }
 
-        public void Horizon(double hours)
+        public void Horizon(double hours, bool supplied = false)
         {
             var catalog = Demo.Cache;
             var hold = new EntityHold(HorizonCopy);
             var facilities = Facilities(HorizonCopy).Select(f => f.unit).ToArray();
             var outputs = facilities.SelectMany(unit => Production.RunList(catalog, unit.EquippableItem.Data.Key)).Select(r => r.Output.Key).Distinct().OrderBy(k => k.Value, StringComparer.Ordinal).ToList();
-            var oreKeys = Ores.Where(ore => hold.Held(ore) > 0).ToList();
+            var oreKeys = Ores.Where(ore => supplied || hold.Held(ore) > 0).ToList();
+            Drain.WantedStart = StationWants.Of(HorizonCopy).Count;
+            var recipes = facilities.SelectMany(unit => Production.RunList(catalog, unit.EquippableItem.Data.Key)).GroupBy(r => r.Output.Key).Select(g => g.First()).ToList();
+            List<RecipeData> Full() => recipes.Where(recipe => StationWants.Room(HorizonCopy, recipe.Output.Key) < recipe.OutputCount).ToList();
             foreach (var ore in oreKeys) Drain.Ores.Add(new OreDrain { Ore = Name(catalog, ore.Value) });
             foreach (var metal in outputs) Drain.Outputs.Add(new OutputPile { Metal = Name(catalog, metal.Value) });
             void Sample()
@@ -418,20 +437,45 @@ public static class EconomyDrain
                 for (var i = 0; i < oreKeys.Count; i++) Drain.Ores[i].Hourly.Add(hold.Held(oreKeys[i]));
                 for (var i = 0; i < outputs.Count; i++) Drain.Outputs[i].Hourly.Add(hold.Held(outputs[i]));
             }
+            // The shipped sale's landing, as a seller bringing the ore again every span: each ore into the bays that may hold it, to their room.
+            void TopUp()
+            {
+                foreach (var ore in Ores)
+                {
+                    var maxStack = catalog.Get<SimpleCommodityData>(ore).MaxStack;
+                    foreach (var (bays, room) in StationWants.Landing(HorizonCopy, ore).ToArray())
+                    {
+                        var left = room;
+                        for (var quantity = maxStack; quantity >= 1; quantity /= 2)
+                            while (left >= quantity && bays.Any(bay => bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(ore), Quantity = quantity }))) left -= quantity;
+                    }
+                }
+            }
+            if (supplied) TopUp();
             Sample();
             var nextHour = 3600.0;
+            var nextSupply = SupplySpan;
             var ends = Spans(HorizonCopy, hours * 3600, (at, stalls) =>
             {
                 if (!Drain.FirstRoomStall.HasValue && stalls.Any(stall => stall == Stall.Room)) Drain.FirstRoomStall = at;
+                if (supplied && at >= nextSupply - 1e-9)
+                {
+                    if (!Drain.FirstSaturated.HasValue && Full().Count > 0) Drain.FirstSaturated = at;
+                    TopUp();
+                    nextSupply += SupplySpan;
+                }
                 for (var i = 0; i < oreKeys.Count; i++)
                     if (!Drain.Ores[i].EmptyAt.HasValue && hold.Held(oreKeys[i]) == 0) Drain.Ores[i].EmptyAt = at;
                 if (at >= nextHour - 1e-9) { Sample(); nextHour += 3600; }
             });
+            Drain.WantedEnd = StationWants.Of(HorizonCopy).Count;
+            var saturated = Full().Select(recipe => Name(catalog, recipe.Output.Key.Value)).ToList();
             HashSet<CultRecordKey> Draws(EquippedItem unit) => Production.RunList(catalog, unit.EquippableItem.Data.Key).SelectMany(recipe => Production.Draws(catalog, recipe)).ToHashSet();
             for (var i = 0; i < ends.Length; i++)
             {
                 var draws = Draws(facilities[i]);
                 Drain.Facilities[i].HorizonEnd = ends[i];
+                Drain.Facilities[i].Saturated = saturated;
                 Drain.Facilities[i].OresLeft = oreKeys.Where(ore => draws.Contains(ore) && hold.Held(ore) > 0).Select(ore => Name(catalog, ore.Value)).ToList();
             }
             for (var i = 0; i < oreKeys.Count; i++)
