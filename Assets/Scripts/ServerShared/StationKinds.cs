@@ -28,6 +28,12 @@ public class StationKindData
     [JsonProperty("facilities"), Key(3)]
     public List<CultRecordRef<ItemData>> Facilities = new List<CultRecordRef<ItemData>>();
 
+    // Which ring of a faction's territory this kind sits in: 0 at its frontier, higher toward its home (StationDeck places a
+    // faction's stations by it). A placement knob like a price (ruling economy-numbers-are-sim-tuned-knobs), authored by the
+    // StationRings economy batch. Records written before key 4 read 0.
+    [JsonProperty("ring"), Key(4)]
+    public int Ring;
+
     public static CultRecordKey KeyOf(string id) => new CultRecordKey("station-kind:" + id);
 }
 
