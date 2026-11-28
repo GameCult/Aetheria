@@ -17,7 +17,7 @@ public sealed class Facilities : EconomyBatch
     // is Active only while its cells are inside the band, and a station's cells start at 280 and cool toward 0 with no heater, so the
     // band holds that whole range: full performance from 0 to 560 around 280, tapering to nothing at 1000, with the floor just below
     // 0 so a cell that has cooled all the way is still inside it. Gear that leaves these unauthored gets GearData's 0 to 100.
-    private const float ThermalMin = -1, ThermalMax = 1000, ThermalOptimal = 280, ThermalPlateau = 560;
+    internal const float ThermalMin = -1, ThermalMax = 1000, ThermalOptimal = 280, ThermalPlateau = 560;
 
     private static readonly (string Kind, string Id, string Name, string Description)[] Table =
     {
@@ -103,7 +103,7 @@ public sealed class Facilities : EconomyBatch
     }
 
     // The first faction by key that places the kind, else the first by key: the brand of a facility's product.
-    private static (CultRecordKey Key, Faction Faction) MakerOf(CultCache catalog, string kindKey)
+    internal static (CultRecordKey Key, Faction Faction) MakerOf(CultCache catalog, string kindKey)
     {
         var factions = catalog.GetAll<Faction>().Select(faction => (Key: catalog.RefOf(faction).Key, Faction: faction)).OrderBy(pair => pair.Key.Value, StringComparer.Ordinal).ToArray();
         var maker = factions.FirstOrDefault(pair => StationKinds.KindsOf(catalog, pair.Faction).Any(kind => kind.Key.Value == kindKey));
