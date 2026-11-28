@@ -286,18 +286,34 @@ public sealed class StationKindTests : IDisposable
         var kinds = StationKinds.KindsOf(world.Cache, world.Au).Select(kind => kind.Key.Value).ToArray();
         Assert.Equal(new[] { StationKindData.KeyOf("mining").Value, StationKindData.KeyOf("shipyard").Value }, kinds);
 
-        var seen = new HashSet<string>();
+        var pool = StationKinds.PoolOf(world.Cache, world.Au);
+        Assert.Equal(kinds, pool.Select(kind => kind.Key.Value).ToArray());
         for (var site = 0; site < 40; site++)
         {
-            var kind = StationKinds.Choose(world.Cache, world.Au, "site-" + site);
-            Assert.Contains(kind.Key.Value, kinds);
-            seen.Add(kind.Key.Value);
+            var kind = pool[site % pool.Length];
             var pack = world.Generator(world.Au, (uint) site + 1).GenerateStationLoadout(kind);
             Assert.NotNull(pack);
             Assert.Equal(kind.Key, pack.Kind.Key);
             Assert.Equal(kind.Key, world.HullOf(pack).Kind.Key);
         }
-        Assert.Equal(kinds.Length, seen.Count);
+
+        // Every kind a faction fields stands somewhere outside the entrance of its region: the deal gives it each one.
+        Assert.Equal(kinds.OrderBy(k => k, StringComparer.Ordinal), DealtOutsideTheEntrance(world, world.Au));
+    }
+
+    private Galaxy GalaxyOf(World w, uint seed) =>
+        new Galaxy(TestCasts.Wide, AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, seed);
+
+    // The kinds the deal gives a faction outside the entrance, in the region of the first non-entrance zone it holds.
+    private string[] DealtOutsideTheEntrance(World w, Faction faction)
+    {
+        var galaxy = GalaxyOf(w, 3);
+        var deal = StationDeck.Deal(galaxy, w.Cache);
+        var holder = Enumerable.Range(0, galaxy.Zones.Length).First(z => galaxy.Zones[z] != galaxy.Entrance && StationDeck.StructureFaction(galaxy, galaxy.Zones[z]) == faction);
+        var region = galaxy.Zones[holder].Province.Region;
+        return Enumerable.Range(0, galaxy.Zones.Length)
+            .Where(z => galaxy.Zones[z] != galaxy.Entrance && galaxy.Zones[z].Province.Region == region)
+            .SelectMany(z => deal[z]).Where(card => card.Faction == faction).Select(card => card.Kind.Key.Value).Distinct().OrderBy(k => k, StringComparer.Ordinal).ToArray();
     }
 
     [Fact]
@@ -349,7 +365,7 @@ public sealed class StationKindTests : IDisposable
         Assert.Equal(new[] { Kind("mining").Key }, StationKinds.KindsOf(world.Cache, world.Lucent).Select(kind => kind.Key));
 
         var logged = new List<string>();
-        var kind = StationKinds.Choose(world.Cache, world.Lucent, "site", logged.Add);
+        var kind = Assert.Single(StationKinds.PoolOf(world.Cache, world.Lucent, logged.Add));
         Assert.Equal(Kind("shipyard").Key, kind.Key);
         Assert.Contains(world.Lucent.Name, Assert.Single(logged));
         var pack = world.Generator(world.Lucent).GenerateStationLoadout(kind);
@@ -358,7 +374,7 @@ public sealed class StationKindTests : IDisposable
 
         world.Sell(world.Au, "depot");
         var kept = new List<string>();
-        var placed = StationKinds.Choose(world.Cache, world.Lucent, "site", kept.Add);
+        var placed = Assert.Single(StationKinds.PoolOf(world.Cache, world.Lucent, kept.Add));
         Assert.Equal(Kind("mining").Key, placed.Key);
         Assert.Empty(kept);
         var depotStation = world.Generator(world.Lucent).GenerateStationLoadout(placed);
@@ -374,12 +390,12 @@ public sealed class StationKindTests : IDisposable
         Assert.Empty(StationKinds.KindsOf(world.Cache, world.Lucent));
 
         var logged = new List<string>();
-        var kind = StationKinds.Choose(world.Cache, world.Lucent, "site", logged.Add);
+        var kind = Assert.Single(StationKinds.PoolOf(world.Cache, world.Lucent, logged.Add));
         Assert.Equal(Kind("shipyard").Key, kind.Key);
         Assert.Single(logged);
         Assert.Contains(world.Lucent.Name, logged[0]);
         var anonymous = new List<string>();
-        StationKinds.Choose(world.Cache, null, "site", anonymous.Add);
+        StationKinds.PoolOf(world.Cache, null, anonymous.Add);
         Assert.Contains("This galaxy", Assert.Single(anonymous));
         world.StandIn("mining", world.Au, "shipyard");
         Assert.Equal(Kind("mining").Key, StationKinds.HullKindFor(world.Cache, null, Kind("mining")).Key);
@@ -390,6 +406,8 @@ public sealed class StationKindTests : IDisposable
         Assert.Equal(kind.Key, pack.Kind.Key);
     }
 
+    // The deal draws nothing from any zone's random stream: a zone generated after extra Deal calls packs exactly as one generated
+    // without them, and the deal itself is the same twice.
     [Fact]
     public void KindChoiceLeavesRandomStream()
     {
@@ -397,28 +415,22 @@ public sealed class StationKindTests : IDisposable
         world.Sell(world.Au, "mining");
         world.Sell(world.Au, "shipyard");
         world.Sell(world.Au, "depot");
-        var keys = Enumerable.Range(0, 30).Select(i => "orbit-" + i).ToArray();
-        var first = keys.Select(key => StationKinds.Choose(world.Cache, world.Au, key).Key.Value).ToArray();
-        Assert.Equal(first, keys.Reverse().Select(key => StationKinds.Choose(world.Cache, world.Au, key).Key.Value).Reverse().ToArray());
-        Assert.True(first.Distinct().Count() > 1, "the stable hash spreads sites over the faction's kinds");
+        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        string[][] Kinds() => StationDeck.Deal(GalaxyOf(world, 3), world.Cache).Select(cards => cards.Select(card => card.Kind.Key.Value).ToArray()).ToArray();
+        Assert.Equal(Kinds(), Kinds());
 
-        // Generating a zone with one station kind in the catalog and with several draws the same orbits and turrets.
-        (float, float)[] Orbits(Action<World> stock)
+        (float, float)[] Orbits(int extraDeals)
         {
             var w = World.Make(this, zenithOffered: true);
-            stock?.Invoke(w);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
-            var dir = Path.Combine(_root, "galaxy" + _worlds++);
-            var galaxy = new Galaxy(TestCasts.Wide,
-                authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, 3);
+            w.Sell(w.Au, "mining");
+            var galaxy = GalaxyOf(w, 3);
+            for (var i = 0; i < extraDeals; i++) StationDeck.Deal(galaxy, w.Cache);
             var pack = ZoneGenerator.GenerateZone(w.Items, authored.Read<ZoneGenerationSettings>("ZoneSettings"),
                 authored.Read<PlanetSettings>("PlanetSettings"), galaxy, galaxy.Entrance, EntranceStationOrder.Any, true);
             Assert.NotEmpty(pack.Entities.OfType<OrbitalEntityPack>());
             return pack.Orbits.Select(orbit => w.Cache.Get(orbit)).Select(orbit => (orbit.Distance, orbit.Phase)).ToArray();
         }
-        var one = Orbits(null);
-        var several = Orbits(w => { w.Sell(w.Au, "mining"); w.Sell(w.Zh, "shipyard"); w.Sell(w.Lucent, "depot"); });
-        Assert.Equal(one, several);
+        Assert.Equal(Orbits(0), Orbits(3));
     }
 
     // A station's kind is a function of the zone's seed and the orbit's place in generation, not of a key the cache mints:
@@ -501,7 +513,7 @@ public sealed class StationKindTests : IDisposable
         return own;
     }
 
-    // Choose keeps a kind exactly when GenerateStationLoadout can draw a hull of it: a hull sold at Price 0, or by a product with no
+    // PoolOf keeps a kind exactly when GenerateStationLoadout can draw a hull of it: a hull sold at Price 0, or by a product with no
     // maker, is no hull a draw reaches, so a faction standing in on its kind is not seated on it. The tutorial entrance still gets a station.
     [Theory]
     [InlineData(false)]
@@ -519,12 +531,11 @@ public sealed class StationKindTests : IDisposable
         world.StandIn("mining", world.Zh, "shipyard");
 
         foreach (var faction in new[] { world.Au, world.Lucent, world.Zh })
-            for (var site = 0; site < 12; site++)
-            {
-                var kind = StationKinds.Choose(world.Cache, faction, "site-" + site);
-                Assert.Equal(Kind("mining").Key, kind.Key);
-                Assert.NotNull(world.Generator(faction).GenerateStationLoadout(kind));
-            }
+        {
+            var kind = Assert.Single(StationKinds.PoolOf(world.Cache, faction));
+            Assert.Equal(Kind("mining").Key, kind.Key);
+            Assert.NotNull(world.Generator(faction).GenerateStationLoadout(kind));
+        }
 
         var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
         var galaxy = new Galaxy(TestCasts.Wide,
@@ -545,12 +556,11 @@ public sealed class StationKindTests : IDisposable
         Assert.Equal(2, StationKinds.KindsOf(world.Cache, world.Lucent).Length);
 
         var logged = new List<string>();
-        for (var site = 0; site < 40; site++)
-            Assert.Equal(Kind("mining").Key, StationKinds.Choose(world.Cache, world.Lucent, "site-" + site, logged.Add).Key);
+        Assert.Equal(Kind("mining").Key, Assert.Single(StationKinds.PoolOf(world.Cache, world.Lucent, logged.Add)).Key);
         Assert.Empty(logged);
     }
 
-    // The fallback pool is every kind some maker offers, spread over sites, not the first of them.
+    // The fallback pool is every kind some maker offers, and a faction on it is dealt each of them in its region.
     [Fact]
     public void TheFallbackSpreadsSitesOverEveryOfferedKind()
     {
@@ -558,9 +568,9 @@ public sealed class StationKindTests : IDisposable
         world.Sell(world.Au, "mining");
         world.Sell(world.Au, "shipyard");
         world.Sell(world.Au, "depot");
-        var chosen = Enumerable.Range(0, 40).Select(site => StationKinds.Choose(world.Cache, world.Lucent, "site-" + site).Key.Value).ToHashSet();
-        Assert.Equal(new[] { Kind("depot"), Kind("mining"), Kind("shipyard") }.Select(kind => kind.Key.Value).OrderBy(k => k, StringComparer.Ordinal),
-            chosen.OrderBy(k => k, StringComparer.Ordinal));
+        var expected = new[] { Kind("depot"), Kind("mining"), Kind("shipyard") }.Select(kind => kind.Key.Value).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected, StationKinds.PoolOf(world.Cache, world.Lucent).Select(kind => kind.Key.Value).ToArray());
+        Assert.Equal(expected, DealtOutsideTheEntrance(world, world.Lucent));
     }
 
     [Fact]
@@ -598,7 +608,7 @@ public sealed class StationKindTests : IDisposable
     // Every stand-in is judged from the catalog: its target is a real kind; the faction owns no model of the kind it stands in for; and
     // the stand-in is live (the faction can field the kind) exactly when some maker sells a hull of the target kind. A stand-in
     // no maker can field is not a defect: the generator drops the kind from the faction's pool and seats it by the any-maker
-    // fallback, logged (StationKinds.Choose). Returns how many stand-ins were live, so a caller can see the catalog's state.
+    // fallback, logged (StationKinds.PoolOf). Returns how many stand-ins were live, so a caller can see the catalog's state.
     private static int AssertStandInsLive(CultCache cache)
     {
         var live = 0;
@@ -615,11 +625,11 @@ public sealed class StationKindTests : IDisposable
                 if (carried) { live++; continue; }
                 if (StationKinds.FieldableKindsOf(cache, faction).Length > 0) continue;
                 var logged = new List<string>();
-                var seated = StationKinds.Choose(cache, faction, "site", logged.Add);
+                var seated = StationKinds.PoolOf(cache, faction, logged.Add);
                 if (OracleOfferedKinds(cache).Count > 0)
                 {
                     Assert.Single(logged);
-                    Assert.Contains(seated.Key.Value, OracleOfferedKinds(cache));
+                    Assert.All(seated, kind => Assert.Contains(kind.Key.Value, OracleOfferedKinds(cache)));
                 }
             }
         return live;
@@ -655,7 +665,7 @@ public sealed class StationKindTests : IDisposable
         nowhere.StandIn("shipyard", nowhere.Lucent, "power");
         Assert.Equal(0, AssertStandInsLive(nowhere.Cache));
         var logged = new List<string>();
-        Assert.Equal(Kind("mining").Key, StationKinds.Choose(nowhere.Cache, nowhere.Lucent, "site", logged.Add).Key);
+        Assert.Equal(Kind("mining").Key, Assert.Single(StationKinds.PoolOf(nowhere.Cache, nowhere.Lucent, logged.Add)).Key);
         Assert.Single(logged);
 
         var missing = World.Make(this, zenithOffered: false);

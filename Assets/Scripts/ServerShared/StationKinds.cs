@@ -71,22 +71,17 @@ public static class StationKinds
     public static CultRecordRef<StationKindData>[] FieldableKindsOf(CultCache catalog, Faction faction) =>
         KindsOf(catalog, faction).Where(kind => HasModel(catalog, faction, kind) || LiveStandIn(catalog, faction, kind).IsSet()).ToArray();
 
-    // A station's kind: a stable pick among the faction's kinds it can field, by the station's site, which generation names by the
-    // zone's seed and the station's place in its orbit order (never by a key the cache mints). It draws nothing from any random
-    // stream, so adding the kind to generation moves no other roll. A kind the faction places but cannot field (neither its own
-    // model nor a stand-in's hull kind is carried by any offered station hull) is not in the pool; a faction left with no kind to
-    // field falls back to any kind some offered station hull carries, logged, and the hull draw then falls back to any maker.
-    // Unset when the catalog has none.
-    public static CultRecordRef<StationKindData> Choose(CultCache catalog, Faction faction, string site, Action<string> log = null)
+    // The kinds a faction's stations are dealt from (StationDeck): those it can field. A kind the faction places but cannot field
+    // (neither its own model nor a stand-in's hull kind is carried by any offered station hull) is not in the pool; a faction left
+    // with no kind to field falls back to any kind some offered station hull carries, logged, and the hull draw then falls back to any
+    // maker. Empty when the catalog offers none. Ordered by key, and it draws nothing.
+    public static CultRecordRef<StationKindData>[] PoolOf(CultCache catalog, Faction faction, Action<string> log = null)
     {
         var pool = FieldableKindsOf(catalog, faction);
-        if (pool.Length == 0)
-        {
-            pool = Ordered(OfferedKinds(catalog));
-            if (pool.Length == 0) return default;
-            log?.Invoke($"{faction?.Name ?? "This galaxy"} builds no station kind it can field; placing a station of any kind some maker offers.");
-        }
-        return pool[(int) (site.StableHash() % (uint) pool.Length)];
+        if (pool.Length > 0) return pool;
+        pool = Ordered(OfferedKinds(catalog));
+        if (pool.Length > 0) log?.Invoke($"{faction?.Name ?? "This galaxy"} builds no station kind it can field; placing a station of any kind some maker offers.");
+        return pool;
     }
 
     // The kind of hull a faction builds for a station kind: the kind itself when the faction offers a model of it (a model

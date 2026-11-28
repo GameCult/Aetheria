@@ -30,8 +30,8 @@ public abstract class Scenario
     // declaration: nothing tests a scenario's type to decide saving.
     public virtual bool Saved => true;
 
-    // The stations the arena's zone always gets, in slot order after its story stations, whatever its seed rolls
-    // (ZoneGenerator). Empty: its stations are rolled like any other zone's.
+    // The arena's ambient stations, in slot order after its story stations, whatever the deal gives its zone (ZoneGenerator):
+    // given orders are exactly its ambient stations, its story stations staying. Empty: its dealt stations (StationDeck).
     public virtual IReadOnlyList<EntranceStationOrder> EntranceStations => EntranceStationOrder.Any;
 
     // Which galaxy the run is in: stage.Main() or stage.Cast(cast).
@@ -50,7 +50,7 @@ public enum ScenarioStance
 }
 
 // One station a scenario's entrance zone must hold. Faction is a cast name Galaxy.ResolveFaction resolves (null: the zone's
-// structure faction); Kind is a station-kind id, StationKindData.KeyOf (null: StationKinds.Choose picks one).
+// structure faction); Kind is a station-kind id, StationKindData.KeyOf (null: the faction's first StationKinds.PoolOf kind).
 public sealed class EntranceStationOrder
 {
     public string Faction { get; }
@@ -58,7 +58,7 @@ public sealed class EntranceStationOrder
 
     public EntranceStationOrder(string faction, string kind) { Faction = faction; Kind = kind; }
 
-    // One default order: the zone's structure faction, a chosen kind.
+    // One default order: the zone's structure faction, its first pool kind.
     public static readonly IReadOnlyList<EntranceStationOrder> Any = new[] { new EntranceStationOrder(null, null) };
     public static readonly IReadOnlyList<EntranceStationOrder> None = Array.Empty<EntranceStationOrder>();
 }

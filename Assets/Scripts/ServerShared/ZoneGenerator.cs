@@ -37,7 +37,8 @@ public static class ZoneGenerator
 	private const int MaximumPlacementSamples = 32;
 
 	// entranceStations: the stations the scenario's arena must hold (Scenario.EntranceStations); the orders apply only
-	// when galaxyZone == galaxy.Entrance, null or empty rolls the zone's stations like any other's.
+	// when galaxyZone == galaxy.Entrance and are then its ambient stations exactly. Null or empty seats the zone's dealt
+	// cards like any other's: every zone, the entrance included, seats what StationDeck.Deal gives it.
 	// ambient: false keeps the planets, orbits and stations but generates no ship and no turret, so nothing wanders
 	// into a scenario's authored conditions (docs/scenarios-cut.md, 2.1). The rule is applied here, not by pruning.
 	public static ZonePack GenerateZone(
@@ -290,26 +291,22 @@ public static class ZoneGenerator
         }
         bool Massive(GeneratorPlanet p) => wells.Reach(cache.RefOf(orbitMap[p]).Key) > 0f;
 
-        var nearestFaction = galaxy.Factions.MinBy(f => galaxy.HomeZones[f].Distance[galaxyZone]);
-        var nearestFactionHomeZone = galaxy.HomeZones[nearestFaction];
-        var factionPresence = galaxy.InfluenceOf(nearestFaction) - nearestFactionHomeZone.Distance[galaxyZone] + 1;
-
-        // In a galaxy with a gate antagonist that faction raids by DemoPressure's curve (below); inside its grace its stations and
-        // turrets are as absent as its ships, so the zone's structures belong to the nearest faction that is not the antagonist.
+        // Who holds the zone is StationDeck's rule (it deals the stations too); a galaxy with a gate antagonist is raided by it by
+        // DemoPressure's curve (below), and inside its grace the zone's structures belong to the nearest faction that is not it.
+        var nearestFaction = StationDeck.NearestFaction(galaxy, galaxyZone);
+        var factionPresence = StationDeck.Presence(galaxy, galaxyZone);
         var antagonist = galaxy.Antagonist;
-        var structureFaction = antagonist != null && nearestFaction == antagonist && DemoPressure.InGrace(galaxy, galaxyZone)
-            ? galaxy.Factions.Where(f => f != antagonist).MinBy(f => galaxy.HomeZones[f].Distance[galaxyZone])
-            : nearestFaction;
+        var structureFaction = StationDeck.StructureFaction(galaxy, galaxyZone);
 
         var storyStations = galaxyZone.Locations.Where(story => story.Type == LocationType.Station).ToArray();
-        var stationCount = (int)(random.NextFloat() * (factionPresence + 1)) + storyStations.Length;
-        // Enemy count below is based on this pre-override value, so the entrance station zone doesn't gain an enemy
-        // just because its station got forced.
-        var baseStationCount = stationCount;
+        // The zone's stations are the deal's: its story cards first, then its ambient ones. Enemy count below is based on the
+        // dealt count, so an ordered entrance doesn't gain an enemy just because its orders replaced its dealt stations.
+        var dealt = StationDeck.Deal(galaxy, cache, itemManager.Log)[Array.IndexOf(galaxy.Zones, galaxyZone)];
+        var baseStationCount = dealt.Length;
         // Operator ruling, 2026-09-25 (docs/locomotion-cut.md): a scenario that declares entrance stations
         // (Scenario.EntranceStations) gets them in its entrance zone, deterministically, one per order after the story
-        // stations. A cast galaxy's halved influence and its lowest-influence unowned Entrance otherwise roll
-        // stationCount 0 on every seed. galaxy.Entrance is reference-identity, not a name comparison.
+        // stations, in place of the dealt ambient ones. A cast galaxy's halved influence and its lowest-influence unowned Entrance
+        // otherwise deal 0 on every seed. galaxy.Entrance is reference-identity, not a name comparison.
         var orders = galaxyZone == galaxy.Entrance && entranceStations != null ? entranceStations : Array.Empty<EntranceStationOrder>();
         var orderFactions = new Faction[orders.Count];
         var orderKinds = new CultRecordRef<StationKindData>[orders.Count];
@@ -328,8 +325,17 @@ public static class ZoneGenerator
 			        throw new InvalidOperationException($"Entrance station order kind {orders[o].Kind} is not in the catalog.");
 	        }
         }
-        var required = storyStations.Length + orders.Count;
-        if (orders.Count > 0 && stationCount < required) stationCount = required;
+        // Given orders are the entrance's ambient stations exactly: a scenario that orders a kind never also gets the deal's card of
+        // it (ScenarioStage.Station and EconomyLoop.Boot refuse two stations of one kind). A null faction is the zone's structure
+        // faction and a null kind the faction's first pool kind.
+        var ambientCards = new StationCard[orders.Count > 0 ? orders.Count : dealt.Length - storyStations.Length];
+        for (var o = 0; o < orders.Count; o++)
+        {
+	        var orderFaction = orderFactions[o] ?? structureFaction;
+	        ambientCards[o] = new StationCard(orderFaction, orders[o].Kind != null ? orderKinds[o] : StationKinds.PoolOf(cache, orderFaction, itemManager.Log).FirstOrDefault());
+        }
+        if (orders.Count == 0) Array.Copy(dealt, storyStations.Length, ambientCards, 0, ambientCards.Length);
+        var required = storyStations.Length + ambientCards.Length;
         // A station's source is a well-bearing body alone on its ring whose rail clears every massive sibling's extent (the
         // sibling's support, or its Roche margin if more) and the largest reach of any station or turret hull: whatever hull
         // is built there, its Lagrange orbit then sits clear of any other body.
@@ -343,18 +349,18 @@ public static class ZoneGenerator
 	        .OrderBy(p => p.Distance)
 	        .ToArray();
         // (the rail, how far a body on it keeps others out, whether it is a station's own orbit rather than a base's)
-        var sources = candidates.Skip(candidates.Length / 2).Take(stationCount)
+        var sources = candidates.Skip(candidates.Length / 2).Take(required)
 	        .Select(p => (orbit: orbitMap[p], extent: Extent(p), direct: false)).ToArray();
-        if (orders.Count > 0 && sources.Length < required)
+        if (sources.Length < required)
         {
-	        // An order the rails cannot seat orbits a root node beyond its ring group (or, for a body, its whole family), never at
+	        // A station the rails cannot seat orbits a root node beyond its ring group (or, for a body, its whole family), never at
 	        // a ring member's distance, and sits there, not at a Lagrange point. The shortfall shares the first one's phase
 	        // (drawn once) spread evenly round the turn.
 	        var roots = planets.Where(p => p.Parent == null).ToList();
 	        var rootNode = roots.FirstOrDefault(p => p.Children.Count > 0) ?? (roots.Count > 1 ? roots.OrderByDescending(p => p.Mass).First() : null);
 	        if (rootNode == null)
 		        throw new InvalidOperationException(
-			        "The entrance station zone must always get its stations, but it has no candidate orbit at all -- every planet in the zone is a parentless root.");
+			        $"Zone {galaxyZone.Name} must seat all {required} of its dealt stations, but it has no candidate orbit at all -- every planet in the zone is a parentless root.");
 	        var distance = rootNode.Empty
 		        ? (1 + GravityField.RingReach) * GravityField.Beta * rootNode.Children.Where(Massive).Min(c => c.Distance)
 		        : Extent(rootNode);
@@ -451,11 +457,9 @@ public static class ZoneGenerator
         for (var i = 0; i < storyStations.Length; i++)
         {
 	        var story = storyStations[i];
-	        if (i >= selectedStationOrbits.Length) { itemManager.Log($"Story station for {story.Faction?.Name} has no rail clear of the bodies; its story has nowhere to live!"); continue; }
 	        var orbit = selectedStationOrbits[i];
 	        var lagrangeOrbit = CreateLagrangeOrbit(orbit);
-	        var station = GetLoadoutGenerator(story.Faction).GenerateStationLoadout(
-		        StationKinds.Choose(cache, story.Faction, $"{seed}:station:{i}", itemManager.Log));
+	        var station = GetLoadoutGenerator(story.Faction).GenerateStationLoadout(dealt[i].Kind);
 	        if (station == null)
 	        {
 		        itemManager.Log($"Story station for {story.Faction?.Name} could not be generated; its story has nowhere to live!");
@@ -477,10 +481,8 @@ public static class ZoneGenerator
 
 	        var slot = i - storyStations.Length;
 	        var isOrder = slot < orders.Count;
-	        var slotFaction = isOrder && orderFactions[slot] != null ? orderFactions[slot] : structureFaction;
-	        var slotKind = isOrder && orders[slot].Kind != null
-		        ? orderKinds[slot]
-		        : StationKinds.Choose(cache, slotFaction, $"{seed}:station:{i}", itemManager.Log);
+	        var slotFaction = ambientCards[slot].Faction;
+	        var slotKind = ambientCards[slot].Kind;
 	        var lagrangeOrbit = CreateLagrangeOrbit(orbit);
 	        var station = GetLoadoutGenerator(slotFaction).GenerateStationLoadout(slotKind);
 	        if (station == null)
