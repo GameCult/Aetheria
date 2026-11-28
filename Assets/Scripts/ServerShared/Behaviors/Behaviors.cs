@@ -124,11 +124,6 @@ public interface IProgressBehavior
     float Progress { get; }
 }
 
-public interface IPopulationAssignment
-{
-    int AssignedPopulation { get; set; }
-}
-
 // Cut 3 (docs/stats-and-power-cut.md §1.2): a behaviour that wants to draw from its entity's PowerBus declares a
 // request instead of spending energy itself. PowerBus.Step calls this on every consumer once per tick, before
 // any behaviour's Execute runs, so PowerRequest must be computable from state that is already current at that
