@@ -387,7 +387,7 @@ public static class EconomyDrain
             entity.Equipment.SelectMany(unit => unit.Behaviors.OfType<Facility>().Select(facility => (unit, facility)));
 
         // The copy's facilities, each advanced through `seconds` of sim time in spans of RegionClock.Span by the off-screen step the
-        // game ships (RegionClock.AdvanceFacilities), in equipment order. Returns the Stall each ended in; each sees the sim time and
+        // game ships (RegionClock.AdvanceInstalled), in equipment order. Returns the Stall each ended in; each sees the sim time and
         // the stalls after every span.
         public Stall[] Spans(Entity copy, double seconds, Action<double, Stall[]> each = null)
         {
@@ -396,7 +396,7 @@ public static class EconomyDrain
             for (var at = 0.0; at < seconds - 1e-9;)
             {
                 var span = Math.Min(RegionClock.Span, seconds - at);
-                RegionClock.AdvanceFacilities(copy, span);
+                RegionClock.AdvanceInstalled(copy, span);
                 for (var i = 0; i < facilities.Length; i++) last[i] = facilities[i].Stall;
                 at += span;
                 each?.Invoke(at, last);

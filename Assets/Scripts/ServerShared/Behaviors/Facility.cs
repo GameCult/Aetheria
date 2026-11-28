@@ -19,7 +19,7 @@ public class FacilityData : BehaviorData
 }
 
 // The installed facility (ruling demand-consumed-inputs-processed-by-facilities). It ticks once per zone step, from EquippedItem.Update
-// while the item is active, on screen; off screen RegionClock.AdvanceFacilities calls Execute with the span the zone missed. Its recipes are the run list of its design, fixed for a run because the catalog is.
+// while the item is active, on screen; off screen RegionClock.AdvanceInstalled calls Execute with the span the zone missed. Its recipes are the run list of its design, fixed for a run because the catalog is.
 public class Facility : Behavior
 {
     private IReadOnlyList<RecipeData> _runList;

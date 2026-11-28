@@ -49,10 +49,10 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, Zone current) =>
         zone.Contents != null && zone.Contents == current ? current.PackZone() : zone.LastSeen;
 
-    // Every facility of the entity runs `seconds`, as EquippedItem.Update runs it each step: a unit that is enabled and not
+    // The entity's installed plant runs `seconds`, as EquippedItem.Update runs it each step: a unit that is enabled and not
     // destroyed (Active also needs ThermalOnline, which only a stepped entity sets, so it is not the off-screen gate). The
     // units in Equipment order, each unit's Facility behaviours in order.
-    public static void AdvanceFacilities(Entity entity, double seconds)
+    public static void AdvanceInstalled(Entity entity, double seconds)
     {
         foreach (var unit in entity.Equipment)
         {
