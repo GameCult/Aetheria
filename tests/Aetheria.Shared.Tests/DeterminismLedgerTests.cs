@@ -70,11 +70,13 @@ public sealed partial class RunStartTests
     // Facility output room (cut facility-output-room): a Facility row is no free cell for general gear (Entity.UnoccupiedSpace and ItemFits), so Zenith
     // draws its docking bay, heater and cargo bay from a smaller free space; with the conduction change in, linux-x64 42729ca4 -> 57303576 (Yggdrasil),
     // windows-x64 e0f230c3 -> 344fec28 (Starfire).
+    // Station deck (cut region-chain-deck): the zone's station count is dealt, not drawn in its stream, so every later draw of the zone Zenith stands in
+    // moves; linux-x64 57303576 -> 1d1f9901 (Yggdrasil), windows-x64 344fec28 -> 5afdd8f9 (Starfire).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "57303576c5fc3d98288e973996efcc5a9a710862eda61259ea80cc3e59604ca5",
+        ["linux-x64"] = "1d1f99019b124dc912a3e0c3d157e28c29b5fbcb84b407036e9625a176eeb4de",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "344fec281a3524c88f212df37a66dfb193cd145395b2906fb83847d77e169b75",
+        ["windows-x64"] = "5afdd8f9ab361c4dfec097287e30b11e253b9e5b7eb4519df288d44c9bf48173",
     };
     private const float TwoAiSeconds = 60f;
 
