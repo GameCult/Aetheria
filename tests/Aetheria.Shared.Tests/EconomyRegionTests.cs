@@ -287,4 +287,40 @@ public sealed class EconomyRegionTests
         Assert.DoesNotContain("no cargo moves", text.ToString());
         Assert.DoesNotContain("hauler parked", text.ToString());
     }
+
+    // Bound (ruling lodur:ruling:deterministic-bound-margin, measured at the head on Starfire, Debug, seed 1, 24 sim h): the share of spans a
+    // served rig is not stalled by Room. Without legs it reads 9.7 to 11 (the hold fills and nothing leaves); shipped, the least of the four
+    // served rigs reads 26.3. sqrt(26.3 * 11) = 17.0, 1.55 from each.
+    private const double RigRunningShare = 0.17;
+
+    // The legs feed the chain: haulers carry what the mining stations make to the refineries of their faction, so those rigs drain (their
+    // holds stop being full) and the refineries of the Pirates and Zhestokost run. An AU or Lucent rig is not required to drain.
+    [Fact]
+    public void RegionLegsFeedTheChain()
+    {
+        var served = new HashSet<string>();
+        var sample = EconomyRegion.Run(Root, 1, EconomyRegion.DefaultHours, atEnd: demo =>
+        {
+            var from = demo.Cache.GetAll<HaulOrderData>().Where(order => order.Commitment == RegionLegs.Commitment).Select(order => order.From.Key).ToHashSet();
+            foreach (var zone in demo.Galaxy.Zones)
+                foreach (var station in zone.Contents.Entities.OfType<OrbitalEntity>().Where(entity => entity.OrbitData.IsSet() && from.Contains(entity.OrbitData)))
+                    served.Add(zone.Name + "|" + station.Name);
+        });
+        Assert.True(sample.Legs > 0 && sample.Haulers >= sample.Legs);
+        foreach (var faction in new[] { "Pirates", "Zhestokost" })
+        {
+            var refineries = sample.Stations.Where(station => station.Faction == faction && station.Kind == "Processing Station").SelectMany(station => station.Facilities)
+                .Where(facility => facility.Name == "Refinery").ToList();
+            Assert.NotEmpty(refineries);
+            Assert.Contains(refineries, refinery => refinery.Outputs.Any(output => sample.Recipes.Single(recipe => recipe.Output == output).Ran));
+            var rigs = sample.Stations.Where(station => station.Faction == faction && station.Kind == "Mining Station" && served.Contains(station.Zone + "|" + station.Name))
+                .Select(station => station.Facilities.Single(facility => facility.Name == "Extraction Rig")).ToList();
+            Assert.NotEmpty(rigs);
+            foreach (var rig in rigs)
+            {
+                var running = rig.Stalls.TryGetValue(Stall.None, out var spans) ? (double) spans / rig.Stalls.Values.Sum() : 0;
+                Assert.True(running > RigRunningShare, $"{faction}: a served rig ran {running:P1} of the spans, no more than {RigRunningShare:P0}");
+            }
+        }
+    }
 }
