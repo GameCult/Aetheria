@@ -1,0 +1,7 @@
+# Pinned toolchain of the text probe's build image (native/text-probe/Dockerfile).
+# fonttools and skia-pathops are the emoji toolchain's pins (tools/emoji/requirements.txt);
+# meson and ninja build HarfBuzz and ICU's cross targets.
+fonttools==4.66.1
+skia-pathops==0.9.2
+meson==1.12.1
+ninja==1.13.2

@@ -1,0 +1,29 @@
+THIRD-PARTY NOTICES (draft, from the text probe; text-native owns the product copy)
+
+Aetheria is MPL-2.0. Every licence below is permissive or a font licence and compatible with MPL-2.0 distribution.
+A player build must carry, in one notices file, the full text of each licence below for the parts it ships.
+
+1. HarfBuzz 15.2.0 (shaping, hb-gpu encoder) - "Old MIT".
+   Copyright (c) 2010-2022 Google, Inc., and the other holders named in COPYING (full text: harfbuzz-15.2.0/COPYING).
+   Compatible with MPL-2.0. A binary distribution must reproduce the copyright notice and the two disclaimer
+   paragraphs; hb-gpu's HLSL, as shipped in the same release, is under the same licence.
+
+2. ICU4C 79.1 (line breaking, bidi, normalisation) - Unicode License v3 ("Unicode-3.0").
+   Copyright (c) 1991-2026 Unicode, Inc. (full text: icu/LICENSE, which also lists the licences of ICU's third-party
+   data, e.g. the BSD and public-domain terms of its tz and dictionary data).
+   Compatible with MPL-2.0. A binary distribution must reproduce the copyright and permission notice in its
+   documentation or notices. The probe ships only the line-break rules and resource bundles from the data file.
+
+3. Monaspace v1.400 (Neon, Argon, Xenon, Radon, Krypton) - SIL Open Font License 1.1.
+   Copyright (c) 2023, GitHub, with Reserved Font Name "Monaspace" (full text: LICENSE at tag v1.400).
+   Compatible: OFL permits bundling the unmodified fonts with software under any licence, but the font files may not
+   be sold on their own, and a modified font (an instanced or subset file counts) may not keep the Reserved Font Name.
+   A player build must carry the copyright line and the OFL text next to the fonts.
+
+4. Twemoji graphics, in the font Twemoji.ttf built by tools/emoji/fetch_emoji_font.py - CC-BY 4.0.
+   Copyright Twitter, Inc. and other contributors (graphics); the jdecked/twemoji fork's code is MIT.
+   Compatible with MPL-2.0 for use as assets. Attribution is required: the notice already shipped in
+   Assets/Fonts/Emoji/LICENSE.txt satisfies it and must stay in the player's notices file.
+
+Build-only (not distributed): Google Benchmark 1.8.4 (Apache-2.0) and glib 2.90.0 (LGPL-2.1+), linked into the
+probe's benchmark-gpu.exe only; fonttools (MIT) and skia-pathops (BSD-3-Clause) in the probe's tools.
