@@ -178,6 +178,7 @@ static std::vector<float> default_point(const Face &F) { std::vector<float> p; f
 
 enum Kind { DRAW, PAINT };
 static Bytes g_buf(1 << 22);
+static double g_bound = 1e9; /* harness-over-upstream bound, set from the first family's mutant */
 static uint64_t g_failed = 0; /* encodes where hb-gpu returned no blob */
 
 static int32_t encode(const Api &api, Face &F, Kind k, uint32_t gid) {
@@ -191,14 +192,15 @@ static int32_t encode(const Api &api, Face &F, Kind k, uint32_t gid) {
 struct PassStat { double us_per_glyph, p50, p95, max, total_us; std::vector<double> per; };
 
 /* One pass over every glyph id, each call timed. */
-static PassStat run_pass(const Api &api, Face &F, Kind k, bool mutant_set_var_per_glyph = false) {
+static PassStat run_pass(const Api &api, Face &F, Kind k, int mutant = 0) {
   PassStat s; s.per.resize(F.glyphs);
   std::vector<float> dp = default_point(F);
   double total = 0;
   for (uint32_t g = 0; g < F.glyphs; g++) {
     double t0 = qpc_us();
-    if (mutant_set_var_per_glyph) set_point(api, F, dp);
+    if (mutant == 1) set_point(api, F, dp); /* mutant 1: set the default variations before every glyph */
     encode(api, F, k, g);
+    if (mutant == 2) encode(api, F, k, g); /* mutant 2: encode every glyph twice */
     double t1 = qpc_us();
     s.per[g] = t1 - t0; total += t1 - t0;
   }
@@ -358,6 +360,17 @@ int main(int argc, char **argv) {
       setus.push_back(t1 - t0); firstus.push_back(t2 - t1);
       fpass.push_back(run_pass(api, F, DRAW));
     }
+    /* glyphs for which hb-gpu returns no blob (not the empty glyphs, which return a small blob) */
+    auto no_blob = [&](const std::vector<float> &p) {
+      set_point(api, F, p);
+      std::vector<uint32_t> v;
+      for (uint32_t g = 0; g < F.glyphs; g++) if (api.draw(F.f, g, g_buf.data(), (uint32_t)g_buf.size(), nullptr) == ATP_ENCODE_FAILED) v.push_back(g);
+      return v;
+    };
+    std::vector<uint32_t> nb_default = no_blob(dp);
+    std::vector<double> nb_counts, nb_ids0;
+    for (auto &p : points[F.name]) nb_counts.push_back((double)no_blob(p).size());
+    for (uint32_t g : no_blob(points[F.name][0])) if (nb_ids0.size() < 40) nb_ids0.push_back(g);
     set_point(api, F, dp);
     size_t di = median_index(dpass), fi2 = median_index(fpass);
     if (fi) j.raw(",");
@@ -372,6 +385,9 @@ int main(int argc, char **argv) {
     j.key("first_draw_after_set_us"); j.arr(firstus); j.raw(",");
     j.key("first_draw_after_set_us_median"); j.num(median(firstus)); j.raw(",");
     j.key("first_draw_glyph"); j.str("W"); j.raw(",");
+    j.key("no_blob_glyphs_at_default"); j.integer((long long)nb_default.size()); j.raw(",");
+    j.key("no_blob_glyphs_per_fresh_point"); j.arr(nb_counts); j.raw(",");
+    j.key("no_blob_gids_at_fresh_point_0"); j.arr(nb_ids0); j.raw(",");
     j.key("points"); j.raw("[");
     for (size_t i = 0; i < points[F.name].size(); i++) { if (i) j.raw(","); std::vector<double> d(points[F.name][i].begin(), points[F.name][i].end()); j.arr(d); }
     j.raw("]}");
@@ -544,12 +560,12 @@ int main(int argc, char **argv) {
       Kind k = F == &tw ? PAINT : DRAW;
       const char *bm = k == DRAW ? "BM_GpuDrawEncode/" : "BM_GpuPaintEncode/";
       set_point(api, *F, default_point(*F));
-      std::vector<double> mine, ups, mut;
+      std::vector<double> mine, ups, mut, mut1;
       const int BLOCKS = 3, PER = 7;
       std::string base = F->path.substr(F->path.find_last_of("/\\") + 1);
       for (int b = 0; b < BLOCKS; b++) {
         for (int i = 0; i < PER; i++) mine.push_back(run_pass(api, *F, k).us_per_glyph);
-        if (F == &faces[0]) for (int i = 0; i < PER; i++) mut.push_back(run_pass(api, *F, k, true).us_per_glyph);
+        if (F == &faces[0]) for (int i = 0; i < PER; i++) { mut1.push_back(run_pass(api, *F, k, 1).us_per_glyph); mut.push_back(run_pass(api, *F, k, 2).us_per_glyph); }
         std::string cmd = "\"" + upstream + "\" --font-file \"" + F->path + "\" --benchmark_format=json --benchmark_repetitions=" + std::to_string(PER) +
                           " --benchmark_min_time=1x --benchmark_report_aggregates_only=false";
         std::string js = run_capture(cmd);
@@ -564,17 +580,24 @@ int main(int argc, char **argv) {
         double rs = median(mine) / median(ups);
         j.raw(","); j.key("ratio_harness_over_upstream"); j.num(rs);
         if (!mut.empty()) {
-          double rm = median(mut) / median(ups);
-          double bound = sqrt(rs * rm), sep = rm / rs;
-          bool ok = rs <= bound && sep >= 1.2;
-          j.raw(","); j.key("mutant_set_variations_per_glyph_us_per_glyph"); j.arr(mut);
-          j.raw(","); j.key("ratio_mutant_over_upstream"); j.num(rm);
-          j.raw(","); j.key("bound_geometric_mean"); j.num(bound);
+          double rm = median(mut) / median(ups), rm1 = median(mut1) / median(ups);
+          g_bound = sqrt(rs * rm);
+          double sep = rm / rs;
+          bool ok = rs <= g_bound && sep >= 1.2;
+          j.raw(","); j.key("claimed_mutant_encode_twice_us_per_glyph"); j.arr(mut);
+          j.raw(","); j.key("ratio_claimed_mutant_over_upstream"); j.num(rm);
+          j.raw(","); j.key("bound_geometric_mean"); j.num(g_bound);
           j.raw(","); j.key("separation_mutant_over_shipped"); j.num(sep);
           j.raw(","); j.key("within_bound"); j.boolean(ok);
-          char d[200]; snprintf(d, sizeof d, "%s: shipped x%.3f, mutant x%.3f, bound x%.3f, separation %.2f", F->name.c_str(), rs, rm, bound, sep);
+          j.raw(","); j.key("unclaimed_mutant_set_default_variations_per_glyph_us_per_glyph"); j.arr(mut1);
+          j.raw(","); j.key("ratio_unclaimed_mutant_over_upstream"); j.num(rm1);
+          j.raw(","); j.key("separation_unclaimed_mutant_over_shipped"); j.num(rm1 / rs);
+          char d[260]; snprintf(d, sizeof d, "%s: shipped x%.3f, claimed mutant (encode twice) x%.3f, bound x%.3f, separation %.2f; unclaimed mutant (set variations per glyph) x%.3f, separation %.2f", F->name.c_str(), rs, rm, g_bound, sep, rm1, rm1 / rs);
           detail += d; detail += "; "; if (!ok) allok = false;
-        } else { char d[100]; snprintf(d, sizeof d, "%s: ratio x%.3f; ", F->name.c_str(), rs); detail += d; }
+        } else {
+          bool ok = rs <= g_bound; char d[100]; snprintf(d, sizeof d, "%s: ratio x%.3f%s; ", F->name.c_str(), rs, ok ? "" : " OVER BOUND"); detail += d; if (!ok) allok = false;
+          j.raw(","); j.key("within_bound"); j.boolean(ok);
+        }
       }
       j.raw("}");
     }
