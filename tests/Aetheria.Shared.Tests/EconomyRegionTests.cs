@@ -90,17 +90,18 @@ public sealed class EconomyRegionTests
 
 
     // The rigs and skimmers of the region are facilities with recipes of their own: with the ground worked, an idle refinery's cause is the
-    // ore that no haul leg brings it, and the report says extraction runs.
+    // ore only another faction makes or whose leg's hauler is lost, never "no haul leg": legs are seeded and fly. The report says extraction runs.
     [Fact]
-    public void ExtractionRunsAndTheIdleCauseIsTheHaulLeg()
+    public void ExtractionRunsAndTheIdleCauseIsACrossFactionLegOrALostHauler()
     {
-        var sample = EconomyRegion.Run(Root, 1, 0.05);
+        var sample = EconomyRegion.Run(Root, 1, EconomyRegion.DefaultHours);
         Assert.True(sample.Extractors > 0);
         Assert.True(sample.ExtractorsRunning > 0, "no rig or skimmer started a cycle");
         Assert.False(sample.NoExtraction);
         var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
         Assert.NotEmpty(idle);
-        Assert.Contains(idle, message => message.Contains("whose recipe ran but whose units are not held where this one is made: no haul leg"));
+        Assert.Contains(idle, message => message.Contains("a cross-faction leg (region-cross-faction-legs)") || message.Contains("leg's hauler is lost"));
+        Assert.All(idle, message => Assert.DoesNotContain("no haul leg", message));
         Assert.All(idle, message => Assert.DoesNotContain("no extraction runs", message));
         Assert.All(idle, message => Assert.DoesNotContain("moves no cargo", message));
         var text = new StringWriter();
@@ -156,16 +157,48 @@ public sealed class EconomyRegionTests
         Assert.DoesNotContain("haul leg", message);
     }
 
+    // A missing input no recipe makes, with extraction running, is plain: nothing in the region makes it.
     [Fact]
-    public void RawOreMissingWithExtractionRunningNamesTheHaulLeg()
+    public void RawOreNoRecipeMakesIsNamedWithExtractionRunning()
     {
         var sample = Sample(1, Recipe("Iron", Stall.Inputs, 60, "Iron Ore"));
         Assert.False(sample.NoExtraction);
         var message = Message(sample, "Iron");
-        Assert.Contains("no haul leg brings from outside", message);
+        Assert.Contains("Iron Ore, which no recipe in the region makes", message);
         Assert.DoesNotContain("no extraction runs", message);
+        Assert.DoesNotContain("haul leg", message);
     }
 
+    private static RegionStation Station(string faction, bool starved, params string[] outputs)
+    {
+        var station = new RegionStation { Faction = faction };
+        var facility = new RegionFacility { Name = "Works", Outputs = outputs.ToList() };
+        if (starved) facility.Stalls[Stall.Inputs] = 1;
+        station.Facilities.Add(facility);
+        return station;
+    }
+
+    // A missing input made only by another faction is a cross-faction leg, which waits (region-cross-faction-legs); one made by the
+    // consumer's own faction whose seeded leg lost its hauler says so; one made by its own faction with the hauler flying is just not held yet.
+    [Fact]
+    public void AMissingInputNamesACrossFactionLegOrALostHauler()
+    {
+        RegionSample Built(string makerFaction, bool lost)
+        {
+            var sample = Sample(1, Recipe("Iron", Stall.Inputs, 60, "Iron Ore"), new RegionRecipe { Output = "Iron Ore", Stations = 1, Made = 5 });
+            sample.Stations.Add(Station("Pirates", true, "Iron"));
+            sample.Stations.Add(Station(makerFaction, false, "Iron Ore"));
+            if (lost) sample.LostGoods.Add("Iron Ore");
+            return sample;
+        }
+        var cross = Message(Built("Zhestokost", false), "Iron");
+        Assert.Contains("Iron Ore, made only by Zhestokost: a cross-faction leg (region-cross-faction-legs)", cross);
+        Assert.Contains("hauler is lost", Message(Built("Pirates", true), "Iron"));
+        var flying = Message(Built("Pirates", false), "Iron");
+        Assert.Contains("whose recipe ran but whose units are not held where this one is made", flying);
+        Assert.DoesNotContain("lost", flying);
+        Assert.DoesNotContain("cross-faction", flying);
+    }
     // A rig stalls as a whole, but a raw recipe the ground under it holds none of is Barren whatever the rig reads (Room once its bays fill):
     // an ore no belt of the region holds is no fault of the chain.
     [Fact]
@@ -218,7 +251,8 @@ public sealed class EconomyRegionTests
         Assert.DoesNotContain("extraction", idle);
         steel.Made = 5;
         var ran = Message(Sample(0, ammo, steel), "Ammo");
-        Assert.Contains("Steel, whose recipe ran but whose units are not held where this one is made: no haul leg", ran);
+        Assert.Contains("Steel, whose recipe ran but whose units are not held where this one is made", ran);
+        Assert.DoesNotContain("haul leg", ran);
     }
 
     [Fact]
@@ -242,12 +276,15 @@ public sealed class EconomyRegionTests
         Assert.DoesNotContain("not a multiple", hexamine);
     }
     [Fact]
-    public void PrintNamesTheRegionAndWhatItDoesNotMove()
+    public void PrintNamesTheRegionAndItsLegs()
     {
         var sample = EconomyRegion.Run(Root, 1, 0.05);
         var text = new StringWriter();
         EconomyRegion.Print(sample, text);
         Assert.Contains("Region, seed 1 (", text.ToString());
-        Assert.Contains("no cargo moves between stations", text.ToString());
+        Assert.Contains($"{sample.Legs} seeded legs, {sample.Haulers} haulers flying an order", text.ToString());
+        Assert.True(sample.Legs > 0 && sample.Haulers >= sample.Legs);
+        Assert.DoesNotContain("no cargo moves", text.ToString());
+        Assert.DoesNotContain("hauler parked", text.ToString());
     }
 }
