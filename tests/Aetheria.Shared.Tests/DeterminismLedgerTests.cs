@@ -72,11 +72,14 @@ public sealed partial class RunStartTests
     // windows-x64 e0f230c3 -> 344fec28 (Starfire).
     // Station deck (cut region-chain-deck): the zone's station count is dealt, not drawn in its stream, so every later draw of the zone Zenith stands in
     // moves; linux-x64 57303576 -> 1d1f9901 (Yggdrasil), windows-x64 344fec28 -> 5afdd8f9 (Starfire).
+    // Crew Quarters (cut habitation-gear): every station hull gains a 2x2 Facility row and seats a Crew Quarters on it beside its facilities,
+    // which makes one more lot; Zenith's second row takes interior cells its gear drew from; linux-x64 1d1f9901 -> 012efbf8 (Yggdrasil),
+    // windows-x64 5afdd8f9 -> 7ccb5487 (Starfire).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "1d1f99019b124dc912a3e0c3d157e28c29b5fbcb84b407036e9625a176eeb4de",
+        ["linux-x64"] = "012efbf89540f97540929b22e4857c8cea048bf6fad28851ef59a20631ebe33b",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "5afdd8f9ab361c4dfec097287e30b11e253b9e5b7eb4519df288d44c9bf48173",
+        ["windows-x64"] = "7ccb5487c7b2d4ed8827eb85923383296502ecbb0a155e34351d45a2c8bfa790",
     };
     private const float TwoAiSeconds = 60f;
 
