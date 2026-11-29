@@ -161,8 +161,6 @@ public class LoadoutGenerator
             if (cargo.TryStore(instance)) stocked += cells;
         }
 
-        EquipCrewQuarters(entity, kind);
-
         entity.CanTow = hullData.CanTow;
 
         return EntitySerializer.Pack(entity) as OrbitalEntityPack;
@@ -379,31 +377,21 @@ public class LoadoutGenerator
             throw new InvalidLoadoutException("Failed to equip selected tractor beam!");
     }
 
-    // Installs the station kind's Facilities, largest shape first then by name (StationKinds.InstalledDesigns' order, which
-    // FacilityRoomFaults counts rows in), each on a free Facility row that takes it. The brand is derived, never drawn: the station
-    // faction's own product of the design, else the first by name. A facility is on no market, so the product need not be offered. Draws
-    // nothing from Random.
-    private void EquipFacilities(Entity entity, CultRecordRef<StationKindData> kind) =>
-        Install(entity, kind, StationKinds.InstalledDesigns(ItemManager.ItemData, ItemManager.ItemData.Get(kind)).Where(design => !StationKinds.IsCrewQuarters(design)));
-
-    // Installs the Crew Quarters on the station's last Facility row, after every other draw of the loadout: making the unit takes a lot from
-    // the item stream, and made last it moves no draw the station's own generation makes (the cargo bay it draws, the gear it stocks).
+    // Installs what the station's kind installs (StationKinds.InstalledDesigns: its facilities, largest shape first then by name, then the
+    // Crew Quarters; the order FacilityRoomFaults counts rows in), each on a free Facility row that takes it. The brand is derived, never
+    // drawn: the station faction's own product of the design, else the first by name. A facility is on no market, so the product need not
+    // be offered. Draws nothing from Random.
     //
     // CONJURE (ruling economy-is-never-faked): every station is handed a Crew Quarters here from a not-offered product that no facility
     // makes, as it is handed its kind's facilities. This is interim scaffolding, named so it is deleted and not forgotten: follow-up
     // conjuring-site-deletions removes it once habitat gear works (a gear-works facility making Crew Quarters) exist to supply the
     // station's quarters, and the installation then comes from that production.
-    private void EquipCrewQuarters(Entity entity, CultRecordRef<StationKindData> kind)
-    {
-        var quarters = StationKinds.InstalledDesigns(ItemManager.ItemData, ItemManager.ItemData.Get(kind)).Where(StationKinds.IsCrewQuarters).ToArray();
-        if (quarters.Length == 0) throw new InvalidLoadoutException("No crew quarters design in the catalog for station!");
-        Install(entity, kind, quarters);
-    }
-
-    private void Install(Entity entity, CultRecordRef<StationKindData> kind, IEnumerable<EquippableItemData> designs)
+    private void EquipFacilities(Entity entity, CultRecordRef<StationKindData> kind)
     {
         var kindData = ItemManager.ItemData.Get(kind);
         var hullName = ItemManager.GetData(entity.Hull).Name;
+        var designs = StationKinds.InstalledDesigns(ItemManager.ItemData, kindData);
+        if (!designs.Any(StationKinds.IsCrewQuarters)) throw new InvalidLoadoutException("No crew quarters design in the catalog for station!");
         foreach (var design in designs)
         {
             var product = InstalledProduct(design);

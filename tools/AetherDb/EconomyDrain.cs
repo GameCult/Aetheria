@@ -409,7 +409,7 @@ public static class EconomyDrain
 
         // The copy's facilities and crew quarters, each advanced through `seconds` of sim time in spans of RegionClock.Span by the off-screen
         // step the game ships (RegionClock.AdvanceInstalled), in equipment order. Returns the Stall each facility ended in; each sees the sim
-        // time and the stalls after every span. With a tally, each span adds what the crew asked of the hold (occupants x rate x span) and
+        // time and the stalls after every span. With a tally, each span adds what the crew asked of the hold (the unit's Habitants.Size, Capacity before its first step, x rate x span) and
         // whether a quarters' step went short (Habitation.Shortfall), indexed as Drain.Crew.
         public Stall[] Spans(Entity copy, double seconds, Action<double, Stall[]> each = null, IReadOnlyList<CrewDrain> tally = null)
         {
@@ -431,7 +431,7 @@ public static class EconomyDrain
                     foreach (var row in data.Table)
                     {
                         var name = Name(Demo.Cache, row.Commodity.Key.Value);
-                        tally[c].Asked[name] = tally[c].Asked.GetValueOrDefault(name) + data.Capacity * row.PerOccupantHour * span / 3600;
+                        tally[c].Asked[name] = tally[c].Asked.GetValueOrDefault(name) + (crews[c].EquippableItem.Habitants?.Size ?? data.Capacity) * row.PerOccupantHour * span / 3600;
                     }
                 }
                 at += span;

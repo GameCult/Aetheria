@@ -74,9 +74,24 @@ public sealed class EconomyDrainTests
             Assert.Equal(("Crew Quarters", 20, 120, 7200.0), (crew.Name, crew.Occupants, crew.Spans, crew.Seconds));
             // Twenty occupants over two hours at the drafted rates: Water 2.0, Oxygen 1.5 and Algae 1.0 per occupant hour.
             Assert.Equal(new[] { ("Algae", 40.0), ("Oxygen", 60.0), ("Water", 80.0) }, crew.Asked.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => (kv.Key, Math.Round(kv.Value, 6))));
-            Assert.True(crew.ShortSpans > crew.Spans / 2, $"short in {crew.ShortSpans} of {crew.Spans} spans");
+            // Pinned: the first span owes no whole unit of any row (20 occupants x 2 Water an hour is 0.67 a span), every later one owes some
+            // and the hold has none.
+            Assert.Equal(119, crew.ShortSpans);
             Assert.Contains("crew Crew Quarters (20 occupants): per sim hour asked ", Printed(sample));
         }
+    }
+
+    // What the crew asks reads its population: a quarters holding ten of its twenty asks half (the figure reads Habitants.Size, not Capacity).
+    [Fact]
+    public void TheCrewAsksForItsPopulationNotItsCapacity()
+    {
+        var sample = EconomyDrain.Run(Root, 1, 30, 2, Seed1.Value, demo =>
+        {
+            var quarters = demo.Processing.Equipment.Single(unit => unit.Behaviors.OfType<Habitation>().Any());
+            quarters.EquippableItem.Habitants = new Habitants { Size = 10, Owed = new double[3] };
+        });
+        var crew = Assert.Single(Station(sample, "processing").Crew);
+        Assert.Equal(new[] { ("Algae", 20.0), ("Oxygen", 30.0), ("Water", 40.0) }, crew.Asked.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => (kv.Key, Math.Round(kv.Value, 6))));
     }
 
     // A drain copy shares no object with the live station: EntitySerializer.Pack alone puts the live stacks in the pack, so a copy
