@@ -60,6 +60,8 @@ public sealed class PilotCommand
     internal (Entity Receiver, ItemInstance Item, int Quantity)? GiveVerb;
     // The step's call on a station (HaulRun.Call): a one-shot a hauler's pilot commands.
     internal Entity CallVerb;
+    // The step's jump through the wormhole to this zone (HaulRun.Jump): a one-shot a hauler's pilot commands at its wormhole.
+    internal GalaxyZone JumpVerb;
     internal int AimCycles;
     internal int ShutdownOverrideToggles, HeatsinkToggles, ShieldToggles, Pings;
 
@@ -67,6 +69,7 @@ public sealed class PilotCommand
     public void SelectItem(EquippedItem item) => Selections.Add(item);
     public void Hail(string message) => Hails.Add(message);
     public void Call(Entity station) => CallVerb = station;
+    public void Jump(GalaxyZone hop) => JumpVerb = hop;
     public void Use(ConsumableItemData consumable) => Uses.Add(consumable);
     public void Pull(ActivatedBehavior behavior) => Triggers.Add((behavior, true));
     public void Release(ActivatedBehavior behavior) => Triggers.Add((behavior, false));
@@ -124,6 +127,7 @@ public sealed class PilotCommand
         TargetVerb = TargetVerb.None;
         GiveVerb = null;
         CallVerb = null;
+        JumpVerb = null;
         AimCycles = 0;
         ShutdownOverrideToggles = HeatsinkToggles = ShieldToggles = Pings = 0;
     }
@@ -166,6 +170,7 @@ public static class PilotApplier
             else if (!ReferenceEquals(give.Receiver, entity)) CargoTransfer.Begin(entity, new GiveOrder(give.Receiver, give.Item, give.Quantity));
         }
         if (command.CallVerb is Entity station && entity is Ship caller) HaulRun.Call(caller, station);
+        if (command.JumpVerb is GalaxyZone hop && entity is Ship jumper) HaulRun.Jump(jumper, hop);
         if (command.Aim is float3 aim) entity.Aim = aim;
         foreach (var (behavior, pull) in command.Triggers)
             if (pull) behavior.Activate();

@@ -36,3 +36,11 @@ public class MoveToOrbitState : MoveToState
 
     protected override float2 TargetPosition => _agent.Ship.Zone.GetOrbitPosition(Orbit);
 }
+
+public class MoveToPointState : MoveToState
+{
+    public float2 Point { get; set; }
+    public MoveToPointState(Agent agent) : base(agent) { }
+
+    protected override float2 TargetPosition => Point;
+}

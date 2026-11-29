@@ -1,12 +1,18 @@
 using System.Collections.Generic;
 using System.Linq;
 using GameCult.Caching;
+using CultMath;
+using static CultMath.math;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
 
-// The interim haul (aetheria-living-world:ruling:transit-depots-buy-for-onward-haul, demo-zenith-ore-depot): which ship carries for which
-// standing order (Entity.Haul), where it flies (the leg, derived from its hold every update), and the one dock call that moves goods:
-// the hauler docks (ruling docking-is-enclosed-bays), the From station's silo loads it or the To station takes its cargo through
-// StationServices.TryStorePart, and it undocks piloted. No payment moves: both ends are in one comms cell and no station holds an account
-// (ruling comms-cells-are-zones). The ship's task, orders and cargo are the ship's own; nothing here is stored.
+// The haul (aetheria-living-world:ruling:transit-depots-buy-for-onward-haul, demo-zenith-ore-depot, demo-chain-spans-the-region): which ship carries for which
+// standing order (Entity.Haul), where it flies (the waypoint, derived from its hold every update), and the one dock call that moves goods:
+// the hauler docks (ruling docking-is-enclosed-bays), the From station's output bays load it or the To station takes its cargo through
+// StationServices.TryStorePart, and it undocks piloted. Legs join stations of one faction (seeded by RegionLegs) or the staged demo depot and
+// refinery in one comms cell, and no station holds an account, so no payment moves (ruling comms-cells-are-zones). A hauler is a member of
+// exactly one zone: flown by the full sim and its pilot in the player's zone, and by Fly off screen, which jumps it between zones by wormhole.
+// The ship's task, orders and cargo are the ship's own; nothing here is stored.
 public static class HaulRun
 {
     public static HaulOrderData OrderOf(ItemManager items, CultRecordKey order) =>
@@ -54,6 +60,94 @@ public static class HaulRun
         depot.TryUndock(ship, piloted: true);
     }
 
+
+    // The GalaxyZone whose live contents hold the orbit; null when none does.
+    public static GalaxyZone ZoneOf(Galaxy galaxy, CultRecordKey orbit) =>
+        galaxy?.Zones.FirstOrDefault(zone => zone.Contents != null && zone.Contents.Orbits.ContainsKey(orbit));
+
+    // Where a hauler is bound: the orbit of its leg and the hop, the next zone on the way, when that orbit is not in the ship's zone (null
+    // hop: it is). Null when no zone holds the orbit or no path reaches it. Derived on every call, stored nowhere.
+    public static (CultRecordKey Orbit, GalaxyZone Hop)? Waypoint(Ship ship, HaulOrderData order)
+    {
+        var orbit = Leg(ship, order);
+        var zone = ship.Zone;
+        if (zone.Galaxy == null || zone.GalaxyZone == null) return zone.Orbits.ContainsKey(orbit) ? (orbit, null) : ((CultRecordKey, GalaxyZone)?) null;
+        var target = ZoneOf(zone.Galaxy, orbit);
+        if (target == null) return null;
+        if (target == zone.GalaxyZone) return (orbit, null);
+        var path = zone.Galaxy.FindPath(zone.GalaxyZone, target);
+        return path != null && path.Length > 1 ? (orbit, path[1]) : ((CultRecordKey, GalaxyZone)?) null;
+    }
+
+    // A hauler through its wormhole to `hop`, on screen: it dives, and its zone changes when the dive ends. Off screen Fly transfers
+    // at once. The pilot's Jump verb is the only caller (PilotApplier).
+    public static void Jump(Ship ship, GalaxyZone hop)
+    {
+        if (ship.WormholeAnimationInProgress || hop.Contents == null) return;
+        ship.EnterWormhole(ship.Zone.WormholeTo(hop));
+        ship.OnEnteredWormhole += () => Transfer(ship, hop);
+    }
+
+    // The one move between zones: the ship leaves its zone's membership (its agent and flight go with it), is placed at the new zone's
+    // wormhole back to the old one and admitted piloted there, on the task its order gives it.
+    private static void Transfer(Ship ship, GalaxyZone hop)
+    {
+        var from = ship.Zone;
+        var into = hop.Contents;
+        from.Remove(ship);
+        ship.Deactivate();
+        ship.Zone = into;
+        var at = into.WormholeTo(from.GalaxyZone);
+        ship.Position = float3(at.x, 0, at.y);
+        into.Admit(ship, piloted: true);
+    }
+
+    // An off-screen hauler flown `seconds` of sim time: straight at its waypoint at its hull's top speed (Agent.TopSpeedOf), the same
+    // speed its pilot flies on screen, then the one cargo move at a station (Call, when CanCall; otherwise it waits there) or the
+    // jump at a wormhole. Position and velocity are its only writes besides Call and Jump. It stops when it waits, when a Call leaves it
+    // docked, or when it has jumped into a zone that is not being advanced (`advanced`: the player's zone, `current`, where it plays the
+    // exit animation and the full sim takes it over, or any zone outside the pass), whose next span flies it from there.
+    public static void Fly(Ship ship, double seconds, Zone current, ICollection<Zone> advanced)
+    {
+        var order = OrderOf(ship.ItemManager, ship.Haul.Key);
+        var speed = Agent.TopSpeedOf(ship);
+        for (var steps = 0; steps < 256 && order != null && seconds > 0 && ship.Zone != null && ship.Parent == null; steps++)
+        {
+            var zone = ship.Zone;
+            var way = Waypoint(ship, order);
+            if (way == null) return;
+            var (orbit, hop) = way.Value;
+            var target = hop == null ? zone.GetOrbitPosition(orbit) : zone.WormholeTo(hop);
+            var offset = target - ship.Position.xz;
+            var distance = length(offset);
+            if (distance > speed * seconds)
+            {
+                var direction = normalize(offset);
+                ship.Position.xz += direction * (float) (speed * seconds);
+                ship.Velocity = direction * speed;
+                return;
+            }
+            seconds -= distance / speed;
+            ship.Position.xz = target;
+            ship.Velocity = float2.zero;
+            if (hop == null)
+            {
+                var station = Station(zone, orbit);
+                if (station == null || !CanCall(ship, station, order)) return;
+                Call(ship, station);
+                continue;
+            }
+            var origin = zone.GalaxyZone;
+            if (hop.Contents == null) return;
+            Transfer(ship, hop);
+            if (hop.Contents == current)
+            {
+                var gate = hop.Contents.WormholeTo(origin);
+                ship.ExitWormhole(gate, normalize(gate) * ship.ItemManager.GameplaySettings.WormholeExitVelocity);
+            }
+            if (!advanced.Contains(hop.Contents)) return;
+        }
+    }
     private static IReadOnlyCollection<CultRecordKey> Goods(HaulOrderData order) => order.Goods.Select(good => good.Key).ToArray();
 
     private static IEnumerable<ICommodityStack> Carried(Ship ship, HaulOrderData order)
