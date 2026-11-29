@@ -125,6 +125,47 @@ Each fact is a probe or a source read, named so specs can cite it.
   these are permissive and compatible; the player build needs one third-party
   notices file.
 
+## Probe design
+
+The probe is **throwaway**. It runs on branch `eureka/aetheria-text-probe`, which
+is never merged. When Soul holds, Self tags the head
+`parked/aetheria-text-probe`, and the numbers become research records and body
+facts here. Its ABI uses the prefix `atp_`, which no product code may name.
+`text-native` takes the build recipe from the tag in a cherry-pick its own spec
+names. That keeps the probe's code from becoming a consumer path by accident:
+nothing on master can reach it.
+
+- **`text-probe` (offline).** It pins its inputs (HarfBuzz 15.2.0, ICU 79.1,
+  Monaspace v1.400, the repo's Twemoji), builds them in a pinned container, and
+  counts overlaps per instance. It measures encode time per glyph at fresh
+  variations (paired against the default instance and checked against upstream
+  `benchmark-gpu`), blob bytes, shaping and line-break cost, and an upper bound on
+  overlap removal. It records DLL exports, imports, sizes and licences.
+- **`text-probe-gpu` (Unity, follow-up).** An editor `-executeMethod` probe in the
+  same parked branch, run in `-batchmode` **with** a graphics device (never
+  `-nographics`) and `-force-d3d11`, draws three loads into a 1920x1080 target with
+  hb-gpu's HLSL as shipped, wrapped in one `#pragma target 5.0` shader:
+  1. a full screen of 12 px Monaspace text (about 240 x 90 glyphs), static, with
+     the same text through TMP as the baseline;
+  2. eight display glyphs, each about 1000 px tall;
+  3. load 1 with every glyph animating wght, wdth and slnt each frame, which also
+     reports unique re-encodes per frame and their CPU time at a candidate axis
+     quantisation.
+
+  **GPU time** comes from D3D11 timestamp queries (`TIMESTAMP_DISJOINT` around two
+  `TIMESTAMP`s) issued on the render thread by the probe's plugin, through
+  `CommandBuffer.IssuePluginEventAndData` before and after each load's draws, with
+  the device from `IUnityGraphicsD3D11`. They are read back after a fence
+  (`GetData` on a buffer), and disjoint samples are dropped. This works without a
+  frame loop, which is why Unity's `Recorder.gpuElapsedNanoseconds` reads 0 in
+  batchmode (the isoline cut's finding). The figure is the median of 21 interleaved
+  pairs (load against an empty bracket). A calibration pass (a fullscreen quad
+  running N and then 2N ALU iterations) must scale with a ratio inside the margin
+  rule's band, or the method is reported broken. Wall clock to the fence, as in
+  `IsolineExtractSmoke` on `nibu/isoline-extraction`, is reported beside it as a
+  cross-check. Captures of loads 1 and 2, plus an overlap crop, go to scratch for
+  the operator to look at.
+
 ## Rulings in force that bear on text
 
 | Ruling | How it bears |
