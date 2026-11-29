@@ -324,7 +324,7 @@ public sealed class OreGeographyTests : IDisposable
         var nowhere = FieldKinds.Yield(kind, default, cache);
         Assert.Equal(new[] {("ore:copper", 2f), ("ore:iron", .5f), ("ore:tin", 1f)}, nowhere.Select(y => (y.Commodity.Key.Value, y.Amount)).ToArray());
 
-        Assert.Empty(FieldKinds.Yield(default, province, cache));
+        Assert.Empty(FieldKinds.Yield(default(CultRecordRef<FieldKindData>), province, cache));
         Assert.Empty(FieldKinds.Yield(new CultRecordRef<FieldKindData>(new CultRecordKey("field-kind:missing")), province, cache));
     }
 

@@ -23,6 +23,7 @@ public sealed partial class RunStartTests
         public bool TryTake(IReadOnlyList<(CultRecordKey design, int units)> units) => true;
         public bool TryPut(CultRecordKey design, int units) => true;
         public int Room(CultRecordKey design) => int.MaxValue;
+        public float Deposit(CultRecordKey design) => 0f;
     }
 
     private IEnumerable<CultRecordKey> ShippedFacilityDesigns() =>

@@ -281,9 +281,15 @@ public static class FieldKinds
         CultRecordRef<ProvinceData> province, CultCache catalog)
     {
         var data = catalog.Get(kind);
-        if (data == null) return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+        return data == null ? Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>() : Yield(data.Yields, province, catalog);
+    }
+
+    // The same rule over any list of yields (an atmosphere's, Deposits): each yield's Abundance times the province's factor for the ore.
+    public static (CultRecordRef<SimpleCommodityData> Commodity, float Amount)[] Yield(IReadOnlyList<FieldYield> yields,
+        CultRecordRef<ProvinceData> province, CultCache catalog)
+    {
         var type = catalog.Get(province);
-        return data.Yields
+        return yields
             .Select(yield => (yield.Commodity, Amount: yield.Abundance * Factor(
                 type?.Ores.Where(ore => ore.Commodity.Key.Equals(yield.Commodity.Key)).Select(ore => (double) ore.Weight), yield.Regional ? 0.0 : 1.0)))
             .GroupBy(yield => yield.Commodity.Key.Value, StringComparer.Ordinal)

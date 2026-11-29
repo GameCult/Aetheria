@@ -247,26 +247,31 @@ public sealed class FacilityProductionTests : IDisposable
     public void RunListIsTheRule()
     {
         var expected = new Dictionary<string, int> { ["Refinery"] = 18, ["Munitions Line"] = 5, ["Algae Vats"] = 1,
-            ["Fabrication Line"] = 0, ["Extraction Rig"] = 0, ["Volatiles Skimmer"] = 0 };
+            ["Fabrication Line"] = 0, ["Extraction Rig"] = 19, ["Volatiles Skimmer"] = 3 };
         foreach (var design in _cache.GetAll<GearData>().Where(StationKinds.IsRecipeFacility))
         {
             var key = _cache.RefOf(design).Key;
             var rule = _cache.GetAll<RecipeData>()
                 .Where(recipe => recipe.Facility.IsSet() && recipe.Facility.Key.Equals(key))
-                .Where(recipe => !Recipes.IsRaw(_cache, recipe) && _cache.Get(recipe.Output) is SimpleCommodityData)
+                .Where(recipe => _cache.Get(recipe.Output) is SimpleCommodityData)
                 .OrderBy(recipe => RecipeData.KeyOf(recipe.Output.Key).Value, StringComparer.Ordinal)
                 .ToArray();
             Assert.Equal(rule, Production.RunList(_cache, key));
             Assert.Equal(expected[design.Name], rule.Length);
         }
 
-        foreach (var name in new[] { "Extraction Rig", "Volatiles Skimmer", "Fabrication Line" })
+        // The test zone has no belt and no gas giant: a rig and a skimmer find nothing in the ground and write nothing.
+        foreach (var name in new[] { "Extraction Rig", "Volatiles Skimmer" })
         {
             var world = Build(name);
             Step(world, 2);
-            Assert.Equal(Stall.Unrunnable, world.Facility.Stall);
+            Assert.Equal(Stall.Barren, world.Facility.Stall);
             Assert.Null(world.Unit.Run);
         }
+        var fabrication = Build("Fabrication Line");
+        Step(fabrication, 2);
+        Assert.Equal(Stall.Unrunnable, fabrication.Facility.Stall);
+        Assert.Null(fabrication.Unit.Run);
     }
 
     [Fact]
@@ -673,11 +678,11 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:copper")), run.Recipe.Key);
     }
 
-    // A running cycle whose recipe the catalog changed under it is dropped, whatever the change: the recipe removed, made raw (it takes
-    // nothing now) or given a compound output (a graded output needs a lot). The facility's list is rebuilt and it moves on.
+    // A running cycle whose recipe the catalog changed under it is dropped, whatever the change: the recipe removed or given a compound
+    // output (a graded output needs a lot). The facility's list is rebuilt and it moves on. A recipe made raw is not among them: a raw recipe
+    // runs (it takes from the ground), so its running cycle goes on.
     [Theory]
     [InlineData("removed")]
-    [InlineData("raw")]
     [InlineData("compound")]
     public void ARunningCycleWhoseRecipeStoppedRunningIsDropped(string change)
     {
@@ -687,7 +692,6 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(RecipeData.KeyOf(Iron), world.Unit.Run.Recipe.Key);
         var ironKey = RecipeData.KeyOf(Iron);
         if (change == "removed") _cache.Remove(ironKey);
-        else if (change == "raw") Edit(ironKey, recipe => recipe.RoleInputs.Clear());
         else Edit(ironKey, recipe => recipe.Output = new CultRecordRef<ItemData>(_cache.RefOf<ItemData>(_cache.GetAll<CompoundCommodityData>().First()).Key));
 
         Step(world, 2);

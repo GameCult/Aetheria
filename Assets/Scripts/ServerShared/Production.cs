@@ -7,19 +7,24 @@ using MessagePack;
 using Newtonsoft.Json;
 
 // A facility's cycle in progress, on the installed unit (EquippableItem.Run): the recipe it last ran or is running, and the sim
-// seconds of the running cycle. Progress 0 is idle, and Recipe is then the round-robin cursor. Written only by Facility.Execute
-// from Production.Advance's result; the inputs of a running cycle are already taken and live nowhere else.
+// seconds of the running cycle. Progress 0 is idle, and Recipe is then the round-robin cursor. Written only by Facility from
+// Production.Advance's result, which carries Cycles on every run it returns; the inputs of a running cycle are already taken and
+// live nowhere else.
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class FacilityRun
 {
     [JsonProperty("recipe"), Key(0)] public CultRecordRef<RecipeData> Recipe;
     [JsonProperty("progress"), Key(1)] public double Progress;
+    // The cycles this unit has started, written only by Advance: the pick of a raw recipe reads it, so a span and as many steps pick
+    // alike. A run saved before this key reads 0.
+    [JsonProperty("cycles"), Key(2)] public long Cycles;
 }
 
-// Why a facility is not advancing, derived on each call and stored nowhere.
-public enum Stall { None, Inputs, Room, Unrunnable }
+// Why a facility is not advancing, derived on each call and stored nowhere. Barren: idle, and the ground holds none of the raw
+// goods its recipes make.
+public enum Stall { None, Inputs, Room, Unrunnable, Barren }
 
-// Where a facility's goods are: its host's bays on screen, a stock ledger off screen. Each write is whole or nothing.
+// Where a facility's goods are: its host's bays on screen or off (EntityHold), or a ledger in a test. Each write is whole or nothing.
 public interface IProductionHold
 {
     int Held(CultRecordKey design);
@@ -27,16 +32,19 @@ public interface IProductionHold
     bool TryPut(CultRecordKey design, int units);
     // The units of the design a put may still store; int.MaxValue when the hold sets no bound.
     int Room(CultRecordKey design);
+    // How much of the design the host's ground holds (Deposits); 0 where none.
+    float Deposit(CultRecordKey design);
 }
 
 // The one rule for a facility cycle: which recipe starts, which units it takes, how far it has run, what it stores. On screen its
-// one caller is Facility.Execute, with one zone step; off screen the strategic tick calls it with a longer span. It reads no
-// random, no clock and no crew.
+// caller is Facility, with one zone step (an ore rig works the rocks instead, ruling auto-mining-is-off-screen-only); off screen
+// the strategic tick calls it with a longer span. It reads no random, no clock and no crew.
 public static class Production
 {
-    // A recipe a facility can run today: it takes something, and makes a simple commodity (a graded output needs a lot).
+    // A recipe a facility can run: it makes a simple commodity, raw or processed. A raw recipe takes from the ground (IProductionHold.Deposit);
+    // a graded output needs a lot, which no cycle mints.
     public static bool Runs(CultCache catalog, RecipeData recipe) =>
-        !Recipes.IsRaw(catalog, recipe) && catalog.Get(recipe.Output) is SimpleCommodityData;
+        catalog.Get(recipe.Output) is SimpleCommodityData;
 
     // The recipe a run names as the catalog holds it now, or null when the catalog no longer has it or no longer runs it here.
     public static RecipeData Live(CultCache catalog, CultRecordRef<RecipeData> recipe)
@@ -90,13 +98,34 @@ public static class Production
         return need;
     }
 
+    // The units per sim second of the list's ore recipes the ground holds: the expected output of Advance's deposit pick, so the one
+    // rate an ore rig runs at off screen and works the rocks at on screen. Each recipe i weighs D_i = hold.Deposit(output_i); it is
+    // picked in proportion to D_i / OutputCount_i and makes OutputCount_i units in Cycle_i seconds, so the rate is
+    // sum D_i / sum (D_i x Cycle_i / OutputCount_i). 0 when the list holds no ore the ground has.
+    public static double OreRate(CultCache catalog, IReadOnlyList<RecipeData> runList, IProductionHold hold)
+    {
+        double deposit = 0, seconds = 0;
+        foreach (var recipe in runList)
+        {
+            if (!(catalog.Get(recipe.Output) is SimpleCommodityData output) || !FieldKinds.IsOre(catalog, output)) continue;
+            var held = hold.Deposit(recipe.Output.Key);
+            if (!(held > 0f)) continue;
+            deposit += held;
+            seconds += held * recipe.Cycle / Math.Max(1, recipe.OutputCount);
+        }
+        return seconds > 0 ? deposit / seconds : 0;
+    }
+
     // The facility's state after `seconds` of sim time, and why it is not advancing. An idle facility (run null or Progress 0)
     // starts the first recipe after the cursor, wrapping, whose units the hold grants and whose output the hold has room for
-    // (IProductionHold.Room), and takes them at once; a recipe skipped for room leaves the facility on Stall.Room when none starts; a running one adds
-    // time; at Progress >= Cycle it stores the output and goes idle, the recipe staying as the cursor. A store the hold refuses
-    // holds the batch at Cycle (Room) and retries on the next call. Time left after a cycle ends runs the next one in the same call,
-    // so a long span runs several cycles (the rule that makes one span equal as many steps as it covers); time that no cycle can start is
-    // dropped. A facility with nothing to start writes nothing.
+    // (IProductionHold.Room), and takes them at once; a recipe skipped for room leaves the facility on Stall.Room when none starts;
+    // a running one adds time; at Progress >= Cycle it stores the output and goes idle, the recipe staying as the cursor. A store the
+    // hold refuses holds the batch at Cycle (Room) and retries on the next call. Time left after a cycle ends runs the next one in the
+    // same call, so a long span runs several cycles (the rule that makes one span equal as many steps as it covers); time that no cycle
+    // can start is dropped. A facility with nothing to start writes nothing.
+    // A raw recipe takes from the ground: it starts only where the hold's Deposit of its good is positive. A list of raw recipes starts
+    // at a pick (FieldKinds.Pick on the cycles started so far) weighted by each good's deposit per unit made, so the units of each held
+    // raw good come in proportion to its deposit, and a list whose ground holds none reads Barren and writes nothing.
     public static (FacilityRun run, Stall stall) Advance(CultCache catalog, IReadOnlyList<RecipeData> runList, FacilityRun run,
         double seconds, IProductionHold hold)
     {
@@ -104,14 +133,24 @@ public static class Production
         // progress is gone and the inputs it took stay consumed, as they are taken whole at cycle start and the recipe that named
         // them is not there to return them against. The facility then starts its next recipe. Nothing below can meet a run that is not
         // live: a start is of a recipe the catalog holds and runs, so Advance never throws on one and never spins.
+        var cycles = run?.Cycles ?? 0;
         if (run != null && run.Progress > 0 && Live(catalog, run.Recipe) == null) run = null;
         if (runList.Count == 0) return (run, Stall.Unrunnable);
+        var raw = runList.All(recipe => Recipes.IsRaw(catalog, recipe));
         while (true)
         {
             if (run == null || run.Progress <= 0)
             {
                 if (seconds <= 0) return (run, Stall.None);
                 var cursor = run == null ? -1 : IndexOf(runList, run.Recipe.Key);
+                if (raw)
+                {
+                    // The cursor sits one before the pick, so the pick is the first candidate: units of each held good come in
+                    // proportion to its deposit (a cycle makes OutputCount units, hence the weight per unit made).
+                    var pick = FieldKinds.Pick($"extract:{cycles}", runList.Select(recipe => (double) hold.Deposit(recipe.Output.Key) / Math.Max(1, recipe.OutputCount)).ToArray());
+                    if (pick < 0) return (run, Stall.Barren);
+                    cursor = pick - 1;
+                }
                 RecipeData start = null;
                 var skippedForRoom = false;
                 for (var step = 1; step <= runList.Count && start == null; step++)
@@ -120,13 +159,14 @@ public static class Production
                     // started run is always one the next pass of this loop resolves, and a pass over the whole list ends the loop.
                     var candidate = Live(catalog, new CultRecordRef<RecipeData>(RecipeData.KeyOf(runList[(cursor + step + runList.Count) % runList.Count].Output.Key)));
                     if (candidate == null) continue;
+                    if (Recipes.IsRaw(catalog, candidate) && !(hold.Deposit(candidate.Output.Key) > 0f)) continue;
                     var units = Take(catalog, candidate, hold);
                     if (units == null) continue;
                     if (hold.Room(candidate.Output.Key) < candidate.OutputCount) { skippedForRoom = true; continue; }
                     if (hold.TryTake(units)) start = candidate;
                 }
                 if (start == null) return (run, skippedForRoom ? Stall.Room : Stall.Inputs);
-                run = new FacilityRun { Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)), Progress = 0 };
+                run = new FacilityRun { Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)), Progress = 0, Cycles = ++cycles };
             }
 
             var recipe = Live(catalog, run.Recipe);
@@ -137,10 +177,10 @@ public static class Production
                 progress += spent;
                 seconds -= spent;
             }
-            if (progress < recipe.Cycle) return (new FacilityRun { Recipe = run.Recipe, Progress = progress }, Stall.None);
+            if (progress < recipe.Cycle) return (new FacilityRun { Recipe = run.Recipe, Progress = progress, Cycles = cycles }, Stall.None);
             if (!hold.TryPut(recipe.Output.Key, recipe.OutputCount))
-                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle }, Stall.Room);
-            run = new FacilityRun { Recipe = run.Recipe, Progress = 0 };
+                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room);
+            run = new FacilityRun { Recipe = run.Recipe, Progress = 0, Cycles = cycles };
             if (seconds <= 0) return (run, Stall.None);
         }
     }
@@ -198,6 +238,23 @@ public sealed class EntityHold : IProductionHold
 
     // The units the output bays may still take of the design (StationWants.Room, the one decision of room).
     public int Room(CultRecordKey design) => StationWants.Room(_entity, design);
+
+    private Zone _ground;
+    private (CultRecordKey design, float amount)[] _deposits;
+
+    // What the entity's zone's ground holds of the design (Deposits.Of), computed on the first call and kept: a zone's bodies and the
+    // catalog are fixed for a run. Derived, never stored; read again if the entity has moved to another zone.
+    public float Deposit(CultRecordKey design)
+    {
+        if (_deposits == null || !ReferenceEquals(_ground, _entity.Zone))
+        {
+            _ground = _entity.Zone;
+            _deposits = Deposits.Of(_ground, _entity.ItemManager.ItemData);
+        }
+        foreach (var (held, amount) in _deposits)
+            if (held.Equals(design)) return amount;
+        return 0f;
+    }
 
     public bool TryPut(CultRecordKey design, int units)
     {

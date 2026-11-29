@@ -88,6 +88,7 @@ public sealed class HabitationTests : IDisposable
         }
         public bool TryPut(CultRecordKey design, int units) { Units[design] = Held(design) + units; return true; }
         public int Room(CultRecordKey design) => int.MaxValue;
+        public float Deposit(CultRecordKey design) => 0f;
     }
 
     private Ledger Stocked(int water, int air) => new Ledger { Units = { [_water] = water, [_air] = air } };
