@@ -1,32 +1,30 @@
-// Isoline extraction on the GPU (campaign aetheria-release, cut isoline-extraction). Reads one gravity field texture
-// (d = -Zone.GetHeight per texel, written only by Brushes/Gravity Field) and writes world-space line segments of two
-// isoline families into a segment buffer, with no readback:
+// Isoline extraction on the GPU (campaign aetheria-release, cuts isoline-extraction and isoline-s-from-exact-curvature). Evaluates
+// d = -Zone.GetHeight, its gradient and its Hessian in closed form from the lowered well terms (Gravity.cginc, generated from
+// GravityField) at every sample point, and writes world-space line segments of two isoline families into a segment buffer, with
+// no readback and no texture read as a source of d:
 //   contours: d = _Start + i * _Range / (_ContourCount - 1), i = 1.._ContourCount (the 21 levels of IsolinesUI.shader)
 //   rays:     theta = (k + .5) * 2pi / _RayCount - pi, k = 0.._RayCount-1, where theta is the angle of the HEIGHT gradient
 //             (-grad d), the angle the iso-angle loop of IsolinesUI.shader reads, so the level index k matches it
-// Kernels, in dispatch order: Derive (gradient), Curve (level-set curvature radius), March (marching squares), Finish.
+// Kernels, in dispatch order: Sample (d, gradient and the level set's curvature radius), March (marching squares), Finish.
 // The count buffer is cleared by the recorded command list before March (IsolineExtractor).
-#pragma kernel Derive
-#pragma kernel Curve
+#pragma kernel Sample
 #pragma kernel March
 #pragma kernel Finish
 
 #include "IsolineSegment.hlsl"
+#include "Gravity.cginc"
 
 #define PI 3.14159265358979
 #define TWO_PI 6.28318530717959
 
-Texture2D<float> _Field;
-RWTexture2D<float4> _GradOut;     // Derive: (gx, gy, |g|, d), gradient of d in world units per world unit
-Texture2D<float4> _GradIn;        // Curve, March
-RWTexture2D<float2> _CurveOut;    // Curve: (theta, rho)
-Texture2D<float2> _CurveIn;       // March
+RWTexture2D<float4> _SampleOut;   // Sample: (gx, gy, d, rho), gradient of d in world units per world unit
+Texture2D<float4> _SampleIn;      // March
 RWStructuredBuffer<IsoSegment> _Segments;
 RWStructuredBuffer<uint> _Count;
 
-int2 _Size;                       // field size in texels
-float2 _Origin;                   // world xz of texel (0, 0)'s centre
-float2 _PerTexel;                 // world xz step per texel; signed per axis
+int2 _Size;                       // sample grid size
+float2 _Origin;                   // world xz of sample (0, 0)
+float2 _PerTexel;                 // world xz step per sample; signed per axis
 float _Start;
 float _Range;
 int _ContourCount;
@@ -37,42 +35,22 @@ uint _Capacity;
 
 float Texel() { return max(abs(_PerTexel.x), abs(_PerTexel.y)); }
 float WrapPi(float x) { return x - TWO_PI * round(x / TWO_PI); }
-float FieldAt(int2 p) { return _Field.Load(int3(p, 0)); }
 
+// kappa = div(grad d / |grad d|), the level set's curvature, from the exact Hessian H: (gy^2 Hxx - 2 gx gy Hxy + gx^2 Hyy) / |g|^3.
+// rho = 1 / |kappa| clamped to one sample spacing .. RhoMax: the radius of the contour through the point (the distance to the centre
+// for any radial well, whatever its profile).
 [numthreads(8, 8, 1)]
-void Derive(uint3 id : SV_DispatchThreadID)
+void Sample(uint3 id : SV_DispatchThreadID)
 {
     if (any(int2(id.xy) >= _Size)) return;
-    int2 p = int2(id.xy);
-    int2 lo = max(p - 1, 0);
-    int2 hi = min(p + 1, _Size - 1);
-    float gx = (FieldAt(int2(hi.x, p.y)) - FieldAt(int2(lo.x, p.y))) / ((hi.x - lo.x) * _PerTexel.x);
-    float gy = (FieldAt(int2(p.x, hi.y)) - FieldAt(int2(p.x, lo.y))) / ((hi.y - lo.y) * _PerTexel.y);
-    _GradOut[p] = float4(gx, gy, sqrt(gx * gx + gy * gy), FieldAt(p));
-}
-
-float2 UnitGrad(int2 p)
-{
-    float3 g = _GradIn.Load(int3(p, 0)).xyz;
-    return g.z > 1e-20 ? g.xy / g.z : float2(0, 0);
-}
-
-// kappa = div(grad d / |grad d|), the level set's curvature; rho = 1 / |kappa|, the radius of the contour through the
-// texel (the distance to the centre for any radial well, whatever its profile). theta is the angle of -grad d.
-[numthreads(8, 8, 1)]
-void Curve(uint3 id : SV_DispatchThreadID)
-{
-    if (any(int2(id.xy) >= _Size)) return;
-    int2 p = int2(id.xy);
-    int2 lo = max(p - 1, 0);
-    int2 hi = min(p + 1, _Size - 1);
-    float kappa = (UnitGrad(int2(hi.x, p.y)).x - UnitGrad(int2(lo.x, p.y)).x) / ((hi.x - lo.x) * _PerTexel.x)
-                + (UnitGrad(int2(p.x, hi.y)).y - UnitGrad(int2(p.x, lo.y)).y) / ((hi.y - lo.y) * _PerTexel.y);
+    float d;
+    float2 g;
+    float3 h;
+    gravitySample(_Origin + float2(id.xy) * _PerTexel, d, g, h);
+    float slope = length(g);
+    float kappa = slope > 1e-12 ? (g.y * g.y * h.x - 2 * g.x * g.y * h.y + g.x * g.x * h.z) / (slope * slope * slope) : 0;
     float rho = abs(kappa) > 1e-12 ? 1.0 / abs(kappa) : _RhoMax;
-    rho = clamp(rho, Texel(), _RhoMax);
-    float3 g = _GradIn.Load(int3(p, 0)).xyz;
-    float theta = g.z > 0 ? atan2(-g.y, -g.x) : 0;
-    _CurveOut[p] = float2(theta, rho);
+    _SampleOut[id.xy] = float4(g, d, clamp(rho, Texel(), _RhoMax));
 }
 
 // One cell's corners, in the order (x, y), (x+1, y), (x+1, y+1), (x, y+1); edges 0..3 join corners 0-1, 1-2, 3-2, 0-3.
@@ -149,16 +127,16 @@ void March(uint3 id : SV_DispatchThreadID)
     {
         int2 q = p0 + int2((i == 1 || i == 2) ? 1 : 0, i >= 2 ? 1 : 0);
         gPos[i] = _Origin + float2(q) * _PerTexel;
-        float4 g = _GradIn.Load(int3(q, 0));
-        float2 c = _CurveIn.Load(int3(q, 0));
-        gSlope[i] = g.z;
-        gDepth[i] = g.w;
-        theta[i] = c.x;
-        rho[i] = c.y;
-        clamped = clamped || c.y <= rhoMin || c.y >= rhoMaxTest;
-        dMin = min(dMin, g.w);
-        dMax = max(dMax, g.w);
-        slopeMin = min(slopeMin, g.z);
+        float4 g = _SampleIn.Load(int3(q, 0));
+        float slope = length(g.xy);
+        gSlope[i] = slope;
+        gDepth[i] = g.z;
+        theta[i] = slope > 0 ? atan2(-g.y, -g.x) : 0;
+        rho[i] = g.w;
+        clamped = clamped || g.w <= rhoMin || g.w >= rhoMaxTest;
+        dMin = min(dMin, g.z);
+        dMax = max(dMax, g.z);
+        slopeMin = min(slopeMin, slope);
     }
     gCell = (uint)(p0.y * _Size.x + p0.x);
 

@@ -136,14 +136,14 @@ public sealed class IsolineRenderer
     }
 
     /// <summary>
-    /// Records the extraction of the field and the drawing of its segments. viewProjection is
+    /// Records the extraction of the zone field on the caller sample grid (terms, origin, step, size) and the drawing of its segments. viewProjection is
     /// GL.GetGPUProjectionMatrix(camera.projectionMatrix, true) * camera.worldToCameraMatrix; target is an ARGBHalf
     /// enableRandomWrite texture in linear colour. Camera-general: orthographic or perspective.
     /// </summary>
-    public void Record(CommandBuffer cmd, RenderTexture field, Vector2 worldOrigin, Vector2 worldPerTexel, IsolineLevels levels,
-        Matrix4x4 viewProjection, RenderTexture target, in IsolineLook look, float time)
+    public void Record(CommandBuffer cmd, in GravityLowering.GravityTerms terms, Vector2 worldOrigin, Vector2 worldPerTexel, Vector2Int size,
+        IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, in IsolineLook look, float time)
     {
-        _extractor.Extract(cmd, field, worldOrigin, worldPerTexel, levels);
+        _extractor.Extract(cmd, terms, worldOrigin, worldPerTexel, size, levels);
         Draw(cmd, _extractor.Segments, _extractor.Count, levels, viewProjection, target, look, time);
     }
 

@@ -277,11 +277,11 @@ namespace Aetheria.EditorTools
                 var material = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Brushes/Gravity Field.mat")
                     ?? throw new InvalidOperationException("No Gravity Field.mat.");
                 var zone = GravityFieldParityVerify.BuildZone(settings, work, out var orbits, multiRoot: true);
-                GravityLowering.Lower(zone, 0f, ref wells);
+                var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
-                Guarded("flow follows depth near the real-zone saddle", () => FlowOnRealZone(zone, orbits));
-                Guarded("stress field and the shipped pool", () => StressAndPool(zone, orbits));
-                Guarded("captures and cost", () => CapturesAndCost(zone, orbits));
+                Guarded("flow follows depth near the real-zone saddle", () => FlowOnRealZone(zone, orbits, terms));
+                Guarded("stress field and the shipped pool", StressAndPool);
+                Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
             }
             catch (Exception e)
@@ -896,10 +896,8 @@ namespace Aetheria.EditorTools
         static float ContourRange(Zone zone, Orbit[] orbits) => Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
 
         // Rays only, over the real zone's saddle: raw dir against the depth change along +s judged by Zone.GetHeight.
-        static void FlowOnRealZone(Zone zone, Orbit[] orbits)
+        static void FlowOnRealZone(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
-            var fieldCamera = Ortho(ZoneCentre, ZoneHalf, 256, 256);
-            RenderTexture field = null;
             var renderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             var view = Ortho(Saddle, 240f, 512, 512);
             var target = new RenderTexture(512, 512, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear) { enableRandomWrite = true, filterMode = FilterMode.Point };
@@ -907,10 +905,10 @@ namespace Aetheria.EditorTools
             var command = new CommandBuffer { name = "IsolineFlowProbe" };
             try
             {
-                field = RenderField(fieldCamera.Camera, 256, 256, out var origin, out var perTexel);
+                IsolineExtractSmoke.TopFrame(ZoneCentre, ZoneHalf, 256, 256, out var origin, out var perTexel);
                 // the contour window is the zone's: from 0 to the deepest body's depth, as MapPresenter.Draw sets it
                 var levels = new IsolineExtractor.IsolineLevels(0f, ContourRange(zone, orbits), zone.Pack.Radius, SlopeEpsilon);
-                renderer.Extractor.Extract(command, field, origin, perTexel, levels);
+                renderer.Extractor.Extract(command, terms, origin, perTexel, new Vector2Int(256, 256), levels);
                 renderer.Draw(command, renderer.Extractor.Segments, renderer.Extractor.Count, levels, view.ViewProjection, target, IsolineLook.Default, 0f, true, 1);
                 Graphics.ExecuteCommandBuffer(command);
                 var (segments, _) = ReadExtraction(renderer.Extractor);
@@ -966,53 +964,33 @@ namespace Aetheria.EditorTools
                 target.Release();
                 UnityEngine.Object.DestroyImmediate(target);
                 renderer.Release();
-                if (field != null) { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
                 view.Dispose();
-                fieldCamera.Dispose();
             }
         }
 
         // ---- stress, captures and cost ------------------------------------------------------------------------------------
 
-        // 60 soft-core wells over 1920 x 1080 units at 1 u per texel, steep enough that the contour levels crowd below a pixel.
-        static float[] StressValues(out float range)
+        // 60 deep, close wells over 1920 x 1080 units at 1 u per sample, steep enough that the contour levels crowd below a pixel:
+        // band terms (inner 15..40, outer 120..260) of strength 300..1200 and softening 6..20, summed.
+        static GravityLowering.TermRecord[] StressWells(out float range)
         {
-            const int W = 1920, H = 1080;
             var rng = new System.Random(11);
-            var wells = Enumerable.Range(0, 60).Select(_ => (x: (float)rng.NextDouble() * W, y: (float)rng.NextDouble() * H,
-                k: 800f + (float)rng.NextDouble() * 3200f, c: 6f + (float)rng.NextDouble() * 14f)).ToArray();
-            var values = new float[W * H];
-            for (var y = 0; y < H; y++)
-            for (var x = 0; x < W; x++)
+            var wells = Enumerable.Range(0, 60).Select(_ =>
             {
-                var d = 0f;
-                foreach (var w in wells)
-                {
-                    var dx = x + .5f - w.x; var dy = y + .5f - w.y;
-                    d += w.k / Mathf.Sqrt(dx * dx + dy * dy + w.c * w.c);
-                }
-                values[y * W + x] = d;
-            }
+                var at = new Vector2((float)rng.NextDouble() * 1920f, (float)rng.NextDouble() * 1080f);
+                var strength = 300f + (float)rng.NextDouble() * 900f;
+                var softening = 6f + (float)rng.NextDouble() * 14f;
+                var inner = 15f + (float)rng.NextDouble() * 25f;
+                var outer = 120f + (float)rng.NextDouble() * 140f;
+                return new GravityLowering.TermRecord { Position = at, Strength = strength, Softening = softening, Inner = inner, Outer = outer, Reference = 0f };
+            }).ToArray();
             range = 900f;
-            return values;
+            return wells;
         }
 
-        static RenderTexture FieldFrom(float[] values, int width, int height)
+        static void StressAndPool()
         {
-            var texture = new Texture2D(width, height, TextureFormat.RFloat, false);
-            texture.SetPixelData(values, 0);
-            texture.Apply(false);
-            var target = new RenderTexture(width, height, 0, RenderTextureFormat.RFloat) { filterMode = FilterMode.Point };
-            target.Create();
-            Graphics.CopyTexture(texture, target);
-            UnityEngine.Object.DestroyImmediate(texture);
-            return target;
-        }
-
-        static void StressAndPool(Zone zone, Orbit[] orbits)
-        {
-            var values = StressValues(out var range);
-            var field = FieldFrom(values, 1920, 1080);
+            var terms = IsolineExtractSmoke.WellsFrom(StressWells(out var range));
             var view = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
             var renderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             var target = new RenderTexture(1920, 1080, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { enableRandomWrite = true };
@@ -1022,7 +1000,7 @@ namespace Aetheria.EditorTools
             {
                 var levels = new IsolineExtractor.IsolineLevels(0f, range, 1000f, SlopeEpsilon);
                 // texel (x, y) sits at world (x, y) + .5: origin (.5, .5), step 1
-                renderer.Record(command, field, new Vector2(.5f, .5f), Vector2.one, levels, view.ViewProjection, target, IsolineLook.Default, 0f);
+                renderer.Record(command, terms, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), levels, view.ViewProjection, target, IsolineLook.Default, 0f);
                 Graphics.ExecuteCommandBuffer(command);
                 var stats = new uint[6];
                 renderer.Stats.GetData(stats);
@@ -1039,8 +1017,7 @@ namespace Aetheria.EditorTools
                 target.Release();
                 UnityEngine.Object.DestroyImmediate(target);
                 renderer.Release();
-                field.Release();
-                UnityEngine.Object.DestroyImmediate(field);
+                terms.Buffer.Release();
                 view.Dispose();
             }
         }
@@ -1088,7 +1065,7 @@ namespace Aetheria.EditorTools
             return t;
         }
 
-        static void CapturesAndCost(Zone zone, Orbit[] orbits)
+        static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
             var range = ContourRange(zone, orbits);
             var levels = new IsolineExtractor.IsolineLevels(0f, range, zone.Pack.Radius, SlopeEpsilon);
@@ -1106,7 +1083,7 @@ namespace Aetheria.EditorTools
             var miniRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             var miniTarget = HalfTarget(256, 256);
             var miniVp = GL.GetGPUProjectionMatrix(sceneCamera.projectionMatrix, true) * sceneCamera.worldToCameraMatrix;
-            RecordAndSave(miniRenderer, minimapField, miniOrigin, miniPerTexel, levels, miniVp, miniTarget, look, "minimap-after.png");
+            RecordAndSave(miniRenderer, terms, miniOrigin, miniPerTexel, new Vector2Int(128, 128), levels, miniVp, miniTarget, look, "minimap-after.png");
 
             // map screen: a screen-sized field over the same zone, ortho size = height * Scale / 2, material _Scale = Scale / 2
             var mapView = Ortho(ZoneCentre, 1100f, 1920, 1080);
@@ -1115,7 +1092,7 @@ namespace Aetheria.EditorTools
             Blit(mapMaterial, mapField, 1920, 1080, range, mapScale / 2f, "map-before.png");
             var mapRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             var mapTarget = HalfTarget(1920, 1080);
-            RecordAndSave(mapRenderer, mapField, mapOrigin, mapPerTexel, levels, mapView.ViewProjection, mapTarget, look, "map-after.png");
+            RecordAndSave(mapRenderer, terms, mapOrigin, mapPerTexel, new Vector2Int(1920, 1080), levels, mapView.ViewProjection, mapTarget, look, "map-after.png");
             var (mapSegments, mapCounts) = ReadExtraction(mapRenderer.Extractor);
             var mapStats = new uint[6];
             mapRenderer.Stats.GetData(mapStats);
@@ -1128,7 +1105,7 @@ namespace Aetheria.EditorTools
             var tacticalField = RenderField(tacticalCamera.Camera, 1024, 1024, out var tOrigin, out var tPerTexel);
             var tacticalView = Tactical(new Vector2(380f, -100f), 900f, 55f, 20f, 1280, 720);
             var tacticalTarget = HalfTarget(1280, 720);
-            RecordAndSave(mapRenderer, tacticalField, tOrigin, tPerTexel, levels, tacticalView.ViewProjection, tacticalTarget, look, "tactical.png");
+            RecordAndSave(mapRenderer, terms, tOrigin, tPerTexel, new Vector2Int(1024, 1024), levels, tacticalView.ViewProjection, tacticalTarget, look, "tactical.png");
 
             // flowing rays: six phases of one dash period around the saddle, from a 512 x 512 field
             var flowView = Ortho(Saddle, 300f, 512, 512);
@@ -1139,15 +1116,16 @@ namespace Aetheria.EditorTools
             var flowTarget = HalfTarget(512, 512);
             var flowRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             for (var phase = 0; phase < 6; phase++)
-                RecordAndSave(flowRenderer, flowField, fOrigin, fPerTexel, levels, flowView.ViewProjection, flowTarget, flowLook, $"flow-{phase}.png", phase / 6f);
+                RecordAndSave(flowRenderer, terms, fOrigin, fPerTexel, new Vector2Int(512, 512), levels, flowView.ViewProjection, flowTarget, flowLook, $"flow-{phase}.png", phase / 6f);
 
-            Cost("256 x 256 (minimap)", miniRenderer, minimapField, miniOrigin, miniPerTexel, levels, miniVp, miniTarget, look, minimapMaterial, 10f, range);
-            Cost("1920 x 1080 (map)", mapRenderer, mapField, mapOrigin, mapPerTexel, levels, mapView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, range);
-            var stressValues = StressValues(out var stressRange);
-            var stressField = FieldFrom(stressValues, 1920, 1080);
+            Cost("256 x 256 (minimap)", miniRenderer, terms, new Vector2Int(128, 128), minimapField, miniOrigin, miniPerTexel, levels, miniVp, miniTarget, look, minimapMaterial, 10f, range);
+            Cost("1920 x 1080 (map)", mapRenderer, terms, new Vector2Int(1920, 1080), mapField, mapOrigin, mapPerTexel, levels, mapView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, range);
+            var stressTerms = IsolineExtractSmoke.WellsFrom(StressWells(out var stressRange));
+            var stressField = RenderField(mapView.Camera, 1920, 1080, out _, out _);   // the old material's input; it only times the blit
             var stressView = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
-            Cost("1920 x 1080 (stress)", mapRenderer, stressField, new Vector2(.5f, .5f), Vector2.one,
+            Cost("1920 x 1080 (stress)", mapRenderer, stressTerms, new Vector2Int(1920, 1080), stressField, new Vector2(.5f, .5f), Vector2.one,
                 new IsolineExtractor.IsolineLevels(0f, stressRange, 1000f, SlopeEpsilon), stressView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, stressRange);
+            stressTerms.Buffer.Release();
             Info("captures:\n" + _wrote);
 
             foreach (var r in new[] { miniRenderer, mapRenderer, flowRenderer }) r.Release();
@@ -1179,11 +1157,11 @@ namespace Aetheria.EditorTools
             UnityEngine.Object.DestroyImmediate(lines);
         }
 
-        static void RecordAndSave(IsolineRenderer renderer, RenderTexture field, Vector2 origin, Vector2 perTexel,
+        static void RecordAndSave(IsolineRenderer renderer, in GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size,
             IsolineExtractor.IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, IsolineLook look, string name, float time = 0f)
         {
             var command = new CommandBuffer { name = "IsolineCapture" };
-            renderer.Record(command, field, origin, perTexel, levels, viewProjection, target, look, time);
+            renderer.Record(command, terms, origin, perTexel, size, levels, viewProjection, target, look, time);
             Graphics.ExecuteCommandBuffer(command);
             command.Release();
             Save(name, target, target.width, target.height);
@@ -1194,7 +1172,7 @@ namespace Aetheria.EditorTools
         // each prefix repeated Reps times in one command buffer, and a kernel's cost is the paired difference of two
         // neighbouring prefixes in the same iteration. Median of 31 interleaved iterations, ms per pass; the old material blit
         // at the same size is timed beside them through a 1 pixel readback.
-        static void Cost(string label, IsolineRenderer renderer, RenderTexture field, Vector2 origin, Vector2 perTexel,
+        static void Cost(string label, IsolineRenderer renderer, GravityLowering.GravityTerms terms, Vector2Int size, RenderTexture field, Vector2 origin, Vector2 perTexel,
             IsolineExtractor.IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, IsolineLook look,
             Material oldMaterial, float oldScale, float oldRange)
         {
@@ -1211,7 +1189,7 @@ namespace Aetheria.EditorTools
             var scratch = new uint[6];
             // fill the buffers once so the kernel prefixes have segments
             var fill = new CommandBuffer();
-            renderer.Extractor.Extract(fill, field, origin, perTexel, levels);
+            renderer.Extractor.Extract(fill, terms, origin, perTexel, size, levels);
             Graphics.ExecuteCommandBuffer(fill);
             fill.Release();
 
@@ -1237,6 +1215,7 @@ namespace Aetheria.EditorTools
             var prefixes = Enumerable.Range(0, 7).Select(_ => new List<double>()).ToArray();
             var extract = new List<double>();
             var blit = new List<double>();
+            var sampleAlone = new List<double>();
             for (var iteration = -2; iteration < Iterations; iteration++)
             {
                 for (var k = 0; k <= 6; k++)
@@ -1245,9 +1224,11 @@ namespace Aetheria.EditorTools
                     var t = Time(c => renderer.Draw(c, renderer.Extractor.Segments, renderer.Extractor.Count, levels, viewProjection, target, look, 0f, false, 0, stop), StatsFence);
                     if (iteration >= 0) prefixes[k].Add(t);
                 }
-                var e = Time(c => renderer.Extractor.Extract(c, field, origin, perTexel, levels), () => renderer.Extractor.Count.GetData(new uint[2]));
+                // Sample alone first: it clears Count, so the full Extract after it leaves the segments the next prefixes draw
+                var sa = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels, sampleOnly: true), () => renderer.Extractor.Count.GetData(new uint[2]));
+                var e = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels), () => renderer.Extractor.Count.GetData(new uint[2]));
                 var b = Time(c => c.Blit(Texture2D.whiteTexture, blitTarget, lines), PixelFence);
-                if (iteration >= 0) { extract.Add(e); blit.Add(b); }
+                if (iteration >= 0) { extract.Add(e); blit.Add(b); sampleAlone.Add(sa); }
             }
             var names = new[] { "Args", "Clear", "Bin", "Scan", "Scatter", "Shade" };
             var parts = new List<string>();
@@ -1260,7 +1241,7 @@ namespace Aetheria.EditorTools
                 parts.Add($"{names[k - 1]} {m:F3}");
             }
             var total = Median(prefixes[6].Select((v, i) => v - prefixes[0][i]).ToList());
-            Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3}; old material blit {Median(blit):F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
+            Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3} (Sample alone {Median(sampleAlone):F3}); old material blit {Median(blit):F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
             recorder.enabled = false;
             blitTarget.Release();
             UnityEngine.Object.DestroyImmediate(blitTarget);

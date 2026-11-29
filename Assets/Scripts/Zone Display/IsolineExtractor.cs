@@ -6,8 +6,9 @@ using UnityEngine.Rendering;
 /// <summary>
 /// The C# side of isoline extraction (campaign aetheria-release, cut isoline-extraction): the one owner of the segment
 /// buffer. Extract records the dispatches of Assets/Shaders/IsolineExtract.compute onto a command buffer; the compute
-/// shader decides which segments exist and every attribute they carry. Nothing here reads a result back or edits a
-/// segment, and nothing in the frame calls it yet: the renderer that consumes Segments and Count is a later cut.
+/// shader evaluates d, its gradient and its Hessian in closed form from the lowered well terms (GravityLowering.GravityTerms,
+/// bound explicitly) at each sample point of a grid the caller chooses, and decides which segments exist and every attribute they
+/// carry. Nothing here reads a result back or edits a segment, and no texture is a source of d.
 /// </summary>
 public sealed class IsolineExtractor
 {
@@ -41,18 +42,21 @@ public sealed class IsolineExtractor
         }
     }
 
-    static readonly int Field = Shader.PropertyToID("_Field");
-    static readonly int GradOut = Shader.PropertyToID("_GradOut");
-    static readonly int GradIn = Shader.PropertyToID("_GradIn");
-    static readonly int CurveOut = Shader.PropertyToID("_CurveOut");
-    static readonly int CurveIn = Shader.PropertyToID("_CurveIn");
+    static readonly int SampleOut = Shader.PropertyToID("_SampleOut");
+    static readonly int SampleIn = Shader.PropertyToID("_SampleIn");
+    static readonly int WellsId = Shader.PropertyToID("_GravityWells");
+    static readonly int WellCountId = Shader.PropertyToID("_GravityWellCount");
+    static readonly int ExaggerationId = Shader.PropertyToID("_HeightExaggeration");
     static readonly int SegmentsId = Shader.PropertyToID("_Segments");
     static readonly int CountId = Shader.PropertyToID("_Count");
     static readonly uint[] Zero = new uint[2];
 
     readonly ComputeShader _shader;
-    readonly int _derive, _curve, _march, _finish;
-    RenderTexture _grad, _curvature;
+    readonly int _sample, _march, _finish;
+    RenderTexture _samples;
+
+    /// <summary>The last grid's (gx, gy, d, rho) per sample: per-frame scratch, exposed for the smokes' reads.</summary>
+    public RenderTexture Samples => _samples;
 
     /// <summary>The segment buffer, IsoSegment[backing]; overwritten by each Extract.</summary>
     public GraphicsBuffer Segments { get; }
@@ -69,8 +73,7 @@ public sealed class IsolineExtractor
     {
         _shader = shader;
         Capacity = capacity;
-        _derive = shader.FindKernel("Derive");
-        _curve = shader.FindKernel("Curve");
+        _sample = shader.FindKernel("Sample");
         _march = shader.FindKernel("March");
         _finish = shader.FindKernel("Finish");
         Segments = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(capacity, backing), Marshal.SizeOf<IsoSegment>());
@@ -78,21 +81,21 @@ public sealed class IsolineExtractor
     }
 
     /// <summary>
-    /// Records the extraction of one field texture. The field is d per texel (deeper is larger); texel (x, y)'s centre sits
-    /// at worldOrigin + (x, y) * worldPerTexel in world xz, the step signed per axis as the camera that drew it has it.
+    /// Records the extraction of the zone field on a sample grid of size.x * size.y points: sample (x, y) sits at
+    /// worldOrigin + (x, y) * worldPerTexel in world xz, the step signed per axis. The grid is the caller's, chosen per view.
+    /// sampleOnly records the Sample kernel alone (cost probes).
     /// </summary>
-    public void Extract(CommandBuffer cmd, RenderTexture field, Vector2 worldOrigin, Vector2 worldPerTexel, IsolineLevels levels)
+    public void Extract(CommandBuffer cmd, in GravityLowering.GravityTerms terms, Vector2 worldOrigin, Vector2 worldPerTexel,
+        Vector2Int size, IsolineLevels levels, bool sampleOnly = false)
     {
-        if (_grad == null || _grad.width != field.width || _grad.height != field.height)
+        if (_samples == null || _samples.width != size.x || _samples.height != size.y)
         {
-            Release(ref _grad);
-            Release(ref _curvature);
-            _grad = Scratch(field, GraphicsFormat.R32G32B32A32_SFloat);
-            _curvature = Scratch(field, GraphicsFormat.R32G32_SFloat);
+            Release(ref _samples);
+            _samples = Scratch(size.x, size.y, GraphicsFormat.R32G32B32A32_SFloat);
         }
 
         cmd.SetBufferData(Count, Zero);
-        cmd.SetComputeIntParams(_shader, "_Size", field.width, field.height);
+        cmd.SetComputeIntParams(_shader, "_Size", size.x, size.y);
         cmd.SetComputeVectorParam(_shader, "_Origin", worldOrigin);
         cmd.SetComputeVectorParam(_shader, "_PerTexel", worldPerTexel);
         cmd.SetComputeFloatParam(_shader, "_Start", levels.Start);
@@ -103,18 +106,16 @@ public sealed class IsolineExtractor
         cmd.SetComputeFloatParam(_shader, "_SlopeEpsilon", levels.SlopeEpsilon);
         cmd.SetComputeIntParam(_shader, "_Capacity", Capacity);
 
-        var groupsX = (field.width + 7) / 8;
-        var groupsY = (field.height + 7) / 8;
-        cmd.SetComputeTextureParam(_shader, _derive, Field, field);
-        cmd.SetComputeTextureParam(_shader, _derive, GradOut, _grad);
-        cmd.DispatchCompute(_shader, _derive, groupsX, groupsY, 1);
+        var groupsX = (size.x + 7) / 8;
+        var groupsY = (size.y + 7) / 8;
+        cmd.SetComputeBufferParam(_shader, _sample, WellsId, terms.Buffer);
+        cmd.SetComputeIntParam(_shader, WellCountId, terms.Count);
+        cmd.SetComputeFloatParam(_shader, ExaggerationId, terms.Exaggeration);
+        cmd.SetComputeTextureParam(_shader, _sample, SampleOut, _samples);
+        cmd.DispatchCompute(_shader, _sample, groupsX, groupsY, 1);
+        if (sampleOnly) return;   // cost probes only
 
-        cmd.SetComputeTextureParam(_shader, _curve, GradIn, _grad);
-        cmd.SetComputeTextureParam(_shader, _curve, CurveOut, _curvature);
-        cmd.DispatchCompute(_shader, _curve, groupsX, groupsY, 1);
-
-        cmd.SetComputeTextureParam(_shader, _march, GradIn, _grad);
-        cmd.SetComputeTextureParam(_shader, _march, CurveIn, _curvature);
+        cmd.SetComputeTextureParam(_shader, _march, SampleIn, _samples);
         cmd.SetComputeBufferParam(_shader, _march, SegmentsId, Segments);
         cmd.SetComputeBufferParam(_shader, _march, CountId, Count);
         cmd.DispatchCompute(_shader, _march, groupsX, groupsY, 1);
@@ -125,15 +126,14 @@ public sealed class IsolineExtractor
 
     public void Release()
     {
-        Release(ref _grad);
-        Release(ref _curvature);
+        Release(ref _samples);
         Segments.Release();
         Count.Release();
     }
 
-    static RenderTexture Scratch(RenderTexture like, GraphicsFormat format)
+    static RenderTexture Scratch(int width, int height, GraphicsFormat format)
     {
-        var texture = new RenderTexture(like.width, like.height, 0, format)
+        var texture = new RenderTexture(width, height, 0, format)
             { enableRandomWrite = true, filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave };
         texture.Create();
         return texture;

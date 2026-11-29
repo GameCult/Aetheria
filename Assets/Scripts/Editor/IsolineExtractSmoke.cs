@@ -15,12 +15,13 @@ using Debug = UnityEngine.Debug;
 namespace Aetheria.EditorTools
 {
     /// <summary>
-    /// Batchmode check for campaign aetheria-release, cut isoline-extraction: IsolineExtract.compute writes the segments of
-    /// a gravity field's contours and iso-angle rays into IsolineExtractor's buffer. Each check reads the buffer back (here
-    /// only; the runtime never reads back) and compares it with what the field says: the real zone's own field, rendered as
-    /// the Gravity Field pass renders it and judged by Zone.GetHeight, and synthetic fields whose answer is a formula.
-    /// It also writes before.png and segments.png (the minimap field through today's line shader, and the extracted
-    /// segments over the same frame) and reports the cost of an extraction; neither is gated.
+    /// Batchmode check for campaign aetheria-release, cuts isoline-extraction and isoline-s-from-exact-curvature:
+    /// IsolineExtract.compute evaluates a gravity field in closed form from its lowered wells and writes the segments of its
+    /// contours and iso-angle rays into IsolineExtractor's buffer. Each check reads the buffer back (here only; the runtime
+    /// never reads back) and compares it with what the field says: the real zone's own lowered terms, judged by Zone.GetHeight,
+    /// and synthetic well sets whose answer is a formula over the same records (GravityField on the records read back from
+    /// the buffer). It also writes before.png and segments.png (the minimap field through today's line shader, and the
+    /// extracted segments over the same frame) and reports the cost of an extraction; neither is gated.
     ///
     /// Renders and dispatches compute, so it needs a graphics device: run WITHOUT -nographics.
     ///   Unity -batchmode -projectPath &lt;repo&gt; -executeMethod Aetheria.EditorTools.IsolineExtractSmoke.Run -logFile &lt;path&gt;
@@ -38,26 +39,30 @@ namespace Aetheria.EditorTools
         // the least claimed mutant's reading, and the two readings must be at least 1.2 apart. Each constant's comment
         // gives its two readings from the run that set it, and the mutant is emulated from the shipped output on the CPU.
         // Contour endpoint's |-GetHeight - level|, in level spacings, over the real zone: shipped worst 0.0705, least mutant
-        // (crossing at the edge midpoint) 0.512, separation 7.25.
+        // (crossing at the edge midpoint) 0.512, separation 7.25. Re-set on the analytic sample if the run moves them.
         const float LevelErrorBound = 0.19f;
-        // Ring ratio sum|ds| / sum(length) minus 1, worst over a profile's rings: shipped worst 0.0100; least mutant
-        // (rho = d / |grad d|, soft-core profile) 0.273, separation 27; the raw-theta mutant reads 0.99.
-        const float ArcRatioBound = 0.0523f;
-        // Ray endpoint |s / r - 1|: shipped worst 0.0112; least mutant (rho = d / |grad d|, soft-core profile) 0.287, separation 25.6.
-        const float RayRhoBound = 0.0566f;
-        // Ray endpoint's angle off its level, rad: shipped worst 0.00187; least mutant (levels half a step off) 0.263, separation 140.
-        const float RayAngleBound = 0.0222f;
-
-        // Endpoint depth |depth / d(r) - 1| on the radial wells: shipped worst 0.00064; least mutant (depth ends swapped, offset well)
-        // 0.0373, separation 58. Slope |slope / |d'(r)| - 1|: shipped worst 0.0031; least mutant (slope not interpolated, offset well)
-        // 0.0580, separation 18.9 (slope ends swapped reads 0.074).
+        // Ring ratio sum|ds| / sum(length) minus 1, worst over a profile's rings, on the softened log wells (rho = r exactly):
+        // shipped worst 5.3e-4; least mutant (rho = d / |grad d|, tight well) 0.715, separation 37; the raw-theta mutant reads 0.99.
+        const float ArcRatioBound = 0.0195f;
+        // Ray endpoint |s / r - 1| on the same wells: shipped worst 5.4e-4; least mutant (rho = d / |grad d|) 0.697, separation 36.
+        const float RayRhoBound = 0.0194f;
+        // Ray endpoint's angle off its level, rad: shipped worst 4.0e-4; least mutant (levels half a step off) 0.262, separation 25.
+        const float RayAngleBound = 0.0103f;
+        // Endpoint depth |depth / d(r) - 1| and slope |slope / |d'(r)| - 1| on the radial wells: shipped worst 3.5e-4 and 1.1e-3.
+        // The bounds are the previous fixtures' (their mutants were read on the texture path and not re-read on the well fixtures).
         const float DepthBound = 0.0049f;
         const float SlopeBound = 0.0133f;
-        // Share of the real zone's rays or contours carrying the rho-clamp bit at RhoMax = the zone's radius: shipped worst 3.3%;
-        // the same zone at RhoMax 500 (a fixture-sized value) reads 49.6%, separation 15.
+        // Share of the real zone's rays or contours carrying the rho-clamp bit at RhoMax = the zone's radius.
         const float ClampedBound = 0.13f;
-        // Share of unclamped real-zone rays whose s rises with depth: shipped 5.4%; the mutant (s negated) 94.6%, separation 17.5.
+        // Share of unclamped real-zone rays whose s rises with depth.
         const float WrongWayBound = 0.226f;
+        // The analytic sample against the law: d within GravityFieldParityVerify.Tolerance (0.03 u), the gradient angle within its
+        // GradientDegrees (3) where |grad| exceeds its FlatForce (1e-3): the parity verify's own ruled ceilings. kappa through rho
+        // = 1 / |kappa| against the CPU closed form in double over the same records, worst relative error over unclamped samples
+        // where |grad| > FlatForce: shipped worst 0.0023 (real zone), least mutant PullSlope = 0 13.1 (the saddle fixture; the
+        // real zone reads 150), sqrt(0.0023 x 13.1) = 0.174, separation 75. On a radial well kappa does not depend on PullSlope,
+        // so the radial fixtures cannot claim that mutant.
+        const float AnalyticRhoBound = 0.174f;
         static float _zoneRhoMax;
 
         static bool _ok = true;
@@ -78,13 +83,76 @@ namespace Aetheria.EditorTools
             public IsolineExtractor.IsoSegment[] Segments;   // the written ones
             public IsolineExtractor.IsoSegment[] Backing;    // the whole buffer
             public uint Written, Requested;
+            public Vector4[] Samples;                        // (gx, gy, d, rho) per sample, row-major
         }
 
         static ComputeShader Shader => AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/Shaders/IsolineExtract.compute")
             ?? throw new InvalidOperationException("No IsolineExtract.compute.");
 
-        static Result Extract(RenderTexture field, Vector2 origin, Vector2 perTexel, IsolineExtractor.IsolineLevels levels,
-            int capacity, int backing = 0)
+        sealed class Wells
+        {
+            public GravityLowering.GravityTerms Terms;
+            public GravityLowering.TermRecord[] Records;   // read back from the buffer: CPU and GPU share one input
+        }
+
+        static GravityLowering.TermRecord Well(Vector2 at, float strength, float softening, float inner, float outer, float reference = 0f) =>
+            new GravityLowering.TermRecord { Position = at, Strength = strength, Softening = softening, Inner = inner, Outer = outer, Reference = reference };
+
+        // Uploads term records straight into a compute buffer: the synthetic fixtures' wells, as GravityLowering.Lower would.
+        internal static GravityLowering.GravityTerms WellsFrom(GravityLowering.TermRecord[] records, float exaggeration = 1f)
+        {
+            var buffer = new ComputeBuffer(records.Length, Marshal.SizeOf<GravityLowering.TermRecord>());
+            buffer.SetData(records);
+            return new GravityLowering.GravityTerms(buffer, records.Length, exaggeration);
+        }
+
+        static void Free(GravityLowering.GravityTerms terms) => terms.Buffer.Release();
+
+        static GravityLowering.TermRecord[] ReadRecords(GravityLowering.GravityTerms terms)
+        {
+            var records = new GravityLowering.TermRecord[terms.Buffer.count];
+            terms.Buffer.GetData(records);
+            return records.Take(terms.Count).ToArray();
+        }
+
+        // d = -height, grad d and the Hessian of d at p, in double, from GravityField over the records: the same closed form the
+        // shader evaluates. mutantSlope replaces PullSlope by 0 (the mutant the kappa bound is set against).
+        internal static void CpuSample(GravityLowering.TermRecord[] records, float exaggeration, Vector2 p, bool mutantSlope,
+            out double d, out double gx, out double gy, out double hxx, out double hxy, out double hyy)
+        {
+            double height = 0;
+            gx = gy = hxx = hxy = hyy = 0;
+            foreach (var t in records)
+            {
+                double ox = p.x - (double)t.Position.x, oy = p.y - (double)t.Position.y;
+                var r = Math.Sqrt(ox * ox + oy * oy);
+                if (!(r < t.Outer)) continue;
+                height += t.Strength * (double)GravityField.Potential(t.Softening, t.Inner, t.Outer, (float)r) - t.Reference;
+                var k = -(double)t.Strength / exaggeration;
+                var slope = mutantSlope ? 0.0 : GravityField.PullSlope(t.Softening, t.Inner, t.Outer, (float)r);
+                if (r < 1e-6 * t.Softening || r < 1e-20) { hxx += k * slope; hyy += k * slope; continue; }
+                var pull = (double)GravityField.Pull(t.Softening, t.Inner, t.Outer, (float)r);
+                double ux = ox / r, uy = oy / r, turn = pull / r;
+                gx += k * pull * ux;
+                gy += k * pull * uy;
+                hxx += k * (slope * ux * ux + turn * (1 - ux * ux));
+                hxy += k * (slope - turn) * ux * uy;
+                hyy += k * (slope * uy * uy + turn * (1 - uy * uy));
+            }
+            d = -height / exaggeration;
+        }
+
+        // The sample grid of a downward orthographic view of half height halfHeight centred on a world point: square samples,
+        // sample (0, 0) at the corner's centre, +x east and +y toward +z as the camera sees them.
+        internal static void TopFrame(Vector2 centre, float halfHeight, int width, int height, out Vector2 origin, out Vector2 perTexel)
+        {
+            var step = 2f * halfHeight / height;
+            perTexel = new Vector2(step, step);
+            origin = centre - new Vector2(width, height) * (.5f * step) + perTexel * .5f;
+        }
+
+        static Result Extract(GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size,
+            IsolineExtractor.IsolineLevels levels, int capacity, int backing = 0)
         {
             var extractor = new IsolineExtractor(Shader, capacity, backing);
             var command = new CommandBuffer { name = "IsolineExtract" };
@@ -93,13 +161,17 @@ namespace Aetheria.EditorTools
                 var sentinel = new IsolineExtractor.IsoSegment[extractor.Segments.count];
                 for (var i = 0; i < sentinel.Length; i++) sentinel[i] = Sentinel();
                 extractor.Segments.SetData(sentinel);
-                extractor.Extract(command, field, origin, perTexel, levels);
+                extractor.Extract(command, terms, origin, perTexel, size, levels);
                 Graphics.ExecuteCommandBuffer(command);
                 var count = new uint[2];
                 extractor.Count.GetData(count);
                 var all = new IsolineExtractor.IsoSegment[extractor.Segments.count];
                 extractor.Segments.GetData(all);
-                return new Result { Segments = all.Take((int)count[0]).ToArray(), Backing = all, Written = count[0], Requested = count[1] };
+                return new Result
+                {
+                    Segments = all.Take((int)count[0]).ToArray(), Backing = all, Written = count[0], Requested = count[1],
+                    Samples = ReadSamples(extractor.Samples)
+                };
             }
             finally
             {
@@ -108,23 +180,23 @@ namespace Aetheria.EditorTools
             }
         }
 
+        static Vector4[] ReadSamples(RenderTexture samples)
+        {
+            var texture = new Texture2D(samples.width, samples.height, TextureFormat.RGBAFloat, false, true);
+            var previous = RenderTexture.active;
+            RenderTexture.active = samples;
+            texture.ReadPixels(new Rect(0, 0, samples.width, samples.height), 0, 0);
+            RenderTexture.active = previous;
+            var read = texture.GetPixelData<Vector4>(0).ToArray();
+            UnityEngine.Object.DestroyImmediate(texture);
+            return read;
+        }
+
         static IsolineExtractor.IsoSegment Sentinel() => new IsolineExtractor.IsoSegment
         {
             a = new Vector2(-7e7f, -7e7f), b = new Vector2(-7e7f, -7e7f), key = 0xDEADBEEF, cell = 0xFEEDFACE,
             sA = -7e7f, sB = -7e7f, slopeA = -7e7f, slopeB = -7e7f, depthA = -7e7f, depthB = -7e7f
         };
-
-        static RenderTexture FieldFrom(float[] values, int width, int height)
-        {
-            var texture = new Texture2D(width, height, TextureFormat.RFloat, false);
-            texture.SetPixelData(values, 0);
-            texture.Apply(false);
-            var target = new RenderTexture(width, height, 0, RenderTextureFormat.RFloat) { filterMode = FilterMode.Point };
-            target.Create();
-            Graphics.CopyTexture(texture, target);
-            UnityEngine.Object.DestroyImmediate(texture);
-            return target;
-        }
 
         static bool IsRay(uint key) => ((key >> 8) & 1u) != 0;
         static int LevelOf(uint key) => (int)(key & 0xFFu);
@@ -166,10 +238,10 @@ namespace Aetheria.EditorTools
                 var material = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Brushes/Gravity Field.mat")
                     ?? throw new InvalidOperationException("No Gravity Field.mat.");
                 var zone = GravityFieldParityVerify.BuildZone(settings, work, out var orbits, multiRoot: true);
-                GravityLowering.Lower(zone, 0f, ref wells);
+                var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
-                Guarded("real zone", () => RealZone(zone, orbits));
-                Guarded("captures and cost", () => CapturesAndCost(zone, orbits));
+                Guarded("real zone", () => RealZone(zone, orbits, terms));
+                Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
             }
             catch (Exception e)
@@ -194,62 +266,76 @@ namespace Aetheria.EditorTools
 
         // ---- layout ------------------------------------------------------------------------------------------------------
 
-        // A 2 x 2 field whose single cell holds exactly one contour segment, with every field of it known in advance: the
-        // C# struct is 48 bytes and each field the shader wrote lands in the field the C# side reads.
+        // A 2 x 2 grid under one well whose single cell holds exactly one contour segment, with every field of it known from the
+        // CPU closed form over the same record: the C# struct is 48 bytes and each field the shader wrote lands in the field the
+        // C# side reads. RhoMax 10 sits below the contour's radius (17 to 20 u), so the rho-clamp bit is set.
         static void Layout()
         {
             var size = Marshal.SizeOf<IsolineExtractor.IsoSegment>();
             if (size != 48) Fail("layout", $"IsoSegment is {size} bytes, not 48");
-            var field = FieldFrom(new[] { .2f, .2f, .8f, .8f }, 2, 2);
+            var records = new[] { Well(new Vector2(11f, 40f), 50f, 4f, 1e4f, 2e4f) };
+            var terms = WellsFrom(records);
             try
             {
-                var levels = new IsolineExtractor.IsolineLevels(0f, 10f, RhoMax, SlopeEpsilon);
-                var result = Extract(field, new Vector2(10f, 20f), new Vector2(2f, 3f), levels, 16);
+                var origin = new Vector2(10f, 20f);
+                var perTexel = new Vector2(2f, 3f);
+                var corners = new[] { Vector2.zero, new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(0f, 1f) }
+                    .Select(c => origin + new Vector2(c.x * perTexel.x, c.y * perTexel.y)).ToArray();
+                var cpu = corners.Select(c => { CpuSample(records, 1f, c, false, out var d, out var gx, out var gy, out _, out _, out _); return (d, gx, gy); }).ToArray();
+                var mean = (float)(cpu[0].d + cpu[3].d) / 2f;
+                var spacing = 4f * (float)Math.Abs(cpu[3].d - cpu[0].d);
+                var levels = new IsolineExtractor.IsolineLevels(mean - spacing, 20f * spacing, 10f, SlopeEpsilon);
+                var result = Extract(terms, origin, perTexel, new Vector2Int(2, 2), levels, 16);
                 if (result.Written != 1 || result.Requested != 1) { Fail("layout", $"expected one segment, written {result.Written} requested {result.Requested}"); return; }
                 var s = result.Segments[0];
-                void Near(string what, float got, float want) { if (Math.Abs(got - want) > 1e-4f) Fail("layout", $"{what}: {got:G8}, expected {want:G8}"); }
-                Near("a.x", s.a.x, 10f); Near("a.y", s.a.y, 21.5f); Near("b.x", s.b.x, 12f); Near("b.y", s.b.y, 21.5f);
-                var sWant = -Mathf.PI / 2f * RhoMax; // the field is linear in y: kappa is 0, rho clamps to RhoMax, theta (the height gradient) is -pi/2
-                Near("sA", s.sA, sWant); Near("sB", s.sB, sWant);
-                Near("slopeA", s.slopeA, .2f); Near("slopeB", s.slopeB, .2f);
-                Near("depthA", s.depthA, .5f); Near("depthB", s.depthB, .5f);
+                void Near(string what, float got, float want, float tolerance = 1e-3f) { if (Math.Abs(got - want) > tolerance) Fail("layout", $"{what}: {got:G8}, expected {want:G8}"); }
+                Near("a.x", s.a.x, 10f); Near("a.y", s.a.y, 21.5f, 2e-3f); Near("b.x", s.b.x, 12f); Near("b.y", s.b.y, 21.5f, 2e-3f);
+                // edge 3 joins corners 0 and 3 (a), edge 1 joins corners 1 and 2 (b); every value is the clamped rho (10) times the
+                // corner's angle, unwrapped to corner 0, halfway along the edge
+                float Theta(int i) => (float)Math.Atan2(-cpu[i].gy, -cpu[i].gx);
+                float Unwrapped(int i) => Theta(0) + Mathf.DeltaAngle(Theta(0) * Mathf.Rad2Deg, Theta(i) * Mathf.Rad2Deg) * Mathf.Deg2Rad;
+                float Slope(int i) => (float)Math.Sqrt(cpu[i].gx * cpu[i].gx + cpu[i].gy * cpu[i].gy);
+                Near("sA", s.sA, 10f * (Unwrapped(0) + Unwrapped(3)) / 2f); Near("sB", s.sB, 10f * (Unwrapped(1) + Unwrapped(2)) / 2f);
+                Near("slopeA", s.slopeA, (Slope(0) + Slope(3)) / 2f, 1e-4f); Near("slopeB", s.slopeB, (Slope(1) + Slope(2)) / 2f, 1e-4f);
+                Near("depthA", s.depthA, mean, 2e-3f); Near("depthB", s.depthB, mean, 2e-3f);
                 if (s.key != (1u << 10)) Fail("layout", $"key {s.key:X}, expected level 0, contour, no seam, rho clamped (0x400)");
                 if (s.cell != 0) Fail("layout", $"cell {s.cell}, expected 0");
                 Info($"layout: {size} bytes, segment a={s.a} b={s.b} s={s.sA:G6}/{s.sB:G6} slope={s.slopeA:G4}/{s.slopeB:G4} depth={s.depthA:G4}/{s.depthB:G4} key={s.key:X} cell={s.cell}");
             }
-            finally { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
+            finally { Free(terms); }
         }
 
         // ---- saddle ------------------------------------------------------------------------------------------------------
 
-        // Two wells on a diagonal with the saddle between them inside one cell: that cell's corners alternate (the case 5
+        // Two equal wells on a diagonal with the saddle between them inside one cell: that cell's corners alternate (the case 5
         // pattern). At a level just below the cell's centre value the high corners connect, so each segment cuts off a low
         // corner; just above, the high corners are cut off instead.
         static void Saddle()
         {
             const int n = 32;
             const int cx = 15;
-            var values = new float[n * n];
-            for (var y = 0; y < n; y++)
-            for (var x = 0; x < n; x++)
-            {
-                double Well(double wx, double wy) => Math.Exp(-((x - wx) * (x - wx) + (y - wy) * (y - wy)) / 50.0);
-                values[y * n + x] = (float)(10.0 * (Well(cx + .5 - 6, cx + .5 - 6) + Well(cx + .5 + 6, cx + .5 + 6)));
-            }
-            var corner = new[] { values[cx * n + cx], values[cx * n + cx + 1], values[(cx + 1) * n + cx + 1], values[(cx + 1) * n + cx] };
-            var mean = .25f * (corner[0] + corner[1] + corner[2] + corner[3]);
-            var high = Math.Min(corner[0], corner[2]);
-            var low = Math.Max(corner[1], corner[3]);
-            if (!(high > low + .05f)) { Fail("saddle", $"the fixture's cell does not alternate: corners {string.Join(", ", corner)}"); return; }
-            var delta = .2f * (Math.Min(corner[0], corner[2]) - Math.Max(corner[1], corner[3]));
-            var spacing = 2f * delta;
-            var start = mean - 3.5f * spacing;
             var origin = new Vector2(-10f, 5f);
             var perTexel = new Vector2(2f, 2f);
-            var field = FieldFrom(values, n, n);
+            Vector2 Texel(float x, float y) => origin + new Vector2(x * perTexel.x, y * perTexel.y);
+            var records = new[]
+            {
+                Well(Texel(cx + .5f - 6f, cx + .5f - 6f), 200f, 3f, 1e4f, 2e4f),
+                Well(Texel(cx + .5f + 6f, cx + .5f + 6f), 200f, 3f, 1e4f, 2e4f)
+            };
+            var terms = WellsFrom(records);
             try
             {
-                var result = Extract(field, origin, perTexel, new IsolineExtractor.IsolineLevels(start, 20f * spacing, RhoMax, SlopeEpsilon), 1 << 16);
+                var back = ReadRecords(terms);
+                float D(int x, int y) { CpuSample(back, 1f, Texel(x, y), false, out var d, out _, out _, out _, out _, out _); return (float)d; }
+                var corner = new[] { D(cx, cx), D(cx + 1, cx), D(cx + 1, cx + 1), D(cx, cx + 1) };
+                var mean = .25f * (corner[0] + corner[1] + corner[2] + corner[3]);
+                var high = Math.Min(corner[0], corner[2]);
+                var low = Math.Max(corner[1], corner[3]);
+                if (!(high > low + .05f)) { Fail("saddle", $"the fixture's cell does not alternate: corners {string.Join(", ", corner)}"); return; }
+                var delta = .2f * (Math.Min(corner[0], corner[2]) - Math.Max(corner[1], corner[3]));
+                var spacing = 2f * delta;
+                var start = mean - 3.5f * spacing;
+                var result = Extract(terms, origin, perTexel, new Vector2Int(n, n), new IsolineExtractor.IsolineLevels(start, 20f * spacing, RhoMax, SlopeEpsilon), 1 << 16);
                 var cell = (uint)(cx * n + cx);
                 // level index 2 is mean - delta (the centre is high), 3 is mean + delta (the centre is low)
                 foreach (var (level, connected) in new[] { (2, true), (3, false) })
@@ -270,8 +356,9 @@ namespace Aetheria.EditorTools
                         Fail("saddle", $"level {level} ({(connected ? "centre high" : "centre low")}): segments cut off corners {{{string.Join(",", cutOff)}}}, expected {{{string.Join(",", want)}}}");
                 }
                 Info($"saddle: corners {string.Join(", ", corner.Select(c => c.ToString("G6")))} centre mean {mean:G6}");
+                SamplesMatchTheLaw("saddle", result, terms, origin, perTexel, new Vector2Int(n, n), RhoMax, null);
             }
-            finally { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
+            finally { Free(terms); }
         }
 
         // ---- along-line parameter, rays ----------------------------------------------------------------------------------
@@ -279,51 +366,52 @@ namespace Aetheria.EditorTools
         sealed class Radial
         {
             public string Name;
+            public float Softening;
             public Func<double, double> D;   // the profile, d(r)
             public Func<double, double> Slope; // |d'(r)|
         }
 
-        // Radial wells on a 128 x 128 field at 2 u per texel: d = K / (r + r0) (a reference offset) and
-        // d = K / sqrt(r^2 + c^2) (a soft core). Either way the curvature radius of a contour is r, so the along-line
-        // parameter is arclength on a contour and distance on a ray. The well centre sits inside a cell.
-        static (RenderTexture field, Vector2 origin, Vector2 perTexel, Vector2 centre, float start, float range) RadialField(Radial profile)
+        // One softened log well on a 128 x 128 grid at 2 u per texel, its band edges far beyond the grid (inner 1e4, outer 2e4):
+        // d(r) = K (P(150) - P(r)) = K/2 ln((150^2 + e^2) / (r^2 + e^2)) up to the potential's float rounding, |d'(r)| = K Pull(r)
+        // = K r / (r^2 + e^2). Its level sets are circles, so a contour's curvature radius is r: the along-line parameter is
+        // arclength on a contour and distance on a ray. The well centre sits inside a cell.
+        const float WellStrength = 60f, WellInner = 1e4f, WellOuter = 2e4f;
+        const int GridSize = 128;
+
+        static Radial LogWell(string name, float softening) => new Radial
         {
-            const int n = 128;
+            Name = name,
+            Softening = softening,
+            D = r => WellStrength * ((double)GravityField.Potential(softening, WellInner, WellOuter, 150f) - GravityField.Potential(softening, WellInner, WellOuter, (float)r)),
+            Slope = r => WellStrength * (double)GravityField.Pull(softening, WellInner, WellOuter, (float)r)
+        };
+
+        static (GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2 centre, float start, float range) RadialField(Radial profile)
+        {
             var origin = new Vector2(-127f, -127f);
             var perTexel = new Vector2(2f, 2f);
             var centre = new Vector2(3.3f, -7.1f);
-            var values = new float[n * n];
-            for (var y = 0; y < n; y++)
-            for (var x = 0; x < n; x++)
-            {
-                var dx = origin.x + x * perTexel.x - (double)centre.x;
-                var dy = origin.y + y * perTexel.y - (double)centre.y;
-                values[y * n + x] = (float)profile.D(Math.Sqrt(dx * dx + dy * dy));
-            }
             // the contour window: from the field's value at r = 150 (near the edge) up to its value at r = 30
             var start = (float)profile.D(150);
             var range = (float)(profile.D(30) - profile.D(150));
-            return (FieldFrom(values, n, n), origin, perTexel, centre, start, range);
+            var reference = WellStrength * GravityField.Potential(profile.Softening, WellInner, WellOuter, 150f);
+            return (WellsFrom(new[] { Well(centre, WellStrength, profile.Softening, WellInner, WellOuter, reference) }), origin, perTexel, centre, start, range);
         }
 
-        static readonly Radial[] Profiles =
-        {
-            new Radial { Name = "offset", D = r => 2000.0 / (r + 40.0), Slope = r => 2000.0 / ((r + 40.0) * (r + 40.0)) },
-            new Radial { Name = "soft-core", D = r => 2000.0 / Math.Sqrt(r * r + 15.0 * 15.0), Slope = r => 2000.0 * r / Math.Pow(r * r + 15.0 * 15.0, 1.5) }
-        };
+        static readonly Radial[] Profiles = { LogWell("tight", 4f), LogWell("soft-core", 15f) };
 
-        // The wells' radii the checks read: far enough from the centre to be off the core and from the field's edge to be off the
-        // clamped one-sided differences (the field reaches 127 u from the origin; the well sits 3 u off centre).
+        // The radii the checks read: far enough from the centre to be off the core and inside the grid (the grid reaches 127 u
+        // from the origin; the well sits 3 u off centre).
         static bool InBand(Vector2 fromCentre) => fromCentre.magnitude >= 25f && fromCentre.magnitude <= 110f;
 
         static void AlongLine()
         {
             foreach (var profile in Profiles)
             {
-                var (field, origin, perTexel, centre, start, range) = RadialField(profile);
+                var (terms, origin, perTexel, centre, start, range) = RadialField(profile);
                 try
                 {
-                    var result = Extract(field, origin, perTexel, new IsolineExtractor.IsolineLevels(start, range, RhoMax, SlopeEpsilon), 1 << 18);
+                    var result = Extract(terms, origin, perTexel, new Vector2Int(GridSize, GridSize), new IsolineExtractor.IsolineLevels(start, range, RhoMax, SlopeEpsilon), 1 << 18);
                     var contours = result.Segments.Where(s => !IsRay(s.key)).ToArray();
                     var rays = result.Segments.Where(s => IsRay(s.key)).ToArray();
                     if (contours.Length < 200 || rays.Length < 100) { Fail("along-line", $"{profile.Name}: {contours.Length} contour and {rays.Length} ray segments, the check would be vacuous"); continue; }
@@ -375,10 +463,11 @@ namespace Aetheria.EditorTools
                     }
                     // no ray in the cell that holds the centre
                     var texel = new Vector2((centre.x - origin.x) / perTexel.x, (centre.y - origin.y) / perTexel.y);
-                    var holding = (uint)((int)texel.y * 128 + (int)texel.x);
+                    var holding = (uint)((int)texel.y * GridSize + (int)texel.x);
                     if (rays.Any(s => s.cell == holding)) Fail("rays", $"{profile.Name}: a ray segment lies in the cell holding the well centre");
 
-                    EndpointAttributes(profile, result.Segments, centre, origin, perTexel, 128);
+                    EndpointAttributes(profile, result.Segments, centre, origin, perTexel, GridSize);
+                    SamplesMatchTheLaw("radial " + profile.Name, result, terms, origin, perTexel, new Vector2Int(GridSize, GridSize), RhoMax, null);
                     Continuity("radial " + profile.Name, contours, perTexel);
                     Info($"ray segments per level, {profile.Name}: {string.Join(" ", Enumerable.Range(0, 12).Select(k => rays.Count(r => LevelOf(r.key) == k)))}");
                     Info($"along-line {profile.Name}: {contours.Length} contour / {rays.Length} ray segments; arc ratio error worst over {arcLevels} rings {arcWorst:G4} (mutants: raw theta {arcMutant:G4}, rho = d/|g| {arcMutantRho:G4}); ray rho error worst {rhoWorst:G4} at r={worstAt:F1} (mutant d/|g| worst {rhoMutant:G4}, {rayCount} endpoints); ray angle error worst {angleWorst:G4} rad (mutant half-step levels {angleMutant:G4})");
@@ -388,7 +477,7 @@ namespace Aetheria.EditorTools
                         if (angleWorst > RayAngleBound) Fail("rays", $"{profile.Name}: a ray endpoint's angle is off its level by {angleWorst:G4} rad > {RayAngleBound:G4}");
                     }
                 }
-                finally { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
+                finally { Free(terms); }
             }
         }
 
@@ -480,12 +569,12 @@ namespace Aetheria.EditorTools
         static void RayWindow()
         {
             var profile = Profiles[0];
-            var (field, origin, perTexel, centre, _, _) = RadialField(profile);
+            var (terms, origin, perTexel, centre, _, _) = RadialField(profile);
             try
             {
                 var start = (float)profile.D(90);
                 var range = (float)(profile.D(50) - profile.D(90));
-                var result = Extract(field, origin, perTexel, new IsolineExtractor.IsolineLevels(start, range, RhoMax, SlopeEpsilon), 1 << 18);
+                var result = Extract(terms, origin, perTexel, new Vector2Int(GridSize, GridSize), new IsolineExtractor.IsolineLevels(start, range, RhoMax, SlopeEpsilon), 1 << 18);
                 var rays = result.Segments.Where(s => IsRay(s.key)).ToArray();
                 var outside = rays.Count(s => new[] { s.a, s.b }.Any(p => (p - centre).magnitude < 44f || (p - centre).magnitude > 96f));
                 var inside = rays.Count(s => (((s.a + s.b) * .5f) - centre).magnitude is > 60f and < 80f);
@@ -493,22 +582,23 @@ namespace Aetheria.EditorTools
                 if (outside != 0) Fail("ray depth gate", $"{outside} ray segments lie outside the contour window");
                 if (inside < 20) Fail("ray depth gate", $"only {inside} ray segments inside the contour window");
             }
-            finally { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
+            finally { Free(terms); }
         }
 
         // ---- overflow ----------------------------------------------------------------------------------------------------
 
         static void Overflow()
         {
-            var (field, origin, perTexel, _, start, range) = RadialField(Profiles[0]);
+            var (terms, origin, perTexel, _, start, range) = RadialField(Profiles[0]);
             try
             {
                 var levels = new IsolineExtractor.IsolineLevels(start, range, RhoMax, SlopeEpsilon);
-                var full = Extract(field, origin, perTexel, levels, 1 << 18);
+                var size = new Vector2Int(GridSize, GridSize);
+                var full = Extract(terms, origin, perTexel, size, levels, 1 << 18);
                 var needed = (int)full.Requested;
                 var capacity = needed / 2;
                 var guard = 32;
-                var small = Extract(field, origin, perTexel, levels, capacity, backing: needed + guard);
+                var small = Extract(terms, origin, perTexel, size, levels, capacity, backing: needed + guard);
                 if (small.Written != capacity) Fail("overflow", $"written {small.Written}, expected the capacity {capacity}");
                 if (small.Requested != needed) Fail("overflow", $"requested {small.Requested}, expected {needed}");
                 var sentinel = Sentinel();
@@ -523,7 +613,50 @@ namespace Aetheria.EditorTools
                 }
                 Info($"overflow: needed {needed}, capacity {capacity}, written {small.Written}, requested {small.Requested}");
             }
-            finally { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
+            finally { Free(terms); }
+        }
+
+        // ---- the analytic sample ----------------------------------------------------------------------------------------------
+
+        // Per sample of the grid: d against the law (truthD, Zone.GetHeight for the real zone; the CPU closed form over the same
+        // records when null), the gradient angle against the CPU closed form, and rho = 1 / |kappa| against the CPU closed form in
+        // double, with the mutant PullSlope = 0 (the Hessian's radial part dropped) read beside it.
+        static void SamplesMatchTheLaw(string what, Result result, GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel,
+            Vector2Int size, float rhoMax, Func<Vector2, double> truthD)
+        {
+            var records = ReadRecords(terms);
+            var texel = Math.Max(Math.Abs(perTexel.x), Math.Abs(perTexel.y));
+            double dWorst = 0, angleWorst = 0, rhoWorst = 0, rhoMutant = 0;
+            var rhoCount = 0;
+            for (var y = 0; y < size.y; y++)
+            for (var x = 0; x < size.x; x++)
+            {
+                var sample = result.Samples[y * size.x + x];
+                var p = origin + new Vector2(x * perTexel.x, y * perTexel.y);
+                CpuSample(records, terms.Exaggeration, p, false, out var d, out var gx, out var gy, out var hxx, out var hxy, out var hyy);
+                dWorst = Math.Max(dWorst, Math.Abs(sample.z - (truthD?.Invoke(p) ?? d)));
+                var slope = Math.Sqrt(gx * gx + gy * gy);
+                if (slope <= GravityFieldParityVerify.FlatForce) continue;
+                var cross = sample.x * gy - sample.y * gx;
+                var dot = sample.x * gx + sample.y * gy;
+                angleWorst = Math.Max(angleWorst, Math.Abs(Math.Atan2(cross, dot)) * 180 / Math.PI);
+                double Rho(double hxx_, double hxy_, double hyy_)
+                {
+                    var kappa = (gy * gy * hxx_ - 2 * gx * gy * hxy_ + gx * gx * hyy_) / (slope * slope * slope);
+                    return Math.Abs(kappa) > 1e-12 ? 1.0 / Math.Abs(kappa) : double.PositiveInfinity;
+                }
+                var rho = Rho(hxx, hxy, hyy);
+                if (!(rho > texel * 1.01 && rho < rhoMax * .99)) continue;
+                CpuSample(records, terms.Exaggeration, p, true, out _, out _, out _, out var mxx, out var mxy, out var myy);
+                rhoWorst = Math.Max(rhoWorst, Math.Abs(sample.w / rho - 1));
+                rhoMutant = Math.Max(rhoMutant, Math.Abs(Rho(mxx, mxy, myy) / rho - 1));
+                rhoCount++;
+            }
+            Info($"analytic sample, {what}: {size.x * size.y} samples; d worst {dWorst:G3} u (bound {GravityFieldParityVerify.Tolerance:G3}); gradient angle worst {angleWorst:G3} deg (bound {GravityFieldParityVerify.GradientDegrees:G3}); rho worst relative error {rhoWorst:G3} over {rhoCount} unclamped samples (mutant PullSlope = 0 {rhoMutant:G3}, bound {AnalyticRhoBound:G3})");
+            if (dWorst > GravityFieldParityVerify.Tolerance) Fail("analytic sample", $"{what}: d is off the law by {dWorst:G4} u > {GravityFieldParityVerify.Tolerance:G4} (the fallback is a spec revision: stop)");
+            if (angleWorst > GravityFieldParityVerify.GradientDegrees) Fail("analytic sample", $"{what}: the gradient angle is off by {angleWorst:G4} degrees > {GravityFieldParityVerify.GradientDegrees:G4} (the fallback is a spec revision: stop)");
+            if (rhoCount < 50) Fail("analytic sample", $"{what}: only {rhoCount} samples carry a kappa reading, the check is vacuous");
+            if (rhoWorst > AnalyticRhoBound) Fail("analytic sample", $"{what}: rho is off the closed form by {rhoWorst:G4} > {AnalyticRhoBound:G4}");
         }
 
         // ---- the real zone -----------------------------------------------------------------------------------------------
@@ -561,115 +694,81 @@ namespace Aetheria.EditorTools
             return target;
         }
 
-        static Camera TopCamera(Vector2 centre, float halfHeight, float aspect, out GameObject owner)
-        {
-            owner = new GameObject("Isoline Smoke Camera");
-            var camera = owner.AddComponent<Camera>();
-            camera.orthographic = true;
-            camera.orthographicSize = halfHeight;
-            camera.aspect = aspect;
-            camera.nearClipPlane = .3f;
-            camera.farClipPlane = 1000f;
-            owner.transform.SetPositionAndRotation(new Vector3(centre.x, 100f, centre.y), Quaternion.Euler(90f, 0f, 0f));
-            return camera;
-        }
-
-        static float MaxOf(RenderTexture target)
-        {
-            var previous = RenderTexture.active;
-            var read = new Texture2D(target.width, target.height, TextureFormat.RFloat, false);
-            RenderTexture.active = target;
-            read.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
-            read.Apply();
-            RenderTexture.active = previous;
-            var max = read.GetPixelData<float>(0).ToArray().Max();
-            UnityEngine.Object.DestroyImmediate(read);
-            return max;
-        }
-
         // The planet's family: sun, planet and planetoid in one 256 x 256 window; contours from depth 0 to the deepest body's
         // depth, as MapPresenter.Draw sets the map's range.
         static readonly Vector2 ZoneCentre = new Vector2(300f, -50f);
         const float ZoneHalf = 1600f;
 
-        static void RealZone(Zone zone, Orbit[] orbits)
+        static void RealZone(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
-            var camera = TopCamera(ZoneCentre, ZoneHalf, 1f, out var owner);
-            RenderTexture field = null;
-            try
+            TopFrame(ZoneCentre, ZoneHalf, 256, 256, out var origin, out var perTexel);
+            var range = Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
+            // RhoMax from the zone: its radius, the largest curvature radius a contour can have inside it.
+            _zoneRhoMax = zone.Pack.Radius;
+            var levels = new IsolineExtractor.IsolineLevels(0f, range, _zoneRhoMax, SlopeEpsilon);
+            var size = new Vector2Int(256, 256);
+            var result = Extract(terms, origin, perTexel, size, levels, 1 << 20);
+            SamplesMatchTheLaw("real zone", result, terms, origin, perTexel, size, _zoneRhoMax, p => -zone.GetHeight(new float2(p.x, p.y)));
+            var spacing = range / (Contours - 1);
+            var contours = result.Segments.Where(s => !IsRay(s.key)).ToArray();
+            if (result.Written != result.Requested) Fail("real zone", $"{result.Requested} requested, only {result.Written} written");
+            if (contours.Length < 500) { Fail("real zone", $"only {contours.Length} contour segments: the check is vacuous"); return; }
+
+            // contours lie on their level: judged by the sim's own height
+            double shipped = 0, mutant = 0;
+            foreach (var s in contours)
             {
-                field = RenderField(camera, 256, 256, out var origin, out var perTexel);
-                var range = Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
-                // RhoMax from the zone: its radius, the largest curvature radius a contour can have inside it.
-                _zoneRhoMax = zone.Pack.Radius;
-                var levels = new IsolineExtractor.IsolineLevels(0f, range, _zoneRhoMax, SlopeEpsilon);
-                var result = Extract(field, origin, perTexel, levels, 1 << 20);
-                var spacing = range / (Contours - 1);
-                var contours = result.Segments.Where(s => !IsRay(s.key)).ToArray();
-                if (result.Written != result.Requested) Fail("real zone", $"{result.Requested} requested, only {result.Written} written");
-                if (contours.Length < 500) { Fail("real zone", $"only {contours.Length} contour segments: the check is vacuous"); return; }
-
-                // contours lie on their level: judged by the sim's own height
-                double shipped = 0, mutant = 0;
-                foreach (var s in contours)
-                {
-                    var level = (LevelOf(s.key) + 1) * spacing;
-                    foreach (var p in new[] { s.a, s.b })
-                    {
-                        shipped = Math.Max(shipped, Math.Abs(-zone.GetHeight(new float2(p.x, p.y)) - level) / spacing);
-                        var tx = (p.x - origin.x) / perTexel.x;
-                        var ty = (p.y - origin.y) / perTexel.y;
-                        var onX = Math.Abs(tx - Math.Round(tx)) < 1e-3;     // on a vertical grid line: the edge runs in y
-                        var onY = Math.Abs(ty - Math.Round(ty)) < 1e-3;
-                        if (onX == onY) continue;
-                        // the mutant: the crossing at the edge's midpoint instead of interpolated
-                        var q = onX ? new Vector2(p.x, origin.y + (Mathf.Floor((float)ty) + .5f) * perTexel.y)
-                                    : new Vector2(origin.x + (Mathf.Floor((float)tx) + .5f) * perTexel.x, p.y);
-                        mutant = Math.Max(mutant, Math.Abs(-zone.GetHeight(new float2(q.x, q.y)) - level) / spacing);
-                    }
-                }
-                Info($"ray segments per level, real zone: {string.Join(" ", Enumerable.Range(0, 12).Select(k => result.Segments.Count(r => IsRay(r.key) && LevelOf(r.key) == k)))}");
-                Info($"real zone: {contours.Length} contours, {result.Segments.Length - contours.Length} rays; level error worst {shipped:G4} spacing (mutant midpoint {mutant:G4}, ratio {mutant / shipped:G3})");
-                if (shipped > LevelErrorBound) Fail("contours lie on their level", $"worst {shipped:G4} spacings > {LevelErrorBound:G4}");
-
-                // contours close: every endpoint off the field border is shared by exactly one other endpoint of its level
-                var minX = Math.Min(origin.x, origin.x + 255 * perTexel.x);
-                var maxX = Math.Max(origin.x, origin.x + 255 * perTexel.x);
-                var minY = Math.Min(origin.y, origin.y + 255 * perTexel.y);
-                var maxY = Math.Max(origin.y, origin.y + 255 * perTexel.y);
-                var tolerance = Math.Abs(perTexel.x) * 1e-3f;
-                bool Border(Vector2 p) => Math.Abs(p.x - minX) < tolerance || Math.Abs(p.x - maxX) < tolerance
-                                          || Math.Abs(p.y - minY) < tolerance || Math.Abs(p.y - maxY) < tolerance;
-                var seen = new Dictionary<(int, int, int), int>();
-                foreach (var s in contours)
+                var level = (LevelOf(s.key) + 1) * spacing;
                 foreach (var p in new[] { s.a, s.b })
                 {
-                    var key = (LevelOf(s.key), BitConverter.SingleToInt32Bits(p.x), BitConverter.SingleToInt32Bits(p.y));
-                    seen[key] = seen.TryGetValue(key, out var c) ? c + 1 : 1;
+                    shipped = Math.Max(shipped, Math.Abs(-zone.GetHeight(new float2(p.x, p.y)) - level) / spacing);
+                    var tx = (p.x - origin.x) / perTexel.x;
+                    var ty = (p.y - origin.y) / perTexel.y;
+                    var onX = Math.Abs(tx - Math.Round(tx)) < 1e-3;     // on a vertical grid line: the edge runs in y
+                    var onY = Math.Abs(ty - Math.Round(ty)) < 1e-3;
+                    if (onX == onY) continue;
+                    // the mutant: the crossing at the edge's midpoint instead of interpolated
+                    var q = onX ? new Vector2(p.x, origin.y + (Mathf.Floor((float)ty) + .5f) * perTexel.y)
+                                : new Vector2(origin.x + (Mathf.Floor((float)tx) + .5f) * perTexel.x, p.y);
+                    mutant = Math.Max(mutant, Math.Abs(-zone.GetHeight(new float2(q.x, q.y)) - level) / spacing);
                 }
-                var open = 0;
-                foreach (var s in contours)
-                foreach (var p in new[] { s.a, s.b })
-                    if (!Border(p) && seen[(LevelOf(s.key), BitConverter.SingleToInt32Bits(p.x), BitConverter.SingleToInt32Bits(p.y))] != 2)
-                        open++;
-                Info($"real zone: {open} contour endpoints off the border without exactly one partner");
-                Continuity("real zone", contours, perTexel);
-                CellBoxes("real zone", result.Segments, origin, perTexel, 256);
-                RealZoneS(result.Segments);
-                if (open != 0) Fail("contours close", $"{open} endpoints are not shared with exactly one other endpoint");
             }
-            finally
+            Info($"ray segments per level, real zone: {string.Join(" ", Enumerable.Range(0, 12).Select(k => result.Segments.Count(r => IsRay(r.key) && LevelOf(r.key) == k)))}");
+            Info($"real zone: {contours.Length} contours, {result.Segments.Length - contours.Length} rays; level error worst {shipped:G4} spacing (mutant midpoint {mutant:G4}, ratio {mutant / shipped:G3})");
+            if (shipped > LevelErrorBound) Fail("contours lie on their level", $"worst {shipped:G4} spacings > {LevelErrorBound:G4}");
+
+            // contours close: every endpoint off the field border is shared by exactly one other endpoint of its level
+            var minX = Math.Min(origin.x, origin.x + 255 * perTexel.x);
+            var maxX = Math.Max(origin.x, origin.x + 255 * perTexel.x);
+            var minY = Math.Min(origin.y, origin.y + 255 * perTexel.y);
+            var maxY = Math.Max(origin.y, origin.y + 255 * perTexel.y);
+            var tolerance = Math.Abs(perTexel.x) * 1e-3f;
+            bool Border(Vector2 p) => Math.Abs(p.x - minX) < tolerance || Math.Abs(p.x - maxX) < tolerance
+                                      || Math.Abs(p.y - minY) < tolerance || Math.Abs(p.y - maxY) < tolerance;
+            var seen = new Dictionary<(int, int, int), int>();
+            foreach (var s in contours)
+            foreach (var p in new[] { s.a, s.b })
             {
-                if (field != null) { field.Release(); UnityEngine.Object.DestroyImmediate(field); }
-                UnityEngine.Object.DestroyImmediate(owner);
+                var key = (LevelOf(s.key), BitConverter.SingleToInt32Bits(p.x), BitConverter.SingleToInt32Bits(p.y));
+                seen[key] = seen.TryGetValue(key, out var c) ? c + 1 : 1;
             }
+            var open = 0;
+            foreach (var s in contours)
+            foreach (var p in new[] { s.a, s.b })
+                if (!Border(p) && seen[(LevelOf(s.key), BitConverter.SingleToInt32Bits(p.x), BitConverter.SingleToInt32Bits(p.y))] != 2)
+                    open++;
+            Info($"real zone: {open} contour endpoints off the border without exactly one partner");
+            Continuity("real zone", contours, perTexel);
+            CellBoxes("real zone", result.Segments, origin, perTexel, 256);
+            RealZoneS(result.Segments);
+            if (open != 0) Fail("contours close", $"{open} endpoints are not shared with exactly one other endpoint");
         }
 
         // ---- captures and cost -------------------------------------------------------------------------------------------
 
         const int CaptureSize = 512;
 
-        static void CapturesAndCost(Zone zone, Orbit[] orbits)
+        static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
             // before.png: the ARPG scene's own Map Gravity camera draws the minimap field (as authored, 128 x 128, here over
             // the fixture zone), and Minimap Gravity Lines.mat draws it as it does today.
@@ -698,7 +797,7 @@ namespace Aetheria.EditorTools
 
             // segments.png: the extracted segments over the same frame, contours cyan and rays magenta.
             var levels = new IsolineExtractor.IsolineLevels(0f, range, zone.Pack.Radius, SlopeEpsilon);
-            var result = Extract(field, origin, perTexel, levels, 1 << 18);
+            var result = Extract(terms, origin, perTexel, new Vector2Int(128, 128), levels, 1 << 18);
             var raster = new Texture2D(CaptureSize, CaptureSize, TextureFormat.RGBA32, false);
             raster.SetPixels32(Enumerable.Repeat(new Color32(0, 0, 0, 255), CaptureSize * CaptureSize).ToArray());
             Vector2 Pixel(Vector2 p) => new Vector2(((p.x - origin.x) / perTexel.x + .5f) / 128f * CaptureSize, ((p.y - origin.y) / perTexel.y + .5f) / 128f * CaptureSize);
@@ -716,20 +815,18 @@ namespace Aetheria.EditorTools
             // cost: paired interleaved medians of one Extract at 128 x 128 and at 1920 x 1080, each timed to a fence (the
             // count read back). Wall clock around the recorded dispatches and the fence; the GPU recorder only advances
             // with a frame loop, which batchmode has none of, so its reading is reported as it comes.
-            var bigOwner = default(GameObject);
-            var bigCamera = TopCamera(ZoneCentre, ZoneHalf, 1920f / 1080f, out bigOwner);
-            var big = RenderField(bigCamera, 1920, 1080, out var bigOrigin, out var bigPerTexel);
+            TopFrame(ZoneCentre, ZoneHalf, 1920, 1080, out var bigOrigin, out var bigPerTexel);
             var small = new IsolineExtractor(Shader, 1 << 18);
             var large = new IsolineExtractor(Shader, 1 << 20);
             var recorder = Recorder.Get("IsolineExtract");
             recorder.enabled = true;
             try
             {
-                double Measure(IsolineExtractor extractor, RenderTexture target, Vector2 o, Vector2 p)
+                double Measure(IsolineExtractor extractor, Vector2 o, Vector2 p, Vector2Int grid)
                 {
                     var command = new CommandBuffer { name = "IsolineExtract" };
                     command.BeginSample("IsolineExtract");
-                    extractor.Extract(command, target, o, p, levels);
+                    extractor.Extract(command, terms, o, p, grid, levels);
                     command.EndSample("IsolineExtract");
                     var clock = Stopwatch.StartNew();
                     Graphics.ExecuteCommandBuffer(command);
@@ -738,13 +835,13 @@ namespace Aetheria.EditorTools
                     command.Release();
                     return clock.Elapsed.TotalMilliseconds;
                 }
-                Measure(small, field, origin, perTexel); Measure(large, big, bigOrigin, bigPerTexel); // warm up
+                Measure(small, origin, perTexel, new Vector2Int(128, 128)); Measure(large, bigOrigin, bigPerTexel, new Vector2Int(1920, 1080)); // warm up
                 var a = new List<double>();
                 var b = new List<double>();
                 for (var i = 0; i < 21; i++)
                 {
-                    a.Add(Measure(small, field, origin, perTexel));
-                    b.Add(Measure(large, big, bigOrigin, bigPerTexel));
+                    a.Add(Measure(small, origin, perTexel, new Vector2Int(128, 128)));
+                    b.Add(Measure(large, bigOrigin, bigPerTexel, new Vector2Int(1920, 1080)));
                 }
                 a.Sort(); b.Sort();
                 var counts = new uint[2];
@@ -756,9 +853,6 @@ namespace Aetheria.EditorTools
                 recorder.enabled = false;
                 small.Release();
                 large.Release();
-                big.Release();
-                UnityEngine.Object.DestroyImmediate(big);
-                UnityEngine.Object.DestroyImmediate(bigOwner);
                 field.Release();
                 UnityEngine.Object.DestroyImmediate(field);
             }

@@ -32,11 +32,11 @@ namespace Aetheria.EditorTools
         // single-precision floor of 1.5e-5 per unit strength against the CPU's, the quad's interpolated world position). The
         // tolerance is 2.9x that. A band whose terms were drawn from the wrong edge (reference, inner or outer) moves the
         // drawn height by whole units.
-        const float Tolerance = 0.03f;
+        internal const float Tolerance = 0.03f;
         // The worst angle between the texture's central difference and GetForce (B28: 1.0 degrees median zone, 2.9 worst).
-        const float GradientDegrees = 3f;
+        internal const float GradientDegrees = 3f;
         // Below this force (u/s^2) the drawn height differs between neighbouring texels by less than float32 resolves.
-        const float FlatForce = 1e-3f;
+        internal const float FlatForce = 1e-3f;
         static float _maxError, _maxAngle, _maxTau;
         static bool _ok = true;
 

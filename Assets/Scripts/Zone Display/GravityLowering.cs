@@ -14,9 +14,25 @@ public static class GravityLowering
     /// <summary>The quad's side in u: larger than any zone (10000) plus any view (4096); texels outside a camera cost nothing.</summary>
     public const float FieldExtent = 100000f;
 
+    /// <summary>What Lower just lowered: the buffer of term records (Gravity.cginc GravityTerm), how many it holds and the
+    /// height exaggeration, for a compute shader that binds them itself rather than reading the globals Lower also sets.</summary>
+    public readonly struct GravityTerms
+    {
+        public readonly ComputeBuffer Buffer;
+        public readonly int Count;
+        public readonly float Exaggeration;
+
+        public GravityTerms(ComputeBuffer buffer, int count, float exaggeration)
+        {
+            Buffer = buffer;
+            Count = count;
+            Exaggeration = exaggeration;
+        }
+    }
+
     // Mirrors the term record of Gravity.cginc: float2 position, strength, softening, inner, outer, reference.
     [StructLayout(LayoutKind.Sequential)]
-    struct TermRecord
+    public struct TermRecord
     {
         public Vector2 Position;
         public float Strength;
@@ -37,7 +53,7 @@ public static class GravityLowering
     /// the caller's, (re)allocated to the term count (at least one, so the global is always bound). Terms are lowered at
     /// their node's rail at the drawn time (DrawAhead.Time), the same T the planets and a ship's ride height use.
     /// </summary>
-    public static void Lower(Zone zone, float lead, ref ComputeBuffer wells)
+    public static GravityTerms Lower(Zone zone, float lead, ref ComputeBuffer wells)
     {
         var count = zone?.Wells.Terms.Count ?? 0;
         var capacity = Mathf.Max(count, 1);
@@ -66,7 +82,9 @@ public static class GravityLowering
 
         Shader.SetGlobalBuffer(WellsId, wells);
         Shader.SetGlobalInt(CountId, count);
-        Shader.SetGlobalFloat(ExaggerationId, zone?.Settings.HeightExaggeration ?? 1f);
+        var exaggeration = zone?.Settings.HeightExaggeration ?? 1f;
+        Shader.SetGlobalFloat(ExaggerationId, exaggeration);
+        return new GravityTerms(wells, count, exaggeration);
     }
 
     /// <summary>The one quad of the field: flat in xz at y 0 on layer 9, drawn with the Gravity Field material.</summary>
