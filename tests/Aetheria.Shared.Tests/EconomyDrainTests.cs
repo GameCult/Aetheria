@@ -61,8 +61,9 @@ public sealed class EconomyDrainTests
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
 
+    // The crew's draw is read apart from the facilities' (finding crew-draw-unmeasured): each station's quarters are stepped through every
+    // span of the horizon beside its facilities by the shipped off-screen step, and the drain prints what they asked of the hold per sim hour
     // and the spans they went short in. The shipped stations hold no Water, Oxygen or Algae to start with, so the crew is short in most spans.
-    // shipped stations hold no Water, Oxygen or Algae to start with, so the crew is short in every span and takes nothing.
     [Fact]
     public void TheDrainReadsTheCrewApartFromTheFacilities()
     {
