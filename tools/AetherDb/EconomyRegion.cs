@@ -53,6 +53,9 @@ public sealed class RegionRecipe
     public bool Started;
     // The cycle of the recipe, and the Stall each facility holding it ended the horizon in.
     public double Cycle;
+    // The goods a cycle draws, and whether any station holding a facility of the recipe holds some of each when the horizon ends.
+    public SortedDictionary<string, bool> Draws = new SortedDictionary<string, bool>(StringComparer.Ordinal);
+    internal readonly Dictionary<string, CultRecordKey> DrawKeys = new Dictionary<string, CultRecordKey>(StringComparer.Ordinal);
     public SortedDictionary<Stall, int> Final = new SortedDictionary<Stall, int>();
 }
 
@@ -115,6 +118,7 @@ public static class EconomyRegion
                         if (entry == null) sample.Recipes.Add(entry = new RegionRecipe { Output = Good(recipe.Output.Key) });
                         entry.Stations++;
                         entry.Cycle = recipe.Cycle;
+                        foreach (var draw in Production.Draws(catalog, recipe)) { entry.Draws[Good(draw)] = false; entry.DrawKeys[Good(draw)] = draw; }
                     }
                 }
                 var hold = new EntityHold(entity);
@@ -152,6 +156,14 @@ public static class EconomyRegion
             }
         }
         sample.Spans = ticks;
+        for (var s = 0; s < tracked.Count; s++)
+        {
+            var hold = new EntityHold(tracked[s].entity);
+            for (var f = 0; f < tracked[s].facilities.Length; f++)
+                foreach (var recipe in sample.Recipes.Where(r => tracked[s].station.Facilities[f].Outputs.Contains(r.Output)))
+                    foreach (var draw in recipe.Draws.Keys.ToArray())
+                        if (!recipe.Draws[draw] && hold.Held(recipe.DrawKeys[draw]) > 0) recipe.Draws[draw] = true;
+        }
         for (var s = 0; s < tracked.Count; s++)
             for (var f = 0; f < tracked[s].facilities.Length; f++)
             {
@@ -218,14 +230,28 @@ public static class EconomyRegion
         return faults;
     }
 
-    // Why a recipe made nothing, from the Stall its facilities ended in and from what lies upstream of it.
+    // Why a recipe made nothing: the Stall its facilities ended in, then each input it draws that no station holding it has, traced one
+    // hop upstream to what makes that input in the region and whether that ran.
     private static string Cause(RegionSample sample, RegionRecipe recipe)
     {
         var ends = recipe.Final.Count == 0 ? "no facility Stall was read" : "its facilities ended " + string.Join(", ", recipe.Final.Select(kv => $"{kv.Key} x{kv.Value}"));
         if (recipe.Final.ContainsKey(Stall.Room) && !recipe.Final.ContainsKey(Stall.Inputs)) return ends + ": the hold has no room for its output.";
-        if (sample.NoExtraction)
-            return ends + ": its inputs are not held, and no raw ore enters the region because no extraction runs (extraction recipes do not run yet, follow-up facility-extraction).";
-        return ends + ": its inputs are not held where it is made, and no haul leg brings them (region-haul-legs).";
+        var missing = recipe.Draws.Where(draw => !draw.Value).Select(draw => draw.Key).ToList();
+        if (missing.Count == 0) return ends + ": it holds some of every input, but not a cycle's quantity of one.";
+        return ends + ": missing " + string.Join("; ", missing.Select(good => Upstream(sample, good))) + ".";
+    }
+
+    // One missing input: what in the region makes it, and why that did not deliver.
+    private static string Upstream(RegionSample sample, string good)
+    {
+        var maker = sample.Recipes.FirstOrDefault(recipe => recipe.Output == good);
+        if (maker == null)
+            return sample.NoExtraction
+                ? $"{good}, which no recipe in the region makes and no extraction runs to supply (extraction recipes do not run yet, follow-up facility-extraction)"
+                : $"{good}, which no recipe in the region makes and no haul leg brings from outside (region-haul-legs)";
+        return maker.Ran
+            ? $"{good}, whose recipe ran but whose units are not held where this one is made: no haul leg moves them (region-haul-legs)"
+            : $"{good}, whose recipe is itself idle";
     }
 
     public static void Print(RegionSample sample, TextWriter output)

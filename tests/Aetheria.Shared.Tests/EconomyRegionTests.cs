@@ -97,12 +97,94 @@ public sealed class EconomyRegionTests
         Assert.True(sample.NoExtraction, "an extraction facility ran: the premise of this test is gone");
         var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
         Assert.NotEmpty(idle);
-        Assert.All(idle, message => Assert.Contains("no extraction runs", message));
+        // A recipe that draws raw ore says so; one that draws an intermediate names the idle recipe above it instead.
+        Assert.Contains(idle, message => message.Contains("no extraction runs"));
+        Assert.Contains(idle, message => message.Contains("whose recipe is itself idle"));
+        Assert.All(idle, message => Assert.Contains("missing ", message));
         Assert.All(idle, message => Assert.DoesNotContain("moves no cargo", message));
         var text = new StringWriter();
         EconomyRegion.Print(sample, text);
         Assert.Contains("no extraction runs in the region: every downstream recipe starves", text.ToString());
         Assert.Contains("at least", text.ToString());
+    }
+
+    // Cause branches on hand-built samples, each the true cause of its own: the booted region has only one of them today.
+    private static RegionRecipe Recipe(string output, Stall final, double cycle = 60, params string[] missing)
+    {
+        var recipe = new RegionRecipe { Output = output, Stations = 1, Cycle = cycle };
+        recipe.Final[final] = 1;
+        foreach (var good in missing) recipe.Draws[good] = false;
+        return recipe;
+    }
+
+    private static RegionSample Sample(int extractorsRunning, params RegionRecipe[] recipes)
+    {
+        var sample = new RegionSample { Seed = 7, Hours = 1, Spans = 60, Extractors = 3, ExtractorsRunning = extractorsRunning };
+        sample.Recipes.AddRange(recipes);
+        return sample;
+    }
+
+    private static string Message(RegionSample sample, string output) =>
+        EconomyRegion.Report(new[] { sample }).Single(fault => fault.Invariant == EconomyRegion.HIdle && fault.Record == $"seed 7 {output}").Message;
+
+    [Fact]
+    public void RawOreMissingWithNoExtractionNamesTheExtraction()
+    {
+        var message = Message(Sample(0, Recipe("Iron", Stall.Inputs, 60, "Iron Ore")), "Iron");
+        Assert.Contains("Iron Ore, which no recipe in the region makes and no extraction runs", message);
+        Assert.DoesNotContain("haul leg", message);
+    }
+
+    [Fact]
+    public void RawOreMissingWithExtractionRunningNamesTheHaulLeg()
+    {
+        var sample = Sample(1, Recipe("Iron", Stall.Inputs, 60, "Iron Ore"));
+        Assert.False(sample.NoExtraction);
+        var message = Message(sample, "Iron");
+        Assert.Contains("no haul leg brings from outside", message);
+        Assert.DoesNotContain("no extraction runs", message);
+    }
+
+    [Fact]
+    public void ARecipeWhoseHoldIsFullIsNotBlamedOnItsInputs()
+    {
+        var message = Message(Sample(0, Recipe("Steel", Stall.Room, 60, "Iron")), "Steel");
+        Assert.Contains("no room for its output", message);
+        Assert.DoesNotContain("missing", message);
+    }
+
+    [Fact]
+    public void AMissingInputIsTracedOneHopUpstream()
+    {
+        var steel = Recipe("Steel", Stall.Inputs, 60, "Iron");
+        var ammo = Recipe("Ammo", Stall.Inputs, 60, "Steel");
+        var idle = Message(Sample(0, ammo, steel), "Ammo");
+        Assert.Contains("Steel, whose recipe is itself idle", idle);
+        Assert.DoesNotContain("extraction", idle);
+        steel.Made = 5;
+        var ran = Message(Sample(0, ammo, steel), "Ammo");
+        Assert.Contains("Steel, whose recipe ran but whose units are not held where this one is made: no haul leg", ran);
+    }
+
+    [Fact]
+    public void ARecipeThatTakesNoRawOreIsNotBlamedOnExtraction()
+    {
+        var message = Message(Sample(0, Recipe("Ammo", Stall.Inputs, 60, "Steel"), Recipe("Steel", Stall.Inputs, 60, "Iron Ore")), "Ammo");
+        Assert.DoesNotContain("no extraction runs", message);
+    }
+
+    [Fact]
+    public void TheRecipeTableIsALowerBoundAndNotesACycleOffTheSpan()
+    {
+        var text = new StringWriter();
+        EconomyRegion.Print(Sample(0, Recipe("Algae", Stall.None, 90), Recipe("Hexamine", Stall.None, 120)), text);
+        var lines = text.ToString().Split('\n');
+        var algae = lines.Single(line => line.TrimStart().StartsWith("Algae |", StringComparison.Ordinal));
+        var hexamine = lines.Single(line => line.TrimStart().StartsWith("Hexamine |", StringComparison.Ordinal));
+        Assert.Contains("at least 0 made", algae);
+        Assert.Contains("cycle 90 s, not a multiple of the 60 s span", algae);
+        Assert.Contains("at least 0 made", hexamine);
+        Assert.DoesNotContain("not a multiple", hexamine);
     }
     [Fact]
     public void PrintNamesTheRegionAndWhatItDoesNotMove()
