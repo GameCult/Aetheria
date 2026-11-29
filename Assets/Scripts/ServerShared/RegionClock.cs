@@ -58,7 +58,10 @@ public static class RegionClock
         {
             if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) continue;
             foreach (var behavior in unit.Behaviors)
-                if (behavior is Facility || behavior is Habitation) behavior.Execute((float) seconds);
+            {
+                if (behavior is Facility facility) facility.Span(seconds);
+                else if (behavior is Habitation) behavior.Execute((float) seconds);
+            }
         }
     }
 }

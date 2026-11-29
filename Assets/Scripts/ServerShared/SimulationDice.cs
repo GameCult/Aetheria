@@ -21,6 +21,9 @@ public static class SimulationDice
     // The ore a shot's wear of rocks pays, ordinal the shot's ShotId, on the zone's DropSeed (mined ore is a drop):
     // FireControl.Extract is the one reader.
     public const uint OreStream = 6;
+    // The ore an ore rig's wear of rocks pays (Facility.Work), ordinal the zone's time and the unit's place: FireControl.Extract
+    // reads it as it reads OreStream.
+    public const uint RigStream = 7;
 
     // 9.1 (docs/fire-control-cut.md): fmix32, MurmurHash3's 32-bit finalizer -- xor-shift, multiply,
     // xor-shift, multiply, xor-shift. Diffuses a structured seed (a zone seed XORed with a small,
