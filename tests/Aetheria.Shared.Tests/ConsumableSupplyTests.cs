@@ -71,6 +71,8 @@ public sealed class ConsumableSupplyTests : IDisposable
         return shape;
     }
 
+    private static HardpointData CrewRow() => new HardpointData { Type = HardpointType.Facility, Position = new CultMath.int2(1, 1), Shape = Solid(2, 2), Transform = "Fa.1" };
+
     private Rig Build(Offer offer, Holds holds = Holds.Pinned)
     {
         var root = Path.Combine(_root, "rig" + _rigs++);
@@ -87,7 +89,7 @@ public sealed class ConsumableSupplyTests : IDisposable
             // Interior for the crate, the capacitor and the tractor beam every generated ship carries.
             var hub = new CultRecordRef<StationKindData>(seed.Upsert(new StationKindData { Name = "Hub" }).Key);
             var skiff = seed.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = Solid(5, 3), Price = 100 });
-            var platform = seed.Upsert(new HullData { Name = "Platform", HullType = HullType.Station, Kind = hub, Shape = Solid(5, 5), Price = 100 });
+            var platform = seed.Upsert(new HullData { Name = "Platform", HullType = HullType.Station, Kind = hub, Shape = Solid(5, 5), Price = 100, Hardpoints = { CrewRow() } });
             // A hold with no cell cannot take a consumable.
             var crate = seed.Upsert(new CargoBayData
             {
@@ -102,8 +104,9 @@ public sealed class ConsumableSupplyTests : IDisposable
                 Name = "Heater", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1,
                 Behaviors = { new ThermotoggleData { HighPass = false }, new HeatData() }
             });
-            // Every station carries Crew Quarters, installed through a not-offered product (one interior cell: the Outpost is a cell wider for it).
-            var quarters = seed.Upsert(new GearData { Name = "Quarters", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 1, Behaviors = { new HabitationData { Capacity = 1 } } });
+            // Every station carries Crew Quarters on a Facility row, installed through a not-offered product (the Outpost is two cells wider
+            // for its row: it keeps its four interior gear cells).
+            var quarters = seed.Upsert(new GearData { Name = "Quarters", Hardpoint = HardpointType.Facility, Shape = Solid(2, 2), Price = 1, Behaviors = { new HabitationData { Capacity = 1 } } });
             seed.Upsert(new FactionProductData { Name = "Quarters by Maker", Design = new CultRecordRef<CraftedItemData>(quarters.Key), Manufacturer = maker, NotOffered = true });
             // Hardpoint gear no hull in this catalog has a hardpoint for: it has no home.
             var orphan = seed.Upsert(new GearData { Name = "Orphan", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1 });
@@ -112,7 +115,7 @@ public sealed class ConsumableSupplyTests : IDisposable
             if (holds != Holds.Pinned)
             {
                 sold.Add(("Cutter", seed.Upsert(new HullData { Name = "Cutter", HullType = HullType.Ship, Shape = Solid(5, 3), Price = 100 }).Key));
-                sold.Add(("Outpost", seed.Upsert(new HullData { Name = "Outpost", HullType = HullType.Station, Kind = hub, Shape = Solid(5, 4), Price = 100 }).Key));
+                sold.Add(("Outpost", seed.Upsert(new HullData { Name = "Outpost", HullType = HullType.Station, Kind = hub, Shape = Solid(6, 4), Price = 100, Hardpoints = { CrewRow() } }).Key));
                 sold.Add(("Plate", seed.Upsert(new GearData { Name = "Plate", Hardpoint = HardpointType.Tool, Shape = Solid(2, 2), Price = 1 }).Key));
             }
 

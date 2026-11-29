@@ -149,6 +149,36 @@ public sealed class HabitationTests : IDisposable
     }
 
     [Fact]
+    public void AnUnsetRowOwesNothing()
+    {
+        // A row that names no commodity consumes nothing and keeps nothing owed, however long it steps: Owed stays a fraction below one.
+        var data = Table();
+        data.Table.Add(new HabitationRow { PerOccupantHour = 1000, Basic = true });
+        var hold = Stocked(1000, 1000);
+        Habitants state = null;
+        for (var span = 0; span < 50; span++) (state, _) = Upkeep.Advance(data, state, 3600, hold);
+        Assert.Equal(3, state.Owed.Length);
+        Assert.Equal(0, state.Owed[2]);
+        Assert.All(state.Owed, owed => Assert.InRange(owed, 0, 1));
+    }
+
+    [Fact]
+    public void ADisabledOrDestroyedHabitationUnitBuysNothing()
+    {
+        // StationWants.Drawn reads the unit's table only while it runs: a unit switched off or shot out is no crew.
+        var world = Build();
+        var eaten = new[] { _water, _air };
+        Assert.All(eaten, good => Assert.Contains(good, StationWants.Of(world.Station)));
+        var unit = world.Station.Equipment.Single(equipped => equipped.Behaviors.OfType<Habitation>().Any());
+        unit.Enabled.Value = false;
+        Assert.All(eaten, good => Assert.DoesNotContain(good, StationWants.Of(world.Station)));
+        unit.Enabled.Value = true;
+        Assert.All(eaten, good => Assert.Contains(good, StationWants.Of(world.Station)));
+        unit.EquippableItem.Durability = 0;
+        Assert.All(eaten, good => Assert.DoesNotContain(good, StationWants.Of(world.Station)));
+    }
+
+    [Fact]
     public void NullStateIsFullCapacity()
     {
         var hold = Stocked(100, 100);

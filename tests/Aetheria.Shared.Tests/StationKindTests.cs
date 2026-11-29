@@ -203,12 +203,14 @@ public sealed class StationKindTests : IDisposable
     public void AStationGeneratesWithItsFacilityRowUnfilledAndUnlogged()
     {
         var world = World.Make(this, zenithOffered: true);
-        Assert.Single(world.Zenith.Hardpoints, row => row.Type == HardpointType.Facility);
+        Assert.Equal(2, world.Zenith.Hardpoints.Count(row => row.Type == HardpointType.Facility)); // its kind's silo row and the Crew Quarters' row
         for (uint seed = 1; seed <= 8; seed++)
         {
             var pack = world.Generator(world.Au, seed).GenerateStationLoadout(Kind("trade-hub"));
             Assert.Equal("Zenith", world.HullName(pack));
-            Assert.DoesNotContain(pack.Equipment, entry => entry.item != null && ((EquippableItemData) world.Items.GetData(entry.item)).HardpointType == HardpointType.Facility);
+            // Only the Crew Quarters sits on a Facility row of Zenith's pack (the trade hub's silo is a bay): nothing else decides a row.
+            Assert.All(pack.Equipment.Where(entry => entry.item != null && ((EquippableItemData) world.Items.GetData(entry.item)).HardpointType == HardpointType.Facility),
+                entry => Assert.True(StationKinds.IsCrewQuarters(world.Items.GetData(entry.item))));
         }
         Assert.DoesNotContain(world.Log, line => line.Contains("Facility hardpoint"));
     }

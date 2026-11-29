@@ -40,7 +40,8 @@ public sealed class StationFacilityFitTests
         foreach (var (maker, kind, seed) in cases)
         {
             var (items, station) = Generate(cache, maker, kind, seed);
-            var wanted = cache.Get(kind).Facilities.Select(facility => cache.Get(facility).Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+            // The kind's facilities and the one Crew Quarters every station carries (StationKinds.InstalledDesigns).
+            var wanted = StationKinds.InstalledDesigns(cache, cache.Get(kind)).Select(design => design.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
             Assert.Equal(wanted, FacilityKeys(station));
             Assert.All(station.Equipment.Concat<EquippedItem>(station.CargoBays).Where(item => item.Data.HardpointType == HardpointType.Facility),
                 item => Assert.Equal(HardpointType.Facility, item.Hardpoint.Type));
@@ -70,7 +71,9 @@ public sealed class StationFacilityFitTests
         using var cache = RestoredHullsTests.OpenCatalog();
         var mining = cache.Get(Kind("mining"));
         var extra = cache.Get(Kind("processing")).Facilities.First();
-        // Twice, so the kind needs three rows whichever hull of the kind is drawn: no hull has more than two.
+        // Three times, so the kind needs five rows whichever hull of the kind is drawn: no hull has more than three (two for its facilities
+        // and the Crew Quarters' row).
+        mining.Facilities.Add(extra);
         mining.Facilities.Add(extra);
         mining.Facilities.Add(extra);
         var maker = cache.GetAll<Faction>().First(faction => StationKinds.FieldableKindsOf(cache, faction).Any(kind => kind.Key.Equals(Kind("mining").Key)));
