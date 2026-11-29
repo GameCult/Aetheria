@@ -133,6 +133,10 @@ public sealed class StationPackageTests : IDisposable
         tiny.Shape = new Shape(3, 3);
         foreach (var cell in tiny.Shape.AllCoordinates) tiny.Shape[cell] = true;
         tiny.Hardpoints.Clear();
+        var row = new Shape(2, 2);
+        foreach (var cell in row.AllCoordinates) row[cell] = true;
+        // The one Facility row a depot's facilities and quarters ask for: the fault under test is the docking bay, which comes after them.
+        tiny.Hardpoints.Add(new HardpointData { Type = HardpointType.Facility, Position = new CultMath.int2(1, 0), Shape = row, Transform = "Fa.1" });
         var tinyRef = cache.Upsert(tiny);
         var tinyProduct = MessagePackSerializer.Deserialize<FactionProductData>(MessagePackSerializer.Serialize(depotProduct, options), options);
         tinyProduct.Name = "Tiny Depot";
