@@ -831,7 +831,7 @@ public class ActionGameManager : MonoBehaviour
             foreach (var zone in wormhole.Target.AdjacentZones)
                 CurrentGalaxy.DiscoveredZones.Add(zone);
             SectorMap.QueueZoneReveal(wormhole.Target.AdjacentZones);
-            ship.ExitWormhole(ZoneRenderer.WormholeInstances.Keys.First(w => w.Target == oldZone.GalaxyZone).Position,
+            ship.ExitWormhole(Zone.WormholeTo(oldZone.GalaxyZone),
                 Settings.GameplaySettings.WormholeExitVelocity * ItemManager.Random.NextFloat2Direction());
             CurrentEntity.Zone = Zone;
             SaveRun();
