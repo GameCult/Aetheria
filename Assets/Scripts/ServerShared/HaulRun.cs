@@ -23,15 +23,18 @@ public static class HaulRun
     public static OrbitalEntity Station(Zone zone, CultRecordKey orbit) =>
         zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(station => station.OrbitData.Equals(orbit));
 
-    // Whether a call at this station would move a unit: read-only, stored nowhere. At the From station the silo holds a good of the order the
-    // hold has room for; at the To station the station wants a carried good and has room for a unit of it. Either needs a free docking bay.
+    // Whether a call at this station would move a unit: read-only, stored nowhere. The bay TryDock would take (the first with no docked
+    // ship) must exist and hold no cargo, or TryUndock would refuse the ship its way out (finding call-ignores-undock-failure). At the From
+    // station the bays its outputs land in hold a good of the order the hold has room for; at the To station the station wants a carried
+    // good and has room for a unit of it.
     public static bool CanCall(Ship ship, OrbitalEntity station, HaulOrderData order)
     {
-        if (station.DockingBays.All(bay => bay.DockedShip != null)) return false;
+        var dock = station.DockingBays.FirstOrDefault(bay => bay.DockedShip == null);
+        if (dock == null || dock.Cargo.Any()) return false;
         var orbit = station.OrbitData;
         if (orbit.Equals(order.From.Key))
-            return station.CargoBays.Where(bay => bay.Data is SiloData).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
-                .Any(stack => Goods(order).Contains(((ItemInstance) stack).Data.Key) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1))));
+            return order.Goods.Select(good => good.Key).Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
+                .Any(stack => ((ItemInstance) stack).Data.Key.Equals(good) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
         if (orbit.Equals(order.To.Key))
             return Carried(ship, order).Any(stack => StationWants.Landing(station, ((ItemInstance) stack).Data.Key).Any(landing => landing.Room > 0 && landing.Bays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
         return false;

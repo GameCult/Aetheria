@@ -34,7 +34,11 @@ public class Agent
     public GameplaySettings Settings { get; }
     // How this pilot fights: its faction's doctrine for its role (Zone.CreateAgent resolves it).
     public RoleDoctrine Doctrine { get; }
-    public float TopSpeed => _velocityLimit?.Limit ?? 100;
+    // How fast this hull flies: its VelocityLimit, or 100 without one. The pilot (the cached limit) and an off-screen hauler's flight
+    // (HaulRun.Fly, TopSpeedOf) read the one rule.
+    public float TopSpeed => SpeedOf(_velocityLimit);
+    public static float TopSpeedOf(Ship ship) => SpeedOf(ship.GetBehavior<VelocityLimit>());
+    private static float SpeedOf(VelocityLimit limit) => limit?.Limit ?? 100;
 
     public Agent(Ship ship, RoleDoctrine doctrine)
     {
