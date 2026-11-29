@@ -3,13 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 // What simulation time does to a run's region (ruling demo-chain-spans-the-region). The player's zone steps every game
 // step; every other zone's facilities are advanced to the player's zone's time at each Span boundary, by the span they
 // missed, and entering a zone settles it and records what the player saw of the zone left. It is a run's one driver:
 // nothing else steps a zone in play, advances an off-screen zone, writes a visit or writes a sighting. Time has no stored
-// state of its own: the player's zone's ExactTime is the region's time, an off-screen zone's span is that time minus its
-// own, and both persist in ZonePack.Time. Off screen only facilities run (the tick conjures nothing, ruling
+// own, and both persist in ZonePack.Time. Off screen only facilities run and haulers fly (the tick conjures nothing, ruling
+// economy-is-never-faked): thermal, combat and every other ship's flight are on-screen detail.
 // economy-is-never-faked): thermal, flight and combat are on-screen detail.
 public static class RegionClock
 {
@@ -24,8 +26,7 @@ public static class RegionClock
         var boundary = Math.Floor(current.ExactTime / Span);
         current.Update(delta);
         if (current.Galaxy == null || Math.Floor(current.ExactTime / Span) <= boundary) return;
-        foreach (var zone in current.Galaxy.Zones)
-            if (zone.Contents != null && zone.Contents != current) zone.Contents.AdvanceTo(current.ExactTime);
+        Advance(current.Galaxy, current, current.ExactTime);
     }
 
     // The player goes to `entering`. A zone of this galaxy being left is recorded as the player saw it (LastSeen, a copy
@@ -38,12 +39,33 @@ public static class RegionClock
         if (leaving != null && leaving.Galaxy == galaxy && leaving.GalaxyZone != null && leaving != contents)
         {
             leaving.GalaxyZone.LastSeen = leaving.Snapshot();
-            contents.AdvanceTo(leaving.ExactTime);
+            Advance(new[] { contents }, null, leaving.ExactTime);
         }
         galaxy.VisitedZones.Add(entering);
         return contents;
     }
 
+
+    // Every zone of the galaxy that exists but the player's (`current`, null in a harness where none is) advances to `time`, then the
+    // haulers fly. Haulers fly off screen and nothing else does (thermal, flight and combat are on-screen detail).
+    public static void Advance(Galaxy galaxy, Zone current, double time) =>
+        Advance(galaxy.Zones.Where(zone => zone.Contents != null && zone.Contents != current).Select(zone => zone.Contents).ToArray(), current, time);
+
+    // The zones advance in the order given, each by the span it missed (time less its own ExactTime, read before it advances); then every
+    // hauler (a ship whose Haul is set) of those zones, snapshotted before any flies, in zone and entity order, is flown once by HaulRun.Fly
+    // for its starting zone's span. Known skew: a ship that crosses into or out of the player's zone, or out of a zone being entered, is
+    // flown by its new zone's next span from that zone's own time, up to one Span (60 s) more than it spent; no per-ship time is kept.
+    private static void Advance(IReadOnlyList<Zone> zones, Zone current, double time)
+    {
+        var spans = zones.Select(zone => time - zone.ExactTime).ToArray();
+        foreach (var zone in zones) zone.AdvanceTo(time);
+        var advanced = new HashSet<Zone>(zones);
+        var flights = new List<(Ship Hauler, double Seconds)>();
+        for (var i = 0; i < zones.Count; i++)
+            if (spans[i] > 0)
+                flights.AddRange(zones[i].Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).Select(ship => (ship, spans[i])));
+        foreach (var (hauler, seconds) in flights) HaulRun.Fly(hauler, seconds, current, advanced);
+    }
     // What the map may say of a zone: the live zone as it stands, a zone left as the player saw it leaving, and null for a
     // zone never seen.
     public static ZonePack Seen(GalaxyZone zone, Zone current) =>
