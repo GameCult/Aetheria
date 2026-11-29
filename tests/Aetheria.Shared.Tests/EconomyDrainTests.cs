@@ -61,6 +61,24 @@ public sealed class EconomyDrainTests
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
 
+    // The crew's draw is read apart from the facilities' (finding crew-draw-unmeasured): each station's quarters are stepped through every
+    // span of the horizon beside its facilities, and the drain prints what they took per sim hour and the spans they went short in. The
+    // shipped stations hold no Water, Oxygen or Algae to start with, so the crew is short in every span and takes nothing.
+    [Fact]
+    public void TheDrainReadsTheCrewApartFromTheFacilities()
+    {
+        var sample = EconomyDrain.Run(Root, 1, 30, 2, Seed1.Value);
+        foreach (var station in sample.Stations)
+        {
+            var crew = Assert.Single(station.Crew);
+            Assert.Equal(("Crew Quarters", 20, 120, 7200.0), (crew.Name, crew.Occupants, crew.Spans, crew.Seconds));
+            Assert.Equal(new[] { "Algae", "Oxygen", "Water" }, crew.Taken.Keys.OrderBy(name => name, StringComparer.Ordinal));
+            Assert.All(crew.Taken.Values, taken => Assert.Equal(0, taken));
+            Assert.True(crew.ShortSpans > crew.Spans / 2, $"short in {crew.ShortSpans} of {crew.Spans} spans");
+            Assert.Contains("crew Crew Quarters (20 occupants): per sim hour took ", Printed(sample));
+        }
+    }
+
     // A drain copy shares no object with the live station: EntitySerializer.Pack alone puts the live stacks in the pack, so a copy
     // made from it would move the original's units when it sells or takes (Soul s1, copy-isolation-unpinned).
     [Fact]
