@@ -146,7 +146,11 @@ public static class EconomyLoop
             if (failures.Count > 0 || staged == null) throw new InvalidOperationException($"seed {seed}: staging failed: {string.Join("; ", failures)}");
             demo.Player = staged.Player;
             // A region boot stages as RunStart.Begin does, then has every other zone of the galaxy generated and live.
-            if (region) RunStart.Materialize(items, zoneSettings, planetSettings, galaxy);
+            if (region)
+            {
+                RunStart.Materialize(items, zoneSettings, planetSettings, galaxy);
+                RunStart.SeedLegs(items, galaxy);
+            }
             // The station that buys a sortie's ore and the one that holds it for onward haul, found by what they are for.
             OrbitalEntity OfKind(string kind) => arena.Entities.OfType<OrbitalEntity>().Single(entity => entity.Kind.Key.Equals(StationKindData.KeyOf(kind)));
             demo.Processing = OfKind("processing");
