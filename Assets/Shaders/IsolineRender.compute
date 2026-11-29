@@ -1,0 +1,381 @@
+// The isoline renderer (campaign aetheria-release, cut isoline-renderer): draws one view's IsoSegment buffer
+// (IsolineExtract.compute's output, IsolineSegment.hlsl) into a target texture. A tile-binned compute rasterizer:
+//
+//   Args     one thread: indirect dispatch args ceil(Count[0] / 64); Count[0] and Count[1] into Stats.
+//   Clear    tile counts, cursors and the entry stats to zero.
+//   Bin      per segment: project, clip to the near plane, store the ScreenSegment, count one entry per tile it reaches.
+//   Scan     one 1024-thread group: exclusive prefix of the tile counts into offsets, the total into Stats.
+//   Scatter  per segment: the same tile walk, writes the segment index at offset + cursor, guarded by the pool capacity.
+//   Shade    one 8 x 8 group per 8 x 8-pixel tile, one thread per pixel, the tile's list read in groupshared chunks of 64.
+//
+// Allocation is exact (count, scan, scatter): there is no per-tile cap and no overflow look. Only Dispatch is used.
+// Every pixel's ink is the family's union distance h (the minimum over the listed segments, never a sum), Gaussian-prefiltered
+// into coverage; glow is a Gaussian of the same h; density is the closed-form Gaussian line integral, additive over a
+// polyline's pieces, so a line counts one however many segments it is cut into.
+//
+// Screen convention: pixel (x, y) of the target, row 0 at the bottom of the image (Unity's uv.y = 0), pixel centres at +0.5.
+// _YSign is -1 where the GPU projection matrix is flipped for render textures (UV starts at the top) and 1 elsewhere.
+
+#pragma kernel Args
+#pragma kernel Clear
+#pragma kernel Bin
+#pragma kernel Scan
+#pragma kernel Scatter
+#pragma kernel Shade
+#pragma multi_compile_local _ ISOLINE_RAW
+
+#include "IsolineSegment.hlsl"
+
+struct ScreenSegment
+{
+    float2 a, b;        // pixel endpoints of the clipped segment
+    float wA, wB;       // clip w at those endpoints (perspective-correct interpolation)
+    float t0, t1;       // the clipped range of the world parameter; t0 > t1 marks a segment with nothing in front of the eye
+};
+
+#define TILE 8
+#define NO_HIT 1e9
+
+int2 _Size;                 // target size in pixels
+int2 _Tiles;                // tiles per axis
+float4x4 _ViewProj;
+float _YSign;
+float _NearW;               // the plane in front of the eye, in clip w, that segments are clipped to
+uint _PoolCapacity;
+float _R;                   // binning dilation in pixels
+float _Time;
+int _RawFamily;
+// per family f: _Fam[3f] = (Base rgb, sigmaD); _Fam[3f+1] = (W, sigma, G, sigmaG); _Fam[3f+2] = (Period, Duty, Speed, Bloom)
+float4 _Fam[6];
+float4 _Shared;             // DangerSteepness, DangerSlope, RaySlope, Exposure
+float4 _Danger;
+float2 _Levels;             // Start, Range of the contour depth window
+
+StructuredBuffer<IsoSegment> _Segments;
+StructuredBuffer<uint> _Count;
+RWByteAddressBuffer _Args;
+RWStructuredBuffer<ScreenSegment> _Screen;
+RWStructuredBuffer<uint> _TileCount;
+RWStructuredBuffer<uint> _TileOffset;
+RWStructuredBuffer<uint> _TileCursor;
+RWStructuredBuffer<uint> _Pool;
+RWStructuredBuffer<uint> _Stats;     // 0 entries requested, 1 entries written, 2 truncated entries, 3 segments drawn, 4 and 5 the extraction's Count
+// Shade reads the tile lists and screen segments as shader resource views, the buffers the earlier kernels wrote as unordered ones.
+StructuredBuffer<uint> _TileCountIn;
+StructuredBuffer<uint> _TileOffsetIn;
+StructuredBuffer<uint> _PoolIn;
+StructuredBuffer<ScreenSegment> _ScreenIn;
+RWTexture2D<float4> _Target;
+
+// ---- Args and Clear ---------------------------------------------------------------------------------------------------
+
+[numthreads(1, 1, 1)]
+void Args(uint3 id : SV_DispatchThreadID)
+{
+    uint n = _Count[0];
+    _Args.Store3(0, uint3((n + 63u) / 64u, 1u, 1u));
+    _Stats[3] = n;
+    _Stats[4] = n;
+    _Stats[5] = _Count[1];
+}
+
+[numthreads(64, 1, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    uint tiles = (uint)(_Tiles.x * _Tiles.y);
+    if (id.x < tiles)
+    {
+        _TileCount[id.x] = 0u;
+        _TileCursor[id.x] = 0u;
+    }
+    if (id.x < 3u) _Stats[id.x] = 0u;
+}
+
+// ---- projection and tile walk -----------------------------------------------------------------------------------------
+
+float2 ToPixel(float4 c)
+{
+    float2 ndc = c.xy / c.w;
+    return float2(ndc.x * 0.5 + 0.5, ndc.y * _YSign * 0.5 + 0.5) * (float2)_Size;
+}
+
+ScreenSegment Project(IsoSegment s)
+{
+    ScreenSegment q;
+    float4 cA = mul(_ViewProj, float4(s.a.x, 0.0, s.a.y, 1.0));
+    float4 cB = mul(_ViewProj, float4(s.b.x, 0.0, s.b.y, 1.0));
+    float dA = cA.w - _NearW;
+    float dB = cB.w - _NearW;
+    float t0 = 0.0, t1 = 1.0;
+    if (dA < 0.0 && dB < 0.0) { t0 = 1.0; t1 = 0.0; }
+    else if (dA < 0.0) t0 = dA / (dA - dB);
+    else if (dB < 0.0) t1 = dA / (dA - dB);
+    float4 c0 = lerp(cA, cB, t0);
+    float4 c1 = lerp(cA, cB, t1);
+    q.t0 = t0;
+    q.t1 = t1;
+    q.wA = max(c0.w, _NearW);
+    q.wB = max(c1.w, _NearW);
+    q.a = ToPixel(float4(c0.xy, 0.0, q.wA));
+    q.b = ToPixel(float4(c1.xy, 0.0, q.wB));
+    return q;
+}
+
+// Distance from p to the segment a-b.
+float SegDistance(float2 p, float2 a, float2 b)
+{
+    float2 d = b - a;
+    float l2 = dot(d, d);
+    float u = l2 > 1e-12 ? saturate(dot(p - a, d) / l2) : 0.0;
+    return length(p - (a + d * u));
+}
+
+// Tile range a segment can reach: its pixel box dilated by R and a tile's half-diagonal. Empty when min > max.
+int4 TileBox(ScreenSegment q)
+{
+    float reach = _R + 6.0;
+    float2 lo = min(q.a, q.b) - reach;
+    float2 hi = max(q.a, q.b) + reach;
+    if (hi.x < 0.0 || hi.y < 0.0 || lo.x > _Size.x || lo.y > _Size.y) return int4(1, 1, 0, 0);
+    int2 tlo = (int2)clamp(floor(lo / TILE), 0.0, (float2)(_Tiles - 1));
+    int2 thi = (int2)clamp(floor(hi / TILE), 0.0, (float2)(_Tiles - 1));
+    return int4(tlo, thi);
+}
+
+// A tile is entered only if its centre lies within the tile's half-diagonal plus R of the pixel segment.
+bool TileHit(ScreenSegment q, int2 tile)
+{
+    float2 centre = (float2)tile * TILE + TILE * 0.5;
+    return SegDistance(centre, q.a, q.b) <= TILE * 0.70711 + _R;
+}
+
+[numthreads(64, 1, 1)]
+void Bin(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count[0]) return;
+    ScreenSegment q = Project(_Segments[id.x]);
+    _Screen[id.x] = q;
+    if (q.t0 > q.t1) return;
+    int4 box = TileBox(q);
+    for (int ty = box.y; ty <= box.w; ty++)
+        for (int tx = box.x; tx <= box.z; tx++)
+            if (TileHit(q, int2(tx, ty)))
+                InterlockedAdd(_TileCount[ty * _Tiles.x + tx], 1u);
+}
+
+groupshared uint gScan[1024];
+
+[numthreads(1024, 1, 1)]
+void Scan(uint3 tid : SV_GroupThreadID)
+{
+    uint tiles = (uint)(_Tiles.x * _Tiles.y);
+    uint per = (tiles + 1023u) / 1024u;
+    uint first = min(tid.x * per, tiles);
+    uint last = min(first + per, tiles);
+    uint sum = 0u;
+    for (uint i = first; i < last; i++) sum += _TileCount[i];
+    gScan[tid.x] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    // Hillis-Steele inclusive scan of the 1024 partial sums
+    for (uint stride = 1u; stride < 1024u; stride <<= 1u)
+    {
+        uint add = tid.x >= stride ? gScan[tid.x - stride] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gScan[tid.x] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint running = gScan[tid.x] - sum;
+    for (uint j = first; j < last; j++)
+    {
+        _TileOffset[j] = running;
+        running += _TileCount[j];
+    }
+    if (tid.x == 1023u) _Stats[0] = gScan[1023];
+}
+
+[numthreads(64, 1, 1)]
+void Scatter(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count[0]) return;
+    ScreenSegment q = _Screen[id.x];
+    if (q.t0 > q.t1) return;
+    int4 box = TileBox(q);
+    uint written = 0u, truncated = 0u;
+    for (int ty = box.y; ty <= box.w; ty++)
+        for (int tx = box.x; tx <= box.z; tx++)
+            if (TileHit(q, int2(tx, ty)))
+            {
+                uint tile = (uint)(ty * _Tiles.x + tx);
+                uint slot = _TileOffset[tile];
+                uint taken;
+                InterlockedAdd(_TileCursor[tile], 1u, taken);
+                slot += taken;
+                if (slot < _PoolCapacity) { _Pool[slot] = id.x; written++; }
+                else truncated++;
+            }
+    if (written > 0u) InterlockedAdd(_Stats[1], written);
+    if (truncated > 0u) InterlockedAdd(_Stats[2], truncated);
+}
+
+// ---- Shade ------------------------------------------------------------------------------------------------------------
+
+// Abramowitz and Stegun 7.1.26, |error| < 1.5e-7.
+float Erf(float x)
+{
+    float s = x < 0.0 ? -1.0 : 1.0;
+    x = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * x);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+    return s * y;
+}
+
+// Integral of a square wave of the given duty (period 1, on from 0 to duty) from 0 to x.
+float SquareIntegral(float x, float duty)
+{
+    float whole = floor(x);
+    return whole * duty + min(x - whole, duty);
+}
+
+// The square wave averaged over a box of width w centred on x: antialiased exactly.
+float Dash(float x, float w, float duty)
+{
+    w = max(w, 1e-4);
+    return (SquareIntegral(x + 0.5 * w, duty) - SquareIntegral(x - 0.5 * w, duty)) / w;
+}
+
+struct Hit
+{
+    float s, slope, depth, dir, dsdp;
+};
+
+// The argmin segment's attributes at the nearest point, perspective-correct: u is the pixel-space fraction along the clipped
+// segment, tau the matching fraction of the clipped world range (1/w is linear in u).
+Hit Resolve(uint index, float u)
+{
+    IsoSegment g = _Segments[index];
+    ScreenSegment q = _ScreenIn[index];
+    float denominator = u * q.wA + (1.0 - u) * q.wB;
+    float tau = u * q.wA / denominator;
+    float t = lerp(q.t0, q.t1, tau);
+    Hit r;
+    r.s = lerp(g.sA, g.sB, t);
+    r.slope = lerp(g.slopeA, g.slopeB, t);
+    r.depth = lerp(g.depthA, g.depthB, t);
+    // motion toward greater depth: the sign of the depth change along +s (isoline-flow-direction-from-depth)
+    r.dir = sign((g.sB - g.sA) * (g.depthB - g.depthA));
+    float length_ = max(length(q.b - q.a), 1e-3);
+    float dtauDu = q.wA * q.wB / (denominator * denominator);
+    r.dsdp = abs(g.sB - g.sA) * (q.t1 - q.t0) * dtauDu / length_;
+    return r;
+}
+
+groupshared float4 gGeom[64];
+groupshared uint gFamily[64];
+groupshared uint gIndex[64];
+
+// One family's share of a pixel's light: its argmin segment's ink, glow and the density bloom. Writes the smoke-only raw
+// reading when asked.
+float3 FamilyLight(uint f, float h, float u, uint index, float density)
+{
+    Hit hit = Resolve(index, u);
+    float4 baseColour = _Fam[f * 3u];
+    float4 shape = _Fam[f * 3u + 1u];
+    float4 dash = _Fam[f * 3u + 2u];
+    float sigma = max(shape.y, 1e-3);
+    float sigmaG = max(shape.w, 1e-3);
+    float coverage = 0.5 * (Erf((h + 0.5 * shape.x) / (sigma * 1.41421356)) - Erf((h - 0.5 * shape.x) / (sigma * 1.41421356)));
+    float glow = shape.z * exp(-h * h / (2.0 * sigmaG * sigmaG));
+    float pattern = 1.0;
+    if (dash.x > 0.0)
+        pattern = Dash(hit.s / dash.x - hit.dir * dash.z * _Time, hit.dsdp / dash.x, dash.y);
+
+    float danger = smoothstep(0.0, _Shared.x, pow(hit.slope / _Shared.y, 2.0));
+    float3 hue = lerp(baseColour.rgb, _Danger.rgb, danger);
+    float fade = smoothstep(_Levels.x, _Levels.x + _Levels.y / 32.0, hit.depth);
+    if (f == ISO_FAMILY_RAY)
+        fade *= (1.0 - smoothstep(_Levels.x, _Levels.x + _Levels.y, hit.depth)) * hit.slope / _Shared.z;
+    return hue * fade * (coverage * pattern + glow + dash.w * max(density - 1.0, 0.0));
+}
+
+[numthreads(8, 8, 1)]
+void Shade(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID)
+{
+    uint tile = gid.y * (uint)_Tiles.x + gid.x;
+    uint lane = tid.y * 8u + tid.x;
+    uint start = _TileOffsetIn[tile];
+    uint count = min(_TileCountIn[tile], _PoolCapacity > start ? _PoolCapacity - start : 0u);
+    float2 p = (float2)id.xy + 0.5;
+
+    // per family (contour, ray): nearest distance, its fraction along the segment, its index, and the density sum
+    float h0 = NO_HIT, h1 = NO_HIT;
+    float u0 = 0.0, u1 = 0.0;
+    uint i0 = 0u, i1 = 0u;
+    float d0 = 0.0, d1 = 0.0;
+
+    for (uint chunk = 0u; chunk < count; chunk += 64u)
+    {
+        uint e = chunk + lane;
+        if (e < count)
+        {
+            uint si = _PoolIn[start + e];
+            ScreenSegment q = _ScreenIn[si];
+            gGeom[lane] = float4(q.a, q.b);
+            gFamily[lane] = IsoFamily(_Segments[si].key);
+            gIndex[lane] = si;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint n = min(64u, count - chunk);
+        for (uint k = 0u; k < n; k++)
+        {
+            float2 a = gGeom[k].xy;
+            float2 b = gGeom[k].zw;
+            float2 d = b - a;
+            float len = length(d);
+            float2 dn = len > 1e-6 ? d / len : float2(1.0, 0.0);
+            float v = dot(p - a, dn);
+            float vc = clamp(v, 0.0, len);
+            float h = length(p - (a + dn * vc));
+            float uu = len > 1e-6 ? vc / len : 0.0;
+            // Gaussian line integral: the perpendicular distance's kernel times the share of the line's mass within the ends
+            float perp = dn.x * (p.y - a.y) - dn.y * (p.x - a.x);
+            if (gFamily[k] == 0u)
+            {
+                float sigmaD = max(_Fam[0].w, 1e-3);
+                float k2 = 1.0 / (sigmaD * 1.41421356);
+                d0 += exp(-perp * perp / (2.0 * sigmaD * sigmaD)) * 0.5 * (Erf((len - v) * k2) - Erf(-v * k2));
+                if (h < h0) { h0 = h; u0 = uu; i0 = gIndex[k]; }
+            }
+            else
+            {
+                float sigmaD = max(_Fam[3].w, 1e-3);
+                float k2 = 1.0 / (sigmaD * 1.41421356);
+                d1 += exp(-perp * perp / (2.0 * sigmaD * sigmaD)) * 0.5 * (Erf((len - v) * k2) - Erf(-v * k2));
+                if (h < h1) { h1 = h; u1 = uu; i1 = gIndex[k]; }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (id.x >= (uint)_Size.x || id.y >= (uint)_Size.y) return;
+
+#ifdef ISOLINE_RAW
+    // float4(D, h, s at the nearest point, dir of the nearest segment) of the family the smoke names
+    bool ray = _RawFamily != 0;
+    float h = ray ? h1 : h0;
+    float4 raw = float4(ray ? d1 : d0, h, 0.0, 0.0);
+    if (h < NO_HIT)
+    {
+        Hit hit = Resolve(ray ? i1 : i0, ray ? u1 : u0);
+        raw.z = hit.s;
+        raw.w = hit.dir;
+    }
+    _Target[id.xy] = raw;
+#else
+    float3 light = 0.0;
+    if (h0 < NO_HIT) light += FamilyLight(0u, h0, u0, i0, d0);
+    if (h1 < NO_HIT) light += FamilyLight(1u, h1, u1, i1, d1);
+    float3 toned = 1.0 - exp(-_Shared.w * light);
+    float alpha = max(toned.r, max(toned.g, toned.b));
+    _Target[id.xy] = alpha > 0.0 ? float4(toned / alpha, alpha) : 0.0;
+#endif
+}
