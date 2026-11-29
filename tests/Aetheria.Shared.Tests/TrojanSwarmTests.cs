@@ -143,7 +143,7 @@ public class TrojanSwarmTests
     };
 
     // Re-pinned at region-chain-deck (the deal removed the zone-stream count draw and seats every dealt station, so each swarmless zone's stations and
-    // every later draw moved): linux-x64 seeds 1-6 measured on Yggdrasil, windows-x64 on Starfire; the old and new readings are in that commit.
+    // every later draw moved) and again for seeds 2-4 when the overflow seat began moving the roots of a zone with two or more massive roots apart: linux-x64 seeds 1-6 measured on Yggdrasil, windows-x64 on Starfire; the old and new readings are in those commits.
     // The generator's zones come out different on Windows than on Linux (measured; the cause is not traced), so the swarmless zones' digests are
     // per host class (ruling replays-per-host-class); the linux table above was computed on Yggdrasil. The windows table is the
     // same cut's tree measured on windows-x64 (at d0fc8adb7, where the linux table was set, it measured identically).
