@@ -8,11 +8,11 @@ using System.Linq;
 
 // What simulation time does to a run's region (ruling demo-chain-spans-the-region). The player's zone steps every game
 // step; every other zone's facilities are advanced to the player's zone's time at each Span boundary, by the span they
-// missed, and entering a zone settles it and records what the player saw of the zone left. It is a run's one driver:
-// nothing else steps a zone in play, advances an off-screen zone, writes a visit or writes a sighting. Time has no stored
+// missed, and its haulers fly that span (HaulRun.Fly); entering a zone settles it and records what the player saw of the zone left.
+// It is a run's one driver: nothing else steps a zone in play, advances an off-screen zone, writes a visit or writes a sighting. Time
+// has no stored state of its own: the player's zone's ExactTime is the region's time, an off-screen zone's span is that time minus its
 // own, and both persist in ZonePack.Time. Off screen only facilities run and haulers fly (the tick conjures nothing, ruling
 // economy-is-never-faked): thermal, combat and every other ship's flight are on-screen detail.
-// economy-is-never-faked): thermal, flight and combat are on-screen detail.
 public static class RegionClock
 {
     // Sim seconds between advances of the zones the player is not in. One advance per Span is about 2.3 ms on a 64-zone

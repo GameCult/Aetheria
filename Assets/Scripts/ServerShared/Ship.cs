@@ -58,6 +58,15 @@ public class Ship : Entity
     // read it (the screen warp centres on it); it is the sim's own position, so it needs no copy elsewhere.
     public float2 WormholePosition => _wormholePosition;
 
+    // Ends any wormhole animation and drops what waits on it: a ship moved between zones by another path is not still diving or
+    // emerging, and a handler parked on the dive must not run in the zone it was not parked for (HaulRun.Transfer is the caller).
+    public void EndWormholeAnimation()
+    {
+        _enteringWormhole = _exitingWormhole = false;
+        OnEnteredWormhole = null;
+        OnExitedWormhole = null;
+    }
+
     public event Action OnExitedWormhole;
     public event Action OnEnteredWormhole;
     
