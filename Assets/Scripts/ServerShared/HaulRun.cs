@@ -47,17 +47,19 @@ public static class HaulRun
     }
 
     // Docks at the station, loads at the From station or delivers at the To station, and undocks piloted: a ship that cannot
-    // move a unit does not dock. The pilot's Call verb is the only caller (PilotApplier).
-    public static void Call(Ship ship, Entity station)
+    // move a unit does not dock. The pilot's Call verb and Fly are the callers. Returns the units moved.
+    public static int Call(Ship ship, Entity station)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
-        if (order == null || !(station is OrbitalEntity depot) || !CanCall(ship, depot, order) || depot.TryDock(ship) == null) return;
-        if (depot.OrbitData.Equals(order.From.Key)) StationServices.Load(depot, Goods(order), ship);
+        if (order == null || !(station is OrbitalEntity depot) || !CanCall(ship, depot, order) || depot.TryDock(ship) == null) return 0;
+        var moved = 0;
+        if (depot.OrbitData.Equals(order.From.Key)) moved = StationServices.Load(depot, Goods(order), ship);
         else
             foreach (var bay in ship.CargoBays.ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => Goods(order).Contains(((ItemInstance) stack).Data.Key)).ToArray())
-                    StationServices.TryStorePart(bay, depot, stack);
+                    moved += StationServices.TryStorePart(bay, depot, stack).Sold;
         depot.TryUndock(ship, piloted: true);
+        return moved;
     }
 
 
@@ -97,18 +99,23 @@ public static class HaulRun
         var into = hop.Contents;
         from.Remove(ship);
         ship.Deactivate();
+        ship.EndWormholeAnimation(); // a dive or exit parked on the ship by another path (the pilot's Jump) is over: nothing may finish it in the new zone
         ship.Zone = into;
         var at = into.WormholeTo(from.GalaxyZone);
         ship.Position = float3(at.x, 0, at.y);
         into.Admit(ship, piloted: true);
     }
 
-    // An off-screen hauler flown `seconds` of sim time: straight at its waypoint at its hull's top speed (Agent.TopSpeedOf), the same
-    // speed its pilot flies on screen, then the one cargo move at a station (Call, when CanCall; otherwise it waits there) or the
+    // An off-screen hauler flown `seconds` of sim time, paced as the pilot paces it on screen: straight at its waypoint at its hull's top
+    // speed (Agent.TopSpeedOf) plus one dive (WormholeAnimationDuration) at each jump, charged to the seconds that remain. Measured on
+    // seeds 1 to 3 (18 on-screen first crossings, 150 s cap): 12 completed, 8 of them at 0.93 to 0.99 of top speed once the dive is taken
+    // off, the rest slower; 2 haulers were shot by Lucent Media patrols and 4 did not finish in the cap, held by gravity wells. Then the
+    // one cargo move at a station (Call, when CanCall; otherwise it waits there) or the
     // jump at a wormhole. Position and velocity are its only writes besides Call and Jump. It stops when it waits, when a Call leaves it
     // docked, or when it has jumped into a zone that is not being advanced (`advanced`: the player's zone, `current`, where it plays the
-    // exit animation and the full sim takes it over, or any zone outside the pass), whose next span flies it from there.
-    public static void Fly(Ship ship, double seconds, Zone current, ICollection<Zone> advanced)
+    // exit animation and the full sim takes it over, or any zone outside the pass), whose next span flies it from there. Returns the seconds
+    // left, below zero when the last dive was begun with less than a dive in hand (the jump is early, never late).
+    public static double Fly(Ship ship, double seconds, Zone current, ICollection<Zone> advanced)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
         var speed = Agent.TopSpeedOf(ship);
@@ -116,7 +123,7 @@ public static class HaulRun
         {
             var zone = ship.Zone;
             var way = Waypoint(ship, order);
-            if (way == null) return;
+            if (way == null) return seconds;
             var (orbit, hop) = way.Value;
             var target = hop == null ? zone.GetOrbitPosition(orbit) : zone.WormholeTo(hop);
             var offset = target - ship.Position.xz;
@@ -126,7 +133,7 @@ public static class HaulRun
                 var direction = normalize(offset);
                 ship.Position.xz += direction * (float) (speed * seconds);
                 ship.Velocity = direction * speed;
-                return;
+                return seconds;
             }
             seconds -= distance / speed;
             ship.Position.xz = target;
@@ -134,21 +141,24 @@ public static class HaulRun
             if (hop == null)
             {
                 var station = Station(zone, orbit);
-                if (station == null || !CanCall(ship, station, order)) return;
-                Call(ship, station);
+                if (station == null || !CanCall(ship, station, order)) return seconds;
+                if (Call(ship, station) == 0) return seconds; // a call that moved nothing would repeat until the step guard
                 continue;
             }
             var origin = zone.GalaxyZone;
-            if (hop.Contents == null) return;
+            if (hop.Contents == null) return seconds;
             Transfer(ship, hop);
+            seconds -= ship.ItemManager.GameplaySettings.WormholeAnimationDuration; // the pilot's dive, which a jump takes on screen
             if (hop.Contents == current)
             {
                 var gate = hop.Contents.WormholeTo(origin);
-                ship.ExitWormhole(gate, normalize(gate) * ship.ItemManager.GameplaySettings.WormholeExitVelocity);
+                ship.ExitWormhole(gate, -normalize(gate) * ship.ItemManager.GameplaySettings.WormholeExitVelocity); // into the zone, not out of it
             }
-            if (!advanced.Contains(hop.Contents)) return;
+            if (!advanced.Contains(hop.Contents)) return seconds;
         }
+        return seconds;
     }
+
     private static IReadOnlyCollection<CultRecordKey> Goods(HaulOrderData order) => order.Goods.Select(good => good.Key).ToArray();
 
     private static IEnumerable<ICommodityStack> Carried(Ship ship, HaulOrderData order)

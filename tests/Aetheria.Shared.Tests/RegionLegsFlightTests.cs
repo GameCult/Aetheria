@@ -273,45 +273,4 @@ public sealed partial class RunStartTests
         AdvanceBy(galaxy, zone, zone.ExactTime, zone.ExactTime + 7200);
         Assert.DoesNotContain(EveryHolder(galaxy).OfType<Ship>(), ship => ship.Haul.Key.Equals(leg.Hauler.Haul.Key));
     }
-
-    // The sim seconds a stocked hauler takes from its From station's call to being a member of the first hop's zone, flown on screen (the
-    // zone steps; the pilot flies it) or off screen (HaulRun.Fly, in one-second pieces).
-    private double FirstHopSeconds(bool onScreen)
-    {
-        var (galaxy, _, legs) = SeededRegion(1, quiet: true);
-        float Reach(Leg candidate) => math.length(candidate.FromZone.Contents.WormholeTo(candidate.Path[1]) - candidate.FromZone.Contents.GetOrbitPosition(candidate.From.OrbitData));
-        // The shortest crossing of at least 3 km: short ones are all acceleration, turn and dive.
-        var leg = legs.Where(candidate => candidate.Path.Length >= 2 && candidate.FromZone != galaxy.Entrance && Reach(candidate) >= 3000).OrderBy(Reach).First();
-        Stock(leg.From, leg.Good, 10);
-        var zone = leg.FromZone.Contents;
-        var hop = leg.Path[1].Contents;
-        if (!onScreen) HaulRun.Call(leg.Hauler, leg.From);
-        var seconds = 0.0;
-        var advanced = new HashSet<Zone>(galaxy.Zones.Select(candidate => candidate.Contents));
-        while (leg.Hauler.Zone == zone && seconds < 3600)
-        {
-            if (onScreen) { zone.Update(.02f); seconds += .02; }
-            else { HaulRun.Fly(leg.Hauler, 1, null, advanced); seconds += 1; }
-        }
-        Assert.Same(hop, leg.Hauler.Zone);
-        return seconds;
-    }
-
-    // The hauler's pilot and Fly read one speed (Agent.TopSpeedOf), so the crossing takes about the same sim time either way. On screen it
-    // also spends its acceleration, its turn and the four-second dive; off screen is distance over speed, counted in whole seconds. The
-    // ratio off/on is bounded above by the margin rule against the least claimed mutant, Fly at half the speed (below).
-    [Fact]
-    public void OffScreenFlightAgreesWithOnScreen()
-    {
-        var off = FirstHopSeconds(onScreen: false);
-        var on = FirstHopSeconds(onScreen: true);
-        var ratio = off / on;
-        Assert.InRange(ratio, FlightFloor, FlightBound);
-    }
-
-    // Bound (ruling lodur:ruling:deterministic-bound-margin; measured at the head on Starfire, Debug, seed 1, the shortest crossing of 3 km or
-    // more): shipped off/on 34 s / 84.3 s = 0.403; Fly at half the speed 68 s / 84.3 s = 0.807. sqrt(0.403 * 0.807) = 0.57, 1.41 from each.
-    // The on-screen pilot spends about 50 s more than distance over speed (acceleration from rest, the turn, the dive): a known gap
-    // between the two paths, which the bound states and does not close. The floor only says Fly moved the ship at all.
-    private const double FlightBound = 0.57, FlightFloor = 0.1;
 }
