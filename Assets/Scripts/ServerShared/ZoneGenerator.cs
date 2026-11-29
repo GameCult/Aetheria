@@ -368,24 +368,35 @@ public static class ZoneGenerator
 		        ? Math.Max(r.Empty ? 0f : Extent(r), (1 + GravityField.RingReach) * GravityField.Beta * r.Children.Where(Massive).Min(c => c.Distance))
 		        : Extent(r);
 	        // How far the roots must move apart for this root to take the station: 1 when it already clears.
-	        float Spacing(GeneratorPlanet r)
+	        float SpacingAt(GeneratorPlanet r, float at)
 	        {
 		        if (massiveRoots.Count < 2 || !massiveRoots.Contains(r)) return 1f;
 		        var nearest = massiveRoots.Where(o => o != r).Min(o => length(o.FixedPosition - r.FixedPosition));
-		        return Math.Max(1f, GravityField.Beta * GravityField.Beta * SeatDistance(r) / (GravityField.Reach * nearest) * (1 + 1e-3f));
+		        return Math.Max(1f, GravityField.Beta * GravityField.Beta * at / (GravityField.Reach * nearest) * (1 + 1e-3f));
 	        }
-	        var seats = new[]
+	        float Spacing(GeneratorPlanet r) => SpacingAt(r, SeatDistance(r));
+	        // The zone's boundary circle is fixed before any content, from its radius (zoneBoundary above), so the spacing must fit inside it: a
+	        // root may only take the station while moving every root outward by its spacing leaves the outermost one within the boundary.
+	        // The first kind with a root that fits seats it; if no root of any kind fits, the least spacing is taken, held at the boundary.
+	        var kinds = new[]
 	        {
 		        roots.Where(r => !r.Empty && !r.Children.Any(Massive) && (roots.Count > 1 || r.Children.Count > 0)).ToList(), // a lone childless root has nothing to orbit: the zone refuses
 		        roots.Where(r => r.Empty && r.Children.Any(Massive)).ToList(),
 		        roots.Where(r => !r.Empty && r.Children.Any(Massive)).ToList(),
-	        }.FirstOrDefault(kind => kind.Count > 0);
-	        var rootNode = seats?.OrderBy(Spacing).ThenByDescending(FamilyMass).First();
+	        };
+	        var outermost = roots.Max(r => length(r.FixedPosition));
+	        var fits = outermost <= 0f ? float.PositiveInfinity : Math.Max(1f, pack.Radius * zoneSettings.ZoneBoundaryRadius / outermost);
+	        var rootNode = kinds.Select(kind => kind.Where(r => Spacing(r) <= fits).OrderBy(Spacing).ThenByDescending(FamilyMass).FirstOrDefault()).FirstOrDefault(r => r != null);
+	        // No root fits beyond its ring group: the station then orbits at its root's family extent instead, the closest seat that clears the family.
+	        var tight = rootNode == null;
+	        if (tight)
+		        rootNode = kinds.SelectMany(kind => kind).Where(r => SpacingAt(r, Extent(r)) <= fits).OrderBy(r => SpacingAt(r, Extent(r))).ThenByDescending(FamilyMass).FirstOrDefault()
+			        ?? kinds.SelectMany(kind => kind).OrderBy(r => SpacingAt(r, Extent(r))).ThenByDescending(FamilyMass).FirstOrDefault();
 	        if (rootNode == null)
 		        throw new InvalidOperationException(
 			        $"Zone {galaxyZone.Name} must seat all {required} of its dealt stations, but it has no candidate orbit at all -- every planet in the zone is a parentless root.");
-	        var distance = SeatDistance(rootNode);
-	        var spacing = Spacing(rootNode);
+	        var distance = tight && !rootNode.Empty ? Extent(rootNode) : SeatDistance(rootNode);
+	        var spacing = Math.Min(SpacingAt(rootNode, distance), fits);
 	        if (spacing > 1f)
 		        foreach (var root in roots)
 		        {
