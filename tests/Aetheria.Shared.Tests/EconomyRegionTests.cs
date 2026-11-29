@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using GameCult.Caching;
@@ -83,29 +84,49 @@ public sealed class EconomyRegionTests
         var ranFed = fed.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output).ToList();
         Assert.NotEmpty(ranFed.Except(baseline.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output)));
         var idle = EconomyRegion.Report(new[] { fed }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Record).OrderBy(record => record, StringComparer.Ordinal).ToArray();
-        Assert.Equal(fed.Recipes.Where(recipe => !recipe.Ran).Select(recipe => $"seed 1 {recipe.Output}").OrderBy(record => record, StringComparer.Ordinal), idle);
+        Assert.Equal(fed.Recipes.Where(recipe => !recipe.Ran && !recipe.Final.Keys.All(stall => stall == Stall.Barren)).Select(recipe => $"seed 1 {recipe.Output}").OrderBy(record => record, StringComparer.Ordinal), idle);
         Assert.All(ranFed, output => Assert.DoesNotContain($"seed 1 {output}", idle));
     }
 
 
-    // With no extraction running, an idle recipe's cause is upstream, and no line blames cargo movement for it.
+    // The rigs and skimmers of the region are facilities with recipes of their own: with the ground worked, an idle refinery's cause is the
+    // ore that no haul leg brings it, and the report says extraction runs.
     [Fact]
-    public void IdleCauseIsNamedAndUpstreamWhenNothingIsExtracted()
+    public void ExtractionRunsAndTheIdleCauseIsTheHaulLeg()
     {
         var sample = EconomyRegion.Run(Root, 1, 0.05);
         Assert.True(sample.Extractors > 0);
-        Assert.True(sample.NoExtraction, "an extraction facility ran: the premise of this test is gone");
+        Assert.True(sample.ExtractorsRunning > 0, "no rig or skimmer started a cycle");
+        Assert.False(sample.NoExtraction);
         var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
         Assert.NotEmpty(idle);
-        // A recipe that draws raw ore says so; one that draws an intermediate names the idle recipe above it instead.
-        Assert.Contains(idle, message => message.Contains("no extraction runs"));
-        Assert.Contains(idle, message => message.Contains("whose recipe is itself idle"));
-        Assert.All(idle, message => Assert.Contains("missing ", message));
+        Assert.Contains(idle, message => message.Contains("whose recipe ran but whose units are not held where this one is made: no haul leg"));
+        Assert.All(idle, message => Assert.DoesNotContain("no extraction runs", message));
         Assert.All(idle, message => Assert.DoesNotContain("moves no cargo", message));
         var text = new StringWriter();
         EconomyRegion.Print(sample, text);
-        Assert.Contains("no extraction runs in the region: every downstream recipe starves", text.ToString());
+        Assert.Contains($"extraction runs in {sample.ExtractorsRunning} of {sample.Extractors} extraction facilities", text.ToString());
+        Assert.DoesNotContain("no extraction runs in the region", text.ToString());
         Assert.Contains("at least", text.ToString());
+    }
+
+    // With every extraction facility switched off, the report names it, and the idle cause is the idle extraction above.
+    [Fact]
+    public void NoExtractionIsNamedWhenNoRigStarts()
+    {
+        var sample = EconomyRegion.Run(Root, 1, 0.05, beforeRun: demo =>
+        {
+            foreach (var unit in demo.Galaxy.Zones.SelectMany(zone => zone.Contents.Entities).SelectMany(entity => entity.Equipment).ToList())
+                if (unit.Behaviors.OfType<Facility>().Any() && Production.RunList(demo.Cache, unit.EquippableItem.Data.Key).All(recipe => Recipes.IsRaw(demo.Cache, recipe)))
+                    unit.Enabled.Value = false;
+        });
+        Assert.True(sample.Extractors > 0);
+        Assert.True(sample.NoExtraction);
+        var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
+        Assert.Contains(idle, message => message.Contains("whose recipe is itself idle"));
+        var text = new StringWriter();
+        EconomyRegion.Print(sample, text);
+        Assert.Contains("no extraction runs in the region: every downstream recipe starves", text.ToString());
     }
 
     // Cause branches on hand-built samples, each the true cause of its own: the booted region has only one of them today.
@@ -143,6 +164,40 @@ public sealed class EconomyRegionTests
         var message = Message(sample, "Iron");
         Assert.Contains("no haul leg brings from outside", message);
         Assert.DoesNotContain("no extraction runs", message);
+    }
+
+    // A rig stalls as a whole, but a raw recipe the ground under it holds none of is Barren whatever the rig reads (Room once its bays fill):
+    // an ore no belt of the region holds is no fault of the chain.
+    [Fact]
+    public void ARigRecipeTheGroundLacksIsBarrenWhateverTheRigReads()
+    {
+        var lackedEverywhere = new List<CultRecordKey>();
+        var sample = EconomyRegion.Run(Root, 1, Hours, atEnd: demo =>
+        {
+            var holds = demo.Galaxy.Zones.SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>()).Select(station => new EntityHold(station)).ToList();
+            lackedEverywhere.AddRange(demo.Cache.GetAll<FieldKindData>().SelectMany(kind => kind.Yields).Select(yield => yield.Commodity.Key).Distinct()
+                .Where(ore => holds.All(hold => !(hold.Deposit(ore) > 0f))));
+        });
+        var lacking = sample.Recipes.Where(recipe => lackedEverywhere.Contains(recipe.OutputKey)).ToList();
+        Assert.NotEmpty(lacking);
+        // The premise: by the horizon the rigs' bays have filled, so the rigs themselves read Room.
+        Assert.Contains(sample.Recipes, recipe => recipe.Final.ContainsKey(Stall.Room));
+        Assert.All(lacking, recipe => Assert.Equal(new[] { Stall.Barren }, recipe.Final.Keys));
+        var faulted = EconomyRegion.Report(new[] { sample }).Select(fault => fault.Record).ToHashSet();
+        Assert.All(lacking, recipe => Assert.DoesNotContain($"seed 1 {recipe.Output}", faulted));
+    }
+
+    // A recipe on ground that holds none of its good is the placement's to fix (extraction-aware-placement), shown in the table and not
+    // a fault of the chain; one that is Barren in some facilities and stalled in others still is.
+    [Fact]
+    public void ARecipeOnlyBarrenIsNotAFault()
+    {
+        var barren = Recipe("Gold Ore", Stall.Barren);
+        var sample = Sample(0, barren, Recipe("Silver Ore", Stall.Inputs, 60, "Slag"));
+        Assert.Empty(EconomyRegion.Report(new[] { sample }).Where(fault => fault.Record == "seed 7 Gold Ore"));
+        Assert.Single(EconomyRegion.Report(new[] { sample }), fault => fault.Record == "seed 7 Silver Ore");
+        barren.Final[Stall.Inputs] = 1;
+        Assert.Contains("the ground it sits on holds none of its good", Message(sample, "Gold Ore"));
     }
 
     [Fact]
