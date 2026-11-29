@@ -135,9 +135,9 @@ public class TrojanSwarmTests
     private static readonly Dictionary<uint, string> LinuxBaseDigest = new Dictionary<uint, string>
     {
         [1] = "dcebeb47ac1c59bb0f8f73e8504014bdb363f78ad08eabc7796a0208de438b96",
-        [2] = "bd7c5a3ea11fc31d52c0b215a707e0a8b974f3f2f8638bc8ec63dccbe7aa9b3c",
-        [3] = "a4fc1f097e32f6fb6c5a4ed561bfad9d6d637fc525cc64c08a52dbb4c52543f5",
-        [4] = "a80282050567f0adf367f49b17f21ad2830452b830aa7eff503bc7c51e8afd42",
+        [2] = "79808bd63d6d876097b27805ffcb221050c4d6ac42c91f3933d2be46c4dad803",
+        [3] = "515554c99eb0259134138bc3b496d3bb0afc488dc9efdaed1cd6d79eee270d80",
+        [4] = "814b146ce255f821087cbc1c102d16e6247d0e429d3985c5f2b69fe5531def1c",
         [5] = "373cc2c52f4def302a97969db571af32334676978e26998166cd0cfb282208dc",
         [6] = "332b3a84ca40898681506c6cdb208d625739408f5552519160e1945112b79353",
     };
@@ -153,9 +153,9 @@ public class TrojanSwarmTests
         ["windows-x64"] = new Dictionary<uint, string>
         {
             [1] = "74ffae158aa8e3ab9a10239f3d97cfce352c0f622836d393768ef0b801be22c2",
-            [2] = "c18990e53277e8f5c240ce10828dc693777670be082f7e149e51a75a96acf5ae",
-            [3] = "8da34a1f58f5977e31bfd0beb5dd7b2da3715ca908d2f1b19559ff2ee8f93744",
-            [4] = "2469eacc7e0b2058dd391653b45169624f6ad66e558a602aa26ee3ba56fd9b20",
+            [2] = "2072e67adfbe4635934b20cf1abe0306d5184042fd081899eab36fd2dff32e03",
+            [3] = "4beb6475d3d777a505c30d3bcf0d148497ce951454146313797085a4d6f5e615",
+            [4] = "ff37d9ec97a3b56a99f6bb09329c2bb5ea14981e48ea270c508ef636af36e8b7",
             [5] = "e7ff9fd51d3bde839bc4a9b8d1dca05bcc4b1a467b99f29796d01ef102af54d7",
             [6] = "42298028cf78a5e5428418cb4017278a0260e515d9e2b11bad50f48e83ccf91a",
         },
