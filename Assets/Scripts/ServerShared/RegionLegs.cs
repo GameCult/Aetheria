@@ -42,7 +42,7 @@ public static class RegionLegs
         foreach (var (zone, station, makes) in stations)
         {
             if (station.Faction == null) continue;
-            foreach (var good in StationWants.Drawable(station).Where(good => !makes.Contains(good)).OrderBy(good => good.Value, StringComparer.Ordinal))
+            foreach (var good in StationWants.Consumed(station).Where(good => !makes.Contains(good)).OrderBy(good => good.Value, StringComparer.Ordinal))
             {
                 // The nearest producer of its own faction by jumps, then zone index, then entity order (the list's order: the first
                 // of equals wins).

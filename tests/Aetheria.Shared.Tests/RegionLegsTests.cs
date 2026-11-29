@@ -44,6 +44,7 @@ public sealed partial class RunStartTests
                 Assert.Same(At(order.From.Key).Faction, At(order.To.Key).Faction);
                 Assert.Equal(order.Goods.Select(good => good.Key.Value).OrderBy(v => v, StringComparer.Ordinal), order.Goods.Select(good => good.Key.Value));
                 Assert.Empty(order.Goods.Select(good => good.Key).Intersect(StationWants.Makes(At(order.To.Key))));
+                Assert.Empty(order.Goods.Select(good => good.Key).Except(StationWants.Consumed(At(order.To.Key))));
             }
             var expectedGoods = 0;
             for (var s = 0; s < stations.Length; s++)
@@ -51,7 +52,7 @@ public sealed partial class RunStartTests
                 var (zone, station) = stations[s];
                 if (station.Faction == null) continue;
                 var makes = StationWants.Makes(station);
-                foreach (var good in StationWants.Drawable(station).Where(good => !makes.Contains(good)))
+                foreach (var good in StationWants.Consumed(station).Where(good => !makes.Contains(good)))
                 {
                     var producers = stations.Select((x, index) => (x.Zone, x.Station, index)).Where(x => x.Station != station && x.Station.Faction == station.Faction
                         && StationWants.Makes(x.Station).Contains(good)).ToArray();
@@ -63,8 +64,8 @@ public sealed partial class RunStartTests
                 }
             }
             Assert.Equal(expectedGoods, orders.Sum(order => order.Goods.Count));
-            // Seeds 1 to 97 hold the whole range the spec probed: dozens of orders, and legs that jump.
-            Assert.InRange(orders.Length, 20, 80);
+            // Seeds 1 to 97: a dozen to several dozen orders (a crew-only good has none), and legs that jump.
+            Assert.InRange(orders.Length, 10, 80);
         }
     }
 }
