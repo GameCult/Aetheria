@@ -151,7 +151,8 @@ def sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
 dll = os.path.join(out, "bin", "aetheria_text_probe.dll")
 dump = sh("x86_64-w64-mingw32-objdump", "-p", dll).splitlines()
 imports = [l.split(":", 1)[1].strip() for l in dump if "DLL Name:" in l]
-exports = sorted(l.split()[-1] for l in dump if l.strip().startswith("[") and "+base" in l)
+import re
+exports = sorted(m.group(1) for l in dump for m in [re.match(r"\s*\[\s*\d+\]\s+\+base\[\s*\d+\]\s+[0-9a-f]+\s+(\S+)\s*$", l)] if m)
 items_full = open(os.path.join(work, "items-full.txt")).read().split()
 items_kept = open(os.path.join(work, "items-kept.txt")).read().split()
 dict_bytes = 0
