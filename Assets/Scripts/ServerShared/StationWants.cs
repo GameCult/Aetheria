@@ -50,8 +50,8 @@ public static class StationWants
     {
         var silos = station.CargoBays.Where(bay => bay.Data is SiloData).ToArray();
         if (silos.Length == 0) return null;
-        var outputs = FacilityRecipes(station).Select(recipe => recipe.Output.Key).ToArray();
-        if (outputs.Length == 0) return null;
+        var outputs = Makes(station);
+        if (outputs.Count == 0) return null;
         var slots = outputs.Concat(Ordered(station)).Distinct().Count();
         var cells = silos.Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
         var stack = station.ItemManager.ItemData.Get<SimpleCommodityData>(good)?.MaxStack ?? 0;
@@ -80,11 +80,20 @@ public static class StationWants
         }
     }
 
-    private static HashSet<CultRecordKey> Drawn(Entity station)
+    private static HashSet<CultRecordKey> Drawn(Entity station) => Draws(station, startableOnly: true);
+
+    // Every good the station may draw: what its installed recipe facilities draw, startable or not (what a seeded haul leg may bring it, which
+    // does not wait for room), and what its crew eats. The one reader of what gear could use; Drawn is the startable part.
+    public static IReadOnlyCollection<CultRecordKey> Drawable(Entity station) => Draws(station, startableOnly: false);
+
+    // The goods its installed recipe facilities make: the set Allocation builds.
+    public static IReadOnlyCollection<CultRecordKey> Makes(Entity station) => FacilityRecipes(station).Select(recipe => recipe.Output.Key).ToHashSet();
+
+    private static HashSet<CultRecordKey> Draws(Entity station, bool startableOnly)
     {
         var catalog = station.ItemManager.ItemData;
         var wants = new HashSet<CultRecordKey>();
-        foreach (var recipe in FacilityRecipes(station).Where(recipe => CanStart(station, recipe)))
+        foreach (var recipe in FacilityRecipes(station).Where(recipe => !startableOnly || CanStart(station, recipe)))
             foreach (var draw in Production.Draws(catalog, recipe))
                 wants.Add(draw);
         // What its crew eats: the table of every habitation unit that runs (the module defines what and how much it consumes).

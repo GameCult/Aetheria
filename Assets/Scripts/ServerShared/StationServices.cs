@@ -141,15 +141,17 @@ public static class StationServices
         return new SaleResult(stored, offered, stored < offered ? SaleRefusal.NoRoom : SaleRefusal.None);
     }
 
-    // The station's silo bays giving the ship the units of `goods` they hold, as far as the ship's bays take them. The one writer
-    // of a station-to-hauler move; a hauler docks to call it (ruling docking-is-enclosed-bays). Returns the units moved.
+    // The bays where the station's outputs land (StationWants.OutputBays: its silo, or every bay with no silo) giving the ship the units of
+    // `goods` they hold, as far as the ship's bays take them. The one writer of a station-to-hauler move; a hauler docks to call it (ruling
+    // docking-is-enclosed-bays). Returns the units moved.
     public static int Load(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship)
     {
         var into = ship.CargoBays.ToArray();
         var loaded = 0;
-        foreach (var silo in station.CargoBays.Where(bay => bay.Data is SiloData).ToArray())
-            foreach (var stack in silo.Cargo.Keys.OfType<ICommodityStack>().Where(stack => goods.Contains(((ItemInstance) stack).Data.Key)).ToArray())
-                loaded += MoveParts(silo, into, stack, null);
+        foreach (var good in goods)
+            foreach (var bay in StationWants.OutputBays(station, good).ToArray())
+                foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(good)).ToArray())
+                    loaded += MoveParts(bay, into, stack, null);
         return loaded;
     }
 
