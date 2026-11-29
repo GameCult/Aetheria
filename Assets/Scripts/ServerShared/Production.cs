@@ -98,23 +98,11 @@ public static class Production
         return need;
     }
 
-    // The units per sim second of the list's ore recipes the ground holds: the expected output of Advance's deposit pick, so the one
-    // rate an ore rig runs at off screen and works the rocks at on screen. Each recipe i weighs D_i = hold.Deposit(output_i); it is
-    // picked in proportion to D_i / OutputCount_i and makes OutputCount_i units in Cycle_i seconds, so the rate is
-    // sum D_i / sum (D_i x Cycle_i / OutputCount_i). 0 when the list holds no ore the ground has.
-    public static double OreRate(CultCache catalog, IReadOnlyList<RecipeData> runList, IProductionHold hold)
-    {
-        double deposit = 0, seconds = 0;
-        foreach (var recipe in runList)
-        {
-            if (!(catalog.Get(recipe.Output) is SimpleCommodityData output) || !FieldKinds.IsOre(catalog, output)) continue;
-            var held = hold.Deposit(recipe.Output.Key);
-            if (!(held > 0f)) continue;
-            deposit += held;
-            seconds += held * recipe.Cycle / Math.Max(1, recipe.OutputCount);
-        }
-        return seconds > 0 ? deposit / seconds : 0;
-    }
+    // Which raw recipe a facility works next, the one owner of that choice on screen and off: an index into runList by a stable pick
+    // on the cycles started so far, each recipe weighing its good's deposit per unit made (so the units of each held good come in
+    // proportion to its deposit); -1 when the ground holds none. Advance starts from it, and an ore rig on screen works the rocks of it.
+    public static int Pick(IReadOnlyList<RecipeData> runList, long cycles, IProductionHold hold) =>
+        FieldKinds.Pick($"extract:{cycles}", runList.Select(recipe => (double) hold.Deposit(recipe.Output.Key) / Math.Max(1, recipe.OutputCount)).ToArray());
 
     // The facility's state after `seconds` of sim time, and why it is not advancing. An idle facility (run null or Progress 0)
     // starts the first recipe after the cursor, wrapping, whose units the hold grants and whose output the hold has room for
@@ -124,8 +112,7 @@ public static class Production
     // same call, so a long span runs several cycles (the rule that makes one span equal as many steps as it covers); time that no cycle
     // can start is dropped. A facility with nothing to start writes nothing.
     // A raw recipe takes from the ground: it starts only where the hold's Deposit of its good is positive. A list of raw recipes starts
-    // at a pick (FieldKinds.Pick on the cycles started so far) weighted by each good's deposit per unit made, so the units of each held
-    // raw good come in proportion to its deposit, and a list whose ground holds none reads Barren and writes nothing.
+    // at Pick, and a list whose ground holds none reads Barren and writes nothing.
     public static (FacilityRun run, Stall stall) Advance(CultCache catalog, IReadOnlyList<RecipeData> runList, FacilityRun run,
         double seconds, IProductionHold hold)
     {
@@ -145,9 +132,8 @@ public static class Production
                 var cursor = run == null ? -1 : IndexOf(runList, run.Recipe.Key);
                 if (raw)
                 {
-                    // The cursor sits one before the pick, so the pick is the first candidate: units of each held good come in
-                    // proportion to its deposit (a cycle makes OutputCount units, hence the weight per unit made).
-                    var pick = FieldKinds.Pick($"extract:{cycles}", runList.Select(recipe => (double) hold.Deposit(recipe.Output.Key) / Math.Max(1, recipe.OutputCount)).ToArray());
+                    // The cursor sits one before the pick, so the pick is the first candidate.
+                    var pick = Pick(runList, cycles, hold);
                     if (pick < 0) return (run, Stall.Barren);
                     cursor = pick - 1;
                 }

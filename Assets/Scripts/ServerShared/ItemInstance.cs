@@ -98,7 +98,7 @@ public class EquippableItem : CraftedItemInstance
     [JsonProperty("powerTier"), Key(12)] public int PowerTier = PowerTiers.Unassigned;
 
     // A facility's cycle in progress: per-unit installation state like PowerTier, null on everything but a facility that has started
-    // a cycle. Its one writer is Facility.Execute, storing Production.Advance's result. 13 is CompoundCommodity's, so 14.
+    // a cycle. Its one writer is Facility, storing Production.Advance's result (off screen by span, on screen for a list that is not ore). 13 is CompoundCommodity's, so 14.
     [JsonProperty("run"), Key(14)] public FacilityRun Run;
 
     // The population a habitation unit houses: per-unit installation state like Run, null on everything but a habitation unit that has

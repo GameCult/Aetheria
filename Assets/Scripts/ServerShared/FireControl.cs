@@ -1830,14 +1830,18 @@ public static class FireControl
     // and never stored. A shot with no Source (a mine) yields nothing. The units go to the shooter's cargo bays in
     // stacks; what does not fit, or everything when the shooter has left the zone, floats at the rock (ruling
     // mining-overflow-floats).
+    // `only` restricts the rock to paying one ore (a rig working the rocks of the ore its pick named: Facility.Work), and `landing` is
+    // the bays the units go to instead of all of the shooter's (the station's output bays); the player's mining passes neither.
     // Draw order: the Bernoulli, then one draw per unit.
-    public static void Extract(Zone zone, ChunkId chunk, float absorbed, Entity shooter, Random dice)
+    public static void Extract(Zone zone, ChunkId chunk, float absorbed, Entity shooter, Random dice, CultRecordKey? only = null,
+        IEnumerable<EquippedCargoBay> landing = null)
     {
         if (shooter == null || !(absorbed > 0f)) return;
         var settings = zone.Settings;
         var belt = zone.AsteroidBelts[chunk.Field];
         var catalog = shooter.ItemManager.ItemData;
         var ores = FieldKinds.Yield(belt.Data.Kind, zone.GalaxyZone?.Province?.Type ?? default, catalog);
+        if (only != null) ores = ores.Where(ore => ore.Commodity.Key.Equals(only.Value)).ToArray();
         if (ores.Length == 0) return;
 
         var size = belt.Data.Asteroids[chunk.Index].Size;
@@ -1876,7 +1880,7 @@ public static class FireControl
                 var stack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = Math.Min(left, maxStack) };
                 // A partial store leaves the remainder in Quantity and returns false, so the next bay is offered the rest.
                 var stored = false;
-                if (present) foreach (var bay in shooter.CargoBays) if (stored = bay.TryStore(stack)) break;
+                if (present) foreach (var bay in landing ?? shooter.CargoBays) if (stored = bay.TryStore(stack)) break;
                 if (!stored)
                 {
                     adrift += stack.Quantity;

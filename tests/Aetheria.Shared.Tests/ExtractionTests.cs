@@ -80,7 +80,11 @@ public sealed class ExtractionTests : IDisposable
         _cache.Upsert(new HullData
         {
             Name = "Test Yard", HullType = HullType.Station, Shape = Solid(8, 8), Price = 1, Durability = 10, Mass = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(2, 2), Transform = "Fa.1" } }
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(2, 2), Transform = "Fa.1" },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 0), Shape = Solid(2, 2), Transform = "Fa.2" }
+            }
         });
         _cache.Upsert(new CargoBayData { Name = "Crate", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
         _cache.Upsert(new CargoBayData { Name = "Vault", Shape = new Shape(), InteriorShape = Solid(12, 12), Price = 20, Durability = 4 });
@@ -155,28 +159,6 @@ public sealed class ExtractionTests : IDisposable
 
 
     private const double PerUnitBound = 2.28;
-
-    // OreRate is what the pick averages to, whatever the counts and cycles: units made over 40000 s against it. Shipped reading about 1;
-    // without the division by OutputCount in OreRate it would claim half the rate (2.0 the other way), so the bound is 1.41.
-    [Fact]
-    public void OreRateIsWhatAdvanceAverages()
-    {
-        var a = Raw("Fix Rate A", 1, 10);
-        var b = Raw("Fix Rate B", 8, 40);
-        var kind = new FieldKindData { Name = "Fix Rate Field", CrossSection = 1f, GenerationWeight = 0f };
-        kind.Yields.Add(new FieldYield { Commodity = new CultRecordRef<SimpleCommodityData>(a.Output.Key), Abundance = 1f });
-        kind.Yields.Add(new FieldYield { Commodity = new CultRecordRef<SimpleCommodityData>(b.Output.Key), Abundance = 1f });
-        _cache.Upsert(kind);
-        var ground = new Ground { Deposits = { [a.Output.Key] = 3f, [b.Output.Key] = 1f } };
-        var rate = Production.OreRate(_cache, new[] { a, b }, ground);
-        Assert.Equal(4.0 / (3 * 10 / 1.0 + 1 * 40 / 8.0), rate, 6);
-        Production.Advance(_cache, new[] { a, b }, null, 40000, ground);
-        var made = ground.Held(a.Output.Key) + ground.Held(b.Output.Key);
-        Assert.InRange(made / 40000.0 / rate, 1 / OreRateBound, OreRateBound);
-        Assert.Equal(0.0, Production.OreRate(_cache, new[] { a, b }, new Ground()));
-    }
-
-    private const double OreRateBound = 1.41;
 
     [Fact]
     public void UnheldGoodNeverStarts()
@@ -253,7 +235,7 @@ public sealed class ExtractionTests : IDisposable
 
     // A zone of a sun, one belt of each count of rocks (kind `fields[i]`), `giants` gas giants, and a Test Yard station holding the
     // named facility and bay.
-    private World Build(string facility, int[] beltRocks, FieldKindData[] fields = null, int giants = 0, string bay = "Vault")
+    private World Build(string facility, int[] beltRocks, FieldKindData[] fields = null, int giants = 0, string bay = "Vault", bool silo = false)
     {
         var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
         var sunOrbit = _cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
@@ -289,6 +271,7 @@ public sealed class ExtractionTests : IDisposable
         var station = new OrbitalEntity(items, zone, Mint(items, "Test Yard"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint(items, facility), new int2(0, 0)));
         Assert.True(station.TryEquip(Mint(items, bay), new int2(4, 4)));
+        if (silo) Assert.True(station.TryEquip(Mint(items, "Silo"), new int2(2, 0)));
         zone.Admit(station, piloted: false);
         var unit = station.Equipment.First(equipped => equipped.Behaviors.Any(behavior => behavior is Facility));
         world.Items = items;
@@ -312,30 +295,36 @@ public sealed class ExtractionTests : IDisposable
 
     private int Units(World world) => world.Hold.Held(_oreA) + world.Hold.Held(_oreB);
 
+    // The rig works the rocks, rocks taking turns: over 120 s of cycles of 2 s, rocks of the belt are worn at the same time (a rig that
+    // hammered the first whole rock would hold one worn rock at a time), the units land in the bays, and the unit's FacilityRun is untouched.
     [Fact]
     public void OnScreenRigWearsRocks()
     {
-        var world = Build("Extraction Rig", new[] { 3 });
-        var first = new ChunkId(world.Belts[0], 0);
-        var second = new ChunkId(world.Belts[0], 1);
-        var yield = world.Zone.Settings.AsteroidYield.Evaluate(.5f);
-        var steps = 0;
-        while (world.Zone.ChunkExists(first) && steps++ < 60000) world.Zone.Update(SimClock.GameStep);
-        Assert.False(world.Zone.ChunkExists(first), "the first whole rock in index order broke");
-        Assert.True(world.Zone.ChunkExists(second));
-        Assert.Equal(world.Zone.AsteroidBelts[world.Belts[0]].UndamagedSize(1, world.Zone.Settings), world.Zone.ChunkRadius(second));
+        var world = Build("Extraction Rig", new[] { 20 });
+        var belt = world.Zone.AsteroidBelts[world.Belts[0]];
+        var rocks = Enumerable.Range(0, 20).Select(index => new ChunkId(world.Belts[0], index)).ToArray();
+        var worn = 0;
+        for (var second = 0; second < 120; second++)
+        {
+            Step(world, 1);
+            worn = Math.Max(worn, rocks.Count(rock => world.Zone.ChunkExists(rock) && world.Zone.ChunkRadius(rock) < belt.UndamagedSize(rock.Index, world.Zone.Settings)));
+        }
+        Assert.InRange(worn, WornLow, 20);
         Assert.Null(world.Unit.Run);
         Assert.Equal(Stall.None, world.Facility.Stall);
-        var units = Units(world);
-        Assert.InRange(units, 1, (int) Math.Ceiling(yield) + 2);
-        Assert.Equal(units, world.Hold.Held(_oreA) + world.Hold.Held(_oreB));
+        Assert.InRange(Units(world), 30, 90);
     }
+
+    // At 120 s the units are 53 of the 60 owed at half a unit a second; rocks worn at once peaked at about 9 where a first-rock rig holds 1: the bound sits
+    // between by the margin rule, 3.
+    private const int WornLow = 4;
 
     private (double totals, double shares, int on, int off) ReadAgreement()
     {
         const double seconds = 600;
-        var on = Build("Extraction Rig", new[] { 40 });
-        var off = Build("Extraction Rig", new[] { 40 });
+        // Two belts of different ores: A 3 to 1 with B, and B alone, so the ground holds A 15 rock-yields, B 25.
+        var on = Build("Extraction Rig", new[] { 20, 20 }, new[] { _field, _fieldB });
+        var off = Build("Extraction Rig", new[] { 20, 20 }, new[] { _field, _fieldB });
         Step(on, seconds);
         for (var at = 1; at <= seconds / RegionClock.Span; at++) off.Zone.AdvanceTo(at * RegionClock.Span);
         var shareOn = (double) on.Hold.Held(_oreA) / Units(on);
@@ -352,10 +341,11 @@ public sealed class ExtractionTests : IDisposable
         Assert.InRange(shares, ShareLow, ShareHigh);
     }
 
-    // Shipped readings: total units on screen over off 0.953 (286 over 300; the Bernoulli of each step's owed fraction is a Poisson count, one
-    // sigma about 6%), and the on-screen share of the first ore over the off-screen one 1.064. Claimed mutants: the rate doubled (about 1.9)
-    // or halved (about 0.48) gives 1.35 and 0.68; ore drawn evenly instead of by the ground (share ratio about 0.67) gives 0.84.
-    private const double RateLow = 0.68, RateHigh = 1.35, ShareLow = 0.84, ShareHigh = 1.3;
+    // Shipped readings: total units on screen over off 0.953 at one belt (the Bernoulli of each step's owed fraction is a Poisson count, one
+    // sigma about 6%), and, in the zone of two belts, the first ore's share on screen over off. Claimed mutants: the rate doubled (about
+    // 1.9) or halved (about 0.48) gives 1.35 and 0.68; a rig that works the first belt only (A's share 0.75 where the ground holds 0.375,
+    // a ratio of 2) gives 1.41.
+    private const double RateLow = 0.68, RateHigh = 1.35, ShareLow = 0.71, ShareHigh = 1.41;
 
     [Fact]
     public void RigStopsWhenFull()
@@ -374,6 +364,43 @@ public sealed class ExtractionTests : IDisposable
         Assert.Equal(Stall.Room, off.Facility.Stall);
         Assert.Equal(0, Units(off));
         Assert.Equal(2.0, off.Unit.Run.Progress);
+    }
+
+    // Where a rig's ore lands is where Advance's put lands it: the silo, up to its share of each good, and never the station's other bays.
+    [Fact]
+    public void RigLandsInTheSilosShare()
+    {
+        var world = Build("Extraction Rig", new[] { 20 }, silo: true);
+        var silo = world.Station.CargoBays.Single(bay => bay.Data is SiloData);
+        var vault = world.Station.CargoBays.Single(bay => !(bay.Data is SiloData));
+        var shareA = StationWants.Allocation(world.Station, _oreA).Value;
+        var shareB = StationWants.Allocation(world.Station, _oreB).Value;
+        Step(world, 3000);
+        Assert.Equal(0, vault.Count(_oreA) + vault.Count(_oreB));
+        Assert.True(silo.Count(_oreA) > 0 && silo.Count(_oreB) > 0, $"silo holds {silo.Count(_oreA)} and {silo.Count(_oreB)}");
+        Assert.InRange(silo.Count(_oreA), 0, shareA);
+        Assert.InRange(silo.Count(_oreB), 0, shareB);
+        // 3000 s at half a unit a second is 1500 units, far past the shares: the cycle of the ore whose share fills first holds its batch
+        // for room, as Advance's put does, and the rig stands there.
+        Assert.Equal(Stall.Room, world.Facility.Stall);
+        Assert.True(silo.Count(_oreA) == shareA || silo.Count(_oreB) == shareB, $"A {silo.Count(_oreA)} of {shareA}, B {silo.Count(_oreB)} of {shareB}");
+    }
+
+    // A design that lists ore and volatiles: on screen the ore goes by the rocks and the volatile by its recipe, never the ore by the pick.
+    [Fact]
+    public void MixedListSplitsOnScreen()
+    {
+        var methane = _cache.Get<RecipeData>(RecipeData.KeyOf(Good("Methane")));
+        methane.Facility = new CultRecordRef<ItemData>(Design("Extraction Rig"));
+        _cache.Upsert(typeof(RecipeData), methane, RecipeData.KeyOf(Good("Methane")));
+        var world = Build("Extraction Rig", new[] { 20 }, giants: 1);
+        var belt = world.Zone.AsteroidBelts[world.Belts[0]];
+        Step(world, 120);
+        Assert.True(world.Hold.Held(Good("Methane")) > 0, "the volatile runs its recipe");
+        Assert.Equal(RecipeData.KeyOf(Good("Methane")), world.Unit.Run.Recipe.Key);
+        Assert.True(Units(world) > 0, "the ore comes by the rocks");
+        Assert.Contains(Enumerable.Range(0, 20), index => !world.Zone.ChunkExists(new ChunkId(world.Belts[0], index))
+            || world.Zone.ChunkRadius(new ChunkId(world.Belts[0], index)) < belt.UndamagedSize(index, world.Zone.Settings));
     }
 
     // A skimmer runs its recipe in both paths, so a span of steps and a span of time read alike, byte for byte.

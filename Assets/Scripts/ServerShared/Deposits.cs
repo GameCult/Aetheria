@@ -21,7 +21,7 @@ public class AtmosphereData
 
 // The one owner of what a zone's ground holds (ruling auto-mining-is-off-screen-only): the goods an ore rig mines or a skimmer
 // skims, in units, derived from the zone's bodies and never stored. Production.Advance picks its raw recipes by it off screen,
-// and Production.OreRate reads it for the rate on screen.
+// and an ore rig on screen works the rocks of the ore Production.Pick names from it.
 public static class Deposits
 {
     // The atmosphere every gas giant draws on, until a giant authors its own.
