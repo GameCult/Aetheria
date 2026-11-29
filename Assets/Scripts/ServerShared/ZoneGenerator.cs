@@ -376,7 +376,7 @@ public static class ZoneGenerator
 	        }
 	        var seats = new[]
 	        {
-		        roots.Where(r => !r.Empty && !r.Children.Any(Massive)).ToList(),
+		        roots.Where(r => !r.Empty && !r.Children.Any(Massive) && (roots.Count > 1 || r.Children.Count > 0)).ToList(), // a lone childless root has nothing to orbit: the zone refuses
 		        roots.Where(r => r.Empty && r.Children.Any(Massive)).ToList(),
 		        roots.Where(r => !r.Empty && r.Children.Any(Massive)).ToList(),
 	        }.FirstOrDefault(kind => kind.Count > 0);
