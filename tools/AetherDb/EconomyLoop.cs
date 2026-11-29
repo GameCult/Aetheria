@@ -365,8 +365,8 @@ public sealed class DemoArena : IDisposable
     // The refinery that buys a sortie's ore, and the trade hub that holds ore for onward haul.
     public OrbitalEntity Processing, Zenith;
 
-    // The demo's hauler flies orders on screen and has no span-side model (follow-up drain-haul-throughput; off-screen hauling is
-    // region-haul-legs): the harnesses that measure facilities take it out of the arena before anything else. Returns how many.
+    // The drain stage's own spans move no haul (follow-up drain-haul-throughput), so it takes the demo's hauler out of the arena before
+    // anything else. The region view does not park: RegionClock.Advance flies every hauler. Returns how many.
     public int ParkHaulers()
     {
         var haulers = Arena.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
