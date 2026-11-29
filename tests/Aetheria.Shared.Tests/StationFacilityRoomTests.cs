@@ -56,6 +56,22 @@ public sealed class StationFacilityRoomTests
         if (hull.HullType == HullType.Station) Assert.Contains(hull.Hardpoints, row => row.Type == HardpointType.Facility);
     }
 
+    // The census counts the Crew Quarters' row: with Zenith's rows cut to its kind's own facility (in memory), the faults name the Crew
+    // Quarters and nothing else; with the second row back they are empty.
+    [Fact]
+    public void TheCensusCountsTheCrewQuartersRow()
+    {
+        using var cache = RestoredHullsTests.OpenCatalog();
+        var zenith = Assert.Single(cache.GetAll<HullData>(), hull => hull.Name == "Zenith");
+        Assert.Empty(StationKinds.FacilityRoomFaults(cache));
+        var rows = zenith.Hardpoints.Where(row => row.Type == HardpointType.Facility).ToArray();
+        Assert.Equal(2, rows.Length);
+        zenith.Hardpoints.Remove(rows[1]);
+        var faults = StationKinds.FacilityRoomFaults(cache);
+        Assert.NotEmpty(faults);
+        Assert.All(faults, line => Assert.Contains("Crew Quarters", line));
+    }
+
     // Positive control: Zenith's Facility rows taken away (in memory, on a read-only catalog), the census names the hull, a kind it
     // serves and that kind's facility.
     [Fact]

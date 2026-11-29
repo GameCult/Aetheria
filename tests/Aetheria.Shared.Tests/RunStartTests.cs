@@ -155,6 +155,19 @@ public sealed partial class RunStartTests : IDisposable
     private bool IsInstalledPlant(FactionProductData product) =>
         product.NotOffered && _cache.Get(product.Design) is EquippableItemData design && design.HardpointType == HardpointType.Facility;
 
+    // The reach rule's one exemption is station plant: the Crew Quarters' product is, a not-offered product of interior gear is not, and an
+    // offered product of Facility gear is not (it is a draw like any other).
+    [Fact]
+    public void TheReachExemptionIsStationPlantOnly()
+    {
+        var quarters = _cache.Get<FactionProductData>(new CultRecordKey("product:habitation:crew-quarters"));
+        Assert.True(IsInstalledPlant(quarters));
+        var heater = _cache.GetAll<GearData>().First(LoadoutGenerator.IsHeater);
+        var heaterRef = new CultRecordRef<CraftedItemData>(_cache.RefOf(heater).Key);
+        Assert.False(IsInstalledPlant(new FactionProductData { Name = "Hidden Heater", Design = heaterRef, Manufacturer = quarters.Manufacturer, NotOffered = true }));
+        Assert.False(IsInstalledPlant(new FactionProductData { Name = "Offered Quarters", Design = quarters.Design, Manufacturer = quarters.Manufacturer, NotOffered = false }));
+    }
+
     private string Maker(FactionProductData product) => product == null ? "nobody" : _cache.Get(product.Manufacturer)?.Name ?? "nobody";
 
     // Every faction's stations, in a main-sector galaxy, carry a heater and a reactor, and nothing, equipped or
