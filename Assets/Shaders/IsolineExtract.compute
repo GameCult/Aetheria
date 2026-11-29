@@ -76,7 +76,6 @@ void Curve(uint3 id : SV_DispatchThreadID)
 }
 
 // One cell's corners, in the order (x, y), (x+1, y), (x+1, y+1), (x, y+1); edges 0..3 join corners 0-1, 1-2, 3-2, 0-3.
-static uint gIdx[4];
 static float2 gPos[4];
 static float gVal[4];       // the scalar being contoured: d for contours, the cell-unwrapped theta for rays
 static float gS[4];
@@ -87,13 +86,14 @@ static const uint2 kEdge[4] = { uint2(0, 1), uint2(1, 2), uint2(3, 2), uint2(0, 
 // Edge pair (e0 | e1 << 4) of the one segment of each non-saddle case; 0xFF none or saddle.
 static const uint kSegment[16] = { 0xFF, 0x03, 0x10, 0x13, 0x21, 0xFF, 0x20, 0x32, 0x32, 0x20, 0xFF, 0x21, 0x13, 0x10, 0x03, 0xFF };
 
-// One crossing of `level` on an edge, a function of (edge, level) alone: the corners go in canonical order (lower linear
-// texel index first), so both cells sharing the edge compute the same floats bit for bit.
+// One crossing of `level` on an edge, a function of (edge, level) alone. kEdge runs every edge from its lower linear texel
+// index to its higher (edges 0 and 2 left to right, 1 and 3 bottom to top), so both cells sharing an edge read the corners
+// in the same order and compute the same floats bit for bit. Reordering kEdge breaks that; the closure check in
+// IsolineExtractSmoke is the guard.
 void Crossing(uint edge, float level, out float2 p, out float s, out float slope, out float depth)
 {
     uint a = kEdge[edge].x;
     uint b = kEdge[edge].y;
-    if (gIdx[a] > gIdx[b]) { uint w = a; a = b; b = w; }
     precise float t = saturate((level - gVal[a]) / (gVal[b] - gVal[a]));
     precise float2 q = gPos[a] + (gPos[b] - gPos[a]) * t;
     p = q;
@@ -148,7 +148,6 @@ void March(uint3 id : SV_DispatchThreadID)
     [unroll] for (uint i = 0; i < 4; i++)
     {
         int2 q = p0 + int2((i == 1 || i == 2) ? 1 : 0, i >= 2 ? 1 : 0);
-        gIdx[i] = (uint)(q.y * _Size.x + q.x);
         gPos[i] = _Origin + float2(q) * _PerTexel;
         float4 g = _GradIn.Load(int3(q, 0));
         float2 c = _CurveIn.Load(int3(q, 0));
