@@ -109,6 +109,23 @@ public static class StationKinds
     public static bool IsRecipeFacility(ItemData item) =>
         item is GearData gear && gear.HardpointType == HardpointType.Facility && gear.Behaviors != null && gear.Behaviors.Any(behavior => behavior is FacilityData);
 
+    // Crew Quarters: the station plant that houses a station's crew, Facility gear holding HabitationData. Every station carries one, on a
+    // Facility row of its own (ruling station-facilities-on-typed-mounts), so the row count of a hull is its kind's facilities plus one.
+    public static bool IsCrewQuarters(ItemData item) =>
+        item is GearData gear && gear.HardpointType == HardpointType.Facility && gear.Behaviors != null && gear.Behaviors.Any(behavior => behavior is HabitationData);
+
+    // What a station of the kind installs on its Facility rows, in the order rows are counted and seated: the kind's facilities, largest
+    // shape first then by name, then the one Crew Quarters (the first by name). The one owner of that list, read by FacilityRoomFaults
+    // and LoadoutGenerator.EquipFacilities. A null kind has only the quarters.
+    public static EquippableItemData[] InstalledDesigns(CultCache catalog, StationKindData kind)
+    {
+        var designs = (kind?.Facilities ?? new List<CultRecordRef<ItemData>>()).Select(facility => catalog.Get(facility)).OfType<EquippableItemData>()
+            .OrderByDescending(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, StringComparer.Ordinal).ToList();
+        var quarters = catalog.GetAll<EquippableItemData>().Where(IsCrewQuarters).OrderBy(design => design.Name, StringComparer.Ordinal).FirstOrDefault();
+        if (quarters != null) designs.Add(quarters);
+        return designs.ToArray();
+    }
+
     // Every offered station hull takes the facilities of every kind it serves, one station at a time (a station is one kind, so the
     // designs of one kind each take a distinct Facility row; two kinds may share a row). A hull of kind H serves H itself and every
     // kind some faction places whose hull kind is H (HullKindFor). One line per design that finds no row, naming the hull, the kind and
@@ -133,9 +150,7 @@ public static class StationKinds
                 var kind = catalog.Get<StationKindData>(new CultRecordKey(kindKey));
                 if (kind == null) continue;
                 var rows = hull.Hardpoints.Where(hardpoint => hardpoint.Type == HardpointType.Facility).ToList();
-                var designs = kind.Facilities.Select(facility => catalog.Get(facility)).OfType<EquippableItemData>()
-                    .OrderByDescending(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, StringComparer.Ordinal);
-                foreach (var design in designs)
+                foreach (var design in InstalledDesigns(catalog, kind))
                 {
                     var row = rows.FirstOrDefault(hardpoint => hardpoint.Takes(design));
                     if (row != null) rows.Remove(row);

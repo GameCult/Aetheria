@@ -73,10 +73,12 @@ public static class Upkeep
         for (var at = 0; at < owed.Length; at++)
         {
             var row = data.Table[at];
+            // A row that names no commodity consumes nothing and owes nothing: its Owed stays zero, so Owed is a fraction below one always.
+            if (!row.Commodity.IsSet()) continue;
             var was = state?.Owed != null && at < state.Owed.Length ? state.Owed[at] : 0;
             owed[at] = was + size * row.PerOccupantHour * seconds / 3600;
             var whole = (int) Math.Floor(owed[at]);
-            if (whole <= 0 || !row.Commodity.IsSet()) continue;
+            if (whole <= 0) continue;
             var key = row.Commodity.Key;
             var taken = whole;
             if (!hold.TryTake(new[] { (key, whole) }))
