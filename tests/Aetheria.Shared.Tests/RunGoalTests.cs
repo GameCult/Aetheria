@@ -566,19 +566,49 @@ public sealed partial class RunStartTests
     [Fact]
     public void Exit_gate_shares_no_point_with_a_wormhole()
     {
-        var ratio = float.Parse(File.ReadLines(Path.Combine(FindRepoRoot(), "Assets", "Resources", "Settings.asset"))
-            .Select(line => Regex.Match(line, @"^  WormholeDistanceRatio: (.+)$")).First(match => match.Success).Groups[1].Value.Trim(),
-            System.Globalization.CultureInfo.InvariantCulture);
-        var reach = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings").WormholeExitRadius;
+        var gameplay = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var ratio = gameplay.WormholeDistanceRatio;
+        var reach = gameplay.WormholeExitRadius;
         foreach (var seed in DemoSeeds)
         {
             var galaxy = DemoGalaxy(seed);
             var zone = ZoneOf(galaxy, galaxy.Exit);
             var gate = RunGoal.ExitGatePosition(zone, ratio);
-            foreach (var adjacent in galaxy.Exit.AdjacentZones)
+            foreach (var wormhole in zone.Wormholes.Where(wormhole => !wormhole.Exit))
+                Assert.True(math.length(gate - wormhole.Position) > 2 * reach, $"seed {seed}: the exit gate sits {math.length(gate - wormhole.Position)} from a wormhole");
+        }
+    }
+
+    // Zone.Wormholes is where the zones' wormholes are: toward each adjacent zone at the zone's radius times the authored ratio,
+    // and the exit gate in the exit zone only. The expected positions are written out here from the geometry, position for position.
+    [Fact]
+    public void WormholesAreTheZones()
+    {
+        var ratio = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings").WormholeDistanceRatio;
+        Assert.Equal(.75f, ratio);
+        foreach (var seed in DemoSeeds)
+        {
+            var galaxy = DemoGalaxy(seed);
+            foreach (var galaxyZone in new[] { galaxy.Entrance, galaxy.Exit })
             {
-                var wormhole = math.normalize(adjacent.Position - galaxy.Exit.Position) * zone.Pack.Radius * ratio;
-                Assert.True(math.length(gate - wormhole) > 2 * reach, $"seed {seed}: the exit gate sits {math.length(gate - wormhole)} from a wormhole");
+                var zone = ZoneOf(galaxy, galaxyZone);
+                var expected = galaxyZone.AdjacentZones
+                    .Select(adjacent => (adjacent, position: math.normalize(adjacent.Position - galaxyZone.Position) * zone.Pack.Radius * ratio)).ToList();
+                var actual = zone.Wormholes.ToList();
+                Assert.Equal(expected.Count + (galaxyZone == galaxy.Exit ? 1 : 0), actual.Count);
+                for (var i = 0; i < expected.Count; i++)
+                {
+                    Assert.Same(expected[i].adjacent, actual[i].Target);
+                    Assert.Equal(expected[i].position, actual[i].Position);
+                    Assert.Equal(expected[i].position, zone.WormholeTo(expected[i].adjacent));
+                    Assert.False(actual[i].Exit);
+                }
+                if (galaxyZone == galaxy.Exit)
+                {
+                    Assert.True(actual[^1].Exit);
+                    Assert.Null(actual[^1].Target);
+                    Assert.Equal(RunGoal.ExitGatePosition(zone, ratio), actual[^1].Position);
+                }
             }
         }
     }

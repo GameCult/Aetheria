@@ -124,6 +124,25 @@ public class Zone
     public GalaxyZone GalaxyZone { get; }
     public Galaxy Galaxy { get; }
 
+    // The zone's wormholes, the one owner of where they are: one toward each adjacent zone at the zone's radius times
+    // GameplaySettings.WormholeDistanceRatio, then, in the galaxy's exit zone, the run's exit gate (presentation only: whether it
+    // opens is RunGoal.ExitOpen, read when it is used). Plain data derived on every call, stored nowhere; none without a GalaxyZone.
+    public IEnumerable<Wormhole> Wormholes
+    {
+        get
+        {
+            if (GalaxyZone == null) yield break;
+            var ratio = _itemManager.GameplaySettings.WormholeDistanceRatio;
+            foreach (var adjacent in GalaxyZone.AdjacentZones)
+                yield return new Wormhole { Target = adjacent, Position = normalize(adjacent.Position - GalaxyZone.Position) * Pack.Radius * ratio };
+            if (GalaxyZone == Galaxy.Exit)
+                yield return new Wormhole { Exit = true, Position = RunGoal.ExitGatePosition(this, ratio) };
+        }
+    }
+
+    // Where this zone's wormhole to `target` sits.
+    public float2 WormholeTo(GalaxyZone target) => Wormholes.First(wormhole => wormhole.Target == target).Position;
+
     // Cut 6b (docs/fire-control-cut.md, 6.1, Soul finding 6): one zone, one stable identity -- a galaxy seed
     // reproduces it, and nothing else in the zone (an NPC joining, a shop opening, a wormhole exit) can
     // perturb it. FireControl.Commit builds its own local generator from this and the shot's own id instead

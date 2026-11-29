@@ -226,6 +226,8 @@ public class GameplaySettings
     public float WormholeDepth = 1000;
     public float WormholeExitVelocity = 20;
     public float WormholeExitRadius = 50;
+    // Wormholes sit at the zone's radius times this (Zone.Wormholes, the one owner of where they are).
+    public float WormholeDistanceRatio = .75f;
     public float WormholeAnimationDuration = 4;
     public float WormholeExitCurveStart = .8f;
     public float ThermalWearExponent = .01f;

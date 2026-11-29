@@ -283,26 +283,8 @@ public class ZoneRenderer : MonoBehaviour
             if (_clouds.Remove(e.Value, out var instance)) Destroy(instance.gameObject);
         }));
 
-        if (zone.GalaxyZone != null)
-        {
-            foreach (var adjacentZone in zone.GalaxyZone.AdjacentZones)
-            {
-                var dir = normalize(adjacentZone.Position - zone.GalaxyZone.Position);
-                AddWormhole(new Wormhole
-                {
-                    Target = adjacentZone,
-                    Position = dir * zone.Pack.Radius * Settings.WormholeDistanceRatio
-                });
-            }
-
-            // The run's exit gate is presentation only: whether it opens is RunGoal.ExitOpen, read when it is used.
-            if (zone.GalaxyZone == zone.Galaxy.Exit)
-                AddWormhole(new Wormhole
-                {
-                    Exit = true,
-                    Position = RunGoal.ExitGatePosition(zone, Settings.WormholeDistanceRatio)
-                });
-        }
+        // The renderer draws wormholes; Zone.Wormholes decides where they are.
+        foreach (var wormhole in zone.Wormholes) AddWormhole(wormhole);
     }
 
     private void LoadMine(Zone zone, Mine mine)
