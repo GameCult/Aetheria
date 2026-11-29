@@ -60,6 +60,14 @@ public static class RunStart
         }
     }
 
+    // The region's standing haul legs, seeded once a run is generated and never on Continue (orders are run documents and haulers live in
+    // zone packs): the items stream is the legs' own (LegStep), then RegionLegs writes the orders and admits the haulers.
+    internal static void SeedLegs(ItemManager itemManager, Galaxy galaxy)
+    {
+        SeedItems(itemManager, galaxy, LegStep);
+        RegionLegs.Seed(itemManager, galaxy);
+    }
+
     // The pack is the Zone's construction input: once the Zone exists the pack is cleared, so nothing reads a stale copy of a
     // zone that has since moved on.
     private static Zone Live(ItemManager itemManager, PlanetSettings planetSettings, Galaxy galaxy, GalaxyZone zone)
@@ -82,6 +90,7 @@ public static class RunStart
         var staged = Stage(itemManager, arena, scenario, startingHull, failures);
         if (staged == null) return null;
         Materialize(itemManager, zoneSettings, planetSettings, galaxy, galaxy.Progress);
+        SeedLegs(itemManager, galaxy);
         galaxy.Progress?.Invoke("Done!"); // generation's last word comes after the last zone exists
         return staged;
     }
@@ -129,6 +138,8 @@ public static class RunStart
     public const uint ArenaStep = 1;
     public const uint StageStep = 2;
     public const uint ContinueStep = 3;
+    // The region's standing haul legs (RegionLegs.Seed): its own stream, clear of the steps above and of RegionStep, so seeding moves no zone's items.
+    public const uint LegStep = 4;
 
     // Zone i of the region draws its items from ItemSeed(galaxy, RegionStep + i). It sits clear of the steps above, since
     // zone indices start at 0 and the steps end at ContinueStep (3): no zone's stream is another step's.
