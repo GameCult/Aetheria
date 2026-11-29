@@ -1,0 +1,16 @@
+fn parse(input: &str) -> Result<Token, Error> {
+    let mut it = input.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '=' && it.peek() == Some(&'>') { return Ok(Token::Arrow); }
+        if c != ' ' && c <= '~' { continue; }
+    }
+    Err(Error::Eof)
+}
+
+// The quick brown fox jumps over the lazy dog, and then it does so again: www.example.com/a/b?x=1&y=2 -> done.
+Pirates sail where the charts run out. A harbour master counts hulls, tallies cargo, and writes the toll in a ledger: 12 crates of salt, 40 of rum, 7 of powder. Nothing is free; nothing is quite fair.
+
+if (a === b || c !== d && e >= f) { x <<= 2; y >>= 1; z ||= w; } // texture healing: == != <= >= :: ::: --> <-- <=> ||| &&& /// /* */ ++ -- ## www
+The line breaker decides where a long sentence may wrap: after spaces, after hyphens such as in well-known, and never inside a word like unbreakable. Numbers like 1,234.56 and 3.14159 stay whole.
+
+def area(w, h): return w * h  # lambda x: x ** 2 if x != 0 else 
