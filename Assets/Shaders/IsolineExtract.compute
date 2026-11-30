@@ -1,11 +1,11 @@
-// Isoline extraction on the GPU (campaign aetheria-release, cuts isoline-extraction and isoline-s-from-exact-curvature). Evaluates
-// d = -Zone.GetHeight, its gradient and its Hessian in closed form from the lowered well terms (Gravity.cginc, generated from
+// Isoline extraction on the GPU (campaign aetheria-release, cuts isoline-extraction and isoline-chain-arclength). Evaluates
+// d = -Zone.GetHeight and its gradient in closed form from the lowered well terms (Gravity.cginc, generated from
 // GravityField) at every sample point, and writes world-space line segments of two isoline families into a segment buffer, with
 // no readback and no texture read as a source of d:
 //   contours: d = _Start + i * _Range / (_ContourCount - 1), i = 1.._ContourCount (the 21 levels of IsolinesUI.shader)
 //   rays:     theta = (k + .5) * 2pi / _RayCount - pi, k = 0.._RayCount-1, where theta is the angle of the HEIGHT gradient
 //             (-grad d), the angle the iso-angle loop of IsolinesUI.shader reads, so the level index k matches it
-// Kernels, in dispatch order: Sample (d, gradient and the level set's curvature radius), March (marching squares), Finish.
+// Kernels, in dispatch order: Sample (d and gradient), March (marching squares), Finish.
 // The count buffer is cleared by the recorded command list before March (IsolineExtractor).
 #pragma kernel Sample
 #pragma kernel March
@@ -17,7 +17,7 @@
 #define PI 3.14159265358979
 #define TWO_PI 6.28318530717959
 
-RWTexture2D<float4> _SampleOut;   // Sample: (gx, gy, d, rho), gradient of d in world units per world unit
+RWTexture2D<float4> _SampleOut;   // Sample: (gx, gy, d, |g|), gradient of d in world units per world unit
 Texture2D<float4> _SampleIn;      // March
 RWStructuredBuffer<IsoSegment> _Segments;
 RWStructuredBuffer<uint> _Count;
@@ -29,34 +29,24 @@ float _Start;
 float _Range;
 int _ContourCount;
 int _RayCount;
-float _RhoMax;
 float _SlopeEpsilon;
 uint _Capacity;
 
-float Texel() { return max(abs(_PerTexel.x), abs(_PerTexel.y)); }
 float WrapPi(float x) { return x - TWO_PI * round(x / TWO_PI); }
 
-// kappa = div(grad d / |grad d|), the level set's curvature, from the exact Hessian H: (gy^2 Hxx - 2 gx gy Hxy + gx^2 Hyy) / |g|^3.
-// rho = 1 / |kappa| clamped to one sample spacing .. RhoMax: the radius of the contour through the point (the distance to the centre
-// for any radial well, whatever its profile).
 [numthreads(8, 8, 1)]
 void Sample(uint3 id : SV_DispatchThreadID)
 {
     if (any(int2(id.xy) >= _Size)) return;
     float d;
     float2 g;
-    float3 h;
-    gravitySample(_Origin + float2(id.xy) * _PerTexel, d, g, h);
-    float slope = length(g);
-    float kappa = slope > 1e-12 ? (g.y * g.y * h.x - 2 * g.x * g.y * h.y + g.x * g.x * h.z) / (slope * slope * slope) : 0;
-    float rho = abs(kappa) > 1e-12 ? 1.0 / abs(kappa) : _RhoMax;
-    _SampleOut[id.xy] = float4(g, d, clamp(rho, Texel(), _RhoMax));
+    gravitySample(_Origin + float2(id.xy) * _PerTexel, d, g);
+    _SampleOut[id.xy] = float4(g, d, length(g));
 }
 
 // One cell's corners, in the order (x, y), (x+1, y), (x+1, y+1), (x, y+1); edges 0..3 join corners 0-1, 1-2, 3-2, 0-3.
 static float2 gPos[4];
 static float gVal[4];       // the scalar being contoured: d for contours, the cell-unwrapped theta for rays
-static float gS[4];
 static float gSlope[4];
 static float gDepth[4];
 static uint gCell;
@@ -68,14 +58,13 @@ static const uint kSegment[16] = { 0xFF, 0x03, 0x10, 0x13, 0x21, 0xFF, 0x20, 0x3
 // index to its higher (edges 0 and 2 left to right, 1 and 3 bottom to top), so both cells sharing an edge read the corners
 // in the same order and compute the same floats bit for bit. Reordering kEdge breaks that; the closure check in
 // IsolineExtractSmoke is the guard.
-void Crossing(uint edge, float level, out float2 p, out float s, out float slope, out float depth)
+void Crossing(uint edge, float level, out float2 p, out float slope, out float depth)
 {
     uint a = kEdge[edge].x;
     uint b = kEdge[edge].y;
     precise float t = saturate((level - gVal[a]) / (gVal[b] - gVal[a]));
     precise float2 q = gPos[a] + (gPos[b] - gPos[a]) * t;
     p = q;
-    s = lerp(gS[a], gS[b], t);
     slope = lerp(gSlope[a], gSlope[b], t);
     depth = lerp(gDepth[a], gDepth[b], t);
 }
@@ -83,8 +72,10 @@ void Crossing(uint edge, float level, out float2 p, out float s, out float slope
 void Emit(uint e0, uint e1, float level, uint key)
 {
     IsoSegment seg;
-    Crossing(e0, level, seg.a, seg.sA, seg.slopeA, seg.depthA);
-    Crossing(e1, level, seg.b, seg.sB, seg.slopeB, seg.depthB);
+    Crossing(e0, level, seg.a, seg.slopeA, seg.depthA);
+    Crossing(e1, level, seg.b, seg.slopeB, seg.depthB);
+    seg.sA = 0;
+    seg.sB = 0;
     if (all(seg.a == seg.b)) return;
     seg.key = key;
     seg.cell = gCell;
@@ -118,22 +109,17 @@ void March(uint3 id : SV_DispatchThreadID)
 {
     if (any(int2(id.xy) + 1 >= _Size)) return;
     int2 p0 = int2(id.xy);
-    float rhoMin = Texel() * 1.0001;
-    float rhoMaxTest = _RhoMax * 0.9999;
     float dMin = 1e30, dMax = -1e30, slopeMin = 1e30;
-    float theta[4], rho[4];
-    bool clamped = false;
+    float theta[4];
     [unroll] for (uint i = 0; i < 4; i++)
     {
         int2 q = p0 + int2((i == 1 || i == 2) ? 1 : 0, i >= 2 ? 1 : 0);
         gPos[i] = _Origin + float2(q) * _PerTexel;
         float4 g = _SampleIn.Load(int3(q, 0));
-        float slope = length(g.xy);
+        float slope = g.w;
         gSlope[i] = slope;
         gDepth[i] = g.z;
         theta[i] = slope > 0 ? atan2(-g.y, -g.x) : 0;
-        rho[i] = g.w;
-        clamped = clamped || g.w <= rhoMin || g.w >= rhoMaxTest;
         dMin = min(dMin, g.z);
         dMax = max(dMax, g.z);
         slopeMin = min(slopeMin, slope);
@@ -142,39 +128,37 @@ void March(uint3 id : SV_DispatchThreadID)
 
     // Angles unwrapped to corner 0: a cell never crosses the branch cut inside an interpolation.
     float tu[4];
-    bool seam = false;
     float tMin = 1e30, tMax = -1e30;
     [unroll] for (uint j = 0; j < 4; j++)
     {
         tu[j] = theta[0] + WrapPi(theta[j] - theta[0]);
-        seam = seam || abs(tu[j] - theta[j]) > 1.0;
         tMin = min(tMin, tu[j]);
         tMax = max(tMax, tu[j]);
     }
 
-    // Contours: s is the arclength around the well, theta_unwrapped * rho.
+    // Contours.
     if (_Range > 0 && _ContourCount > 1)
     {
         float spacing = _Range / (_ContourCount - 1);
         int lo = (int)clamp(floor((dMin - _Start) / spacing), 1, _ContourCount);
         int hi = (int)clamp(ceil((dMax - _Start) / spacing), 0, _ContourCount);
-        [unroll] for (uint k = 0; k < 4; k++) { gVal[k] = gDepth[k]; gS[k] = tu[k] * rho[k]; }
+        [unroll] for (uint k = 0; k < 4; k++) { gVal[k] = gDepth[k]; }
         for (int n = lo; n <= hi; n++)
-            March1(_Start + n * spacing, IsoKey((uint)(n - 1), ISO_FAMILY_CONTOUR, seam, clamped));
+            March1(_Start + n * spacing, IsoKey((uint)(n - 1), ISO_FAMILY_CONTOUR));
     }
 
-    // Rays: s is the distance along the ray, rho. Singular cells (a well centre, a saddle) have no angle: skipped.
+    // Rays. Singular cells (a well centre, a saddle) have no angle: skipped.
     if (_RayCount > 0 && slopeMin >= _SlopeEpsilon && tMax - tMin <= PI * 0.5
         && dMax >= _Start && dMin <= _Start + _Range)
     {
         float step = TWO_PI / _RayCount;
-        [unroll] for (uint m = 0; m < 4; m++) { gVal[m] = tu[m]; gS[m] = rho[m]; }
+        [unroll] for (uint m = 0; m < 4; m++) { gVal[m] = tu[m]; }
         int lo = (int)floor((tMin + PI) / step - 0.5);
         int hi = (int)ceil((tMax + PI) / step - 0.5);
         for (int r = lo; r <= hi; r++)
         {
             int level = ((r % _RayCount) + _RayCount) % _RayCount;
-            March1((r + 0.5) * step - PI, IsoKey((uint)level, ISO_FAMILY_RAY, false, clamped));
+            March1((r + 0.5) * step - PI, IsoKey((uint)level, ISO_FAMILY_RAY));
         }
     }
 }

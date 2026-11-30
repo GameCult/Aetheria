@@ -115,42 +115,13 @@ float gravityTermPull(float softening, float a, float b, float r)
     return r * profile / (s + softening * softening);
 }
 
-// GravityField.PullSlope: dPull/dr = B/(s+e2) + 2s (B'(s)/(s+e2) - B/(s+e2)^2), B' the derivative of the band polynomial
-// over (b2 - a2) inside the band (Horner over GravityOneMinusS's derivative) and 0 outside.
-float gravityTermPullSlope(float softening, float a, float b, float r)
-{
-    float s = r * r;
-    float den = s + softening * softening;
-    float profile = 1;
-    float slope = 0;
-    if (!isinf(b))
-    {
-        float a2 = a * a;
-        float b2 = b * b;
-        if (s > a2)
-        {
-            profile = 0;
-            if (s < b2)
-            {
-                float t = (s - a2) / (b2 - a2);
-                [unroll] for (int i = 8 - 1; i >= 0; i--) profile = profile * t + GravityOneMinusS[i];
-                [unroll] for (int j = 8 - 1; j >= 1; j--) slope = slope * t + j * GravityOneMinusS[j];
-                slope /= b2 - a2;
-            }
-        }
-    }
-    return profile / den + 2 * s * (slope / den - profile / (den * den));
-}
-
-// The height's negative d = -Zone.GetHeight, its gradient and Hessian (xx, xy, yy) at world xz, in closed form from the same
-// terms: per term, with k = -strength / exaggeration and u the unit vector from the term, grad += k Pull u and
-// H += k (PullSlope u u^T + (Pull / r) (I - u u^T)); a point on the centre has the isotropic limit PullSlope I. Terms at or beyond
-// outer add nothing, as in gravityHeight.
-void gravitySample(float2 p, out float d, out float2 grad, out float3 hessian)
+// The height's negative d = -Zone.GetHeight and its gradient at world xz, in closed form from the same terms: per term, with
+// k = -strength / exaggeration and u the unit vector from the term, grad += k Pull u. Terms at or beyond outer add nothing, as in
+// gravityHeight; the centre itself has no direction and adds no gradient.
+void gravitySample(float2 p, out float d, out float2 grad)
 {
     float height = 0;
     grad = float2(0, 0);
-    hessian = float3(0, 0, 0);
     for (int i = 0; i < _GravityWellCount; i++)
     {
         GravityTerm term = _GravityWells[i];
@@ -159,18 +130,8 @@ void gravitySample(float2 p, out float d, out float2 grad, out float3 hessian)
         if (r < term.outer)
         {
             height += term.strength * gravityTermPotential(term.softening, term.inner, term.outer, r) - term.reference;
-            float k = -term.strength / _HeightExaggeration;
-            float slope = gravityTermPullSlope(term.softening, term.inner, term.outer, r);
-            if (r < 1e-6 * term.softening || r < 1e-20)
-                hessian += k * slope * float3(1, 0, 1);
-            else
-            {
-                float pull = gravityTermPull(term.softening, term.inner, term.outer, r);
-                float2 u = offset / r;
-                float turn = pull / r;
-                grad += k * pull * u;
-                hessian += k * float3(slope * u.x * u.x + turn * (1 - u.x * u.x), (slope - turn) * u.x * u.y, slope * u.y * u.y + turn * (1 - u.y * u.y));
-            }
+            if (r >= 1e-20)
+                grad += (-term.strength / _HeightExaggeration) * gravityTermPull(term.softening, term.inner, term.outer, r) * (offset / r);
         }
     }
     d = -height / _HeightExaggeration;

@@ -90,28 +90,6 @@ public static class GravityField
         return r * Profile(inner, outer, s) / (s + softening * softening);
     }
 
-    // dB/ds, B's slope in s = r^2: the derivative of the band polynomial over (b2 - a2) inside the band, 0 outside and with no fade.
-    private static float ProfileSlope(float inner, float outer, float s)
-    {
-        if (float.IsPositiveInfinity(outer)) return 0f;
-        var a2 = inner * inner;
-        var b2 = outer * outer;
-        if (s <= a2 || s >= b2) return 0f;
-        var t = (s - a2) / (b2 - a2);
-        var acc = 0f;
-        for (var i = OneMinusS.Length - 1; i >= 1; i--) acc = acc * t + i * OneMinusS[i];
-        return acc / (b2 - a2);
-    }
-
-    /// <summary>The slope of the pull, dPull/dr at distance r, per unit strength: B/(s+e2) + 2s (B'(s)/(s+e2) - B/(s+e2)^2), s = r^2.</summary>
-    public static float PullSlope(float softening, float inner, float outer, float r)
-    {
-        var s = r * r;
-        var den = s + softening * softening;
-        var b = Profile(inner, outer, s);
-        return b / den + 2f * s * (ProfileSlope(inner, outer, s) / den - b / (den * den));
-    }
-
     /// <summary>The potential at distance r, per unit strength: 0 at and beyond outer, the global log when outer is +inf.</summary>
     public static float Potential(float softening, float inner, float outer, float r)
     {

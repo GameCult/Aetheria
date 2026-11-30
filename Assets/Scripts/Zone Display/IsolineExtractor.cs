@@ -6,7 +6,7 @@ using UnityEngine.Rendering;
 /// <summary>
 /// The C# side of isoline extraction (campaign aetheria-release, cut isoline-extraction): the one owner of the segment
 /// buffer. Extract records the dispatches of Assets/Shaders/IsolineExtract.compute onto a command buffer; the compute
-/// shader evaluates d, its gradient and its Hessian in closed form from the lowered well terms (GravityLowering.GravityTerms,
+/// shader evaluates d, and its gradient in closed form from the lowered well terms (GravityLowering.GravityTerms,
 /// bound explicitly) at each sample point of a grid the caller chooses, and decides which segments exist and every attribute they
 /// carry. Nothing here reads a result back or edits a segment, and no texture is a source of d.
 /// </summary>
@@ -24,18 +24,17 @@ public sealed class IsolineExtractor
         public uint cell;
     }
 
-    /// <summary>The levels to extract and the clamps of the along-line parameter. Contour levels are
+    /// <summary>The levels to extract. Contour levels are
     /// Start + i * Range / (ContourCount - 1), i = 1..ContourCount.</summary>
     public readonly struct IsolineLevels
     {
-        public readonly float Start, Range, RhoMax, SlopeEpsilon;
+        public readonly float Start, Range, SlopeEpsilon;
         public readonly int ContourCount, RayCount;
 
-        public IsolineLevels(float start, float range, float rhoMax, float slopeEpsilon, int contourCount = 21, int rayCount = 12)
+        public IsolineLevels(float start, float range, float slopeEpsilon, int contourCount = 21, int rayCount = 12)
         {
             Start = start;
             Range = range;
-            RhoMax = rhoMax;
             SlopeEpsilon = slopeEpsilon;
             ContourCount = contourCount;
             RayCount = rayCount;
@@ -55,7 +54,7 @@ public sealed class IsolineExtractor
     readonly int _sample, _march, _finish;
     RenderTexture _samples;
 
-    /// <summary>The last grid's (gx, gy, d, rho) per sample: per-frame scratch, exposed for the smokes' reads.</summary>
+    /// <summary>The last grid's (gx, gy, d, |g|) per sample: per-frame scratch, exposed for the smokes' reads.</summary>
     public RenderTexture Samples => _samples;
 
     /// <summary>The segment buffer, IsoSegment[backing]; overwritten by each Extract.</summary>
@@ -102,7 +101,6 @@ public sealed class IsolineExtractor
         cmd.SetComputeFloatParam(_shader, "_Range", levels.Range);
         cmd.SetComputeIntParam(_shader, "_ContourCount", levels.ContourCount);
         cmd.SetComputeIntParam(_shader, "_RayCount", levels.RayCount);
-        cmd.SetComputeFloatParam(_shader, "_RhoMax", levels.RhoMax);
         cmd.SetComputeFloatParam(_shader, "_SlopeEpsilon", levels.SlopeEpsilon);
         cmd.SetComputeIntParam(_shader, "_Capacity", Capacity);
 

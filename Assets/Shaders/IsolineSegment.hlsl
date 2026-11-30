@@ -10,10 +10,10 @@
 struct IsoSegment
 {
     float2 a, b;            // endpoints, world xz
-    float sA, sB;           // along-line parameter at each endpoint, world units
+    float sA, sB;           // along-line parameter at each endpoint, world units: chain arclength from the tail on rays, 0 on contours
     float slopeA, slopeB;   // |grad d| at each endpoint, world units of depth per world unit
     float depthA, depthB;   // d at each endpoint (the field value; deeper is larger)
-    uint key;               // bits 0-7 level index, 8 family, 9 seam, 10 rho clamped
+    uint key;               // bits 0-7 level index, 8 family, 9-31 reserved (0)
     uint cell;              // linear index of the cell (y * field width + x): tile-binning locality and a deterministic sort key
 };
 
@@ -22,13 +22,9 @@ struct IsoSegment
 
 uint IsoLevel(uint key) { return key & 0xFFu; }
 uint IsoFamily(uint key) { return (key >> 8) & 1u; }
-// The segment sits where the unwrapped angle is cut: s jumps by a full turn between this segment and its neighbour.
-bool IsoSeam(uint key) { return (key & (1u << 9)) != 0u; }
-// An endpoint's curvature radius hit a clamp (one texel or RhoMax): s is not trustworthy there.
-bool IsoRhoClamped(uint key) { return (key & (1u << 10)) != 0u; }
-uint IsoKey(uint level, uint family, bool seam, bool clamped)
+uint IsoKey(uint level, uint family)
 {
-    return (level & 0xFFu) | (family << 8) | (seam ? (1u << 9) : 0u) | (clamped ? (1u << 10) : 0u);
+    return (level & 0xFFu) | (family << 8);
 }
 
 #endif

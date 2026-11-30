@@ -27,7 +27,6 @@ namespace Aetheria.EditorTools
     public static class IsolineRenderSmoke
     {
         const string Tag = "[IsolineRenderSmoke]";
-        const float RhoMax = 500f;
         const float SlopeEpsilon = 1e-3f;
         // The shipped sizes: segments the extractor and the screen scratch hold, and tile-list entries the pool holds.
         const int ShippedSegments = 1 << 20;
@@ -44,14 +43,6 @@ namespace Aetheria.EditorTools
         const float PerspectiveSBound = 33.5f;
         const float WrongWayBound = 0.045f;
         const float FlowLagBound = 3.5f;
-
-        // s quality on the map pose (margin rule against Soul's readings on ab17b688b, the finite-difference mutant; the
-        // shipped reading is this cut's). Rays |ds|/L (1 is arclength): p5 shipped 0.349 against 0.193 (higher is better), p50 1.00
-        // against 1.63, p75 1.00 against 7.34, p95 11.4 against 38.7; non-isometric share 19.1% against 57.3%; s sign flips at
-        // joints 12.2 against 258.4 per 1000; near the deepest well |s - r| / r p50 1.9e-6 against 5.1e-3 (its p95 reads 0.851 on
-        // both: not separated, unclaimed). Each bound is the geometric mean, separations 1.35, 1.28, 2.7, 1.8, 1.7, 4.6, 52.
-        const double RayP5Floor = 0.2595, RayP50Ceiling = 1.277, RayP75Ceiling = 2.709, RayP95Ceiling = 21.0;
-        const double NonIsometricCeiling = 0.3308, SignFlipCeiling = 56.1, NearWellP50Ceiling = 9.86e-5;
 
         static bool _ok = true;
         static string _out;
@@ -119,7 +110,7 @@ namespace Aetheria.EditorTools
 
         static Seg Contour(Vector2 a, Vector2 b) => Segment(a, b, 0f, (b - a).magnitude, .1f, .1f);
 
-        static IsolineExtractor.IsolineLevels Levels => new IsolineExtractor.IsolineLevels(0f, 1f, RhoMax, SlopeEpsilon);
+        static IsolineExtractor.IsolineLevels Levels => new IsolineExtractor.IsolineLevels(0f, 1f, SlopeEpsilon);
 
         sealed class Frame
         {
@@ -288,7 +279,6 @@ namespace Aetheria.EditorTools
                 var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
                 Guarded("flow follows depth near the real-zone saddle", () => FlowOnRealZone(zone, orbits, terms));
-                Guarded("s quality on the map pose", () => SQuality(zone, orbits, terms));
                 Guarded("stress field and the shipped pool", StressAndPool);
                 Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
@@ -605,154 +595,6 @@ namespace Aetheria.EditorTools
                 command.Release();
                 extractor.Release();
             }
-        }
-
-        // The real zone at the map pose (1920 x 1080 at 2.04 u/px) through the extractor, its ray and contour chains measured:
-        // the |ds| / L of every edge (1 is true arclength), s sign flips at joints, and |s - r| / r near the deepest well, where
-        // the radius is the truth. Readings against Soul's at ab17b688b (finite-difference kappa, unity-r1.log), which are the
-        // mutant of this cut. Then the dash runs along 20 ray chains at the map pose, the flow frame's |ds| / L at 1.17 u/px, the
-        // two named kinks at 0.117 u/texel, and the captures flow-after.png and e1-after.png.
-        static void SQuality(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
-        {
-            var range = ContourRange(zone, orbits);
-            var levels = new IsolineExtractor.IsolineLevels(0f, range, zone.Pack.Radius, SlopeEpsilon);
-            var mapView = Ortho(ZoneCentre, 1100f, 1920, 1080);
-            try
-            {
-                var ppx = 2200f / 1080f;
-                IsolineExtractSmoke.TopFrame(ZoneCentre, 1100f, 1920, 1080, out var mapOrigin, out var mapPerTexel);
-                var map = ExtractThrough(terms, mapOrigin, mapPerTexel, new Vector2Int(1920, 1080), levels);
-                var deepest = orbits.OrderByDescending(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))).First();
-                var well1 = new Vector2(deepest.Position.x, deepest.Position.y);
-                var rays = BuildChains(map, 1u);
-                var contours = BuildChains(map, 0u);
-                Info($"s quality: map pose, {map.Length} segments, {rays.Count} ray chains, {contours.Count} contour chains");
-                foreach (var (label, chains) in new[] { ("rays", rays), ("contours", contours) })
-                {
-                    var ratio = new List<double>();
-                    var near = new List<double>();
-                    int edges = 0, nonIso = 0, joints = 0, flips = 0;
-                    foreach (var chain in chains)
-                    {
-                        var e = EdgesOf(map, chain);
-                        for (var i = 0; i < e.Count; i++)
-                        {
-                            edges++;
-                            var r = e[i].L > 1e-6f ? Mathf.Abs(e[i].Ds) / e[i].L : 0f;
-                            ratio.Add(r);
-                            if (r < .5f || r > 2f) nonIso++;
-                            var mid = (e[i].P0 + e[i].P1) * .5f;
-                            if (label == "rays" && (mid - well1).magnitude < 900f
-                                && orbits.All(o => o == deepest || (mid - new Vector2(o.Position.x, o.Position.y)).magnitude > 250f))
-                                near.Add(Mathf.Abs((e[i].S0 + e[i].S1) * .5f - (mid - well1).magnitude) / Mathf.Max((mid - well1).magnitude, 1f));
-                            if (i + 1 < e.Count)
-                            {
-                                joints++;
-                                if (Sgn(e[i].Ds) * Sgn(e[i + 1].Ds) < 0f) flips++;
-                            }
-                        }
-                    }
-                    if (label == "rays")
-                    {
-                        var nonIsoShare = nonIso / (double)Math.Max(edges, 1);
-                        var flipRate = flips * 1000.0 / Math.Max(joints, 1);
-                        if (Pct(ratio, .05) < RayP5Floor) Fail("s quality", $"rays |ds|/L p5 {Pct(ratio, .05):G4} < {RayP5Floor:G4}");
-                        if (Pct(ratio, .5) > RayP50Ceiling) Fail("s quality", $"rays |ds|/L p50 {Pct(ratio, .5):G4} > {RayP50Ceiling:G4}");
-                        if (Pct(ratio, .75) > RayP75Ceiling) Fail("s quality", $"rays |ds|/L p75 {Pct(ratio, .75):G4} > {RayP75Ceiling:G4}");
-                        if (Pct(ratio, .95) > RayP95Ceiling) Fail("s quality", $"rays |ds|/L p95 {Pct(ratio, .95):G4} > {RayP95Ceiling:G4}");
-                        if (nonIsoShare > NonIsometricCeiling) Fail("s quality", $"non-isometric share {nonIsoShare:P1} > {NonIsometricCeiling:P1}");
-                        if (flipRate > SignFlipCeiling) Fail("s quality", $"s sign flips {flipRate:F1}/1000 > {SignFlipCeiling:F1}");
-                        if (near.Count < 1000 || Pct(near, .5) > NearWellP50Ceiling) Fail("s quality", $"near well 1: {near.Count} edges, |s-r|/r p50 {Pct(near, .5):G4} > {NearWellP50Ceiling:G4}");
-                    }
-                    Info($"s quality {label}: {edges} edges; |ds|/L {Pcts(ratio)}; non-isometric (<0.5 or >2) {nonIso / (double)Math.Max(edges, 1):P1}; s sign flips at joints {flips * 1000.0 / Math.Max(joints, 1):F1}/1000"
-                        + (near.Count > 0 ? $"; near well 1 ({near.Count} edges) |s-r|/r p50 {Pct(near, .5):G3} p95 {Pct(near, .95):G3}" : ""));
-                }
-
-                // dash runs along the ray chains at the map pose, rays only, Period 160 u (78.5 px)
-                var rayLook = IsolineLook.Default;
-                rayLook.Contour.W = 0f; rayLook.Contour.G = 0f; rayLook.Contour.Bloom = 0f; rayLook.Ray.Bloom = 0f;
-                var e1 = RecordFrame(terms, mapOrigin, mapPerTexel, new Vector2Int(1920, 1080), levels, mapView, rayLook, "e1-after.png");
-                var rates = new List<double>();
-                var runs = new List<double>();
-                foreach (var chain in rays)
-                {
-                    var e = EdgesOf(map, chain);
-                    if (e.Sum(x => x.L) / ppx < 150f) continue;
-                    var samples = new List<float>();
-                    foreach (var edge in e)
-                    {
-                        var steps = Mathf.Max(1, Mathf.RoundToInt(edge.L / ppx));
-                        for (var q = 0; q < steps; q++)
-                        {
-                            var p = Vector2.Lerp(edge.P0, edge.P1, (q + .5f) / steps);
-                            Project(mapView, p, p, out var pa, out _, out _, out _);
-                            var ix = Mathf.Clamp((int)pa.x, 0, 1919);
-                            var iy = Mathf.Clamp((int)pa.y, 0, 1079);
-                            var m = 0f;
-                            for (var dy = -1; dy <= 1; dy++)
-                            for (var dx = -1; dx <= 1; dx++) m = Mathf.Max(m, e1.At(Mathf.Clamp(ix + dx, 0, 1919), Mathf.Clamp(iy + dy, 0, 1079)).w);
-                            samples.Add(m);
-                        }
-                    }
-                    if (samples.Count < 100) continue;
-                    var threshold = .5f * samples.Max();
-                    if (threshold < .02f) continue;
-                    var on = samples.Select(v => v > threshold).ToList();
-                    var run = 1;
-                    for (var q = 1; q < on.Count; q++)
-                    {
-                        if (on[q] != on[q - 1]) { runs.Add(run); run = 1; }
-                        else run++;
-                    }
-                }
-                Info($"dash runs (E1): {runs.Count} runs along the ray chains over 150 px; run length px {Pcts(runs)} (Soul's shipped p5 1, p25 7, p50 38; true arclength p5 28, p25 45, p50 51)");
-
-                // the flow frame pose around the saddle (Period 60 u, 512 x 512 over 600 u = 1.17 u/px)
-                var flowView = Ortho(Saddle, 300f, 512, 512);
-                try
-                {
-                    IsolineExtractSmoke.TopFrame(Saddle, 300f, 512, 512, out var flowOrigin, out var flowPerTexel);
-                    var flow = ExtractThrough(terms, flowOrigin, flowPerTexel, new Vector2Int(512, 512), levels);
-                    var flowRatio = new List<double>();
-                    foreach (var chain in BuildChains(flow, 1u))
-                        foreach (var edge in EdgesOf(flow, chain)) flowRatio.Add(edge.L > 1e-6f ? Mathf.Abs(edge.Ds) / edge.L : 0f);
-                    Info($"flow frame: {flowRatio.Count} ray edges at 1.17 u/px, |ds|/L {Pcts(flowRatio)} (Soul's shipped p95 62)");
-                    var flowLook = IsolineLook.Default;
-                    flowLook.Ray.Period = 60f;
-                    flowLook.Ray.Speed = 1f;
-                    RecordFrame(terms, flowOrigin, flowPerTexel, new Vector2Int(512, 512), levels, flowView, flowLook, "flow-after.png");
-                }
-                finally { flowView.Dispose(); }
-
-                // the two named kinks at 0.117 u/texel (a 120 u crop over 1024 samples) against the map's 2.04
-                foreach (var (kink, index) in new[] { (new Vector2(586.5f, -625f), 0), (new Vector2(993.5f, -219.7f), 1) })
-                {
-                    IsolineExtractSmoke.TopFrame(kink, 60f, 1024, 1024, out var fineOrigin, out var finePerTexel);
-                    var fine = ExtractThrough(terms, fineOrigin, finePerTexel, new Vector2Int(1024, 1024), levels);
-                    float WindowTurn(Seg[] segs)
-                    {
-                        var best = 0f;
-                        foreach (var chain in BuildChains(segs, 1u))
-                        {
-                            var e = EdgesOf(segs, chain);
-                            var cumulative = new float[e.Count + 1];
-                            for (var i = 0; i < e.Count; i++) cumulative[i + 1] = cumulative[i] + e[i].L;
-                            for (var i = 1; i < e.Count; i++)
-                            {
-                                if ((e[i].P0 - kink).magnitude > 25f) continue;
-                                int j = i, k = i;
-                                while (j > 0 && cumulative[i] - cumulative[j] < 6f) j--;
-                                while (k < e.Count - 1 && cumulative[k] - cumulative[i] < 6f) k++;
-                                if (cumulative[i] - cumulative[j] < 6f || cumulative[k] - cumulative[i] < 6f) continue;
-                                best = Mathf.Max(best, Vector2.Angle(e[i].P0 - e[j].P0, e[k].P0 - e[i].P0));
-                            }
-                        }
-                        return best;
-                    }
-                    Info($"kink {index} at {kink}: max net turn over 6 u windows {WindowTurn(map):F0} deg at map resolution, {WindowTurn(fine):F0} deg at {finePerTexel.x:F3} u/texel (Soul's shipped: {(index == 0 ? "49 and 180" : "24 and 172")})");
-                }
-            }
-            finally { mapView.Dispose(); }
         }
 
         static void Guarded(string name, Action check)
@@ -1191,7 +1033,7 @@ namespace Aetheria.EditorTools
             {
                 IsolineExtractSmoke.TopFrame(ZoneCentre, ZoneHalf, 256, 256, out var origin, out var perTexel);
                 // the contour window is the zone's: from 0 to the deepest body's depth, as MapPresenter.Draw sets it
-                var levels = new IsolineExtractor.IsolineLevels(0f, ContourRange(zone, orbits), zone.Pack.Radius, SlopeEpsilon);
+                var levels = new IsolineExtractor.IsolineLevels(0f, ContourRange(zone, orbits), SlopeEpsilon);
                 renderer.Extractor.Extract(command, terms, origin, perTexel, new Vector2Int(256, 256), levels);
                 renderer.Draw(command, renderer.Extractor.Segments, renderer.Extractor.Count, levels, view.ViewProjection, target, IsolineLook.Default, 0f, true, 1);
                 Graphics.ExecuteCommandBuffer(command);
@@ -1223,7 +1065,6 @@ namespace Aetheria.EditorTools
                     var i = bestI[k];
                     if (i < 0 || bestH[k] > 1f) continue;
                     var s = rays[i];
-                    if ((s.key & (1u << 10)) != 0) continue;                      // rho clamped: s is not trustworthy there
                     if (((s.a + s.b) * .5f - Saddle).magnitude > 200f) continue;
                     var dChange = Depth(s.b) - Depth(s.a);
                     if (Mathf.Abs(dChange) < 1e-4f) continue;
@@ -1282,7 +1123,7 @@ namespace Aetheria.EditorTools
             var command = new CommandBuffer { name = "IsolineStress" };
             try
             {
-                var levels = new IsolineExtractor.IsolineLevels(0f, range, 1000f, SlopeEpsilon);
+                var levels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
                 // texel (x, y) sits at world (x, y) + .5: origin (.5, .5), step 1
                 renderer.Record(command, terms, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), levels, view.ViewProjection, target, IsolineLook.Default, 0f);
                 Graphics.ExecuteCommandBuffer(command);
@@ -1352,7 +1193,7 @@ namespace Aetheria.EditorTools
         static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
             var range = ContourRange(zone, orbits);
-            var levels = new IsolineExtractor.IsolineLevels(0f, range, zone.Pack.Radius, SlopeEpsilon);
+            var levels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
             var look = IsolineLook.Default;
             var minimapMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/Minimap Gravity Lines.mat") ?? throw new InvalidOperationException("No Minimap Gravity Lines.mat.");
             var mapMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/Map Gravity Lines.mat") ?? throw new InvalidOperationException("No Map Gravity Lines.mat.");
@@ -1409,7 +1250,7 @@ namespace Aetheria.EditorTools
             var stressField = RenderField(mapView.Camera, 1920, 1080, out _, out _);   // the old material's input; it only times the blit
             var stressView = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
             Cost("1920 x 1080 (stress)", mapRenderer, stressTerms, new Vector2Int(1920, 1080), stressField, new Vector2(.5f, .5f), Vector2.one,
-                new IsolineExtractor.IsolineLevels(0f, stressRange, 1000f, SlopeEpsilon), stressView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, stressRange);
+                new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon), stressView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, stressRange);
             stressTerms.Buffer.Release();
             Info("captures:\n" + _wrote);
 
