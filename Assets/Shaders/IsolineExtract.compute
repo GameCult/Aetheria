@@ -69,14 +69,36 @@ void Crossing(uint edge, float level, out float2 p, out float slope, out float d
     depth = lerp(gDepth[a], gDepth[b], t);
 }
 
+// The high corner (gVal at or above the level) of the edge: an edge holds exactly one when it is crossed.
+float2 HighCorner(uint edge, float level)
+{
+    uint2 k = kEdge[edge];
+    return gVal[k.x] >= level ? gPos[k.x] : gPos[k.y];
+}
+
+float Cross2(float2 u, float2 v) { return u.x * v.y - u.y * v.x; }
+
+// One segment of one level. Orientation (cut isoline-chain-arclength): a runs to b with the high corner of the edge holding a
+// strictly to its left, cross(b - a, high - a) > 0, else the endpoints swap with their attributes. A crossing exactly on that
+// corner has no side (the cross is 0): then e1's high corner decides. The rule reads the edge's corners and the segment alone, so
+// the two cells sharing an edge, seeing the same corners and the same unwrapped difference, orient a chain the same way: each
+// degree-2 point has one end and one start. Both families.
 void Emit(uint e0, uint e1, float level, uint key)
 {
     IsoSegment seg;
     Crossing(e0, level, seg.a, seg.slopeA, seg.depthA);
     Crossing(e1, level, seg.b, seg.slopeB, seg.depthB);
+    if (all(seg.a == seg.b)) return;
+    float side = Cross2(seg.b - seg.a, HighCorner(e0, level) - seg.a);
+    if (side == 0) side = Cross2(seg.b - seg.a, HighCorner(e1, level) - seg.a);
+    if (!(side > 0))
+    {
+        float2 p = seg.a; seg.a = seg.b; seg.b = p;
+        float v = seg.slopeA; seg.slopeA = seg.slopeB; seg.slopeB = v;
+        v = seg.depthA; seg.depthA = seg.depthB; seg.depthB = v;
+    }
     seg.sA = 0;
     seg.sB = 0;
-    if (all(seg.a == seg.b)) return;
     seg.key = key;
     seg.cell = gCell;
     uint slot;
