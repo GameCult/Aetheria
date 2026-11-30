@@ -205,7 +205,9 @@ def merge(args):
             lock[k] = v
     out = {"lock": lock}
     for part in sorted(os.listdir(args.parts)):
-        if part.endswith(".json"):
+        if part == "removal.json":  # removal_bench's own output, kept whole under one key
+            out["m5_removal_native"] = json.load(open(os.path.join(args.parts, part)))
+        elif part.endswith(".json"):
             out.update(json.load(open(os.path.join(args.parts, part))))
     with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
