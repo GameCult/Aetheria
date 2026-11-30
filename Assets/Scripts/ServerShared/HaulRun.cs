@@ -22,9 +22,25 @@ public static class HaulRun
     public static HaulingTask TaskOf(Ship ship) =>
         ship.Haul.Key.IsSet() && OrderOf(ship.ItemManager, ship.Haul.Key) != null ? new HaulingTask { Order = ship.Haul.Key } : null;
 
-    // The orbit to steer for: the To station's while the hold holds any good of the order, the From station's otherwise.
-    public static CultRecordKey Leg(Ship ship, HaulOrderData order) =>
-        Carried(ship, order).Any() ? order.To.Key : order.From.Key;
+    // The orbit to steer for: the To station's while the hold holds a good of the order the To station would take now, the From
+    // station's otherwise (empty, or holding only what To refuses: ruling leftover-unloads-at-from). A To that is not live takes the
+    // order as written.
+    public static CultRecordKey Leg(Ship ship, HaulOrderData order)
+    {
+        var carried = Carried(ship, order).ToArray();
+        if (carried.Length == 0) return order.From.Key;
+        var taken = Taken(ToStation(ship, order), Goods(order));
+        return carried.Any(stack => taken.Contains(((ItemInstance) stack).Data.Key)) ? order.To.Key : order.From.Key;
+    }
+
+    // The order's To station wherever it stands in the region; null when no live zone holds it.
+    private static OrbitalEntity ToStation(Ship ship, HaulOrderData order)
+    {
+        var zone = ship.Zone;
+        if (zone == null) return null;
+        if (!zone.Orbits.ContainsKey(order.To.Key)) zone = ZoneOf(zone.Galaxy, order.To.Key)?.Contents;
+        return zone == null ? null : Station(zone, order.To.Key);
+    }
 
     public static OrbitalEntity Station(Zone zone, CultRecordKey orbit) =>
         zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(station => station.OrbitData.Equals(orbit));
@@ -39,21 +55,39 @@ public static class HaulRun
         if (dock == null || dock.Cargo.Any()) return false;
         var orbit = station.OrbitData;
         if (orbit.Equals(order.From.Key))
-            return order.Goods.Select(good => good.Key).Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
-                .Any(stack => ((ItemInstance) stack).Data.Key.Equals(good) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
+        {
+            var to = ToStation(ship, order);
+            // A call here returns what the hold carries that To refuses, if the output bays have a place for a unit of it, and loads what To
+            // would take, if the hold has a place for a unit of it.
+            var taken = Taken(to, Goods(order));
+            return Carried(ship, order).Any(stack => !taken.Contains(((ItemInstance) stack).Data.Key)
+                    && StationWants.OutputBays(station, ((ItemInstance) stack).Data.Key).Any(bay => bay.TryFindSpace(stack.Split(1))))
+                || taken.Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
+                    .Any(stack => ((ItemInstance) stack).Data.Key.Equals(good) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
+        }
         if (orbit.Equals(order.To.Key))
             return Carried(ship, order).Any(stack => StationWants.Landing(station, ((ItemInstance) stack).Data.Key).Any(landing => landing.Room > 0 && landing.Bays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
         return false;
     }
 
+    // Which of the goods the To station would take now (all of them when it is not live): StationWants.Takable, which derives what the
+    // station wants once for all the goods, because this runs on every call, update and pass of every hauler.
+    private static HashSet<CultRecordKey> Taken(OrbitalEntity to, IReadOnlyCollection<CultRecordKey> goods) =>
+        to == null ? goods.ToHashSet() : StationWants.Takable(to, goods);
     // Docks at the station, loads at the From station or delivers at the To station, and undocks piloted: a ship that cannot
-    // move a unit does not dock. The pilot's Call verb and Fly are the callers. Returns the units moved.
+    // move a unit does not dock. At the From station it first returns what To refuses, then loads what To takes. The pilot's Call verb and
+    // Fly are the callers. Returns the units moved.
     public static int Call(Ship ship, Entity station)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
         if (order == null || !(station is OrbitalEntity depot) || !CanCall(ship, depot, order) || depot.TryDock(ship) == null) return 0;
         var moved = 0;
-        if (depot.OrbitData.Equals(order.From.Key)) moved = StationServices.Load(depot, Goods(order), ship);
+        if (depot.OrbitData.Equals(order.From.Key))
+        {
+            var to = ToStation(ship, order);
+            var taken = Taken(to, Goods(order));
+            moved = StationServices.Return(depot, Goods(order).Where(good => !taken.Contains(good)).ToArray(), ship) + StationServices.Load(depot, taken.ToArray(), ship);
+        }
         else
             foreach (var bay in ship.CargoBays.ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => Goods(order).Contains(((ItemInstance) stack).Data.Key)).ToArray())
