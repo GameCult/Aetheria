@@ -2180,9 +2180,10 @@ public class EquippedItem : IStatContext
     public HardpointData Hardpoint { get; }
 
     // The one owner of an item's facing in the sim: a vector in the body frame, expressed in the item's frame.
-    // Today that is the item's authored rotation; an articulated pod's pose composes here and nowhere else
-    // (ruling aetheria-release:ruling:articulated-pods-share-one-frame). Behavior.Direction, FireControl.MountDirection
-    // and Thruster's column and torque all derive facing through this.
+    // Today that is the item's authored rotation; an actuated assembly's pose composes here and nowhere else
+    // (ruling aetheria-release:ruling:actuated-assemblies-are-their-own-kind). A member's own mount motion (a gun's
+    // traverse, a thruster's gimbal) is composed after Orient, by that member's owner, not here. Behavior.Direction,
+    // FireControl.MountDirection and Thruster's column and torque all derive facing through this.
     public float2 Orient(float2 bodyVector) => bodyVector.Rotate(EquippableItem.Rotation);
 
     public EquippableItemData Data { get; }
