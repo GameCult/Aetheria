@@ -5,11 +5,26 @@
 //   contours: d = _Start + i * _Range / (_ContourCount - 1), i = 1.._ContourCount (the 21 levels of IsolinesUI.shader)
 //   rays:     theta = (k + .5) * 2pi / _RayCount - pi, k = 0.._RayCount-1, where theta is the angle of the HEIGHT gradient
 //             (-grad d), the angle the iso-angle loop of IsolinesUI.shader reads, so the level index k matches it
-// Kernels, in dispatch order: Sample (d and gradient), March (marching squares), Finish.
-// The count buffer is cleared by the recorded command list before March (IsolineExtractor).
+// Kernels, in dispatch order: Sample (d and gradient), March (marching squares), Finish, then the chain kernels over the ray
+// segments: ChainClear, ChainInsert, ChainLink, ChainJump (J passes), ChainEmit. The count buffer is cleared by the recorded
+// command list before March (IsolineExtractor).
+//
+// Chains (cut isoline-chain-arclength): a ray segment's s is the true arclength along its chain, from the chain's tail. Every
+// segment is oriented a to b by Emit, so a chain is a run of segments each ending where the next starts. Junction rule: segments
+// link only through a point that exactly two ray endpoints share bit for bit, one an end (b) and one a start (a). Any other point
+// (one endpoint: a chain end; three or more: a corner crossing; two starts or two ends: an orientation conflict) ends every chain
+// touching it: next(i) is the one segment starting at b_i when that point has exactly one start and one end, else i is a tail.
+// The rule reads counts, not arrival order, so it is deterministic whatever order the threads run in. Ranking is Wyllie pointer
+// jumping (rank = length of the segment while it has a next, else 0), then sA = -rank and sB = sA + |b - a|. Contours are not
+// ranked: Emit writes their s as 0.
 #pragma kernel Sample
 #pragma kernel March
 #pragma kernel Finish
+#pragma kernel ChainClear
+#pragma kernel ChainInsert
+#pragma kernel ChainLink
+#pragma kernel ChainJump
+#pragma kernel ChainEmit
 
 #include "IsolineSegment.hlsl"
 #include "Gravity.cginc"
@@ -21,6 +36,11 @@ RWTexture2D<float4> _SampleOut;   // Sample: (gx, gy, d, |g|), gradient of d in 
 Texture2D<float4> _SampleIn;      // March
 RWStructuredBuffer<IsoSegment> _Segments;
 RWStructuredBuffer<uint> _Count;
+RWByteAddressBuffer _Args;           // Finish: 7 words, dispatch groups of the per-segment kernels (0), of ChainClear (3), the table mask (6)
+RWStructuredBuffer<uint> _Table;     // 3 words per slot: owner (segment << 1 | end), counts (starts | ends << 16), index of a start
+RWStructuredBuffer<uint> _ChainStats;  // [0] chain heads, [1] orientation conflicts, [2] unterminated, [3] table overflow
+StructuredBuffer<uint2> _LinkIn;     // (next, asuint(rank)) per segment, the ping-pong source
+RWStructuredBuffer<uint2> _LinkOut;  // the ping-pong target
 
 int2 _Size;                       // sample grid size
 float2 _Origin;                   // world xz of sample (0, 0)
@@ -185,8 +205,152 @@ void March(uint3 id : SV_DispatchThreadID)
     }
 }
 
+// Finish publishes the written count and sizes the chain kernels' dispatches from it: groups of 64 segments, a table of at least
+// four slots per segment (a power of two, at least 64), cleared by one thread per slot, 256 to a group.
 [numthreads(1, 1, 1)]
 void Finish(uint3 id : SV_DispatchThreadID)
 {
-    _Count[0] = min(_Count[1], _Capacity);
+    uint n = min(_Count[1], _Capacity);
+    _Count[0] = n;
+    uint size = 1u << (firstbithigh(max(4u * n, 64u) - 1u) + 1u);
+    _Args.Store3(0, uint3((n + 63u) / 64u, 1u, 1u));
+    _Args.Store3(12, uint3((size + 255u) / 256u, 1u, 1u));
+    _Args.Store(24, size - 1u);
+}
+
+#define EMPTY 0xFFFFFFFFu
+#define PROBE_LIMIT 256
+#define ONE_START_ONE_END 0x00010001u
+#define TWO_STARTS 0x00000002u
+#define TWO_ENDS 0x00020000u
+
+uint HashPoint(float2 p)
+{
+    uint2 u = asuint(p);
+    uint h = u.x * 0x9E3779B1u ^ (u.y * 0x85EBCA77u);
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
+    return h;
+}
+
+bool SamePoint(float2 p, float2 q) { return all(asuint(p) == asuint(q)); }
+
+// The endpoint an owner word names: segment << 1 | end, end 0 the start a and 1 the end b.
+float2 OwnerPoint(uint owner)
+{
+    IsoSegment s = _Segments[owner >> 1];
+    return (owner & 1u) != 0u ? s.b : s.a;
+}
+
+// The table slot holding point p, or EMPTY when p was not inserted (or its probe ran past the limit).
+uint Lookup(float2 p, uint mask)
+{
+    uint slot = HashPoint(p) & mask;
+    for (uint probe = 0; probe < PROBE_LIMIT; probe++)
+    {
+        uint owner = _Table[3u * slot];
+        if (owner == EMPTY) return EMPTY;
+        if (SamePoint(OwnerPoint(owner), p)) return slot;
+        slot = (slot + 1u) & mask;
+    }
+    return EMPTY;
+}
+
+[numthreads(256, 1, 1)]
+void ChainClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x > _Args.Load(24)) return;
+    _Table[3u * id.x] = EMPTY;
+    _Table[3u * id.x + 1u] = 0u;
+    _Table[3u * id.x + 2u] = 0u;
+}
+
+// Each ray endpoint claims or finds the slot of its point (the owner is whichever endpoint arrives first; only the point it
+// names matters) and counts itself there: starts in the low half of the counts word, ends in the high half. A start also
+// records its segment, which is the answer when the point holds exactly one start. A probe that runs out leaves the endpoint
+// uncounted and the overflow counted.
+[numthreads(64, 1, 1)]
+void ChainInsert(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count[0]) return;
+    IsoSegment seg = _Segments[i];
+    if (IsoFamily(seg.key) != ISO_FAMILY_RAY) return;
+    uint mask = _Args.Load(24);
+    for (uint e = 0; e < 2; e++)
+    {
+        float2 p = e == 0 ? seg.a : seg.b;
+        uint slot = HashPoint(p) & mask;
+        bool placed = false;
+        for (uint probe = 0; probe < PROBE_LIMIT; probe++)
+        {
+            uint owner;
+            InterlockedCompareExchange(_Table[3u * slot], EMPTY, (i << 1) | e, owner);
+            if (owner == EMPTY || SamePoint(OwnerPoint(owner), p)) { placed = true; break; }
+            slot = (slot + 1u) & mask;
+        }
+        if (!placed) { InterlockedAdd(_ChainStats[3], 1u); continue; }
+        if (e == 0) { InterlockedAdd(_Table[3u * slot + 1u], 1u); _Table[3u * slot + 2u] = i; }
+        else InterlockedAdd(_Table[3u * slot + 1u], 0x10000u);
+    }
+}
+
+// next(i) is the one segment starting at b_i when b_i has exactly one start and one end, else i itself (a tail). The rank starts
+// as the segment's own length while it has a next. Heads (a_i not joined to an end) and orientation conflicts (a point of
+// exactly two endpoints that are both starts or both ends, counted per endpoint) are tallied here.
+[numthreads(64, 1, 1)]
+void ChainLink(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count[0]) return;
+    IsoSegment seg = _Segments[i];
+    uint next = i;
+    float rank = 0;
+    if (IsoFamily(seg.key) == ISO_FAMILY_RAY)
+    {
+        uint mask = _Args.Load(24);
+        uint slotA = Lookup(seg.a, mask);
+        uint slotB = Lookup(seg.b, mask);
+        uint countA = slotA == EMPTY ? 0u : _Table[3u * slotA + 1u];
+        uint countB = slotB == EMPTY ? 0u : _Table[3u * slotB + 1u];
+        if (countA != ONE_START_ONE_END) InterlockedAdd(_ChainStats[0], 1u);
+        if (countA == TWO_STARTS) InterlockedAdd(_ChainStats[1], 1u);
+        if (countB == TWO_ENDS) InterlockedAdd(_ChainStats[1], 1u);
+        if (countB == ONE_START_ONE_END)
+        {
+            next = _Table[3u * slotB + 2u];
+            rank = length(seg.b - seg.a);
+        }
+    }
+    _LinkOut[i] = uint2(next, asuint(rank));
+}
+
+// One Wyllie pass: next' = next[next], rank' = rank + rank[next], a tail (next = itself) unchanged.
+[numthreads(64, 1, 1)]
+void ChainJump(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count[0]) return;
+    uint2 mine = _LinkIn[i];
+    if (mine.x != i)
+    {
+        uint2 theirs = _LinkIn[mine.x];
+        mine = uint2(theirs.x, asuint(asfloat(mine.y) + asfloat(theirs.y)));
+    }
+    _LinkOut[i] = mine;
+}
+
+// The ranked chain's s: sA = -rank, sB = sA + |b - a|, the arclength from the tail. A segment whose final next is not a tail
+// (a chain longer than 2^J, or a cycle) is counted unterminated; its s stays as ranked.
+[numthreads(64, 1, 1)]
+void ChainEmit(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count[0]) return;
+    IsoSegment seg = _Segments[i];
+    if (IsoFamily(seg.key) != ISO_FAMILY_RAY) return;
+    uint2 link = _LinkIn[i];
+    if (_LinkIn[link.x].x != link.x) InterlockedAdd(_ChainStats[2], 1u);
+    float rank = asfloat(link.y);
+    _Segments[i].sA = -rank;
+    _Segments[i].sB = -rank + length(seg.b - seg.a);
 }

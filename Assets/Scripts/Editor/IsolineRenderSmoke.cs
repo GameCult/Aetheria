@@ -123,7 +123,8 @@ namespace Aetheria.EditorTools
         // Draws hand-made segments through the renderer's own Draw: raw writes float4(D, h, s, dir) of one family into a float
         // target; otherwise the composite lands in an ARGBHalf target, as in the shipped path.
         static Frame Draw(View view, Seg[] segments, IsolineLook look, bool raw, int family = 0, float time = 0f, int count = -1,
-            int pool = 1 << 20, float dilation = -1f, int bufferLength = 0, Action<IsolineRenderer> prepare = null, Action<IsolineRenderer> inspect = null)
+            int pool = 1 << 20, float dilation = -1f, int bufferLength = 0, Action<IsolineRenderer> prepare = null, Action<IsolineRenderer> inspect = null,
+            IsolineExtractor.IsolineLevels? levels = null)
         {
             var capacity = Math.Max(Math.Max(segments.Length, bufferLength), 16);
             var renderer = new IsolineRenderer(ExtractShader, RenderShader, capacity, pool) { DilationOverride = dilation };
@@ -141,7 +142,7 @@ namespace Aetheria.EditorTools
                 var written = (uint)(count < 0 ? segments.Length : count);
                 counts.SetData(new[] { written, written });
                 prepare?.Invoke(renderer);
-                renderer.Draw(command, buffer, counts, Levels, view.ViewProjection, target, look, time, raw, family);
+                renderer.Draw(command, buffer, counts, levels ?? Levels, view.ViewProjection, target, look, time, raw, family);
                 Graphics.ExecuteCommandBuffer(command);
                 var frame = new Frame { W = view.W, H = view.H, Px = Read(target), Stats = new uint[6] };
                 renderer.Stats.GetData(frame.Stats);
@@ -279,6 +280,7 @@ namespace Aetheria.EditorTools
                 var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
                 Guarded("flow follows depth near the real-zone saddle", () => FlowOnRealZone(zone, orbits, terms));
+                Guarded("dashes match true arclength", () => DashesMatchTrueArclength(zone, orbits, terms));
                 Guarded("stress field and the shipped pool", StressAndPool);
                 Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
@@ -473,13 +475,13 @@ namespace Aetheria.EditorTools
         // ---- s quality on the map pose (verdict cut-isoline-renderer.s1, findings ray-dashes-alias-from-s-jitter and
         // ray-noise-grows-as-texel-shrinks) --------------------------------------------------------------------------------
 
-        sealed class Chain
+        internal sealed class Chain
         {
             public List<int> Seg = new List<int>();
             public List<bool> Rev = new List<bool>();
         }
 
-        sealed class Edge
+        internal sealed class Edge
         {
             public Vector2 P0, P1;
             public float S0, S1, L;
@@ -491,7 +493,7 @@ namespace Aetheria.EditorTools
         static (int, int) PointKey(Vector2 p) => (BitConverter.SingleToInt32Bits(p.x), BitConverter.SingleToInt32Bits(p.y));
 
         // The polylines of one family: segments joined where exactly two endpoints share a bit-equal point.
-        static List<Chain> BuildChains(Seg[] segs, uint family)
+        internal static List<Chain> BuildChains(Seg[] segs, uint family)
         {
             var ends = new Dictionary<(int, int), List<(int seg, int end)>>();
             void Add(Vector2 p, int seg, int end)
@@ -538,7 +540,7 @@ namespace Aetheria.EditorTools
             return chains;
         }
 
-        static List<Edge> EdgesOf(Seg[] segs, Chain c)
+        internal static List<Edge> EdgesOf(Seg[] segs, Chain c)
         {
             var list = new List<Edge>();
             for (var i = 0; i < c.Seg.Count; i++)
@@ -594,6 +596,121 @@ namespace Aetheria.EditorTools
             {
                 command.Release();
                 extractor.Release();
+            }
+        }
+
+        // ---- dashes match true arclength (the look gate; cut isoline-chain-arclength) ---------------------------------------------
+
+        // Dash run lengths along the ray chains: over every chain longer than 150 px, the 3 x 3 maximum of the frame's alpha sampled
+        // once per pixel along the chain, taken as on where it exceeds half the chain's peak; the lengths of the runs of on and
+        // of off, in px.
+        static List<double> DashRuns(Seg[] segs, List<Chain> chains, View view, Frame frame, float ppx)
+        {
+            var runs = new List<double>();
+            foreach (var chain in chains)
+            {
+                var e = EdgesOf(segs, chain);
+                if (e.Sum(x => x.L) / ppx < 150f) continue;
+                var samples = new List<float>();
+                foreach (var edge in e)
+                {
+                    var steps = Mathf.Max(1, Mathf.RoundToInt(edge.L / ppx));
+                    for (var q = 0; q < steps; q++)
+                    {
+                        var p = Vector2.Lerp(edge.P0, edge.P1, (q + .5f) / steps);
+                        Project(view, p, p, out var pa, out _, out _, out _);
+                        var ix = Mathf.Clamp((int)pa.x, 0, view.W - 1);
+                        var iy = Mathf.Clamp((int)pa.y, 0, view.H - 1);
+                        var m = 0f;
+                        for (var dy = -1; dy <= 1; dy++)
+                        for (var dx = -1; dx <= 1; dx++) m = Mathf.Max(m, frame.At(Mathf.Clamp(ix + dx, 0, view.W - 1), Mathf.Clamp(iy + dy, 0, view.H - 1)).w);
+                        samples.Add(m);
+                    }
+                }
+                if (samples.Count < 100) continue;
+                var threshold = .5f * samples.Max();
+                if (threshold < .02f) continue;
+                var on = samples.Select(v => v > threshold).ToList();
+                var run = 1;
+                for (var q = 1; q < on.Count; q++)
+                {
+                    if (on[q] != on[q - 1]) { runs.Add(run); run = 1; }
+                    else run++;
+                }
+            }
+            return runs;
+        }
+
+        // The reference: the same segments with s replaced by the cumulative arclength along BuildChains' chain, from its first
+        // edge (the dash phase differs from the shipped one, the spacing does not).
+        static Seg[] WithChainArclength(Seg[] segs, List<Chain> chains)
+        {
+            var copy = (Seg[])segs.Clone();
+            foreach (var chain in chains)
+            {
+                var cumulative = 0f;
+                for (var i = 0; i < chain.Seg.Count; i++)
+                {
+                    var k = chain.Seg[i];
+                    var length = (segs[k].b - segs[k].a).magnitude;
+                    if (!chain.Rev[i]) { copy[k].sA = cumulative; copy[k].sB = cumulative + length; }
+                    else { copy[k].sB = cumulative; copy[k].sA = cumulative + length; }
+                    cumulative += length;
+                }
+            }
+            return copy;
+        }
+
+        // Margin rule against the s = rho mutant (3d8a0d1d3, Soul's readings in unity-mut.log's base run): its run lengths at the map
+        // pose read p5 2, p25 10 and p50 46 px against the true arclength's 28, 45 and 51, that is |ln(mutant / reference)| 2.64,
+        // 1.50 and 0.103. Each bound sits at the geometric mean of that and the shipped reading below (the shipped |ln| per
+        // percentile, worst of the two poses). The flow frame's mutant readings were not taken at 3d8a0d1d3; the same bounds
+        // apply to it.
+        const double DashP5Bound = 1e9, DashP25Bound = 1e9, DashP50Bound = 1e9;
+
+        // The map pose (Period 160 u, 78.5 px) and Soul's flow pose (Period 60 u at 1.17 u/px), rays only: the dash run lengths of
+        // the frame drawn from the extractor's segments against the frame drawn from the same segments with s replaced by the CPU
+        // arclength. Writes e1-after.png (the map pose, rays only), flow-after.png and flow-reference.png (the flow pose in the
+        // default look, beside Soul's flow-arclen.png).
+        static void DashesMatchTrueArclength(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
+        {
+            var levels = new IsolineExtractor.IsolineLevels(0f, ContourRange(zone, orbits), SlopeEpsilon);
+            foreach (var (name, centre, half, w, h, period, speed) in new[] { ("map", ZoneCentre, 1100f, 1920, 1080, 160f, .35f), ("flow", Saddle, 300f, 512, 512, 60f, 1f) })
+            {
+                var view = Ortho(centre, half, w, h);
+                try
+                {
+                    var ppx = 2f * half / h;
+                    IsolineExtractSmoke.TopFrame(centre, half, w, h, out var origin, out var perTexel);
+                    var segs = ExtractThrough(terms, origin, perTexel, new Vector2Int(w, h), levels);
+                    var chains = BuildChains(segs, 1u);
+                    var reference = WithChainArclength(segs, chains);
+                    var rayLook = IsolineLook.Default;
+                    rayLook.Contour.W = 0f; rayLook.Contour.G = 0f; rayLook.Contour.Bloom = 0f; rayLook.Ray.Bloom = 0f;
+                    rayLook.Ray.Period = period; rayLook.Ray.Speed = speed;
+                    var shippedFrame = Draw(view, segs, rayLook, false, levels: levels, pool: ShippedPool);
+                    var referenceFrame = Draw(view, reference, rayLook, false, levels: levels, pool: ShippedPool);
+                    var shippedRuns = DashRuns(segs, chains, view, shippedFrame, ppx);
+                    var referenceRuns = DashRuns(segs, chains, view, referenceFrame, ppx);
+                    if (shippedRuns.Count < 40 || referenceRuns.Count < 40) { Fail("dashes", $"{name}: {shippedRuns.Count} and {referenceRuns.Count} dash runs, the check would be vacuous"); continue; }
+                    Info($"dashes {name} pose: {segs.Count(s => ((s.key >> 8) & 1u) != 0)} ray segments, {chains.Count} chains; run length px shipped {Pcts(shippedRuns)} ({shippedRuns.Count} runs); reference (CPU arclength) {Pcts(referenceRuns)} ({referenceRuns.Count} runs)");
+                    foreach (var (label, q, bound) in new[] { ("p5", .05, DashP5Bound), ("p25", .25, DashP25Bound), ("p50", .5, DashP50Bound) })
+                    {
+                        var gap = Math.Abs(Math.Log(Pct(shippedRuns, q) / Pct(referenceRuns, q)));
+                        Info($"dashes {name} {label}: shipped {Pct(shippedRuns, q):G3} reference {Pct(referenceRuns, q):G3} |ln(shipped/reference)| {gap:G3} (bound {bound:G3})");
+                        if (gap > bound) Fail("dashes", $"{name} {label}: shipped run length {Pct(shippedRuns, q):G3} px against the arclength reference's {Pct(referenceRuns, q):G3}: |ln| {gap:G3} > {bound:G3}");
+                    }
+                    if (name == "map") SaveFrame("e1-after.png", shippedFrame);
+                    else
+                    {
+                        // the operator's pictures: Soul's flow pose in the default look, shipped and reference
+                        var flowLook = IsolineLook.Default;
+                        flowLook.Ray.Period = period; flowLook.Ray.Speed = speed;
+                        SaveFrame("flow-after.png", Draw(view, segs, flowLook, false, levels: levels, pool: ShippedPool));
+                        SaveFrame("flow-reference.png", Draw(view, reference, flowLook, false, levels: levels, pool: ShippedPool));
+                    }
+                }
+                finally { view.Dispose(); }
             }
         }
 
@@ -1097,7 +1214,7 @@ namespace Aetheria.EditorTools
 
         // 60 deep, close wells over 1920 x 1080 units at 1 u per sample, steep enough that the contour levels crowd below a pixel:
         // band terms (inner 15..40, outer 120..260) of strength 300..1200 and softening 6..20, summed.
-        static GravityLowering.TermRecord[] StressWells(out float range)
+        internal static GravityLowering.TermRecord[] StressWells(out float range)
         {
             var rng = new System.Random(11);
             var wells = Enumerable.Range(0, 60).Select(_ =>
@@ -1148,9 +1265,13 @@ namespace Aetheria.EditorTools
         }
 
         // The target as an sRGB PNG over black (straight alpha, linear colour).
-        static void Save(string name, RenderTexture target, int w, int h)
+        static void Save(string name, RenderTexture target, int w, int h) => SaveFrame(name, new Frame { W = w, H = h, Px = Read(target) });
+
+        static void SaveFrame(string name, Frame frame)
         {
-            var pixels = Read(target);
+            var w = frame.W;
+            var h = frame.H;
+            var pixels = frame.Px;
             var png = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
             var colours = new Color32[w * h];
             for (var i = 0; i < colours.Length; i++)
@@ -1388,7 +1509,7 @@ namespace Aetheria.EditorTools
                     if (iteration >= 0) prefixes[k].Add(t);
                 }
                 // Sample alone first: it clears Count, so the full Extract after it leaves the segments the next prefixes draw
-                var sa = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels, sampleOnly: true), () => renderer.Extractor.Count.GetData(new uint[2]));
+                var sa = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels, IsolineExtractor.Stage.Sample), () => renderer.Extractor.Count.GetData(new uint[2]));
                 var e = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels), () => renderer.Extractor.Count.GetData(new uint[2]));
                 var b = Time(c => c.Blit(Texture2D.whiteTexture, blitTarget, lines), PixelFence);
                 if (iteration >= 0) { extract.Add(e); blit.Add(b); sampleAlone.Add(sa); }

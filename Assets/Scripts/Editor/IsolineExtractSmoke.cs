@@ -32,6 +32,9 @@ namespace Aetheria.EditorTools
     {
         const string Tag = "[IsolineExtractSmoke]";
         const float SlopeEpsilon = 1e-3f;
+        // PROVISIONAL, set by the first reading: the chain bounds below.
+        const float EdgeBound = 1e-4f, PositionBound = 1e9f, JointBound = 1e9f;
+        const float RaySBound = 1e9f;
         const int Contours = 21;
 
         // Margin rule (lodur:ruling:deterministic-bound-margin): a bound sits at the geometric mean of the shipped worst and
@@ -67,6 +70,7 @@ namespace Aetheria.EditorTools
             public IsolineExtractor.IsoSegment[] Segments;   // the written ones
             public IsolineExtractor.IsoSegment[] Backing;    // the whole buffer
             public uint Written, Requested;
+            public uint[] ChainStats;                        // heads, orientation conflicts, unterminated, table overflow
             public Vector4[] Samples;                        // (gx, gy, d, |g|) per sample, row-major
         }
 
@@ -141,11 +145,14 @@ namespace Aetheria.EditorTools
                 Graphics.ExecuteCommandBuffer(command);
                 var count = new uint[2];
                 extractor.Count.GetData(count);
+                var chainStats = new uint[4];
+                extractor.ChainStats.GetData(chainStats);
                 var all = new IsolineExtractor.IsoSegment[extractor.Segments.count];
                 extractor.Segments.GetData(all);
                 return new Result
                 {
                     Segments = all.Take((int)count[0]).ToArray(), Backing = all, Written = count[0], Requested = count[1],
+                    ChainStats = chainStats,
                     Samples = ReadSamples(extractor.Samples)
                 };
             }
@@ -214,6 +221,122 @@ namespace Aetheria.EditorTools
             return (rayConflicts, joints);
         }
 
+        // ---- chains are arclength -------------------------------------------------------------------------------------------
+
+        // Worst readings over every case, as a fraction of the chain's length: the shipped GPU chains' s against the CPU truth,
+        // and the same for two mutants emulated on the CPU from the same segments: linking at a junction through the first
+        // segment found (Soul's replica links through any point that has a start) and pointer jumping stopped at J = 8.
+        // Position is |s - truth|; joint is |sB_i - sA_next| over the truth's links.
+        static double _positionShipped, _positionFirst, _positionJ8, _jointShipped, _jointFirst, _jointJ8;
+
+        // The GPU's chains against IsolineRenderSmoke.BuildChains, the junction rule on the CPU: the same heads (ChainStats[0]),
+        // the same conflicts (ChainStats[1], Orientation's count), no unterminated segment and no table overflow, and every ray
+        // segment's s the arclength from its chain's tail, taken from the CPU in double: sA = -(length from this segment's start to
+        // the tail's start), sB = sA + |b - a|. A chain that BuildChains walks b to a throughout is reversed first; one that mixes
+        // directions holds an orientation conflict and is skipped here (Orientation fails it).
+        static void ChainsAreArclength(string what, Result result, int rayConflicts)
+        {
+            var segs = result.Segments;
+            var chains = IsolineRenderSmoke.BuildChains(segs, 1u);
+            var truth = new double[segs.Length];      // sA of the truth
+            var total = new double[segs.Length];      // length of the segment's chain
+            var link = new int[segs.Length];          // the segment the truth links this one to, -1 for a tail
+            var position8 = new double[segs.Length];  // the J = 8 mutant's error in s, in length
+            Array.Fill(truth, double.NaN);
+            Array.Fill(link, -1);
+            double Len(int i) => Math.Sqrt(Math.Pow((double)segs[i].b.x - segs[i].a.x, 2) + Math.Pow((double)segs[i].b.y - segs[i].a.y, 2));
+            int mixed = 0, longest = 0;
+            double jointJ8Worst = 0;
+            foreach (var chain in chains)
+            {
+                List<int> order;
+                if (chain.Rev.All(r => !r)) order = chain.Seg;
+                else if (chain.Rev.All(r => r)) order = chain.Seg.AsEnumerable().Reverse().ToList();
+                else { mixed++; continue; }
+                var n = order.Count;
+                longest = Math.Max(longest, n);
+                var prefix = new double[n + 1];
+                for (var k = 0; k < n; k++) prefix[k + 1] = prefix[k] + Len(order[k]);
+                var length = prefix[n];
+                var tailStart = prefix[n - 1];
+                for (var k = 0; k < n; k++)
+                {
+                    truth[order[k]] = prefix[k] - tailStart;
+                    total[order[k]] = length;
+                    if (k + 1 < n) link[order[k]] = order[k + 1];
+                    // J = 8: only 256 segments of the length to the tail are summed
+                    var reach = Math.Min(k + 256, n - 1);
+                    position8[order[k]] = prefix[n - 1] - prefix[reach];
+                    if (k + 256 <= n - 2) jointJ8Worst = Math.Max(jointJ8Worst, Len(order[k + 256]) / length);
+                }
+            }
+
+            // first-found linking: every ray segment links through the lowest-numbered segment that starts at its end
+            var firstStart = new Dictionary<(int, int), int>();
+            for (var i = 0; i < segs.Length; i++)
+                if (IsRay(segs[i].key) && !firstStart.ContainsKey(PointKey(segs[i].a))) firstStart[PointKey(segs[i].a)] = i;
+            var nextFirst = new int[segs.Length];
+            for (var i = 0; i < segs.Length; i++)
+                nextFirst[i] = IsRay(segs[i].key) && firstStart.TryGetValue(PointKey(segs[i].b), out var j) && j != i ? j : -1;
+            var rankFirst = new double[segs.Length];
+            var state = new byte[segs.Length];
+            var stack = new Stack<int>();
+            for (var i = 0; i < segs.Length; i++)
+            {
+                if (state[i] != 0 || !IsRay(segs[i].key)) continue;
+                for (var at = i; at >= 0 && state[at] == 0; at = nextFirst[at]) { state[at] = 1; stack.Push(at); }
+                while (stack.Count > 0)
+                {
+                    var at = stack.Pop();
+                    var next = nextFirst[at];
+                    rankFirst[at] = next >= 0 && state[next] == 2 ? Len(at) + rankFirst[next] : next >= 0 ? Len(at) : 0;   // a cycle stops where it closes
+                    state[at] = 2;
+                }
+            }
+
+            double positionShipped = 0, positionFirst = 0, positionJ8 = 0, jointShipped = 0, jointFirst = 0, edgeWorst = 0;
+            int compared = 0, firstWrong = 0;
+            for (var i = 0; i < segs.Length; i++)
+            {
+                if (!IsRay(segs[i].key) || double.IsNaN(truth[i])) continue;
+                compared++;
+                var s = segs[i];
+                var length = total[i];
+                positionShipped = Math.Max(positionShipped, Math.Max(Math.Abs(s.sA - truth[i]), Math.Abs(s.sB - (truth[i] + Len(i)))) / length);
+                positionJ8 = Math.Max(positionJ8, position8[i] / length);
+                var first = Math.Abs(-rankFirst[i] - truth[i]) / length;
+                positionFirst = Math.Max(positionFirst, first);
+                if (first > 1e-3) firstWrong++;
+                edgeWorst = Math.Max(edgeWorst, Math.Abs(Math.Abs(s.sB - s.sA) - Len(i)) / (Math.Abs(s.sA) + Math.Abs(s.sB) + Len(i)));
+                if (link[i] < 0) continue;
+                jointShipped = Math.Max(jointShipped, Math.Abs(s.sB - segs[link[i]].sA) / length);
+                // the first-found mutant's own s at this joint: its sB of i against its sA of the true next
+                jointFirst = Math.Max(jointFirst, Math.Abs((-rankFirst[i] + Len(i)) - (-rankFirst[link[i]])) / length);
+            }
+            _positionShipped = Math.Max(_positionShipped, positionShipped); _positionFirst = Math.Max(_positionFirst, positionFirst); _positionJ8 = Math.Max(_positionJ8, positionJ8);
+            _jointShipped = Math.Max(_jointShipped, jointShipped); _jointFirst = Math.Max(_jointFirst, jointFirst); _jointJ8 = Math.Max(_jointJ8, jointJ8Worst);
+
+            var stats = result.ChainStats;
+            Info($"chains {what}: {segs.Count(s => IsRay(s.key))} ray segments, {chains.Count} chains (longest {longest} segments), {mixed} mixed-direction; GPU stats heads {stats[0]} conflicts {stats[1]} unterminated {stats[2]} overflow {stats[3]}; "
+                 + $"s error / chain length: position worst {positionShipped:G3} (mutants first-found {positionFirst:G3} on {firstWrong} segments, J = 8 {positionJ8:G3}), joint worst {jointShipped:G3} (mutants {jointFirst:G3}, {jointJ8Worst:G3}); |sB - sA| = |b - a| worst relative {edgeWorst:G3}");
+            if (compared < 100) Fail("chains", $"{what}: only {compared} ray segments compared, the check is vacuous");
+            if (mixed != 0) Fail("chains", $"{what}: {mixed} chains run both ways");
+            if (stats[0] != chains.Count) Fail("chains", $"{what}: the GPU counted {stats[0]} chain heads, the CPU {chains.Count} chains");
+            if (stats[1] != rayConflicts) Fail("chains", $"{what}: the GPU counted {stats[1]} orientation conflicts, the CPU {rayConflicts}");
+            if (stats[2] != 0) Fail("chains", $"{what}: {stats[2]} segments are unterminated");
+            if (stats[3] != 0) Fail("chains", $"{what}: the hash table overflowed {stats[3]} times");
+            if (edgeWorst > EdgeBound) Fail("chains", $"{what}: |sB - sA| is off |b - a| by {edgeWorst:G3} > {EdgeBound:G3}");
+        }
+
+        // Called once, after every case: the readings against the margin-rule bounds (each constant's comment gives the shipped
+        // worst, the least claimed mutant and their separation).
+        static void ChainBounds()
+        {
+            Info($"chain readings over every case: position shipped {_positionShipped:G3}, first-found {_positionFirst:G3}, J = 8 {_positionJ8:G3}; joint shipped {_jointShipped:G3}, first-found {_jointFirst:G3}, J = 8 {_jointJ8:G3}");
+            if (_positionShipped > PositionBound) Fail("chains", $"s is off the CPU arclength by {_positionShipped:G3} of a chain > {PositionBound:G3}");
+            if (_jointShipped > JointBound) Fail("chains", $"s jumps by {_jointShipped:G3} of a chain at a joint > {JointBound:G3}");
+        }
+
         // ---- entry -------------------------------------------------------------------------------------------------------
 
         public static void Run()
@@ -251,7 +374,9 @@ namespace Aetheria.EditorTools
                 var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
                 Guarded("real zone", () => RealZone(zone, orbits, terms));
+                Guarded("chains are arclength", () => ChainCases(zone, orbits, terms));
                 Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
+                Guarded("chain cost", () => ChainCostCases(zone, orbits, terms));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
             }
             catch (Exception e)
@@ -437,6 +562,17 @@ namespace Aetheria.EditorTools
                         angleWorst = Math.Max(angleWorst, Off((LevelOf(s.key) + .5) * step - Math.PI));
                         angleMutant = Math.Max(angleMutant, Off(LevelOf(s.key) * step - Math.PI));
                     }
+                    // s: a ray is a radial line, so along an edge s changes by the change of the distance to the centre; the mutant takes
+                    // the change of d / |grad d| (the curvature radius this cut deleted) for it. A contour's s is 0.
+                    double sWorst = 0, sMutant = 0;
+                    foreach (var s in rays)
+                    {
+                        if (!InBand(s.a - centre) || !InBand(s.b - centre) || Length(s) < 1e-3f) continue;
+                        var radial = Math.Abs((s.b - centre).magnitude - (s.a - centre).magnitude);
+                        sWorst = Math.Max(sWorst, Math.Abs(Math.Abs(s.sB - s.sA) - radial) / Length(s));
+                        sMutant = Math.Max(sMutant, Math.Abs(Math.Abs(s.depthB / s.slopeB - s.depthA / s.slopeA) - radial) / Length(s));
+                    }
+                    ContoursAreNotRanked(profile.Name, contours);
                     // no ray in the cell that holds the centre
                     var texel = new Vector2((centre.x - origin.x) / perTexel.x, (centre.y - origin.y) / perTexel.y);
                     var holding = (uint)((int)texel.y * GridSize + (int)texel.x);
@@ -446,7 +582,8 @@ namespace Aetheria.EditorTools
                     SamplesMatchTheLaw("radial " + profile.Name, result, terms, origin, perTexel, new Vector2Int(GridSize, GridSize), null);
                     Orientation("radial " + profile.Name, result.Segments);
                     Info($"ray segments per level, {profile.Name}: {string.Join(" ", Enumerable.Range(0, 12).Select(k => rays.Count(r => LevelOf(r.key) == k)))}");
-                    Info($"along-line {profile.Name}: {contours.Length} contour / {rays.Length} ray segments; ray angle error worst {angleWorst:G4} rad (mutant levels half a step off {angleMutant:G4})");
+                    Info($"along-line {profile.Name}: {contours.Length} contour / {rays.Length} ray segments; ray angle error worst {angleWorst:G4} rad (mutant levels half a step off {angleMutant:G4}); ray s off the radial distance worst {sWorst:G3} of an edge (mutant d / |g| {sMutant:G3})");
+                    if (sWorst > RaySBound) Fail("along-line", $"{profile.Name}: a ray's s changes off the distance to the centre by {sWorst:G3} of an edge > {RaySBound:G3}");
                     if (angleWorst > RayAngleBound) Fail("rays", $"{profile.Name}: a ray endpoint's angle is off its level by {angleWorst:G4} rad > {RayAngleBound:G4}");
                 }
                 finally { Free(terms); }
@@ -671,8 +808,102 @@ namespace Aetheria.EditorTools
                     open++;
             Info($"real zone: {open} contour endpoints off the border without exactly one partner");
             CellBoxes("real zone", result.Segments, origin, perTexel, 256);
-            Orientation("real zone", result.Segments);
+            var (zoneConflicts, _) = Orientation("real zone", result.Segments);
+            ChainsAreArclength("real zone 256 x 256", result, zoneConflicts);
             if (open != 0) Fail("contours close", $"{open} endpoints are not shared with exactly one other endpoint");
+        }
+
+        // The chain cases the spec names beyond the 256 x 256 real zone: the real zone at the map pose (1920 x 1080 over 2200 u) and at
+        // 3840 x 2160, and the 60-well stress set (1920 x 1080 at 1 u per sample). Each runs the extractor as shipped, then the
+        // orientation and chain checks; the bounds follow once every case has read.
+        const int ChainCapacity = 1 << 20;
+
+        static void ChainCases(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
+        {
+            var range = Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
+            var levels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
+            foreach (var (what, w, h) in new[] { ("real zone 1920 x 1080", 1920, 1080), ("real zone 3840 x 2160", 3840, 2160) })
+            {
+                TopFrame(ZoneCentre, 1100f, w, h, out var origin, out var perTexel);
+                var result = Extract(terms, origin, perTexel, new Vector2Int(w, h), levels, ChainCapacity);
+                if (result.Written != result.Requested) Fail("chains", $"{what}: {result.Requested} requested, only {result.Written} written");
+                var (conflicts, _) = Orientation(what, result.Segments);
+                ChainsAreArclength(what, result, conflicts);
+                ContoursAreNotRanked(what, result.Segments);
+            }
+            var stress = WellsFrom(IsolineRenderSmoke.StressWells(out var stressRange));
+            try
+            {
+                var result = Extract(stress, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon), ChainCapacity);
+                if (result.Written != result.Requested) Fail("chains", $"stress: {result.Requested} requested, only {result.Written} written");
+                var (conflicts, _) = Orientation("stress 60 wells", result.Segments);
+                ChainsAreArclength("stress 60 wells", result, conflicts);
+                ContoursAreNotRanked("stress 60 wells", result.Segments);
+            }
+            finally { Free(stress); }
+            ChainBounds();
+        }
+
+        // Contours are not ranked: their s is 0 (they are solid by ruling isoline-rays-flow).
+        static void ContoursAreNotRanked(string what, IsolineExtractor.IsoSegment[] segments)
+        {
+            var ranked = segments.Count(s => !IsRay(s.key) && (s.sA != 0f || s.sB != 0f));
+            if (ranked != 0) Fail("contours", $"{what}: {ranked} contour segments carry an s other than 0");
+        }
+
+        // ---- chain cost (reported, not gated) ---------------------------------------------------------------------------------
+
+        // The chain kernels' cost (ChainClear through ChainEmit, J passes): per iteration, Extract recorded 8 times through Finish and
+        // 8 times through the chains, each timed on the wall clock to a fence (the count read back); the chain cost is the median
+        // over 31 interleaved iterations of the paired difference (the fence and the extraction cancel), beside the median of Extract
+        // alone. Soul's replica (r2, GTX 1070): 0.16-0.18 ms at the map pose, 0.75-0.77 ms on the stress set.
+        static void ChainCost(string what, GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size, IsolineExtractor.IsolineLevels levels)
+        {
+            const int reps = 8, iterations = 31;
+            var extractor = new IsolineExtractor(Shader, ChainCapacity);
+            try
+            {
+                double Time(IsolineExtractor.Stage stage)
+                {
+                    var command = new CommandBuffer { name = "IsolineChainCost" };
+                    for (var r = 0; r < reps; r++) extractor.Extract(command, terms, origin, perTexel, size, levels, stage);
+                    var clock = Stopwatch.StartNew();
+                    Graphics.ExecuteCommandBuffer(command);
+                    extractor.Count.GetData(new uint[2]);
+                    clock.Stop();
+                    command.Release();
+                    return clock.Elapsed.TotalMilliseconds / reps;
+                }
+                Time(IsolineExtractor.Stage.Segments); Time(IsolineExtractor.Stage.Chains);   // warm up
+                var alone = new List<double>();
+                var delta = new List<double>();
+                var full = new List<double>();
+                for (var i = 0; i < iterations; i++)
+                {
+                    var a = Time(IsolineExtractor.Stage.Segments);
+                    var b = Time(IsolineExtractor.Stage.Chains);
+                    alone.Add(a); full.Add(b); delta.Add(b - a);
+                }
+                double Median(List<double> v) { v.Sort(); return v[v.Count / 2]; }
+                var counts = new uint[2];
+                extractor.Count.GetData(counts);
+                var stats = new uint[4];
+                extractor.ChainStats.GetData(stats);
+                Info($"chain cost {what}: {counts[0]} segments; Extract through Finish {Median(alone):F3} ms, through the chains {Median(full):F3} ms, chain kernels (paired difference, median of {iterations} x {reps} reps) {Median(delta):F3} ms; ChainStats heads {stats[0]} conflicts {stats[1]} unterminated {stats[2]} overflow {stats[3]}");
+            }
+            finally { extractor.Release(); }
+        }
+
+        static void ChainCostCases(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
+        {
+            var levels = new IsolineExtractor.IsolineLevels(0f, Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y)))), SlopeEpsilon);
+            TopFrame(ZoneCentre, 1100f, 1920, 1080, out var origin, out var perTexel);
+            ChainCost("real zone 1920 x 1080", terms, origin, perTexel, new Vector2Int(1920, 1080), levels);
+            var stress = WellsFrom(IsolineRenderSmoke.StressWells(out var stressRange));
+            try { ChainCost("stress 60 wells", stress, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon)); }
+            finally { Free(stress); }
+            TopFrame(ZoneCentre, 1100f, 3840, 2160, out var bigOrigin, out var bigPerTexel);
+            ChainCost("real zone 3840 x 2160", terms, bigOrigin, bigPerTexel, new Vector2Int(3840, 2160), levels);
         }
 
         // ---- captures and cost -------------------------------------------------------------------------------------------
