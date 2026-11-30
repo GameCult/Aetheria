@@ -26,10 +26,11 @@ public static class InventoryGridParityCapture
     // oracle's own slips. lodur:ruling:deterministic-bound-margin: the geometric mean of the shipped worst reading (4) and the least
     // claimed mutant's reading (122, fill-inset-2.5), sqrt(4 x 122) = 22.1, a separation of 5.5 on each side. The other mutants read 170 to 255.
     private static int AtlasBound = 22;
-    // The bound on a thermal mask's rms difference in the atlas, 0..1 channel units, after the fit: the geometric mean of the shipped
-    // worst reading (0.0577, S32 mask 15) and the pipe-width-minus mutant's (0.1363, S16 mask 15), a separation of 1.53 on each side.
-    private static double ThermalBound = 0.089;
-    private static int _atlasWorst, _hullWorst;
+    // The bound on a thermal mask's rms difference, 0..1 channel units, in the atlas and in every cell of the real hull's thermal state: the
+    // geometric mean of the shipped worst reading (0.0980, the hull's menu-size cells at 1920, which sit at half-pixel offsets the sprites blur
+    // across) and the pipe-width-minus mutant's (0.1474), a separation of 1.22 on each side.
+    private static double ThermalBound = 0.120;
+    private static int _atlasWorst, _hullWorst, _maskedWorst, _alphaClipWorst;
     private static double _thermalWorst;
 
     private static string _mutant = "";
@@ -61,9 +62,11 @@ public static class InventoryGridParityCapture
             if (!hullOnly) Atlas();
             if (!hullOnly) Thermal(Array.IndexOf(args, "-fitThermal") >= 0);
             if (!hullOnly) Variants();
+            if (!hullOnly) Masked();
+            if (!hullOnly) AlphaAndClip();
             if (Array.IndexOf(args, "-noHull") < 0) Hull();
 
-            Log($"SUMMARY atlasWorst={_atlasWorst} hullWorst={_hullWorst} thermalWorstRms={_thermalWorst:F4} bounds atlas={AtlasBound} thermal={ThermalBound}");
+            Log($"SUMMARY atlasWorst={_atlasWorst} hullWorst={_hullWorst} thermalWorstRms={_thermalWorst:F4} maskedWorst={_maskedWorst} alphaClipWorst={_alphaClipWorst} bounds atlas={AtlasBound} thermal={ThermalBound}");
             if (Breaches.Count > 0)
             {
                 foreach (var breach in Breaches) Log("BOUND BREACHED " + breach);
@@ -327,6 +330,146 @@ public static class InventoryGridParityCapture
     private static void ClearPage(Rig rig)
     {
         for (var i = rig.Page.childCount - 1; i >= 0; i--) UnityEngine.Object.DestroyImmediate(rig.Page.GetChild(i).gameObject);
+    }
+
+    // ---- Masked, late-configured and faded use ---------------------------------------------------------------------------
+
+    private static InventoryGrid MakeGrid(RectTransform parent, float x, float y, float size, float iconMultiplier)
+    {
+        var grid = NewObject("Grid", parent, x, y, size).AddComponent<InventoryGrid>();
+        Look(grid, iconMultiplier);
+        return grid;
+    }
+
+    private static CellRecord SampleRecord(int m, Color icon, Color background) => new CellRecord
+    {
+        Mask = (byte) (m & 255), Present = true, Item = m >= 256, Conductivity = (byte) (m & 15), Icon = icon, Background = background
+    };
+
+    // Under a stencil Mask Unity draws a clone of the material, so a grid reconfigured after its first draw (Resize, orientation, Thermal,
+    // look) must still draw as a grid configured that way from the start. Each step is compared with a fresh grid outside any mask.
+    private static void Masked()
+    {
+        using var rig = new Rig(1920);
+        var holder = NewObject("Mask", rig.Page, 100, 100, 500);
+        holder.AddComponent<UnityEngine.UI.Image>();
+        holder.AddComponent<Mask>().showMaskGraphic = false;
+        var masked = MakeGrid((RectTransform) holder.transform, 20, 20, 300, 1f);
+        ((RectTransform) masked.transform).sizeDelta = new Vector2(300, 300);
+
+        Color32[] Reference(Action<InventoryGrid> configure)
+        {
+            var side = NewObject("Reference", rig.Page, 100, 100, 500);
+            var grid = MakeGrid((RectTransform) side.transform, 20, 20, 300, 1f);
+            ((RectTransform) grid.transform).sizeDelta = new Vector2(300, 300);
+            configure(grid);
+            grid.Flush();
+            var drawn = rig.Render();
+            UnityEngine.Object.DestroyImmediate(side);
+            return drawn;
+        }
+        void Fill(InventoryGrid grid, int w, int h)
+        {
+            for (var y = 0; y < h; y++)
+            for (var x = 0; x < w; x++)
+                grid.SetCell(new int2(x, y), SampleRecord(x * 37 + y * 101 + 9, new Color(.9f, .5f, .2f), new Color(.1f, .2f, .5f, .9f)));
+        }
+        void Step(string name, Action<InventoryGrid> configure)
+        {
+            configure(masked);
+            masked.Flush();
+            var drawn = rig.Render();
+            // The reference page holds the masked grid too, so hide it for the reference render.
+            masked.gameObject.SetActive(false);
+            var expected = Reference(configure);
+            masked.gameObject.SetActive(true);
+            var worst = 0;
+            for (var i = 0; i < drawn.Length; i++) worst = Mathf.Max(worst, MaxDifference(drawn[i], expected[i]));
+            Log($"masked {name}: max8bitDiff against a fresh unmasked grid = {worst}");
+            _maskedWorst = Math.Max(_maskedWorst, worst);
+            if (worst > 1) Breaches.Add($"masked {name}: {worst} > 1");
+        }
+        // The reference helper configures a fresh grid with the same calls, so each step is a full configuration, not a delta.
+        var steps = new List<Action<InventoryGrid>>();
+        steps.Add(grid => { grid.Resize(1, 1, 32, new RectOffset(), GridOrientation.LowerLeft); Fill(grid, 1, 1); });
+        steps.Add(grid => { grid.Resize(3, 3, 48, new RectOffset(), GridOrientation.UpperRight); Fill(grid, 3, 3); });
+        steps.Add(grid => { grid.Thermal = true; });
+        steps.Add(grid => { grid.RuleInset = 2f; });
+        var applied = new List<Action<InventoryGrid>>();
+        var names = new[] { "first draw", "resize 3x3 at 48, UpperRight", "late Thermal", "late RuleInset" };
+        for (var i = 0; i < steps.Count; i++)
+        {
+            applied.Add(steps[i]);
+            var upto = applied.ToArray();
+            Step(names[i], grid => { foreach (var apply in upto) apply(grid); });
+        }
+    }
+
+    // The vertex alpha (a CanvasGroup fade, the drag ghost's half alpha) and a RectMask2D clip, against the same two on the sprite cells.
+    private static void AlphaAndClip()
+    {
+        using var oracle = new Oracle();
+        var panel = oracle.Panel;
+        using var rig = new Rig(1920);
+        const float stride = 40;
+        foreach (var (name, alpha, clip) in new[] { ("opaque", 1f, false), ("quarter alpha", .25f, false), ("half alpha", .5f, false), ("RectMask2D", 1f, true), ("RectMask2D and half alpha", .5f, true) })
+        {
+            // Old: the cells under the clip rect (children of a RectMask2D object).
+            Transform OldRoot()
+            {
+                ClearPage(rig);
+                if (!clip) return rig.Page;
+                var mask = NewObject("Clip", rig.Page, 8 + 3 * stride - 9f, 8 + 1 * stride + 5f, 0);
+                mask.AddComponent<RectMask2D>();
+                var rect = (RectTransform) mask.transform;
+                rect.sizeDelta = new Vector2(6 * stride + 3.5f, 4 * stride + 7f);
+                return rect;
+            }
+            var origin = clip ? new Vector2(8 + 3 * stride - 9f, 8 + 1 * stride + 5f) : Vector2.zero;
+            var (iconColor, bgColor) = Passes[1];
+            var oldParent = OldRoot();
+            for (var m = 0; m < 64; m++)
+            {
+                if (m + 128 == 136) continue; // Nodes8BG_136 carries a wrong pad (see the atlas)
+                var cell = UnityEngine.Object.Instantiate(panel.NodePrototype.gameObject, oldParent, false);
+                cell.SetActive(true);
+                var rect = (RectTransform) cell.transform;
+                rect.anchorMin = rect.anchorMax = Vector2.zero;
+                rect.pivot = Vector2.zero;
+                rect.anchoredPosition = new Vector2(8 + m % 16 * stride, 8 + m / 16 * stride) - origin;
+                rect.sizeDelta = new Vector2(32, 32);
+                var node = cell.GetComponent<InventoryCell>();
+                node.Background.color = new Color(bgColor.r, bgColor.g, bgColor.b, bgColor.a * alpha);
+                node.Icon.sprite = panel.NodeTextures[m + 128];
+                node.Background.sprite = panel.NodeBackgroundTextures[(m + 128) & 255];
+                node.Icon.color = new Color(iconColor.r, iconColor.g, iconColor.b, iconColor.a * alpha);
+            }
+            var old = rig.Render();
+            var newParent = OldRoot();
+            for (var m = 0; m < 64; m++)
+            {
+                if (m + 128 == 136) continue;
+                var grid = MakeGrid((RectTransform) newParent, 0, 0, 32, 1f);
+                var rect = (RectTransform) grid.transform;
+                rect.anchoredPosition = new Vector2(8 + m % 16 * stride, 8 + m / 16 * stride) - origin;
+                grid.color = new Color(1, 1, 1, alpha);
+                grid.Resize(1, 1, 32, new RectOffset(), GridOrientation.LowerLeft);
+                grid.SetCell(new int2(0, 0), SampleRecord(m + 128, iconColor, bgColor));
+            }
+            var fresh = rig.Render();
+            var worst = 0;
+            var lit = 0;
+            for (var i = 0; i < old.Length; i++)
+            {
+                worst = Mathf.Max(worst, MaxDifference(old[i], fresh[i]));
+                if (fresh[i].r + fresh[i].g + fresh[i].b > 30) lit++;
+            }
+            Log($"{name}: max8bitDiff against the sprite cells = {worst}, {lit} lit pixels");
+            _alphaClipWorst = Math.Max(_alphaClipWorst, worst);
+            if (lit == 0) Breaches.Add($"{name}: nothing drawn");
+            if (worst > AtlasBound) Breaches.Add($"{name}: {worst} > {AtlasBound}");
+            SaveSideBySide($"alpha-clip-{name.Replace(' ', '-')}.png", rig, old, fresh, new RectInt(0, 0, Mathf.CeilToInt(8 + 16 * stride), Mathf.CeilToInt(8 + 4 * stride)));
+        }
     }
 
     // The shader's keyword variants: with and without UNITY_UI_CLIP_RECT and UNITY_UI_ALPHACLIP it reports no shader error and draws what the
@@ -648,8 +791,9 @@ public static class InventoryGridParityCapture
     }
 
     // A reading, not a gate: 101 paired, interleaved iterations of the menu real-hull state. Each times a full refresh with changed content
-    // (RefreshCells for the sprite cells; SetCell for every cell plus the texture Apply for the grid) plus Canvas.ForceUpdateCanvases plus
-    // camera.Render plus a 1-pixel ReadPixels sync.
+    // plus Canvas.ForceUpdateCanvases plus camera.Render plus a 1-pixel ReadPixels sync. The writer stays in both: the sprite cells time
+    // RefreshCells; the grid times RefreshCells (its match predicates, GetColor and sprite sets still run until the switch cut) plus SetCell
+    // for every cell plus the texture Apply. The writer alone is timed too.
     private static void FrameTime(Rig rig, InventoryPanel panel, InventoryGrid grid, Dictionary<int2, CellRecord> recordsA)
     {
         var fixtureShip = (Entity) panel.GameManager.CurrentEntity;
@@ -688,7 +832,9 @@ public static class InventoryGridParityCapture
             foreach (var cell in panel.CellInstances.Values) cell.gameObject.SetActive(false);
             grid.gameObject.SetActive(true);
             Sync();
+            panel.IgnoreOccupancy = i % 2 == 0 ? shape : null;
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            panel.RefreshCells();
             foreach (var (v, record) in i % 2 == 0 ? recordsB : recordsA) grid.SetCell(v, record);
             grid.Flush();
             Sync();
@@ -824,8 +970,12 @@ public static class InventoryGridParityCapture
             minY = Mathf.Min(minY, Mathf.FloorToInt(pixels.yMin));
             maxX = Mathf.Max(maxX, Mathf.CeilToInt(pixels.xMax));
             maxY = Mathf.Max(maxY, Mathf.CeilToInt(pixels.yMax));
-            // A pixel centre exactly on a cell boundary is drawn by both neighbouring cells of the oracle, so its additive icon
-            // layer counts twice: a tie of the rasteriser, not of the look. Such a pixel is not judged.
+            // A pixel centre exactly on a cell boundary (panels at half-pixel offsets at 1920) is not judged. The sprite cells are separate
+            // quads whose edges the rasteriser resolves by float noise: the pixel comes out as one neighbour or the other, or as both
+            // (the additive icon doubled), and the choice moves with the panel's offset. The grid draws it from one cell by the
+            // floor of its coordinate, so a boundary pixel can differ from the sprite cells by one seam's worth of rule or bracket
+            // tip. Trying the fill rule with float slack in the shader matched no better (the menu stayed at 122, the enemy state
+            // went from 1 to 131), so the shader keeps the plain floor.
             for (var y = Mathf.Max(0, Mathf.FloorToInt(pixels.yMin) - 1); y < Mathf.Min(rig.Height, Mathf.CeilToInt(pixels.yMax) + 1); y++)
             for (var x = Mathf.Max(0, Mathf.FloorToInt(pixels.xMin) - 1); x < Mathf.Min(rig.Width, Mathf.CeilToInt(pixels.xMax) + 1); x++)
                 if (Mathf.Abs(x + .5f - pixels.xMin) < .01f || Mathf.Abs(x + .5f - pixels.xMax) < .01f ||
@@ -881,7 +1031,7 @@ public static class InventoryGridParityCapture
                 Log($"  worst cell {v.x},{v.y} {where}: diff {diff} mask {r.Mask} ({Convert.ToString(r.Mask, 2).PadLeft(8, '0')}) item {r.Item} icon {r.Icon} bg {r.Background} sprite {panel.CellInstances[v].Icon.sprite.name}/{panel.CellInstances[v].Background.sprite.name}");
             }
         }
-        Log($"hull {state.Name} w={width} cells={records.Count} max8bitDiff={worst} at {worstAt} tiePixelsNotJudged={ties}" + (state.Thermal ? " (thermal: the pipes are a fit, judged by cell rms)" : ""));
+        Log($"hull {state.Name} w={width} cells={records.Count} max8bitDiff={worst} at {worstAt} boundaryPixelsNotJudged={ties}" + (state.Thermal ? " (thermal: the pipes are a fit, judged by cell rms)" : ""));
         if (!state.Thermal) _hullWorst = Math.Max(_hullWorst, worst);
         if (!state.Thermal && worst > AtlasBound) Breaches.Add($"hull {state.Name} w={width}: {worst} > {AtlasBound}");
         if (state.Thermal)
@@ -901,7 +1051,7 @@ public static class InventoryGridParityCapture
                 }
                 if (n > 0) worstRms = Math.Max(worstRms, Math.Sqrt(sum / n));
             }
-            Log($"hull thermal w={width} worst cell rms={worstRms:F4} (a reading; the pipe fit is gated by the atlas thermal section)");
+            Log($"hull thermal w={width} worst cell rms={worstRms:F4}");
 
             // The background layer of every thermal cell, icons hidden in both paths, judged by the atlas bound.
             foreach (var cell in panel.CellInstances.Values)
@@ -929,7 +1079,8 @@ public static class InventoryGridParityCapture
             Log($"hull thermal w={width} background layer max8bitDiff={worstBackground}");
             _hullWorst = Math.Max(_hullWorst, worstBackground);
             if (worstBackground > AtlasBound) Breaches.Add($"hull thermal background w={width}: {worstBackground} > {AtlasBound}");
-            // A reading: the pipes are a fit, gated by the atlas section. The cells' background layer is judged below.
+            _thermalWorst = Math.Max(_thermalWorst, worstRms);
+            if (worstRms > ThermalBound) Breaches.Add($"hull thermal w={width}: cell rms {worstRms:F4} > {ThermalBound}");
         }
 
         // Hit-testing: CellAt returns the cell at every cell centre and nothing over an absent cell; empty cells pass clicks through.

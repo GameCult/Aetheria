@@ -30,6 +30,7 @@ UNITY_EXE = r"C:\Program Files\Unity\Hub\Editor\6000.3.24f1\Editor\Unity.exe"
 LOCK = Path("F:/aeth-wt/unity.lock.d")
 HARNESS = REPO_ROOT / "Assets" / "Scripts" / "Editor" / "InventoryGridParityCapture.cs"
 SHADER = REPO_ROOT / "Assets" / "Shaders" / "InventoryGrid.shader"
+GRID = REPO_ROOT / "Assets" / "Scripts" / "UI" / "Menu" / "InventoryGrid.cs"
 SCRATCH = REPO_ROOT / "tests" / "_scratch_inventory_grid"
 
 # name -> (harness argument or None, (file, anchor, mutated) or None, which bound kills it)
@@ -43,6 +44,9 @@ MUTANTS = {
     "no-border-clamp": (None, (SHADER, "float t = min(texel, S / 8.0);", "float t = texel;"), "atlas"),
     "concave-bracket-dropped": (None, (SHADER, "else if (concave)", "else if (false)"), "atlas"),
     "pipe-width-minus": ("pipe-width-minus", None, "thermal"),
+    "alpha-multiply-dropped": (None, (SHADER, "color *= IN.color.a;", "color *= 1.0;"), "atlas"),
+    "clip-multiply-dropped": (None, (SHADER, "color *= UnityGet2DClipping(IN.worldPosition.xy, _ClipRect);", "color *= 1.0;"), "atlas"),
+    "modified-material-unpushed": (None, (GRID, "PushUniforms(drawn);", "// PushUniforms(drawn);"), "masked"),
 }
 
 
@@ -91,11 +95,11 @@ def run_harness(log: Path, extra: list[str]) -> tuple[int, str]:
     return code, log.read_text(encoding="utf-8", errors="replace")
 
 
-def summary(text: str) -> tuple[int, int, float]:
-    m = re.search(r"SUMMARY atlasWorst=(\d+) hullWorst=(\d+) thermalWorstRms=([0-9.]+)", text)
+def summary(text: str) -> tuple[int, int, float, int, int]:
+    m = re.search(r"SUMMARY atlasWorst=(\d+) hullWorst=(\d+) thermalWorstRms=([0-9.]+) maskedWorst=(\d+) alphaClipWorst=(\d+)", text)
     if not m:
         raise SystemExit("no SUMMARY line in the harness log")
-    return int(m.group(1)), int(m.group(2)), float(m.group(3))
+    return int(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4)), int(m.group(5))
 
 
 def replace_unique(path: Path, anchor: str, mutated: str) -> str:
@@ -119,8 +123,8 @@ def main() -> int:
         print("control FAILED")
     else:
         print("control OK: exit 0, PASS")
-    atlas_c, hull_c, thermal_c = summary(text)
-    shipped = max(atlas_c, hull_c)
+    atlas_c, hull_c, thermal_c, masked_c, alphaclip_c = summary(text)
+    shipped = max(atlas_c, hull_c, alphaclip_c)
     bound_atlas = int(re.search(r"private static int AtlasBound = (\d+);", HARNESS.read_text(encoding="utf-8")).group(1))
     bound_thermal = float(re.search(r"private static double ThermalBound = ([0-9.]+);", HARNESS.read_text(encoding="utf-8")).group(1))
     print(f"shipped worst: {shipped} (atlas {atlas_c}, hull {hull_c}), thermal rms {thermal_c}; bounds {bound_atlas}, {bound_thermal}")
@@ -133,17 +137,18 @@ def main() -> int:
         finally:
             if edit:
                 edit[0].write_bytes(original.encode("utf-8"))
-        atlas_m, hull_m, thermal_m = summary(text)
-        reading = max(atlas_m, hull_m) if kind == "atlas" else thermal_m
+        atlas_m, hull_m, thermal_m, masked_m, alphaclip_m = summary(text)
+        reading = {"atlas": max(atlas_m, hull_m, alphaclip_m), "thermal": thermal_m, "masked": masked_m}[kind]
         readings[name] = (kind, reading)
         killed = code == 1 and "BOUND BREACHED" in text
-        claimed = kind == "thermal" or reading >= 1.2 * bound_atlas
+        claimed = kind in ("thermal", "masked") or reading >= 1.2 * bound_atlas
         print(f"{name}: exit {code}, reading {reading} ({kind}), killed={killed}, claimed={claimed}")
         if claimed and not killed:
             failures.append(f"{name}: claimed but not killed by the bound (exit {code}, reading {reading})")
 
     # The margin rule: separation at least 1.2 on each side of each bound; an unseparated mutant is unclaimed.
     atlas_least = min((r for k, r in readings.values() if k == "atlas" and r >= 1.2 * bound_atlas), default=None)
+    # The masked check is exact: a grid reconfigured under a Mask must draw what a fresh grid does, to one level (bound 1, shipped 0).
     thermal_least = min((r for k, r in readings.values() if k == "thermal"), default=None)
     print(f"\natlas: shipped {shipped}, bound {bound_atlas}, least claimed mutant {atlas_least}, "
           f"geometric mean {math.sqrt(shipped * atlas_least):.2f}" if atlas_least else "\natlas: no claimed mutant")
