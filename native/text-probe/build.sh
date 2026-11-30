@@ -3,16 +3,16 @@
 # probe.lock, extracts each upstream into its own empty directory under $OUT/src, builds, and writes
 # $OUT/build.json. Run it on a docker host (Starfire's Docker Desktop, or Yggdrasil) from the repository root:
 #
-#   docker build -t aetheria-text-probe-build:1 -f native/text-probe/Dockerfile tools/text-probe
-#   docker run --rm -v "$PWD":/repo:ro -v <out dir>:/out aetheria-text-probe-build:1 bash /repo/native/text-probe/build.sh
+#   docker build -t aetheria-text-probe-build:2 -f native/text-probe/Dockerfile tools/text-probe
+#   docker run --rm -v "$PWD":/repo:ro -v <out dir>:/out aetheria-text-probe-build:2 bash /repo/native/text-probe/build.sh
 #
 # Targets (x86_64-w64-mingw32, built here, run on Windows): libharfbuzz.a and libharfbuzz-gpu.a, ICU common (libsicuuc.a)
 # with a filtered data file, aetheria_text_probe.dll, text_probe_bench.exe, and upstream perf/benchmark-gpu.exe.
 # Upstream sources are never patched: the trees under $OUT/src are compared with their tarballs at the end.
 set -euo pipefail
 
-if [ "${ATP_BUILD_IMAGE:-}" != "aetheria-text-probe-build:1" ] || [ ! -x /usr/bin/x86_64-w64-mingw32-g++-posix ] || [ "$(uname -s)" != "Linux" ]; then
-  echo "refusing to run: build.sh runs only inside the pinned image aetheria-text-probe-build:1 (ATP_BUILD_IMAGE). Nothing was written." >&2
+if [ "${ATP_BUILD_IMAGE:-}" != "aetheria-text-probe-build:2" ] || [ ! -x /usr/bin/x86_64-w64-mingw32-g++-posix ] || [ "$(uname -s)" != "Linux" ]; then
+  echo "refusing to run: build.sh runs only inside the pinned image aetheria-text-probe-build:2 (ATP_BUILD_IMAGE). Nothing was written." >&2
   exit 2
 fi
 
@@ -37,7 +37,7 @@ fetch_verify() { # name
   echo "$sha  $dir/$file" | sha256sum -c --quiet - || { echo "pin mismatch for $name" >&2; exit 1; }
   [ "$(stat -c %s "$dir/$file")" = "$(lock "${name}_bytes")" ] || { echo "size mismatch for $name" >&2; exit 1; }
 }
-for n in harfbuzz icu monaspace; do fetch_verify $n; done
+for n in harfbuzz icu skia monaspace; do fetch_verify $n; done
 echo "$(lock icu_sha512)  $OUT/dl/icu/$(lock icu_file)" | sha512sum -c --quiet - || { echo "icu sha512 mismatch" >&2; exit 1; }
 echo "$(lock twemoji_sha256)  $REPO/$(lock twemoji_path)" | sha256sum -c --quiet - || { echo "Twemoji.ttf does not match its lock" >&2; exit 1; }
 [ "$(pip show fonttools | sed -n 's/^Version: //p')" = "$(lock tool_fonttools)" ] || { echo "fonttools pin mismatch" >&2; exit 1; }
@@ -47,11 +47,12 @@ echo "$(lock twemoji_sha256)  $REPO/$(lock twemoji_path)" | sha256sum -c --quiet
 
 # ---- 2. extract, each upstream into its own empty directory ----
 rm -rf "$OUT/src" "$OUT/bin" "$OUT/build.json" "$WORK"
-mkdir -p "$OUT/src/harfbuzz" "$OUT/src/icu" "$OUT/src/monaspace" "$OUT/bin" "$WORK"
-HBT=$OUT/dl/harfbuzz/$(lock harfbuzz_file); ICUT=$OUT/dl/icu/$(lock icu_file); MONZ=$OUT/dl/monaspace/$(lock monaspace_file)
+mkdir -p "$OUT/src/harfbuzz" "$OUT/src/icu" "$OUT/src/skia" "$OUT/src/monaspace" "$OUT/bin" "$WORK"
+SKIAT=$OUT/dl/skia/$(lock skia_file); HBT=$OUT/dl/harfbuzz/$(lock harfbuzz_file); ICUT=$OUT/dl/icu/$(lock icu_file); MONZ=$OUT/dl/monaspace/$(lock monaspace_file)
 log "extracting"
 tar -xJf "$HBT" -C "$OUT/src/harfbuzz" --strip-components=1
 tar -xzf "$ICUT" -C "$OUT/src/icu" --strip-components=1
+tar -xzf "$SKIAT" -C "$OUT/src/skia" --strip-components=1
 unzip -q "$MONZ" -d "$OUT/src/monaspace"
 HB=$OUT/src/harfbuzz; ICU=$OUT/src/icu/source
 
@@ -119,6 +120,21 @@ log "HarfBuzz benchmark-gpu"
 meson setup hb-bench "$HB" --cross-file mingw.cross --wrap-mode=default --prefix "$WORK/hb-bench-prefix" $HB_OPTS -Dglib=enabled -Dbenchmark=enabled > "$WORK/hb-bench-setup.log" 2>&1
 ninja -C hb-bench -j"$JOBS" perf/benchmark-gpu.exe > "$WORK/hb-bench-build.log" 2>&1
 
+# ---- 4b. removal_bench: native Linux, Skia PathOps (the removal library) and HarfBuzz hb-gpu ----
+# Skia is built from the skia-pathops sdist's vendored tree (copied first: fetch-gn writes into the tree), with the
+# build_skia.py arguments plus clang as the compiler. gn is fetched by the tree's own bin/fetch-gn (pinned revision).
+log "HarfBuzz native (for removal_bench)"
+meson setup hb-native "$HB" --prefix "$WORK/hb-native-prefix" $HB_OPTS -Dglib=disabled > "$WORK/hb-native-setup.log" 2>&1
+ninja -C hb-native -j"$JOBS" > "$WORK/hb-native-build.log" 2>&1
+meson install -C hb-native --quiet > /dev/null
+log "Skia (libskia.a, PathOps)"
+cp -r "$OUT/src/skia/src/cpp/skia-builder/skia" "$WORK/skia"
+( cd "$WORK/skia" && python3 bin/fetch-gn > "$WORK/skia-gn.log" 2>&1 \
+  && bin/gn gen "$WORK/skia-out" --args='is_official_build=true is_debug=false cc="clang" cxx="clang++" skia_enable_pdf=false skia_enable_ganesh=false skia_enable_graphite=false skia_enable_skottie=false skia_enable_skshaper=false skia_use_dng_sdk=false skia_use_expat=false skia_use_freetype=false skia_use_fontconfig=false skia_use_gl=false skia_use_harfbuzz=false skia_use_icu=false skia_use_libjpeg_turbo_encode=false skia_use_libjpeg_turbo_decode=false skia_use_libpng_encode=false skia_use_libpng_decode=false skia_use_libwebp_encode=false skia_use_libwebp_decode=false skia_use_piex=false skia_use_xps=false skia_use_zlib=false skia_use_lua=false skia_use_wuffs=false skia_enable_fontmgr_empty=true' >> "$WORK/skia-gn.log" 2>&1 \
+  && ninja -C "$WORK/skia-out" -j"$JOBS" skia > "$WORK/skia-build.log" 2>&1 )
+clang++ -O2 -std=c++17 -I"$WORK/skia" -I"$WORK/hb-native-prefix/include/harfbuzz" "$SRC/removal_bench.cc" -o "$OUT/bin/removal_bench" \
+  "$WORK/hb-native-prefix/lib/x86_64-linux-gnu/libharfbuzz-gpu.a" "$WORK/hb-native-prefix/lib/x86_64-linux-gnu/libharfbuzz.a" "$WORK/skia-out/libskia.a" -lpthread -ldl -lm
+
 # ---- 5. the probe ----
 log "probe DLL and bench"
 $CXX -O2 -std=c++17 -shared -DATP_BUILD_DLL -DU_STATIC_IMPLEMENTATION -DATP_ICU_DAT="\"$DAT\"" \
@@ -140,6 +156,7 @@ pristine() { # tarball dir tar-flag
 }
 pristine "$HBT" "$OUT/src/harfbuzz" J
 pristine "$ICUT" "$OUT/src/icu" z
+pristine "$SKIAT" "$OUT/src/skia" z
 
 # ---- 7. build.json (exports, imports, sizes, tool versions) ----
 log "build.json"
@@ -160,14 +177,15 @@ res = {
   "m6_dll": {"dll_bytes": os.path.getsize(dll), "dll_sha256": sha(dll), "exports": exports, "only_atp_exports": all(e.startswith("atp_") for e in exports),
              "imports": imports, "bench_exe_bytes": os.path.getsize(os.path.join(out, "bin", "text_probe_bench.exe")),
              "benchmark_gpu_exe_bytes": os.path.getsize(os.path.join(out, "bin", "benchmark-gpu.exe")),
+             "removal_bench_bytes": os.path.getsize(os.path.join(out, "bin", "removal_bench")), "libskia_a_bytes": os.path.getsize(os.path.join(work, "skia-out", "libskia.a")),
              "icu_data_full_bytes": os.path.getsize(full), "icu_data_filtered_bytes": os.path.getsize(kept),
              "icu_data_items_full": len(items_full), "icu_data_items_kept": items_kept,
              "icu_libsicuuc_a_bytes": os.path.getsize(os.path.join(work, "icu-cross", "lib", "libsicuuc.a")),
              "libharfbuzz_a_bytes": os.path.getsize(os.path.join(work, "hb-prefix", "lib", "libharfbuzz.a")),
              "libharfbuzz_gpu_a_bytes": os.path.getsize(os.path.join(work, "hb-prefix", "lib", "libharfbuzz-gpu.a"))},
-  "build": {"host": "Docker Desktop VM on Starfire (Linux, Debian), image aetheria-text-probe-build:1; target x86_64-w64-mingw32 (runs on Windows)",
+  "build": {"host": "Docker Desktop VM on Starfire (Linux, Debian), image aetheria-text-probe-build:2; target x86_64-w64-mingw32 (runs on Windows)",
             "gcc": sh("x86_64-w64-mingw32-g++-posix", "--version").splitlines()[0], "meson": sh("meson", "--version").strip(),
-            "ninja": sh("ninja", "--version").strip(),
+            "ninja": sh("ninja", "--version").strip(), "clang": sh("clang++", "--version").splitlines()[0],
             "apt": sh("dpkg-query", "-W", "-f", "${Package} ${Version}\n", "gcc-mingw-w64-x86-64-posix", "g++-mingw-w64-x86-64-posix", "mingw-w64-x86-64-dev", "binutils-mingw-w64-x86-64").splitlines(),
             "monaspace_ttf_sha256": {f: sha(os.path.join(out, "src", "monaspace", "Variable Fonts", f"Monaspace {f}", f"Monaspace {f} Var.ttf")) for f in ("Neon", "Argon", "Xenon", "Radon", "Krypton")}},
 }

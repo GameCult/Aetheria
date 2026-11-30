@@ -1,14 +1,16 @@
-"""Overlap census (M1) and PathOps removal timing (M5) of the text probe, plus the results merge.
+"""Overlap census (M1) of the text probe, plus the results merge.
 
 Runs inside the probe's build image (fonttools and skia-pathops are the pins in requirements.txt):
     python -I tools/text-probe/overlaps.py selftest
     python -I tools/text-probe/overlaps.py census --monaspace-dir DIR --twemoji FILE --out FILE
     python -I tools/text-probe/overlaps.py merge --parts DIR --lock probe.lock --out probe-results.json
 
-Overlap criterion (the cut_spec's): the sum of signed contour areas minus the area of pathops.simplify
-(nonzero winding) exceeds 1 unit squared. Both areas are taken as absolute values, so the glyf convention
-(outer contours clockwise) does not matter. A counter (opposite winding inside an outer contour) lowers the
-signed sum and the simplified area alike, so it is not an overlap.
+Overlap criterion: a glyph overlaps when the area where the winding number is even and nonzero (|w| >= 2 in
+practice) exceeds 1 unit squared. It is computed exactly as the area of the nonzero-fill simplification minus the
+area of the even-odd-fill simplification of the same contours (skia-pathops), so it does not depend on contour
+orientation: a composite whose accent is wound opposite to its base still flags the base's own overlap. A counter
+(opposite winding inside an outer contour) has w = 0 and is not an overlap. Counts are also given at 64 units
+squared, the threshold of Soul's independent raster census, for comparison.
 """
 import argparse, itertools, json, os, statistics, sys, time
 import pathops
@@ -17,6 +19,7 @@ from fontTools.ttLib import TTFont
 
 FAMILIES = ["Krypton", "Neon", "Argon", "Xenon", "Radon"]  # Krypton leads (ruling monaspace-krypton-everywhere)
 THRESHOLD = 1.0
+THRESHOLD_COARSE = 64.0
 NAME_LIMIT = 20
 
 
@@ -26,14 +29,9 @@ def glyph_path(glyphset, name):
     return path
 
 
-def signed_area(glyphset, name):
-    pen = AreaPen(glyphset)
-    glyphset[name].draw(pen)
-    return pen.value
-
-
-def simplified(path):
+def simplified(path, fill):
     p = pathops.Path(path)
+    p.fillType = fill
     p.simplify(fix_winding=True, keep_starting_points=False)
     return p
 
@@ -45,13 +43,15 @@ def path_area(path):
 
 
 def overlap_excess(glyphset, name):
-    """Absolute signed contour-area sum minus absolute area of the simplified outline."""
+    """Area of the even, nonzero winding region: nonzero-fill area minus even-odd-fill area."""
     path = glyph_path(glyphset, name)
-    return abs(signed_area(glyphset, name)) - abs(path_area(simplified(path))), path
+    nz = abs(path_area(simplified(path, pathops.FillType.WINDING)))
+    odd = abs(path_area(simplified(path, pathops.FillType.EVEN_ODD)))
+    return nz - odd, path
 
 
-def has_overlap(glyphset, name):
-    return overlap_excess(glyphset, name)[0] > THRESHOLD
+def has_overlap(glyphset, name, threshold=THRESHOLD):
+    return overlap_excess(glyphset, name)[0] > threshold
 
 
 class _Glyph:
@@ -72,6 +72,10 @@ def selftest():
         "two overlapping squares": ([(0, 0, 60, 60, True), (40, 40, 100, 100, True)], True),
         "o: outer contour and an opposite-wound counter": ([(0, 0, 100, 100, True), (30, 30, 70, 70, False)], False),
         "two disjoint squares": ([(0, 0, 40, 40, True), (60, 60, 100, 100, True)], False),
+        # Aacute-like: a base that overlaps itself plus an opposite-wound accent. The signed-area sum of the whole
+        # glyph is -6300 against a union of 6800, so a criterion built on signed sums misses it.
+        "Aacute-like: overlapping base plus an opposite-wound accent": ([(0, 0, 60, 60, True), (40, 40, 100, 100, True), (200, 0, 230, 30, False)], True),
+        "Eacute-like: clean base plus an opposite-wound accent": ([(0, 0, 100, 100, True), (200, 0, 230, 30, False)], False),
     }
     failed = 0
     for label, (rects, want) in cases.items():
@@ -117,74 +121,63 @@ def overlap_simple_count(font):
 
 def census_instance(font, loc, names, cmap_names):
     gs = font.getGlyphSet(location=loc)
-    over, over_cmap, listed = 0, 0, []
-    for name in names:
-        if has_overlap(gs, name):
+    over, over_cmap, coarse, coarse_cmap, listed, gids = 0, 0, 0, 0, [], []
+    for gid, name in enumerate(names):
+        ex = overlap_excess(gs, name)[0]
+        if ex > THRESHOLD:
             over += 1
-            if name in cmap_names:
-                over_cmap += 1
+            gids.append(gid)
+            cm = name in cmap_names
+            over_cmap += cm
+            if ex > THRESHOLD_COARSE:
+                coarse += 1
+                coarse_cmap += cm
             if len(listed) < NAME_LIMIT:
                 listed.append(name)
-    return {"overlapping_total": over, "overlapping_cmap_reachable": over_cmap, "overlapping_names_first20": listed}
+    return {"overlapping_total": over, "overlapping_cmap_reachable": over_cmap,
+            "overlapping_over_64u2_total": coarse, "overlapping_over_64u2_cmap_reachable": coarse_cmap,
+            "overlapping_names_first20": listed}, gids
 
 
-def noop_baseline(reps=2001):
-    sq = pathops.Path()
-    _Glyph([(0, 0, 100, 100, True)]).draw(pathops.PathPen(sq))
-    copies = [pathops.Path(sq) for _ in range(reps)]
-    t = []
-    for c in copies:
-        a = time.perf_counter_ns()
-        c.simplify(fix_winding=True, keep_starting_points=False)
-        t.append(time.perf_counter_ns() - a)
-    return statistics.median(t) / 1000.0
-
-
-def removal_timing(font, names, baseline_us, reps=11):
-    gs = font.getGlyphSet()
-    per = []
-    for name in names:
-        path = glyph_path(gs, name)
-        copies = [pathops.Path(path) for _ in range(reps)]
-        t = []
-        for c in copies:
-            a = time.perf_counter_ns()
-            c.simplify(fix_winding=True, keep_starting_points=False)
-            t.append(time.perf_counter_ns() - a)
-        per.append(max(0.0, statistics.median(t) / 1000.0 - baseline_us))
-    if not per:
-        return {"glyphs": 0}
-    per_sorted = sorted(per)
-    return {"glyphs": len(per), "median_us": statistics.median(per), "mean_us": statistics.fmean(per),
-            "p95_us": per_sorted[min(len(per) - 1, int(0.95 * len(per)))], "max_us": per_sorted[-1], "total_us": sum(per),
-            "reps_per_glyph": reps}
+def fresh_location(font, seed):
+    import random
+    rng = random.Random(seed)
+    return {a.axisTag: round(a.minValue + rng.random() * (a.maxValue - a.minValue), 2) for a in font["fvar"].axes}
 
 
 def census(args):
-    base = noop_baseline()
-    res = {"criterion": "abs(sum of signed contour areas) - abs(area of pathops.simplify nonzero) > 1 unit^2",
-           "threshold": THRESHOLD, "fonttools": __import__("fontTools").version, "skia_pathops": pathops.__version__ if hasattr(pathops, "__version__") else "0.9.2",
-           "families": {}}
-    m5 = {"method": "pathops simplify time per overlapping glyph at the default instance, median of N calls on fresh copies, minus the median of a no-op simplify of one square; an upper bound that includes Python call overhead and runs inside the build container on Starfire (Docker Desktop VM)",
-          "noop_call_us": base, "families": {}}
-    for fam in FAMILIES:
+    res = {"criterion": "area of the even, nonzero winding region (nonzero-fill simplify area minus even-odd-fill simplify area) > 1 unit^2",
+           "threshold": THRESHOLD, "coarse_threshold": THRESHOLD_COARSE, "fonttools": __import__("fontTools").version,
+           "skia_pathops": "0.9.2", "families": {}}
+    os.makedirs(os.path.join(os.path.dirname(args.out), "overlap-gids"), exist_ok=True)
+    for fi, fam in enumerate(FAMILIES):
         path = os.path.join(args.monaspace_dir, "Variable Fonts", f"Monaspace {fam}", f"Monaspace {fam} Var.ttf")
         font = TTFont(path)
         names = font.getGlyphOrder()
         cmap_names = set(font.getBestCmap().values())
         entry = {"glyphs_total": len(names), "cmap_reachable_glyphs": len(cmap_names & set(names)),
                  "glyf_overlap_simple_flags": overlap_simple_count(font), "instances": []}
-        for inst in locations(font):
+        insts = locations(font)
+        wmax = {a.axisTag: (a.maxValue if a.axisTag == "wght" else a.defaultValue) for a in font["fvar"].axes}
+        key = tuple(sorted(wmax.items()))
+        for inst in insts:
+            if tuple(sorted(inst["location"].items())) == key:
+                inst["labels"].append("wght-max")
+                key = None
+        if key is not None:
+            insts.append({"labels": ["wght-max"], "location": wmax})
+        insts.append({"labels": ["fresh"], "location": fresh_location(font, 0x7e57 + fi)})
+        for inst in insts:
             t0 = time.time()
-            r = census_instance(font, inst["location"], names, cmap_names)
+            r, gids = census_instance(font, inst["location"], names, cmap_names)
             r.update(inst)
             r["seconds"] = round(time.time() - t0, 1)
             entry["instances"].append(r)
-            print(f"  {fam} {inst['labels'][0]}: {r['overlapping_total']} overlapping ({r['overlapping_cmap_reachable']} cmap-reachable)", flush=True)
+            if inst["labels"][0] == "default":
+                with open(os.path.join(os.path.dirname(args.out), "overlap-gids", f"{fam}.txt"), "w") as f:
+                    f.write("\n".join(str(g) for g in gids) + "\n")
+            print(f"  {fam} {inst['labels'][0]}: {r['overlapping_total']} overlapping ({r['overlapping_cmap_reachable']} cmap-reachable; {r['overlapping_over_64u2_total']} over 64 u2)", flush=True)
         res["families"][fam] = entry
-        gs = font.getGlyphSet()
-        default_over = [n for n in names if has_overlap(gs, n)]
-        m5["families"][fam] = removal_timing(font, default_over, base)
     font = TTFont(args.twemoji)
     names = font.getGlyphOrder()
     layers = set()
@@ -192,15 +185,15 @@ def census(args):
         layers.update(r.name for r in recs)
     layer_names = [n for n in names if n in layers]
     gs = font.getGlyphSet()
-    over = [n for n in layer_names if has_overlap(gs, n)]
+    exc = {n: overlap_excess(gs, n)[0] for n in layer_names}
+    over = [n for n in layer_names if exc[n] > THRESHOLD]
     res["families"]["Twemoji"] = {"glyphs_total": len(names), "colr_v0_layer_glyphs": len(layer_names), "base_glyphs_with_layers": len(font["COLR"].ColorLayers),
                                   "glyf_overlap_simple_flags": overlap_simple_count(font), "overlapping_layer_glyphs": len(over),
-                                  "overlapping_names_first20": over[:NAME_LIMIT]}
+                                  "overlapping_over_64u2_layer_glyphs": sum(1 for n in layer_names if exc[n] > THRESHOLD_COARSE),
+                                  "overlapping_names_first20": over[:NAME_LIMIT], "note": "static font, one instance"}
     print(f"  Twemoji: {len(over)} of {len(layer_names)} layer glyphs overlap", flush=True)
-    m5["families"]["Twemoji"] = removal_timing(font, over, base)
-    out = {"m1_overlaps": res, "m5_removal": m5}
     with open(args.out, "w") as f:
-        json.dump(out, f, indent=1)
+        json.dump({"m1_overlaps": res}, f, indent=1)
 
 
 def merge(args):

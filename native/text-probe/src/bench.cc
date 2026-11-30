@@ -352,13 +352,15 @@ int main(int argc, char **argv) {
     std::vector<PassStat> dpass, fpass; std::vector<double> setus, firstus;
     uint32_t wglyph = api.nominal(F.f, 'W');
     for (int i = 0; i < PAIRS; i++) {
-      set_point(api, F, dp);
-      dpass.push_back(run_pass(api, F, DRAW));
       std::vector<float> p = fresh_point(F.name, F.axes, rng); points[F.name].push_back(p);
-      double t0 = qpc_us(); set_point(api, F, p); double t1 = qpc_us();
-      encode(api, F, DRAW, wglyph); double t2 = qpc_us();
-      setus.push_back(t1 - t0); firstus.push_back(t2 - t1);
-      fpass.push_back(run_pass(api, F, DRAW));
+      auto run_default = [&]() { set_point(api, F, dp); dpass.push_back(run_pass(api, F, DRAW)); };
+      auto run_fresh = [&]() {
+        double t0 = qpc_us(); set_point(api, F, p); double t1 = qpc_us();
+        encode(api, F, DRAW, wglyph); double t2 = qpc_us();
+        setus.push_back(t1 - t0); firstus.push_back(t2 - t1);
+        fpass.push_back(run_pass(api, F, DRAW));
+      };
+      if (i % 2 == 0) { run_default(); run_fresh(); } else { run_fresh(); run_default(); } /* alternate the order within the pair */
     }
     /* glyphs for which hb-gpu returns no blob (not the empty glyphs, which return a small blob) */
     auto no_blob = [&](const std::vector<float> &p) {
@@ -453,14 +455,24 @@ int main(int argc, char **argv) {
     uint32_t zg = n == 1 ? gids[0] : 0;
     std::vector<double> t; int32_t bytes = 0;
     for (int i = 0; i < 101; i++) { double a = qpc_us(); bytes = encode(api, tw, PAINT, zg); double b = qpc_us(); t.push_back(b - a); }
-    std::vector<double> rest(t.begin() + 1, t.end());
+    /* cold calls: before each timed ZWJ paint, reset the variations (Twemoji has no axes, so a fresh variation does not exist for it)
+     * and paint-encode 8 other, distinct emoji glyphs so the call is not a hot repeat of the one before */
+    std::vector<double> cold; uint64_t crng = 0xc01dc01dull;
+    for (int i = 0; i < PAIRS; i++) {
+      api.set_var(tw.f, nullptr, nullptr, 0);
+      for (int k = 0; k < 8; k++) encode(api, tw, PAINT, (uint32_t)(splitmix(crng) % tw.glyphs));
+      double a = qpc_us(); encode(api, tw, PAINT, zg); double b = qpc_us(); cold.push_back(b - a);
+    }
     j.key("zwj_sequence"); j.raw("{"); j.key("codepoints"); j.str("U+1F469 U+200D U+1F4BB"); j.raw(",");
     j.key("shaped_glyph_count"); j.integer(n); j.raw(","); j.key("glyph_id"); j.integer(zg); j.raw(",");
     j.key("blob_bytes"); j.integer(bytes); j.raw(","); j.key("calls"); j.integer(101); j.raw(",");
     j.key("first_call_us"); j.num(t[0]); j.raw(","); j.key("median_us"); j.num(median(t)); j.raw(",");
     j.key("p95_us"); j.num(pct(t, 0.95)); j.raw(","); j.key("max_us"); j.num(*std::max_element(t.begin(), t.end())); j.raw(",");
-    j.key("samples_us"); j.arr(t); j.raw("}");
-    char d[160]; snprintf(d, sizeof d, "shaped to %d glyph (gid %u), paint blob %d bytes, median %.1f us", n, zg, bytes, median(t));
+    j.key("samples_us"); j.arr(t); j.raw(",");
+    j.key("hot_repeat_note"); j.str("the 101 calls above repeat one glyph back to back: a best case"); j.raw(",");
+    j.key("cold_calls"); j.integer(PAIRS); j.raw(","); j.key("cold_samples_us"); j.arr(cold); j.raw(",");
+    j.key("cold_median_us"); j.num(median(cold)); j.raw(","); j.key("cold_p95_us"); j.num(pct(cold, 0.95)); j.raw("}");
+    char d[160]; snprintf(d, sizeof d, "shaped to %d glyph (gid %u), paint blob %d bytes, hot median %.1f us, cold median %.1f us", n, zg, bytes, median(t), median(cold));
     record_test("zwj_sequence_one_glyph", n == 1 && bytes > 0, d);
   }
   j.raw("},");
@@ -505,13 +517,18 @@ int main(int argc, char **argv) {
     std::vector<double> d, fr, setus; std::vector<int32_t> gcs;
     std::vector<std::vector<float>> shape_points;
     for (int i = 0; i < PAIRS; i++) {
-      set_point(api, N, dp);
-      double a = qpc_us(); gc_default = api.shape(N.f, (const char *)para.data(), (uint32_t)para.size(), feats, nullptr, nullptr, 0); double b = qpc_us();
-      d.push_back(b - a);
       std::vector<float> p = fresh_point(N.name + "/shape", N.axes, rng); shape_points.push_back(p);
-      double c = qpc_us(); set_point(api, N, p); double e = qpc_us();
-      int32_t gcf = api.shape(N.f, (const char *)para.data(), (uint32_t)para.size(), feats, nullptr, nullptr, 0); double f2 = qpc_us();
-      setus.push_back(e - c); fr.push_back(f2 - e); gcs.push_back(gcf);
+      auto run_default = [&]() {
+        set_point(api, N, dp);
+        double a = qpc_us(); gc_default = api.shape(N.f, (const char *)para.data(), (uint32_t)para.size(), feats, nullptr, nullptr, 0); double b = qpc_us();
+        d.push_back(b - a);
+      };
+      auto run_fresh = [&]() {
+        double c = qpc_us(); set_point(api, N, p); double e = qpc_us();
+        int32_t gcf = api.shape(N.f, (const char *)para.data(), (uint32_t)para.size(), feats, nullptr, nullptr, 0); double f2 = qpc_us();
+        setus.push_back(e - c); fr.push_back(f2 - e); gcs.push_back(gcf);
+      };
+      if (i % 2 == 0) { run_default(); run_fresh(); } else { run_fresh(); run_default(); }
     }
     set_point(api, N, dp);
     /* calt and liga actually run: the default instance with them off must shape to a different glyph stream */
