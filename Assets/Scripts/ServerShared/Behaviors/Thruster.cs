@@ -49,7 +49,11 @@ public class Thruster : Behavior, IPowerConsumer
     // Thrust at a full grant, the same stat read without the power-supply term: what a column promises. Live, like Thrust.
     public float NominalThrust => EvaluateNominalPower(_data.Thrust);
     // GameplaySettings.ThrustScale scales the push alone: it tunes how hard ships fight gravity, and turning does not.
-    public float Torque { get; }
+    public float Torque => Item == null ? 0f : -dot(_lever, Item.Orient(float2(1, 0)));
+
+    // Unit vector from the thruster to the hull's centre of mass: placement, fixed at construction. Which way the
+    // thruster faces is not cached with it; Torque reads that live from EquippedItem.Orient.
+    private readonly float2 _lever;
 
     // This thruster's effect per unit throttle at the given thrust, in the body frame: xy is the push (x starboard, y
     // forward), z the clockwise yaw rate in rad/s. Zero when the item is absent or offline. The one geometry owner for
@@ -57,7 +61,7 @@ public class Thruster : Behavior, IPowerConsumer
     public float3 Column(float thrust)
     {
         if (Item == null || !Item.Active.Value) return default;
-        var push = -float2(0, 1).Rotate(Item.EquippableItem.Rotation) * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass;
+        var push = -Item.Orient(float2(0, 1)) * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass;
         return float3(push.x, push.y, Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier / Entity.Mass);
     }
 
@@ -85,13 +89,12 @@ public class Thruster : Behavior, IPowerConsumer
         var itemData = ItemManager.GetData(item.EquippableItem);
         var itemCenter = hullData.Shape.Inset(itemData.Shape, item.Position, item.EquippableItem.Rotation).CenterOfMass;
         var toCenter = hullCenter - itemCenter;
-        Torque = -dot(normalize(toCenter), float2(1, 0).Rotate(item.EquippableItem.Rotation));
+        _lever = normalize(toCenter);
     }
 
     public Thruster(ThrusterData data, ConsumableItemEffect item) : base(data, item)
     {
         _data = data;
-        Torque = 0;
     }
 
     // Cut 3 (docs/stats-and-power-cut.md): the resolved stat times the behaviour-supplied throttle scalar (§1.2),
