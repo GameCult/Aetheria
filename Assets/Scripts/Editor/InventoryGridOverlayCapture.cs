@@ -43,7 +43,27 @@ public static class InventoryGridOverlayCapture
 
     private sealed class Runner : MonoBehaviour
     {
+        // An exception inside a coroutine would leave the session running, so any failure exits 1.
         private IEnumerator Start()
+        {
+            var inner = Capture();
+            while (true)
+            {
+                try
+                {
+                    if (!inner.MoveNext()) yield break;
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                    EditorApplication.Exit(1);
+                    yield break;
+                }
+                yield return inner.Current;
+            }
+        }
+
+        private IEnumerator Capture()
         {
             var failed = false;
             var png = SessionState.GetString(PngKey, "");
