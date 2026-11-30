@@ -28,7 +28,7 @@ public abstract class Behavior
         {
             if(Item != null)
             {
-                var itemDirection = Entity.Direction.Rotate(Item.EquippableItem.Rotation);
+                var itemDirection = Item.Orient(Entity.Direction);
                 return float3(itemDirection.x, 0, itemDirection.y);
             }
 

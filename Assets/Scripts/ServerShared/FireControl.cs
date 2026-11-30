@@ -28,7 +28,7 @@ public static class FireControl
     // HardpointTransforms readback branch is deleted.
     public static float3 MountDirection(EquippedItem item)
     {
-        var itemDirection = item.Entity.Direction.Rotate(item.EquippableItem.Rotation);
+        var itemDirection = item.Orient(item.Entity.Direction);
         return normalize(float3(itemDirection.x, 0, itemDirection.y));
     }
 
