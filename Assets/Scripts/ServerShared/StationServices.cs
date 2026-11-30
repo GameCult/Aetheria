@@ -155,6 +155,22 @@ public static class StationServices
         return loaded;
     }
 
+    // The ship giving back to the station's output bays the units of `goods` its hold carries, as far as those bays take them: the
+    // load a buyer refused, returned to where it was made (ruling leftover-unloads-at-from). The one writer of a hauler-to-station return;
+    // a hauler docks to call it. Returns the units moved.
+    public static int Return(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship)
+    {
+        var returned = 0;
+        foreach (var good in goods)
+        {
+            var into = StationWants.OutputBays(station, good).ToArray();
+            foreach (var bay in ship.CargoBays.ToArray())
+                foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(good)).ToArray())
+                    returned += MoveParts(bay, into, stack, null);
+        }
+        return returned;
+    }
+
     // Moves the stack into the bays, the whole quantity first and then fewer, until nothing more fits: the units moved.
     private static int MoveParts(EquippedCargoBay from, IReadOnlyCollection<EquippedCargoBay> into, ICommodityStack stack, Action<ItemInstance> moved, int limit = int.MaxValue)
     {

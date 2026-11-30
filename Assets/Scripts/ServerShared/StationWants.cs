@@ -29,10 +29,23 @@ public static class StationWants
     // draws it (a drawn good is stock, never silo content); the silo bays, up to the good's share of the silo (Room), when the station
     // wants it through a haul order (a transit depot holds goods in its silo, never in its stock bay). The one owner of where a good
     // lands; none when the station does not want it.
-    public static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> Landing(Entity station, CultRecordKey good)
+    public static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> Landing(Entity station, CultRecordKey good) =>
+        LandingOf(station, Drawn(station), Ordered(station).ToHashSet(), good);
+
+    private static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> LandingOf(Entity station, HashSet<CultRecordKey> drawn, HashSet<CultRecordKey> ordered, CultRecordKey good)
     {
-        if (Drawn(station).Contains(good)) yield return (station.CargoBays.Where(bay => !(bay.Data is SiloData)).ToArray(), int.MaxValue);
-        if (Ordered(station).Contains(good)) yield return (station.CargoBays.Where(bay => bay.Data is SiloData).ToArray(), Room(station, good));
+        if (drawn.Contains(good)) yield return (station.CargoBays.Where(bay => !(bay.Data is SiloData)).ToArray(), int.MaxValue);
+        if (ordered.Contains(good)) yield return (station.CargoBays.Where(bay => bay.Data is SiloData).ToArray(), Room(station, good));
+    }
+
+    // Of the goods, those the station would take a unit of now: it wants the good (Landing), has room for it and a bay with a place for a
+    // unit. What a station wants is derived from its gear on every read, so this asks once for all the goods: a hauler asks on every call.
+    public static HashSet<CultRecordKey> Takable(Entity station, IEnumerable<CultRecordKey> goods)
+    {
+        var drawn = Drawn(station);
+        var ordered = Ordered(station).ToHashSet();
+        return goods.Where(good => LandingOf(station, drawn, ordered, good).Any(landing => landing.Room > 0
+            && landing.Bays.Any(bay => bay.TryFindSpace(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 })))).ToHashSet();
     }
 
     public static IEnumerable<EquippedCargoBay> Bays(Entity station, CultRecordKey good) => Landing(station, good).SelectMany(landing => landing.Bays);

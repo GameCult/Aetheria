@@ -155,4 +155,50 @@ public sealed partial class RunStartTests
         foreach (var faction in legs.GroupBy(leg => leg.Hauler.Faction).Where(group => group.Count() >= 4))
             Assert.True(faction.Select(leg => Fingerprint(leg.Hauler)).Distinct().Count() > 1, $"every hauler of {faction.Key?.Name} is the same ship");
     }
+
+    // Soul's wedge probe (finding legs-wedge-at-a-full-stock-bay): after 24 sim h of seed 1, no hauler waits at its To station's door holding
+    // goods the station refuses (9 of 37 did). A hauler whose To takes nothing it holds heads for From and returns the load there
+    // (ruling leftover-unloads-at-from), so what it holds at the door is something the station takes.
+    [Fact]
+    public void NoHaulerWaitsAtItsToDoorHoldingWhatItRefuses()
+    {
+        var (galaxy, _, legs) = SeededRegion(1);
+        AdvanceBy(galaxy, null, 0, 24 * 3600);
+        var refused = new List<string>();
+        foreach (var leg in legs)
+        {
+            var zone = leg.Hauler.Zone;
+            if (zone == null || zone != leg.ToZone.Contents || !zone.Entities.Contains(leg.Hauler)) continue;
+            if (math.length(leg.Hauler.Position.xz - zone.GetOrbitPosition(leg.To.OrbitData)) > 30) continue;
+            var carried = leg.Order.Goods.Select(good => good.Key).Where(good => Held(new[] { leg.Hauler }, good) > 0).ToArray();
+            bool Takes(CultRecordKey good) => StationWants.Landing(leg.To, good).Any(landing => landing.Room > 0
+                && landing.Bays.Any(bay => bay.TryFindSpace(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 })));
+            if (carried.Length > 0 && !carried.Any(Takes)) refused.Add($"{leg.From.Name}>{leg.To.Name}");
+        }
+        Assert.Empty(refused);
+    }
+
+    // A call at From returns what the hold carries that To refuses to the output bays, then loads what To takes: a hauler holding only a
+    // good its To's bays cannot take is called at From, gives it back, and carries none of it away.
+    [Fact]
+    public void ACallAtFromReturnsWhatToRefuses()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 2 && !candidate.From.CargoBays.Any(bay => bay.Data is SiloData));
+        Stock(leg.From, leg.Good, 10);
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From) > 0);
+        var carried = Held(new[] { leg.Hauler }, leg.Good);
+        Assert.True(carried > 0);
+        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        var filler = _cache.GetAll<SimpleCommodityData>().First(data => !StationWants.Consumed(leg.To).Contains(_cache.RefOf(data).Key) && data.MaxStack > 0);
+        foreach (var bay in leg.To.CargoBays.Where(bay => !(bay.Data is SiloData)))
+            while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(_cache.RefOf(filler).Key), Quantity = 1 })) { }
+        Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        var fromBefore = Held(new[] { leg.From }, leg.Good);
+        Assert.True(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
+        HaulRun.Call(leg.Hauler, leg.From);
+        Assert.Equal(0, Held(new[] { leg.Hauler }, leg.Good));
+        Assert.Equal(fromBefore + carried, Held(new[] { leg.From }, leg.Good));
+        Assert.False(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
+    }
 }
