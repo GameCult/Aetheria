@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System.Linq;
 using UnityEngine;
 using UnityEngine.UI;
 using int2 = CultMath.int2;
@@ -33,12 +34,23 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
     // Look, in texels of the sheet sprite; the shader's constants (IG-G).
     public float RuleInset = 1.5f, RuleWidth = 1f, ArmTexels = 1f, FillInset = 3f, Softness = 1f;
     public float RuleAlpha = .2f, BracketAlpha = 1f, FillAlpha = 13f / 255f;
-    // Thermal pipes as fractions of the cell, fitted to the 16 pipe sprites by the parity harness (-fitThermal; IG-B4).
-    public float BlobRadius = .1157f, PipeHalfWidth = .1257f, Fillet = .0245f, PipeSoft = .0697f;
+    // Thermal pipes as fractions of the cell, fitted to the 16 pipe sprites (IG-B4): bars of half width .127, a blob, and a fillet between each perpendicular pair.
+    public float BlobRadius = .1274f, PipeHalfWidth = .1252f, Fillet = .1557f, PipeSoft = .0429f;
     // One texel of the sheet sprite in canvas units, per layer. The icon sheet is 66 pixels per unit: 1.51515 at multiplier 1,
     // 1.01010 at 1.5. The background sheet is 100: 1 at multiplier 1.
     public float IconTexel = TexelOf(66f, 1f), BgTexel = TexelOf(100f, 1f);
-    public bool Thermal;
+    private bool _thermal;
+    // The thermal view draws the conducting pipes in place of the item shapes.
+    public bool Thermal
+    {
+        get => _thermal;
+        set
+        {
+            if (_thermal == value) return;
+            _thermal = value;
+            SetMaterialDirty();
+        }
+    }
 
     private int _width, _height;
     private float _cellSize = 32;
@@ -98,6 +110,7 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
     // Uploads the records when any changed. Once per frame is the contract; edit-mode callers flush by hand.
     public void Flush()
     {
+        NoticeLook();
         if (!_dirty || !_texture) return;
         _texture.SetPixelData(_records, 0);
         _texture.Apply(false);
@@ -105,6 +118,23 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
     }
 
     private void LateUpdate() => Flush();
+
+    // The look fields are plain public fields: a change reaches the material at the next Flush, which marks it dirty.
+    private float[] _lookSeen = new float[0];
+
+    private float[] Look() => new[]
+    {
+        RuleInset, RuleWidth, ArmTexels, FillInset, Softness, RuleAlpha, BracketAlpha, FillAlpha,
+        BlobRadius, PipeHalfWidth, Fillet, PipeSoft, IconTexel, BgTexel
+    };
+
+    private void NoticeLook()
+    {
+        var look = Look();
+        if (look.SequenceEqual(_lookSeen)) return;
+        _lookSeen = look;
+        SetMaterialDirty();
+    }
 
     // The block of cells inside this rect as GridLayoutGroup places a middle-centre block with this padding.
     private Rect Block()
@@ -139,30 +169,44 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
 
     public override void SetMaterialDirty()
     {
-        PushUniforms();
+        PushUniforms(EnsureMaterial());
         base.SetMaterialDirty();
     }
 
-    protected override void UpdateMaterial()
+    private Material EnsureMaterial()
     {
-        PushUniforms();
-        base.UpdateMaterial();
-    }
-
-    private void PushUniforms()
-    {
-        if (!Shader) return;
+        if (!Shader) return null;
         if (!_material || _material.shader != Shader)
         {
             if (_material) DestroyImmediate(_material);
             _material = new Material(Shader) { hideFlags = HideFlags.HideAndDontSave };
         }
         if (m_Material != _material) m_Material = _material;
-        var m = _material;
+        return _material;
+    }
+
+    protected override void UpdateMaterial()
+    {
+        PushUniforms(EnsureMaterial());
+        base.UpdateMaterial();
+    }
+
+    // Under a stencil Mask Unity draws a clone of the material and may hand back one it cached without copying properties
+    // again, so the uniforms are written to the material that is actually drawn, here, every time it is asked for.
+    public override Material GetModifiedMaterial(Material baseMaterial)
+    {
+        var drawn = base.GetModifiedMaterial(baseMaterial);
+        PushUniforms(drawn);
+        return drawn;
+    }
+
+    private void PushUniforms(Material m)
+    {
+        if (!m) return;
         m.SetVector("_GridCells", new Vector4(_width, _height, 0, 0));
         m.SetFloat("_CellSize", _cellSize);
         m.SetFloat("_Flip", _orientation == GridOrientation.UpperRight ? 1 : 0);
-        m.SetFloat("_Thermal", Thermal ? 1 : 0);
+        m.SetFloat("_Thermal", _thermal ? 1 : 0);
         m.SetFloat("_IconTexel", IconTexel);
         m.SetFloat("_BgTexel", BgTexel);
         m.SetFloat("_RuleInset", RuleInset);

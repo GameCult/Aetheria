@@ -42,10 +42,10 @@ Shader "UI/Inventory Grid"
         _BracketAlpha ("Bracket alpha", Float) = 1
         _FillAlpha ("Fill alpha", Float) = 0.050980392
         // Look of the thermal pipes, as fractions of the cell.
-        _BlobRadius ("Blob radius", Float) = 0.1157
-        _PipeHalfWidth ("Pipe half width", Float) = 0.1257
-        _Fillet ("Fillet", Float) = 0.0245
-        _PipeSoft ("Pipe softness", Float) = 0.0697
+        _BlobRadius ("Blob radius", Float) = 0.1274
+        _PipeHalfWidth ("Pipe half width", Float) = 0.1252
+        _Fillet ("Fillet", Float) = 0.1557
+        _PipeSoft ("Pipe softness", Float) = 0.0429
     }
 
     SubShader
@@ -184,19 +184,26 @@ Shader "UI/Inventory Grid"
                 return lerp(b, a, h) - k * h * (1.0 - h);
             }
 
-            // The pipes of the thermal view (IG-B4): a blob, and a capsule from the centre to each conducting edge, in cell fractions.
+            // The pipes of the thermal view (IG-B4), in cell fractions: a blob and a bar from the centre to each conducting edge, as a
+            // plain union, with a fillet only between each perpendicular pair of bars (a smooth union everywhere put a bump on straight bars).
             float Pipes(float2 p, uint cond)
             {
                 float2 q = p / _CellSize - 0.5;
                 float d = length(q) - _BlobRadius;
                 float2 dirs[4] = { float2(0, 1), float2(1, 0), float2(0, -1), float2(-1, 0) };
+                float bars[4];
                 [unroll] for (int b = 0; b < 4; b++)
                 {
-                    if (((cond >> b) & 1u) == 0u) continue;
                     float along = dot(q, dirs[b]);
                     float perp = abs(dot(q, float2(dirs[b].y, -dirs[b].x)));
-                    float d2 = along >= 0.0 ? perp - _PipeHalfWidth : length(float2(perp, along)) - _PipeHalfWidth;
-                    d = SmoothMin(d, d2, _Fillet);
+                    bars[b] = ((cond >> b) & 1u) == 0u ? Far : (along >= 0.0 ? perp - _PipeHalfWidth : length(float2(perp, along)) - _PipeHalfWidth);
+                    d = min(d, bars[b]);
+                }
+                [unroll] for (int c = 0; c < 4; c++)
+                {
+                    int n = (c + 1) % 4;
+                    if (bars[c] < Far && bars[n] < Far && dot(q, dirs[c] + dirs[n]) > 0.0)
+                        d = min(d, SmoothMin(bars[c], bars[n], _Fillet));
                 }
                 return saturate(0.5 - d / _PipeSoft);
             }
