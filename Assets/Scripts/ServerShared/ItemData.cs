@@ -561,9 +561,14 @@ public class HullData : EquippableItemData
 
     // What a station hull is built to be (StationKinds): set on every Station hull and on no other. The hull names its kind
     // and the kind names no hull, so a package can add a faction's model of a kind without editing any kind record.
-    // Key 33 is the next free key.
     [Inspectable, JsonProperty("kind"), Key(33)]
     public CultRecordRef<StationKindData> Kind;
+
+    // The hull's actuated assemblies (ruling actuated-assemblies-are-their-own-kind): each a region of cells with its
+    // hinge, yaw limits and slew, authored with the hull. A hardpoint's membership is derived (Assemblies.Of), never
+    // stored. Key 35 is the next free key.
+    [Inspectable, JsonProperty("assemblies"), Key(34)]
+    public List<AssemblyData> Assemblies = new List<AssemblyData>();
 
     // The farthest corner of any occupied hull cell from the centre of mass the schematic frame uses, in world
     // units: a true bound on how far the hull reaches from its position (the half-diagonal of the bounding box is not,
@@ -659,6 +664,29 @@ public class HardpointData
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(8)] [CultElementId] public string Id = "";
+}
+
+// An actuated assembly: a region of the hull's cells that turns about a hinge (ruling actuated-assemblies-are-their-own-kind).
+// It is its own kind, not a field of HardpointData: the members' own mounts, arcs and gimbals are unchanged and compose
+// on top of the assembly's pose. The slew is the hull's (ruling assembly-slew-hull-authored), never a gear stat. Which
+// hardpoints are members is derived from the region (Assemblies.Of); the rig's assembly-root anchor only draws the joint.
+[Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class AssemblyData
+{
+    // The label: unique in the hull, and the Id of the assembly-root anchor that draws it.
+    [Inspectable, JsonProperty("id"), Key(0)] public string Id;
+    [Inspectable, JsonProperty("position"), Key(1)] public int2 Position;
+    [Inspectable, JsonProperty("shape"), Key(2)] public Shape Shape = new Shape();
+    // The hinge in cell space. The schematic and the model are separate spaces, so it is authored, never derived from the model.
+    [Inspectable, JsonProperty("pivot"), Key(3)] public float2 Pivot;
+    // Degrees of yaw from the authored layout: Min <= 0 <= Max, and the span is at most a turn.
+    [Inspectable, JsonProperty("min"), Key(4)] public float Min;
+    [Inspectable, JsonProperty("max"), Key(5)] public float Max;
+    // Degrees per second, above 0.
+    [Inspectable, JsonProperty("slew"), Key(6)] public float Slew;
+
+    // Element identity, derived from the assembly id so it never changes across rewrites.
+    [Key(7)] [CultElementId(nameof(Id))] public string ElementId = "";
 }
 
 // What a PerformanceStat reads to resolve one number: the lot it prices quality against, and the per-context
