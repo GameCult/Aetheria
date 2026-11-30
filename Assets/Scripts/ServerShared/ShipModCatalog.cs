@@ -485,7 +485,7 @@ public static class ShipModCatalog
             if (string.Equals(above ?? "", anchor.Joint ?? "", StringComparison.Ordinal)) continue;
             throw new InvalidOperationException(anchor.Role == "radiator-mesh"
                 ? $"{ship.Id}: {anchor.Role} anchor {anchor.Id} sits under a joint in the model."
-                : $"{ship.Id}: {(anchor.Role == "weapon-mount" ? "weapon mount" : "thruster emitter")} {anchor.Id} must name the nearest joint above its model node as its Joint.");
+                : $"{ship.Id}: {(anchor.Role == "weapon-mount" ? "weapon mount" : anchor.Role == "assembly-root" ? "assembly root" : "thruster emitter")} {anchor.Id} must name the nearest joint above its model node as its Joint.");
         }
     }
 

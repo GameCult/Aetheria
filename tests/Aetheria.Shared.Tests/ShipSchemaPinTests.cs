@@ -34,6 +34,21 @@ public sealed class ShipSchemaPinTests
         Assert.Equal(taken.Length, taken.Distinct().Count());
     }
 
+    // HullData.Assemblies and AssemblyData's members are wire contract: a file written with them must decode on every later build.
+    [Fact]
+    public void AssembliesAreHullKey34AndAssemblyDataKeysZeroToSeven()
+    {
+        Assert.Equal(34, KeyOf(typeof(HullData), nameof(HullData.Assemblies)));
+        var keys = new[]
+        {
+            nameof(AssemblyData.Id), nameof(AssemblyData.Position), nameof(AssemblyData.Shape), nameof(AssemblyData.Pivot),
+            nameof(AssemblyData.Min), nameof(AssemblyData.Max), nameof(AssemblyData.Slew), nameof(AssemblyData.ElementId)
+        };
+        Assert.Equal(Enumerable.Range(0, keys.Length), keys.Select(member => KeyOf(typeof(AssemblyData), member)));
+        Assert.Equal(keys.Length, typeof(AssemblyData).GetMembers(BindingFlags.Public | BindingFlags.Instance)
+            .Count(member => member.GetCustomAttribute<KeyAttribute>() != null));
+    }
+
     // New Ship refuses a bad ship ID before it touches anything, with ship_cc.valid_ship_id; these two constants are that
     // rule's data, so the C# rule that create and Validate share must agree with them on every character and every stem.
     [Fact]
