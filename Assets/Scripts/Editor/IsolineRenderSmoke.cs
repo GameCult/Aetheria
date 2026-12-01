@@ -647,32 +647,42 @@ namespace Aetheria.EditorTools
         // chains; the loops are counted beside them.
         static bool IsClosed(List<Edge> edges) => edges.Count >= 2 && PointKey(edges[0].P0) == PointKey(edges[edges.Count - 1].P1);
 
-        // The reference: the same segments with s replaced by the cumulative arclength along BuildChains' chain, from its first
-        // edge (the dash phase differs from the shipped one, the spacing does not).
+        // The reference: the same segments with s replaced, on the CPU, by the cumulative arclength along BuildChains' chain, with its
+        // origin where the extractor puts it: s = 0 at the start of the chain's last segment (the tail), negative before it, so
+        // sA = -(length from this segment's start to the tail's start) and sB = sA + |b - a|. An origin at the head instead puts a
+        // different dash phase at the chain ends: the tail's s runs 0 to its own length, so a dash starts one segment before the
+        // chain ends and every chain ends in a fragment of that length (map pose, run length p5 6 px against 36 px from a head
+        // origin, the same segments). The spacing is the same; the run-length percentiles are not, because of the ends. A chain that
+        // runs b to a in BuildChains is read the other way round; a closed loop, which has no tail, keeps its s.
         static Seg[] WithChainArclength(Seg[] segs, List<Chain> chains)
         {
             var copy = (Seg[])segs.Clone();
             foreach (var chain in chains)
             {
-                var cumulative = 0f;
-                for (var i = 0; i < chain.Seg.Count; i++)
+                List<int> order;
+                if (chain.Rev.All(r => !r)) order = chain.Seg;
+                else if (chain.Rev.All(r => r)) order = chain.Seg.AsEnumerable().Reverse().ToList();
+                else continue;
+                if (IsClosed(EdgesOf(segs, chain))) continue;
+                var prefix = new double[order.Count + 1];
+                for (var i = 0; i < order.Count; i++) prefix[i + 1] = prefix[i] + (segs[order[i]].b - segs[order[i]].a).magnitude;
+                var tailStart = prefix[order.Count - 1];
+                for (var i = 0; i < order.Count; i++)
                 {
-                    var k = chain.Seg[i];
-                    var length = (segs[k].b - segs[k].a).magnitude;
-                    if (!chain.Rev[i]) { copy[k].sA = cumulative; copy[k].sB = cumulative + length; }
-                    else { copy[k].sB = cumulative; copy[k].sA = cumulative + length; }
-                    cumulative += length;
+                    copy[order[i]].sA = (float)(prefix[i] - tailStart);
+                    copy[order[i]].sB = (float)(prefix[i + 1] - tailStart);
                 }
             }
             return copy;
         }
 
-        // Margin rule against the s = rho mutant (3d8a0d1d3, Soul's readings in unity-mut.log's base run): its run lengths at the map
-        // pose read p5 2, p25 10 and p50 46 px against the true arclength's 28, 45 and 51, that is |ln(mutant / reference)| 2.64,
-        // 1.50 and 0.103. Each bound sits at the geometric mean of that and the shipped reading below (the shipped |ln| per
-        // percentile, worst of the two poses). The flow frame's mutant readings were not taken at 3d8a0d1d3; the same bounds
-        // apply to it.
-        const double DashP5Bound = 1e9, DashP25Bound = 1e9, DashP50Bound = 1e9;
+        // Margin rule against the s = rho mutant (3d8a0d1d3; its run lengths at the map pose, measured by this same code, read p5 2,
+        // p25 10 and p50 46 px, Soul's unity-mut.log base run). Against this reference (p5 6, p25 44, p50 51 px at the map pose) that
+        // is |ln(mutant / reference)| 1.10, 1.48 and 0.103. The shipped frames equal the reference frames to the pixel at both poses
+        // (|ln| 0 at every percentile), so the shipped reading is floored at one pixel of run length: ln(7/6) 0.154, ln(45/44) 0.0225,
+        // ln(52/51) 0.0194. Bounds at the geometric means: p5 0.412 (separation 7.1), p25 0.182 (66), p50 0.0447 (5.3). The flow
+        // frame's mutant readings were not taken at 3d8a0d1d3; the same bounds apply to it.
+        const double DashP5Bound = 0.412, DashP25Bound = 0.182, DashP50Bound = 0.0447;
 
         // The map pose (Period 160 u, 78.5 px) and Soul's flow pose (Period 60 u at 1.17 u/px), rays only: the dash run lengths of
         // the frame drawn from the extractor's segments against the frame drawn from the same segments with s replaced by the CPU

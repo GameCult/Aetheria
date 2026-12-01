@@ -199,8 +199,10 @@ namespace Aetheria.EditorTools
 
         // The orientation rule's outcome (cut isoline-chain-arclength): at every point shared by exactly two endpoints of one
         // family, one is a start (a) and the other an end (b). Returns the endpoints that break it (two starts or two ends at one
-        // point, counted per endpoint, the unit of the GPU's ChainStats[1]) and the joints it judged. The mutant, the emit order
-        // as marched, reads ORIENTATION_MUTANT below. Bound: no conflict at all.
+        // point, counted per endpoint, the unit of the GPU's ChainStats[1]) and the joints it judged. Bound: no conflict at all, so the shipped
+        // reading is 0. The mutant (the shader emitting in the order it marches, run on a copy of the project) reads 1558 of the saddle
+        // fixture's 2972 joint endpoints, 7704 of the tight radial well's 12662, 8536 of the real zone's 14412 at 256 x 256 and 105058 of its
+        // 175652 at 3840 x 2160: a share of 52 to 61 percent.
         static (int conflicts, int joints) Orientation(string what, IsolineExtractor.IsoSegment[] segments)
         {
             int conflicts = 0, joints = 0, rayConflicts = 0;
@@ -866,7 +868,10 @@ namespace Aetheria.EditorTools
         // The chain kernels' cost (ChainClear through ChainEmit, J passes): per iteration, Extract recorded 8 times through Finish and
         // 8 times through the chains, each timed on the wall clock to a fence (the count read back); the chain cost is the median
         // over 31 interleaved iterations of the paired difference (the fence and the extraction cancel), beside the median of Extract
-        // alone. Soul's replica (r2, GTX 1070): 0.16-0.18 ms at the map pose, 0.75-0.77 ms on the stress set.
+        // alone. Soul's replica (r2, GTX 1070): 0.16-0.18 ms at the map pose, 0.75-0.77 ms on the stress set. This cut's kernels
+        // (GTX 1070, Starfire, 2026-12-01): 0.19-0.22 ms at the map pose (Extract through Finish 1.07-1.12), 1.0-1.1 ms on the stress
+        // set (2.4-2.5), 0.29-0.33 ms at 3840 x 2160 (3.7-3.8). Link and Insert each probe twice (the heads and conflicts tallies
+        // read an endpoint's own point), which the replica did not.
         static void ChainCost(string what, GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size, IsolineExtractor.IsolineLevels levels)
         {
             const int reps = 8, iterations = 31;
