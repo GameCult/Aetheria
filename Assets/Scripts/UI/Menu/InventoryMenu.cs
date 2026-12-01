@@ -24,10 +24,8 @@ public class InventoryMenu : MonoBehaviour
 
     private int _currentPanel = -1;
     
-    private int2 _selectedPosition;
     private InventoryPanel _selectedPanel;
     private ItemInstance _selectedItem;
-    private ItemData _selectedItemData;
     private void OnEnable()
     {
         // Background.gameObject.SetActive(true);
@@ -82,29 +80,11 @@ public class InventoryMenu : MonoBehaviour
                         }
                         else
                         {
-                            if (_selectedPanel != null)
-                            {
-                                if (_selectedPanel.CellInstances.ContainsKey(_selectedPosition))
-                                {
-                                    foreach (var v in _selectedItemData.Shape.Coordinates)
-                                    {
-                                        var v2 = _selectedItemData.Shape.Rotate(v, _selectedItem.Rotation) + _selectedPosition;
-                                        _selectedPanel.CellInstances[v2].Icon.color = _selectedPanel.GetColor(v2);
-                                    }
-                                }
-                            }
-                            _selectedPanel = panel;
-                            _selectedPosition = cargoEvent.Position;
+                            _selectedPanel?.SetHighlight(_selectedItem, false);
                             PropertiesPanel.Inspect(item);
                             _selectedPanel = panel;
-                            _selectedPosition = cargoEvent.CargoBay.Cargo[item];
                             _selectedItem = item;
-                            _selectedItemData = GameManager.ItemManager.GetData(item);
-                            foreach (var v in _selectedItemData.Shape.Coordinates)
-                            {
-                                var v2 = _selectedItemData.Shape.Rotate(v, _selectedItem.Rotation) + _selectedPosition;
-                                _selectedPanel.CellInstances[v2].Icon.color = _selectedPanel.GetColor(v2, true);
-                            }
+                            panel.SetHighlight(item, true);
                             // TODO: SFX: Success
                         }
                     }
@@ -137,28 +117,11 @@ public class InventoryMenu : MonoBehaviour
                         }
                         else
                         {
-                            if (_selectedPanel != null)
-                            {
-                                if (_selectedPanel.CellInstances.ContainsKey(_selectedPosition))
-                                {
-                                    foreach (var v in _selectedItemData.Shape.Coordinates)
-                                    {
-                                        var v2 = _selectedItemData.Shape.Rotate(v, _selectedItem.Rotation) + _selectedPosition;
-                                        _selectedPanel.CellInstances[v2].Icon.color = _selectedPanel.GetColor(v2);
-                                    }
-                                }
-                            }
-
+                            _selectedPanel?.SetHighlight(_selectedItem, false);
                             PropertiesPanel.Inspect(item);
                             _selectedPanel = panel;
-                            _selectedPosition = item.Position;
                             _selectedItem = item.EquippableItem;
-                            _selectedItemData = GameManager.ItemManager.GetData(item.EquippableItem);
-                            foreach (var v in _selectedItemData.Shape.Coordinates)
-                            {
-                                var v2 = _selectedItemData.Shape.Rotate(v, _selectedItem.Rotation) + _selectedPosition;
-                                _selectedPanel.CellInstances[v2].Icon.color = _selectedPanel.GetColor(v2, true);
-                            }
+                            panel.SetHighlight(_selectedItem, true);
                             // TODO: SFX: Success
                         }
                     }
