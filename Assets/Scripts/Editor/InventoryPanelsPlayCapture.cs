@@ -241,6 +241,14 @@ public static class InventoryPanelsPlayCapture
             $"a click on {fitted.Data.Name} highlights its {itemCells.Length} cells");
         yield return Snap("highlight");
 
+        // a click on a different item un-highlights the first: its cells draw their plain colour again, the second item's the highlight colour
+        var second = ship.Equipment.Where(e => e.EquippableItem != null && e.EquippableItem != fitted.EquippableItem).OrderBy(e => e.Data.Shape.Coordinates.Length).FirstOrDefault();
+        Require(second != null, "a second fitted item exists to click");
+        var secondCells = hull.Shape.Inset(second.Data.Shape, second.Position, second.EquippableItem.Rotation).Coordinates;
+        ExecuteEvents.Execute(grid.gameObject, Pointer(Centre(grid, secondCells[0])), ExecuteEvents.pointerClickHandler);
+        Require(itemCells.All(v => Pack(grid.RecordAt(v).Icon) == Pack(equipmentPanel.GetColor(v, false))) && secondCells.All(v => Pack(grid.RecordAt(v).Icon) == Pack(equipmentPanel.GetColor(v, true))),
+            $"a click on {second.Data.Name} un-highlights {fitted.Data.Name} and highlights its own {secondCells.Length} cells");
+
         // drag: the ghost; hover: the other panel's FakeOccupancy
         var press = Centre(grid, itemCells[0]);
         ExecuteEvents.Execute(grid.gameObject, Pointer(press), ExecuteEvents.beginDragHandler);

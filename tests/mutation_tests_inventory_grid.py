@@ -33,6 +33,7 @@ HARNESS = REPO_ROOT / "Assets" / "Scripts" / "Editor" / "InventoryGridParityCapt
 SHADER = REPO_ROOT / "Assets" / "Shaders" / "InventoryGrid.shader"
 GRID = REPO_ROOT / "Assets" / "Scripts" / "UI" / "Menu" / "InventoryGrid.cs"
 PANEL = REPO_ROOT / "Assets" / "Scripts" / "UI" / "Menu" / "InventoryPanel.cs"
+MENU = REPO_ROOT / "Assets" / "Scripts" / "UI" / "Menu" / "InventoryMenu.cs"
 SCRATCH = REPO_ROOT / "tests" / "_scratch_inventory_grid"
 
 # name -> (harness argument or None, (file, anchor, mutated) or None, which bound kills it)
@@ -56,8 +57,8 @@ MUTANTS = {
 
 # The switch's mutants (cut inventory-grid-switch): each is run with `-hullOnly -recordsIn <golden>` and must exit 1 with a BOUND BREACHED
 # line. name -> (harness argument or None, (file, anchor, mutated, occurrences) or None, which check kills it). The golden is the run
-# output of the first commit of the cut (`-recordsOut` at bf375bfca); `pulse-ignored` (_pulse not read) is killed only by the play
-# capture's pulse assertion, run once by hand: InventoryPanelsPlayCapture.
+# output of the first commit of the cut (`-recordsOut` at bf375bfca). The "play" kind runs InventoryPanelsPlayCapture (a real play session
+# through MainMenu.Launch) instead of the harness: pulse-ignored (_pulse not read) and unhighlight-dropped (InventoryMenu) are play-only.
 SWITCH_MUTANTS = {
     "flip-not-derived": (None, (PANEL, "public bool Flip => Grid.Orientation == GridOrientation.UpperRight;", "public bool Flip => false;", 1), "enemy golden"),
     "highlight-dropped": (None, (PANEL, "Icon = GetColor(v, highlight),", "Icon = GetColor(v),", 2), "interact"),
@@ -66,6 +67,13 @@ SWITCH_MUTANTS = {
     "ghost-full-alpha": ("ghost-full-alpha", None, "ghost pixels"),
     "temperature-anchor-0": (None, (PANEL, "Grid.CellRect(int2(-1, -1)).min", "Grid.CellRect(int2(0, 0)).min", 1), "golden rects"),
     "cargo-thermal-kept": (None, (PANEL, "        Grid.Thermal = false;\n        Grid.Resize(interior.Width", "        Grid.Resize(interior.Width", 1), "cargo pixels after a thermal state"),
+    "click-count-cell-reset-dropped": (None, (PANEL, "if (!_clickCell.HasValue || !_clickCell.Value.Equals(v) || Time.time - _clickTime > DoubleClickTime)", "if (!_clickCell.HasValue || Time.time - _clickTime > DoubleClickTime)", 1), "interact"),
+    "hover-subscription-leak": (None, (PANEL, "_subscriptions.Add(Disposable.Create(() => Grid.HoveredCellChanged -= Hover));", ";", 2), "interact"),
+    "cargo-enddrag-ignore-kept": (None, (PANEL, "//Debug.Log(\"Inventory Drag End\");\n                    IgnoreOccupancy = null;", "//Debug.Log(\"Inventory Drag End\");", 1), "interact"),
+    "entity-hover-exit-dead": (None, (PANEL, "//Debug.Log(\"Entity Pointer Exit\");\n                        if (GameManager.DragObject is ItemDragObject)", "//Debug.Log(\"Entity Pointer Exit\");\n                        if (false)", 1), "interact"),
+    "thermal-right-toggle-dead": (None, (PANEL, "point.x > 1 - ThermalToggleRegionSize", "point.x > 1 + ThermalToggleRegionSize", 1), "interact"),
+    "unhighlight-dropped": (None, (MENU, "_selectedPanel?.SetHighlight(_selectedItem, false);", "", 2), "play"),
+    "pulse-ignored": (None, (PANEL, "Background = _pulse.TryGetValue(v, out var pulse) ? pulse : CellBackgroundColor", "Background = CellBackgroundColor", 1), "play"),
 }
 
 
@@ -99,6 +107,18 @@ def release_lock() -> None:
         LOCK.rmdir()
     except OSError:
         pass
+
+
+def run_play(log: Path, png_dir: Path) -> tuple[int, str]:
+    take_lock()
+    try:
+        proc = subprocess.Popen([UNITY_EXE, "-batchmode", "-projectPath", str(REPO_ROOT), "-executeMethod",
+                                 "InventoryPanelsPlayCapture.Run", "-pngOut", str(png_dir), "-logFile", str(log)])
+        (LOCK / "holder.txt").write_text(f"nibu-hands-invgrid-mutation {proc.pid}\n")
+        code = proc.wait(timeout=1500)
+    finally:
+        release_lock()
+    return code, log.read_text(encoding="utf-8", errors="replace")
 
 
 def run_harness(log: Path, extra: list[str]) -> tuple[int, str]:
@@ -162,17 +182,26 @@ def run_switch(golden: str, only: list[str]) -> int:
     if code != 0 or "[InventoryGridParity] PASS" not in text:
         failures.append("switch control: expected exit 0 and PASS on the unmutated tree")
     print(f"switch control: exit {code}")
-    for name, (arg, edit, kills) in SWITCH_MUTANTS.items():
+    if not only or any(SWITCH_MUTANTS[n][2] == "play" for n in only if n in SWITCH_MUTANTS):
+        code, text = run_play(SCRATCH / "play-control.log", SCRATCH / "play-control")
+        if code != 0 or "[InventoryPanelsPlayCapture] PASS" not in text:
+            failures.append("play control: expected exit 0 and PASS on the unmutated tree")
+        print(f"play control: exit {code}")
+    for name, (arg, edit, kind) in SWITCH_MUTANTS.items():
         if only and name not in only:
             continue
-        print(f"\n=== switch mutant {name} (killed by: {kills}) ===")
+        print(f"\n=== switch mutant {name} (killed by: {kind}) ===")
         original = replace_unique(*edit) if edit else None
         try:
-            code, text = run_harness(SCRATCH / f"switch-{name}.log", [*args, *(["-mutant", arg] if arg else [])])
+            if kind == "play":
+                code, text = run_play(SCRATCH / f"switch-{name}.log", SCRATCH / f"play-{name}")
+            else:
+                code, text = run_harness(SCRATCH / f"switch-{name}.log", [*args, *(["-mutant", arg] if arg else [])])
         finally:
             if edit:
                 edit[0].write_bytes(original.encode("utf-8"))
-        breaches = [line for line in text.splitlines() if "BOUND BREACHED" in line]
+        breaches = [line for line in text.splitlines() if ("assertion failed" if kind == "play" else "BOUND BREACHED") in line
+                    or (kind == "interact" and "FAILED interact" in line)]
         killed = code == 1 and bool(breaches)
         print(f"{name}: exit {code}, killed={killed}")
         for line in breaches[:3]:
@@ -182,7 +211,7 @@ def run_switch(golden: str, only: list[str]) -> int:
     if failures:
         print("\nFAILURES:\n  " + "\n  ".join(failures))
         return 1
-    print("\nEvery switch mutant was killed; pulse-ignored is the play capture's.")
+    print("\nEvery switch mutant was killed.")
     return 0
 
 
