@@ -19,7 +19,10 @@ namespace Aetheria.FaunaDisplay
     // skin matrices (SpringSkin.cginc) from the mesh's BLENDINDICES and BLENDWEIGHTS.
     public sealed class SpringRig : MonoBehaviour
     {
-        // The solver's fixed substep, in drawn seconds, and the most substeps one frame runs (a hitch drops the rest).
+        // The solver's fixed substep, in drawn seconds, and the most substeps one frame runs. The two cannot both hold below
+        // MaxSubsteps x SubstepRate = 30 frames a second: there a frame owes more than 4 and the tendrils run slow (24 fps: at
+        // 80% of drawn time), which is the clamp's purpose (a hitch or a slow machine must not spiral). At 30 fps and above
+        // the count over any span is floor(span x 120) up to rounding at a boundary, which the interpolated pose hides.
         public const int SubstepRate = 120;
         public const int MaxSubsteps = 4;
 
@@ -29,6 +32,8 @@ namespace Aetheria.FaunaDisplay
         public float FullAbove = 0.06f;
         [Tooltip("Below FullAbove and at or above this the tendrils hold their rest pose on the swimming body; below it the caller hides them.")]
         public float FrozenAbove = 0.015f;
+        [Tooltip("A level is left only once the projected height is this fraction below the threshold that entered it.")]
+        [Range(0f, 0.5f)] public float Hysteresis = 0.15f;
         public Camera LodCamera;
 
         public SpringRigData Data { get; private set; }
@@ -50,6 +55,8 @@ namespace Aetheria.FaunaDisplay
         bool _started, _wasFull;
         long _lastIndex;
         float3 _lastPosition;
+        float _pad;
+        float _lodDiameter;
 
         readonly System.Collections.Generic.List<IDisposable> _owned = new System.Collections.Generic.List<IDisposable>();
 
@@ -84,9 +91,20 @@ namespace Aetheria.FaunaDisplay
             var block = new MaterialPropertyBlock();
             block.SetBuffer("_SpringBones", SkinBuffer);
             Renderer.SetPropertyBlock(block);
-            // Tendrils swing beyond the rest mesh by at most their length.
-            meshBounds.Expand(data.MaxChainLength * 2f);
+            // The mesh reaches past its bones by the rest mesh's margin; each frame's bounds are the bones' reach plus that margin.
+            var restPos = new float3[n]; var restRot = new quaternion[n];
+            float3 lo = new float3(float.MaxValue), hi = new float3(float.MinValue);
+            foreach (int i in data._order)
+            {
+                int p = data._parent[i];
+                restPos[i] = (p < 0 ? default : restPos[p]) + math.mul(p < 0 ? quaternion.identity : restRot[p], data._restPos[i]);
+                restRot[i] = math.mul(p < 0 ? quaternion.identity : restRot[p], data._restRot[i]);
+                lo = math.min(lo, restPos[i]); hi = math.max(hi, restPos[i]);
+            }
+            _lodDiameter = meshBounds.extents.magnitude * 2f;
             Renderer.localBounds = meshBounds;
+            // One radius all round (the mesh turns with its bones): the rest mesh's largest margin past its bones, per axis, as a length.
+            _pad = math.length(math.max(math.max(lo - (float3)meshBounds.min, (float3)meshBounds.max - hi), 0f));
             _started = false;
         }
 
@@ -102,6 +120,7 @@ namespace Aetheria.FaunaDisplay
             long index = (long)math.floor(drawnTime * SubstepRate);
             int steps = _started && full ? (int)math.clamp(index - _lastIndex, 0, MaxSubsteps) : 0;
             _lastIndex = index;
+            float frac = (float)(drawnTime * SubstepRate - index);
 
             bool reset = !_started || (full && !_wasFull) || math.distance(_lastPosition, position) > Data.MaxChainLength * scale;
             _started = true;
@@ -125,7 +144,7 @@ namespace Aetheria.FaunaDisplay
                     chainStart = _chainStart, chainLen = _chainLen, chainBone = _chainBone, chainColStart = _chainColStart, chainColLen = _chainColLen,
                     chainCol = _chainCol, restPos = _restPos, restRot = _restRot, param = _param, colliders = _colliders,
                     bonePos = _bonePos, boneRot = _boneRot, simPos = _simPos, simPrev = _simPrev,
-                    substeps = steps, step = 1f / SubstepRate, scale = scale, reset = reset,
+                    substeps = steps, step = 1f / SubstepRate, scale = scale, frac = frac, reset = reset,
                 }.Schedule(Data.ChainCount, 4, pose);
             }
             new SkinJob
@@ -137,6 +156,17 @@ namespace Aetheria.FaunaDisplay
             var t = Renderer.transform;
             t.SetPositionAndRotation(position, rotation);
             t.localScale = new Vector3(scale, scale, scale);
+
+            // Bounds follow the pose: every bone in object space, plus the rest mesh's margin around the bones.
+            var inverse = math.inverse(rot);
+            float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
+            for (int i = 0; i < _bonePos.Length; i++)
+            {
+                float3 local = math.mul(inverse, _bonePos[i] - pos) / scale;
+                min = math.min(min, local); max = math.max(max, local);
+            }
+            min -= _pad; max += _pad;
+            Renderer.localBounds = new Bounds((min + max) * 0.5f, max - min);
             return Level;
         }
 
@@ -145,10 +175,11 @@ namespace Aetheria.FaunaDisplay
         {
             var cam = LodCamera;
             if (cam == null) return SpringLod.Full;
-            float diameter = Renderer.localBounds.extents.magnitude * 2f * scale;
+            float diameter = _lodDiameter * scale;
             float visible = cam.orthographic ? cam.orthographicSize * 2f : 2f * Vector3.Distance(cam.transform.position, position) * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
-            float height = diameter / Mathf.Max(visible, 1e-6f);
-            return height >= FullAbove ? SpringLod.Full : height >= FrozenAbove ? SpringLod.Frozen : SpringLod.Hidden;
+            float height = diameter / Mathf.Max(visible, 1e-6f), stay = 1f - Hysteresis;
+            if (height >= FullAbove * (Level == SpringLod.Full ? stay : 1f)) return SpringLod.Full;
+            return height >= FrozenAbove * (Level != SpringLod.Hidden ? stay : 1f) ? SpringLod.Frozen : SpringLod.Hidden;
         }
 
         void Release()

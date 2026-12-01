@@ -13,6 +13,11 @@ using Unity.Mathematics;
 namespace Aetheria.FaunaDisplay
 {
     // One spring joint's VRMC_springBone parameters. They drive the segment that ends at the NEXT joint of the chain.
+    // Stiffness is a RATE in 1/s and dimensionless in length: each substep the joint closes saturate(Stiffness x step) of its
+    // distance to the rest target, so the same number moves a 0.1 u tendril and a 10 u one by the same fraction. VRMC_springBone
+    // gives stiffness a length-per-second unit (a fixed-magnitude nudge along the rest axis), so a rig authored by a VRM tool
+    // reads this field with a different meaning; the Blender builder (whale-rig-builder) authors it as a rate. GravityPower is
+    // a displacement per second in rig units and DragForce a fraction of velocity lost per substep, as in VRM.
     public readonly struct SpringJointParams
     {
         public readonly float HitRadius, Stiffness, GravityPower, DragForce;
@@ -35,6 +40,10 @@ namespace Aetheria.FaunaDisplay
     // The parsed rig: a glTF skin plus VRMC_springBone 1.0 (the seam with the Blender builder). Bone index = skin joint
     // index, so the mesh's BLENDINDICES address the skin matrices directly. Skin joints no spring names are body bones.
     // Immutable after FromGlbJson; presentation only (nothing in ServerShared reads it).
+    // HANDEDNESS: glTF is right-handed, Unity left-handed, and glTFast mirrors x on everything it imports (positions, normals,
+    // node translations (-x,y,z), rotations (x,-y,-z,w), bind poses S M S with S = diag(-1,1,1)). FromGlbJson is the one owner
+    // of the same mirror for the rig: every vector, rotation, matrix, collider offset and gravity direction it returns is in
+    // Unity space, matching a glTFast-imported mesh and node tree. Nothing downstream converts.
     public sealed class SpringRigData
     {
         public int BoneCount => _parent.Length;
@@ -182,6 +191,9 @@ namespace Aetheria.FaunaDisplay
                 }
                 springBones.Add(bones);
             }
+            for (int ci = 0; ci < d._colliders.Length; ci++)
+                if (!d._isBody[d._colliders[ci].Bone])
+                    throw new InvalidDataException($"Collider {ci} sits on node {joints[d._colliders[ci].Bone]}, a spring joint; colliders ride body bones.");
             for (int si = 0; si < springBones.Count; si++)
             {
                 var bones = springBones[si];
@@ -191,6 +203,8 @@ namespace Aetheria.FaunaDisplay
                     int parent = d._parent[bones[k]];
                     if (k == 0 && (parent < 0 || !d._isBody[parent]))
                         throw new InvalidDataException($"Spring '{name}': first joint (node {joints[bones[0]]}) must hang from a body bone.");
+                    if (k > 0 && math.lengthsq(d._restPos[bones[k]]) < 1e-12f)
+                        throw new InvalidDataException($"Spring '{name}': joint {k} (node {joints[bones[k]]}) sits on its predecessor; a segment needs a length.");
                     if (k > 0 && parent != bones[k - 1])
                         throw new InvalidDataException($"Spring '{name}': joint {k} (node {joints[bones[k]]}) has parent {(parent < 0 ? "none" : "node " + joints[parent])}, not its predecessor node {joints[bones[k - 1]]}.");
                 }
@@ -265,7 +279,8 @@ namespace Aetheria.FaunaDisplay
             return d;
         }
 
-        static float3 Vec3(JToken t, float3 fallback) => t is JArray a && a.Count == 3 ? new float3((float)a[0], (float)a[1], (float)a[2]) : fallback;
+        // A glTF vector read into Unity space (x mirrored).
+        static float3 Vec3(JToken t, float3 fallback) => t is JArray a && a.Count == 3 ? new float3(-(float)a[0], (float)a[1], (float)a[2]) : fallback;
 
         static (float3, quaternion) LocalRest(JArray nodes, int node)
         {
@@ -275,7 +290,7 @@ namespace Aetheria.FaunaDisplay
                 throw new InvalidDataException($"Node {node} has a non-unit scale; bake it before export.");
             float3 t = Vec3(nd["translation"], default);
             var r = nd["rotation"] as JArray;
-            return (t, r != null && r.Count == 4 ? math.normalize(new quaternion((float)r[0], (float)r[1], (float)r[2], (float)r[3])) : quaternion.identity);
+            return (t, r != null && r.Count == 4 ? math.normalize(new quaternion((float)r[0], -(float)r[1], -(float)r[2], (float)r[3])) : quaternion.identity);
         }
 
         static float4x4[] ReadBindPoses(JObject json, JObject skin, byte[] bin, int count)
@@ -292,7 +307,8 @@ namespace Aetheria.FaunaDisplay
             {
                 var f = new float[16];
                 Buffer.BlockCopy(bin, at + i * 64, f, 0, 64);
-                result[i] = new float4x4(f[0], f[4], f[8], f[12], f[1], f[5], f[9], f[13], f[2], f[6], f[10], f[14], f[3], f[7], f[11], f[15]); // glTF is column-major
+                // glTF is column-major; S M S negates the x row and column but for m00.
+                result[i] = new float4x4(f[0], -f[4], -f[8], -f[12], -f[1], f[5], f[9], f[13], -f[2], f[6], f[10], f[14], f[3], f[7], f[11], f[15]);
             }
             return result;
         }

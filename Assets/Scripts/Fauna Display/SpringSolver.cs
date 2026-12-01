@@ -10,7 +10,7 @@ using Unity.Mathematics;
 namespace Aetheria.FaunaDisplay
 {
     // The three jobs one whale runs each frame, in order: PoseJob (every bone at its swimming-body pose, springs at rest),
-    // SpringSolveJob (the VRM SpringBone step over chains, overwriting the spring bones; skipped when frozen) and SkinJob
+    // SpringSolveJob (the VRM SpringBone step over chains, then the interpolated drawn pose, overwriting the spring bones; skipped when frozen) and SkinJob
     // (skin = rootInverse x boneWorld x bindPose for every bone). Bone worlds are position + rotation with a uniform scale;
     // the solver works in world space so a swimming root drags the tendrils.
 
@@ -54,7 +54,7 @@ namespace Aetheria.FaunaDisplay
         [NativeDisableParallelForRestriction] public NativeArray<float3> bonePos, simPos, simPrev;
         [NativeDisableParallelForRestriction] public NativeArray<quaternion> boneRot;
         public int substeps;
-        public float step, scale;
+        public float step, scale, frac;
         public bool reset;
 
         public void Execute(int c)
@@ -70,43 +70,67 @@ namespace Aetheria.FaunaDisplay
             float3 headPos0 = bonePos[root];
             quaternion headRest0 = boneRot[root];
 
-            // With no substeps due the loop still runs once without integrating, to publish the held state.
-            int passes = math.max(substeps, 1);
-            for (int pass = 0; pass < passes; pass++)
+            // The fixed steps: the VRM SpringBone step per joint, head to tip, against the body as posed this frame.
+            for (int s = 0; s < substeps; s++)
             {
-                bool integrate = pass < substeps;
                 float3 headPos = headPos0;
                 quaternion headRest = headRest0;
                 for (int k = 1; k < len; k++)
                 {
                     int bone = chainBone[start + k];
+                    var jp = param[start + k - 1];
                     float3 p = simPos[bone];
                     float seg = math.length(restPos[bone]) * scale;
                     float3 axis = math.normalizesafe(restPos[bone], new float3(0, -1, 0));
-                    float3 np = p;
-                    if (integrate)
-                    {
-                        var jp = param[start + k - 1];
-                        float3 target = headPos + math.mul(headRest, restPos[bone] * scale);
-                        np = p + (p - simPrev[bone]) * (1f - jp.DragForce)                 // inertia
-                             + (target - p) * math.saturate(jp.Stiffness * step)           // pull to the rest direction from the parent's current rotation
-                             + jp.GravityDir * (jp.GravityPower * step * scale);           // gravity
-                        np = Reproject(headPos, np, seg, math.mul(headRest, axis));
-                        float hit = jp.HitRadius * scale;
-                        int cs = chainColStart[c], cn = chainColLen[c];
-                        for (int q = 0; q < cn; q++) np = PushOut(np, colliders[chainCol[cs + q]], hit);
-                        np = Reproject(headPos, np, seg, math.mul(headRest, axis));
-                        simPrev[bone] = p;
-                        simPos[bone] = np;
-                    }
-                    quaternion aimed = math.mul(FromTo(math.mul(headRest, axis), math.normalizesafe(np - headPos, math.mul(headRest, axis))), headRest);
-                    boneRot[chainBone[start + k - 1]] = aimed;
-                    bonePos[bone] = np;
+                    float3 target = headPos + math.mul(headRest, restPos[bone] * scale);
+                    float3 np = p + (p - simPrev[bone]) * (1f - jp.DragForce)               // inertia
+                                + (target - p) * math.saturate(jp.Stiffness * step)         // pull to the rest direction from the parent's current rotation
+                                + jp.GravityDir * (jp.GravityPower * step * scale);         // gravity
+                    np = Reproject(headPos, np, seg, math.mul(headRest, axis));
+                    float hit = jp.HitRadius * scale;
+                    int cs = chainColStart[c], cn = chainColLen[c];
+                    for (int q = 0; q < cn; q++) np = PushOut(np, colliders[chainCol[cs + q]], hit);
+                    np = Reproject(headPos, np, seg, math.mul(headRest, axis));
+                    simPrev[bone] = p;
+                    simPos[bone] = np;
+                    headRest = math.mul(Aim(headRest, axis, np - headPos), restRot[bone]);
                     headPos = np;
-                    headRest = math.mul(aimed, restRot[bone]);
                 }
-                boneRot[chainBone[start + len - 1]] = headRest;
             }
+
+            // The pose drawn: the last two fixed steps blended by the leftover fraction of a step (so a frame that owes no
+            // step still moves), then pushed out of the colliders and the lengths held again from this frame's head. The state itself is not touched.
+            float3 head = headPos0;
+            quaternion rest = headRest0;
+            for (int k = 1; k < len; k++)
+            {
+                int bone = chainBone[start + k];
+                float seg = math.length(restPos[bone]) * scale;
+                float3 axis = math.normalizesafe(restPos[bone], new float3(0, -1, 0));
+                var jp = param[start + k - 1];
+                float3 fall = math.mul(rest, axis);
+                float3 p = Reproject(head, math.lerp(simPrev[bone], simPos[bone], frac), seg, fall);
+                int cs = chainColStart[c], cn = chainColLen[c];
+                // A blend of two pushed-out points can dip into a collider; two rounds of push-out and length settle it.
+                for (int round = 0; round < 2 && cn > 0; round++)
+                {
+                    for (int q = 0; q < cn; q++) p = PushOut(p, colliders[chainCol[cs + q]], jp.HitRadius * scale);
+                    p = Reproject(head, p, seg, fall);
+                }
+                quaternion aimed = Aim(rest, axis, p - head);
+                boneRot[chainBone[start + k - 1]] = aimed;
+                bonePos[bone] = p;
+                head = p;
+                rest = math.mul(aimed, restRot[bone]);
+            }
+            boneRot[chainBone[start + len - 1]] = rest;
+        }
+
+        // The head's rotation once its bone axis (in its rest frame) points along dir.
+        static quaternion Aim(quaternion headRest, float3 axis, float3 dir)
+        {
+            float3 from = math.mul(headRest, axis);
+            return math.mul(FromTo(from, math.normalizesafe(dir, from)), headRest);
         }
 
         static float3 Reproject(float3 head, float3 p, float length, float3 fallback) => head + math.normalizesafe(p - head, fallback) * length;
