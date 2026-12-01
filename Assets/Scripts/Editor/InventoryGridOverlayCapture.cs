@@ -10,13 +10,16 @@ using int2 = CultMath.int2;
 // InventoryGridParityCapture cannot draw. An overlay canvas draws to the Game view's back buffer, so this enters play mode and
 // reads the screen at the end of a frame: once with the sprite cells, once with the grid over the same canvas rects.
 //
-//   Unity -batchmode -projectPath <project> -executeMethod InventoryGridOverlayCapture.Run [-pngOut <dir>] -logFile <log>
+//   Unity -batchmode -projectPath <project> -executeMethod InventoryGridOverlayCapture.Run [-pngOut <dir>] [-goldenOut [<dir>]] -logFile <log>
+//
+// -goldenOut also writes the grid's crop of each capture as overlay-<name>.png into <dir> (default tests/fixtures/inventory-grid/).
 //
 // Needs a GPU device; do not pass -nographics or -quit. Logs "[InventoryGridOverlay]" lines and exits 0 or 1.
 public static class InventoryGridOverlayCapture
 {
     private const string Pending = "InventoryGridOverlayCapture.pending";
     private const string PngKey = "InventoryGridOverlayCapture.png";
+    private const string GoldenKey = "InventoryGridOverlayCapture.golden";
     // The parity harness's atlas bound (InventoryGridParityCapture.AtlasBound): sqrt(4 x 66).
     private const int Bound = 16;
 
@@ -25,6 +28,9 @@ public static class InventoryGridOverlayCapture
         var args = Environment.GetCommandLineArgs();
         var i = Array.IndexOf(args, "-pngOut");
         SessionState.SetString(PngKey, i >= 0 && i + 1 < args.Length ? args[i + 1] : "");
+        var golden = Array.IndexOf(args, "-goldenOut");
+        SessionState.SetString(GoldenKey, golden < 0 ? "" : golden + 1 < args.Length && !args[golden + 1].StartsWith("-") ? args[golden + 1]
+            : Path.Combine(Directory.GetParent(Application.dataPath)!.FullName, "tests", "fixtures", "inventory-grid"));
         SessionState.SetBool(Pending, true);
         EditorApplication.EnterPlaymode();
     }
@@ -69,6 +75,7 @@ public static class InventoryGridOverlayCapture
             var failed = false;
             var overallWorst = 0;
             var png = SessionState.GetString(PngKey, "");
+            var goldenOut = SessionState.GetString(GoldenKey, "");
             var prefab = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Prefabs/UI/Inventory.prefab");
             var panel = prefab.GetComponentInChildren<InventoryPanel>(true);
             var shader = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/InventoryGrid.shader");
@@ -188,11 +195,24 @@ public static class InventoryGridOverlayCapture
                     failed = true;
                     Log($"BOUND BREACHED overlay {name}: worst {worst} (bound {Bound}), lit {lit}");
                 }
+                var cropW = Mathf.Min(old.width, Mathf.CeilToInt((8 + 8 * stride) * scale));
+                var cropH = Mathf.Min(old.height, Mathf.CeilToInt((8 + 12 * stride) * scale));
+                if (goldenOut != "")
+                {
+                    Directory.CreateDirectory(goldenOut);
+                    var crop = new Texture2D(cropW, cropH, TextureFormat.RGBA32, false, true);
+                    var cropPixels = new Color32[cropW * cropH];
+                    for (var y = 0; y < cropH; y++)
+                    for (var x = 0; x < cropW; x++)
+                        cropPixels[y * cropW + x] = b[y * old.width + x];
+                    crop.SetPixels32(cropPixels);
+                    File.WriteAllBytes(Path.Combine(goldenOut, $"overlay-{name}.png"), crop.EncodeToPNG());
+                    Destroy(crop);
+                    Log($"golden written: overlay-{name}.png {cropW}x{cropH}");
+                }
                 if (png != "")
                 {
                     Directory.CreateDirectory(png);
-                    var cropW = Mathf.Min(old.width, Mathf.CeilToInt((8 + 8 * stride) * scale));
-                    var cropH = Mathf.Min(old.height, Mathf.CeilToInt((8 + 12 * stride) * scale));
                     var sheet = new Texture2D(cropW * 3, cropH, TextureFormat.RGBA32, false);
                     var pixels = new Color32[cropW * 3 * cropH];
                     for (var y = 0; y < cropH; y++)
