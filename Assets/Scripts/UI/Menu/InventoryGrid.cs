@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-using System.Linq;
 using UnityEngine;
 using UnityEngine.UI;
 using int2 = CultMath.int2;
@@ -34,8 +33,8 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
     // Look, in texels of the sheet sprite; the shader's constants (IG-G).
     public float RuleInset = 1.5f, RuleWidth = 1f, ArmTexels = 1f, FillInset = 3f, Softness = 1f;
     public float RuleAlpha = .2f, BracketAlpha = 1f, FillAlpha = 13f / 255f;
-    // Thermal pipes as fractions of the cell, fitted to the 16 pipe sprites (IG-B4): bars of half width .127, a blob, and a fillet between each perpendicular pair.
-    public float BlobRadius = .1274f, PipeHalfWidth = .1252f, Fillet = .1557f, PipeSoft = .0429f;
+    // Thermal pipes as fractions of the cell, fitted to the 16 pipe sprites (IG-B4): bars, a blob, and a round fillet between each perpendicular pair; PipeSoft is the edge ramp in canvas units.
+    public float BlobRadius = .1272f, PipeHalfWidth = .1261f, Fillet = .1172f, PipeSoft = 1.212f;
     // One texel of the sheet sprite in canvas units, per layer. The icon sheet is 66 pixels per unit: 1.51515 at multiplier 1,
     // 1.01010 at 1.5. The background sheet is 100: 1 at multiplier 1.
     public float IconTexel = TexelOf(66f, 1f), BgTexel = TexelOf(100f, 1f);
@@ -119,21 +118,43 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
 
     private void LateUpdate() => Flush();
 
-    // The look fields are plain public fields: a change reaches the material at the next Flush, which marks it dirty.
-    private float[] _lookSeen = new float[0];
+    // The look fields are plain public fields: a change reaches the material at the next Flush, which marks it dirty. The comparison
+    // allocates nothing.
+    private const int LookCount = 14;
+    private readonly float[] _lookSeen = new float[LookCount];
 
-    private float[] Look() => new[]
+    private float LookValue(int i)
     {
-        RuleInset, RuleWidth, ArmTexels, FillInset, Softness, RuleAlpha, BracketAlpha, FillAlpha,
-        BlobRadius, PipeHalfWidth, Fillet, PipeSoft, IconTexel, BgTexel
-    };
+        switch (i)
+        {
+            case 0: return RuleInset;
+            case 1: return RuleWidth;
+            case 2: return ArmTexels;
+            case 3: return FillInset;
+            case 4: return Softness;
+            case 5: return RuleAlpha;
+            case 6: return BracketAlpha;
+            case 7: return FillAlpha;
+            case 8: return BlobRadius;
+            case 9: return PipeHalfWidth;
+            case 10: return Fillet;
+            case 11: return PipeSoft;
+            case 12: return IconTexel;
+            default: return BgTexel;
+        }
+    }
 
     private void NoticeLook()
     {
-        var look = Look();
-        if (look.SequenceEqual(_lookSeen)) return;
-        _lookSeen = look;
-        SetMaterialDirty();
+        var changed = false;
+        for (var i = 0; i < LookCount; i++)
+        {
+            var value = LookValue(i);
+            if (value == _lookSeen[i]) continue;
+            _lookSeen[i] = value;
+            changed = true;
+        }
+        if (changed) SetMaterialDirty();
     }
 
     // The block of cells inside this rect as GridLayoutGroup places a middle-centre block with this padding.

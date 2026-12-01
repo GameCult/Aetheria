@@ -41,11 +41,11 @@ Shader "UI/Inventory Grid"
         _RuleAlpha ("Rule alpha", Float) = 0.2
         _BracketAlpha ("Bracket alpha", Float) = 1
         _FillAlpha ("Fill alpha", Float) = 0.050980392
-        // Look of the thermal pipes, as fractions of the cell.
-        _BlobRadius ("Blob radius", Float) = 0.1274
-        _PipeHalfWidth ("Pipe half width", Float) = 0.1252
-        _Fillet ("Fillet", Float) = 0.1557
-        _PipeSoft ("Pipe softness", Float) = 0.0429
+        // Look of the thermal pipes: radii and half width as fractions of the cell, the edge ramp in canvas units.
+        _BlobRadius ("Blob radius", Float) = 0.1272
+        _PipeHalfWidth ("Pipe half width", Float) = 0.1261
+        _Fillet ("Fillet", Float) = 0.1172
+        _PipeSoft ("Pipe softness", Float) = 1.212
     }
 
     SubShader
@@ -178,14 +178,16 @@ Shader "UI/Inventory Grid"
                 return a;
             }
 
-            float SmoothMin(float a, float b, float k)
+            // A quarter-circle fillet of radius r where two distance fields meet at a concave corner (a round union).
+            float RoundUnion(float a, float b, float r)
             {
-                float h = saturate(0.5 + 0.5 * (b - a) / max(k, 1e-5));
-                return lerp(b, a, h) - k * h * (1.0 - h);
+                float2 u = max(float2(r - a, r - b), 0.0);
+                return max(r, min(a, b)) - length(u);
             }
 
             // The pipes of the thermal view (IG-B4), in cell fractions: a blob and a bar from the centre to each conducting edge, as a
-            // plain union, with a fillet only between each perpendicular pair of bars (a smooth union everywhere put a bump on straight bars).
+            // plain union, with a round fillet only between each perpendicular pair of bars (a smooth union everywhere put a bump on straight bars and chamfered
+            // the inner corners). The edge ramp is PipeSoft canvas units wide whatever the cell size, as the sprites' one-pixel edge is.
             float Pipes(float2 p, uint cond)
             {
                 float2 q = p / _CellSize - 0.5;
@@ -203,9 +205,9 @@ Shader "UI/Inventory Grid"
                 {
                     int n = (c + 1) % 4;
                     if (bars[c] < Far && bars[n] < Far && dot(q, dirs[c] + dirs[n]) > 0.0)
-                        d = min(d, SmoothMin(bars[c], bars[n], _Fillet));
+                        d = min(d, RoundUnion(bars[c], bars[n], _Fillet));
                 }
-                return saturate(0.5 - d / _PipeSoft);
+                return saturate(0.5 - d * _CellSize / _PipeSoft);
             }
 
             fixed4 frag(v2f IN) : SV_Target
