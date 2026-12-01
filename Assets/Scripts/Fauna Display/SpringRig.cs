@@ -1,0 +1,164 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
+using UnityEngine;
+
+namespace Aetheria.FaunaDisplay
+{
+    public enum SpringLod { Full, Frozen, Hidden }
+
+    // One whale's skeleton, presentation only (rulings whale-rig-spring-bone-tendrils, presenter-phase-from-zone-time,
+    // fauna-in-sim-ruled): it owns every bone pose and skin matrix, body and tendril, of the frame it draws. The caller
+    // hands in the drawn time (DrawAhead.Time) and the whale's root pose; nothing else enters, and only the skin buffer
+    // and the renderer's bounds leave. No GameObject per joint and no Unity skinning or animation components: a shader reads the
+    // skin matrices (SpringSkin.cginc) from the mesh's BLENDINDICES and BLENDWEIGHTS.
+    public sealed class SpringRig : MonoBehaviour
+    {
+        // The solver's fixed substep, in drawn seconds, and the most substeps one frame runs (a hitch drops the rest).
+        public const int SubstepRate = 120;
+        public const int MaxSubsteps = 4;
+
+        public MeshRenderer Renderer;
+        public SwimSettings Swim = SwimSettings.Default;
+        [Tooltip("Projected height of the whale as a fraction of the viewport at or above which the tendrils are solved.")]
+        public float FullAbove = 0.06f;
+        [Tooltip("Below FullAbove and at or above this the tendrils hold their rest pose on the swimming body; below it the caller hides them.")]
+        public float FrozenAbove = 0.015f;
+        public Camera LodCamera;
+
+        public SpringRigData Data { get; private set; }
+        public SpringLod Level { get; private set; }
+        public GraphicsBuffer SkinBuffer { get; private set; }
+        public NativeArray<float4x4>.ReadOnly Skin => _skin.AsReadOnly();
+        public long SubstepsRun { get; private set; }
+        public int SolveJobsScheduled { get; private set; }
+        public int Resets { get; private set; }
+        public float3 BonePosition(int bone) => _bonePos[bone];
+        public quaternion BoneRotation(int bone) => _boneRot[bone];
+
+        NativeArray<int> _order, _parent, _spine, _chainStart, _chainLen, _chainBone, _chainColStart, _chainColLen, _chainCol;
+        NativeArray<float3> _restPos, _bonePos, _simPos, _simPrev;
+        NativeArray<quaternion> _restRot, _boneRot;
+        NativeArray<float4x4> _bind, _skin;
+        NativeArray<SpringJointParams> _param;
+        NativeArray<SpringCollider> _colliders;
+        bool _started, _wasFull;
+        long _lastIndex;
+        float3 _lastPosition;
+
+        readonly System.Collections.Generic.List<IDisposable> _owned = new System.Collections.Generic.List<IDisposable>();
+
+        NativeArray<T> Own<T>(T[] source) where T : unmanaged { var a = new NativeArray<T>(source, Allocator.Persistent); _owned.Add(a); return a; }
+        NativeArray<T> Own<T>(int length) where T : unmanaged { var a = new NativeArray<T>(length, Allocator.Persistent); _owned.Add(a); return a; }
+
+        public void Initialize(SpringRigData data, Bounds meshBounds)
+        {
+            Release();
+            Data = data;
+            _order = Own(data._order);
+            _parent = Own(data._parent);
+            _spine = Own(data._spine);
+            _chainStart = Own(data._chainStart);
+            _chainLen = Own(data._chainLen);
+            _chainBone = Own(data._chainBone);
+            _chainColStart = Own(data._chainColStart);
+            _chainColLen = Own(data._chainColLen);
+            _chainCol = Own(data._chainCol);
+            _restPos = Own(data._restPos);
+            _restRot = Own(data._restRot);
+            _bind = Own(data._bind);
+            _param = Own(data._chainParam);
+            _colliders = Own(data._colliders);
+            int n = data.BoneCount;
+            _bonePos = Own<float3>(n);
+            _simPos = Own<float3>(n);
+            _simPrev = Own<float3>(n);
+            _boneRot = Own<quaternion>(n);
+            _skin = Own<float4x4>(n);
+            SkinBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, n, 64);
+            var block = new MaterialPropertyBlock();
+            block.SetBuffer("_SpringBones", SkinBuffer);
+            Renderer.SetPropertyBlock(block);
+            // Tendrils swing beyond the rest mesh by at most their length.
+            meshBounds.Expand(data.MaxChainLength * 2f);
+            Renderer.localBounds = meshBounds;
+            _started = false;
+        }
+
+        // The one entry: swim pose, solver substeps, skin write, upload, bounds. drawnTime is DrawAhead.Time.
+        public SpringLod Present(double drawnTime, Vector3 position, Quaternion rotation, float scale)
+        {
+            if (Data == null) throw new InvalidOperationException("SpringRig.Present before Initialize.");
+            Level = Classify(position, scale);
+            bool full = Level == SpringLod.Full;
+
+            // Substeps owed: the fixed 1/120 s boundaries crossed since the last frame, by absolute drawn time so the
+            // count over any span is the same at any frame rate. Not full: keep the index current so an unfreeze owes nothing.
+            long index = (long)math.floor(drawnTime * SubstepRate);
+            int steps = _started && full ? (int)math.clamp(index - _lastIndex, 0, MaxSubsteps) : 0;
+            _lastIndex = index;
+
+            bool reset = !_started || (full && !_wasFull) || math.distance(_lastPosition, position) > Data.MaxChainLength * scale;
+            _started = true;
+            _wasFull = full;
+            _lastPosition = position;
+            if (reset && full) Resets++;
+
+            var pos = (float3)position;
+            var rot = (quaternion)rotation;
+            var pose = new PoseJob
+            {
+                order = _order, parent = _parent, spine = _spine, restPos = _restPos, restRot = _restRot,
+                swim = Swim, time = drawnTime, rootPos = pos, rootRot = rot, scale = scale, bonePos = _bonePos, boneRot = _boneRot,
+            }.Schedule();
+            if (full)
+            {
+                SolveJobsScheduled++;
+                SubstepsRun += steps;
+                pose = new SpringSolveJob
+                {
+                    chainStart = _chainStart, chainLen = _chainLen, chainBone = _chainBone, chainColStart = _chainColStart, chainColLen = _chainColLen,
+                    chainCol = _chainCol, restPos = _restPos, restRot = _restRot, param = _param, colliders = _colliders,
+                    bonePos = _bonePos, boneRot = _boneRot, simPos = _simPos, simPrev = _simPrev,
+                    substeps = steps, step = 1f / SubstepRate, scale = scale, reset = reset,
+                }.Schedule(Data.ChainCount, 4, pose);
+            }
+            new SkinJob
+            {
+                bonePos = _bonePos, boneRot = _boneRot, bind = _bind, rootInverse = math.inverse(float4x4.TRS(pos, rot, new float3(scale))), scale = scale, skin = _skin,
+            }.Schedule(Data.BoneCount, 64, pose).Complete();
+            SkinBuffer.SetData(_skin);
+
+            var t = Renderer.transform;
+            t.SetPositionAndRotation(position, rotation);
+            t.localScale = new Vector3(scale, scale, scale);
+            return Level;
+        }
+
+        // Projected height of the whale's bounds as a fraction of the viewport.
+        SpringLod Classify(Vector3 position, float scale)
+        {
+            var cam = LodCamera;
+            if (cam == null) return SpringLod.Full;
+            float diameter = Renderer.localBounds.extents.magnitude * 2f * scale;
+            float visible = cam.orthographic ? cam.orthographicSize * 2f : 2f * Vector3.Distance(cam.transform.position, position) * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float height = diameter / Mathf.Max(visible, 1e-6f);
+            return height >= FullAbove ? SpringLod.Full : height >= FrozenAbove ? SpringLod.Frozen : SpringLod.Hidden;
+        }
+
+        void Release()
+        {
+            foreach (var a in _owned) a.Dispose();
+            _owned.Clear();
+            SkinBuffer?.Release();
+            SkinBuffer = null;
+        }
+
+        void OnDestroy() => Release();
+    }
+}
