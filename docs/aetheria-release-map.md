@@ -11721,3 +11721,18 @@ Spec `aetheria-release:cut_spec:cut-isoline-wiring.r2`. Body facts, each from a 
 - IW7. No harness boots the live game: play-mode harnesses build their own zones. MainMenu.Launch(Scenario) is the entry an in-play capture would use (follow-up isoline-in-play-capture).
 
 Rationale. One IsolineView per display rather than code in MapRenderer and ZoneRenderer, because the two views and the tactical one share every step but pose, graphic and settings. The grid is snapped to the world so panning cannot move a contour. Capacities are sized from readings and surfaced in debug builds by a counter read, which never feeds the frame. The map's new path costs more than the old (about 2.3 against 1.6 ms) under ruling isoline-renderer-goes-way-too-far; the minimap's costs less (0.33 against 0.46 ms).
+
+### The deletes (IG-D): body facts at master `cda9474b1`
+
+Imagination pass `igdeletes-map`, 2026-12-01. Spec `aetheria-release:cut_spec:cut-inventory-grid-deletes.r1` (receipt mind-commit-c28d2016...).
+
+- IG-D1 What still reads the sheets: only the parity harness (Atlas, AlphaAndClip, Thermal, the hull oracle, the Interact ghost oracle) and InventoryGridOverlayCapture, through `NodePrototype`, `NodeTextures`, `NodeBackgroundTextures` and `ThermalTextures` (InventoryPanel.cs:43-47). The panel reads none of them.
+- IG-D2 Serialized references: Nodes8.png (ef4a863c) is named 512 times in Inventory.prefab and 1026 in ARPG.unity; Nodes8BG.png (d826c670) 256 and 512; pipes.psd (a5395567) 16 in the prefab only; InventoryCell (e28c3f1c) on the three prototypes. Nodes8.psd (900623fe) and pipes.png (2328bcc7) are named by nothing. All five sheets are LFS and sit under Resources, so they ship in the build.
+- IG-D3 Prototypes: prefab `Inventory Cell` GameObject 2279630454000268453 (line 2374); scene Enemy prototype 1889622742 (28687) and HUD prototype 7628189703197605885 (37368); each has Background and Foreground children.
+- IG-D4 Scene churn from the migration commit 2e8717f5d is still on master: two `Label` lines, four ActionGameManager defaults plus the dropped WormholeCamera, an `m_text` spelling and the post stack's AfterStackBundles (finding scene-resave-churn).
+- IG-D5 Soul's probes (F:/aeth-wt/soul-igs-out): soul-probe.patch kills five of the six surviving mutants on the parity harness; unhighlight-dropped needs InventoryMenu, so the play capture carries its check.
+
+### Rationale (IG-DR)
+
+- The sprite oracle is replaced by a golden of the shader's own output for the synthetic sections and the overlay capture. It is written in the last run where the sheets still judge the shader, so its authority comes from that parity. Given up: from then on a look change is judged against reviewed shader output, not against the original art. The hull states keep the record and rect golden and drop whole-panel pixel parity: a pixel golden of the shipped catalog's hull would break on every catalog edit.
+- The YAML is edited by hand, never re-saved, so the cut's diff holds only what it deletes.
