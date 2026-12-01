@@ -340,7 +340,8 @@ void ChainJump(uint3 id : SV_DispatchThreadID)
 }
 
 // The ranked chain's s: sA = -rank, sB = sA + |b - a|, the arclength from the tail. A segment whose final next is not a tail
-// (a chain longer than 2^J, or a cycle) is counted unterminated; its s stays as ranked.
+// (a chain longer than 2^J, or a closed loop of ray segments) is counted unterminated; its s stays as ranked. A tail has rank
+// exactly 0 and is its own next; a loop whose length divides 2^J also ends on itself but with a rank above 0.
 [numthreads(64, 1, 1)]
 void ChainEmit(uint3 id : SV_DispatchThreadID)
 {
@@ -349,7 +350,8 @@ void ChainEmit(uint3 id : SV_DispatchThreadID)
     IsoSegment seg = _Segments[i];
     if (IsoFamily(seg.key) != ISO_FAMILY_RAY) return;
     uint2 link = _LinkIn[i];
-    if (_LinkIn[link.x].x != link.x) InterlockedAdd(_ChainStats[2], 1u);
+    uint2 last = _LinkIn[link.x];
+    if (last.x != link.x || last.y != 0u) InterlockedAdd(_ChainStats[2], 1u);
     float rank = asfloat(link.y);
     _Segments[i].sA = -rank;
     _Segments[i].sB = -rank + length(seg.b - seg.a);
