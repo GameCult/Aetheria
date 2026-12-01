@@ -1,0 +1,12 @@
+[
+  {"action": "importGltf", "filepath": "leviathan.source.glb"},
+  {"action": "brokkr_mesh_polish.repair", "object_name": "d10f161a_8820_489f_9754_0aa0ebd51d44"},
+  {"action": "brokkr_mesh_polish.orient", "object_name": "RootNode", "length": 1.0, "flip_forward": true},
+  {"action": "brokkr_mesh_polish.delight", "object_name": "d10f161a_8820_489f_9754_0aa0ebd51d44", "clusters": 3},
+  {"action": "brokkr_rig.body", "object_name": "d10f161a_8820_489f_9754_0aa0ebd51d44", "spine_bones": 8, "head": "-y",
+   "seeds": "jaw=-0.2323,-0.39,0; sac_a=-0.2498,-0.026,0.0519; sac_b=-0.2597,-0.234,0.0364; fin=-0.1845,0.221,0.1037"},
+  {"action": "brokkr_rig.tendrils", "object_name": "d10f161a_8820_489f_9754_0aa0ebd51d44", "tau": 0.04, "band": 0.04, "dilate": 0.04,
+   "stiffness": 1.5, "stiffness_tip_ratio": 0.3, "drag": 0.08},
+  {"action": "brokkr_rig.colliders", "object_name": "d10f161a_8820_489f_9754_0aa0ebd51d44"},
+  {"action": "exportGltf", "filepath": "leviathan.glb"}
+]
