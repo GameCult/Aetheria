@@ -180,7 +180,10 @@ public sealed partial class RunStartTests
         var (galaxy, _, legs) = SeededRegion(1, quiet: true);
         var leg = legs.First(candidate => candidate.Path.Length >= 2);
         RegionClock.Advance(galaxy, null, 1000);
-        Stock(leg.From, leg.Good, 10);
+        // The load is what To's share has room for (ruling stations-buy-ingredients-to-target-share): a load past it would be refused in part, which writes a sight.
+        var room = StationWants.Landing(leg.To, leg.Good).Sum(landing => landing.Room);
+        Assert.True(room > 0);
+        Stock(leg.From, leg.Good, Math.Min(10, room));
         var before = Held(new[] { leg.To }, leg.Good);
         Assert.True(HaulRun.Call(leg.Hauler, leg.From));
         var carried = Held(new[] { leg.Hauler }, leg.Good);
