@@ -166,7 +166,8 @@ public static class StationWants
         return holding;
     }
 
-    private static int Stack(CultCache catalog, CultRecordKey good) => catalog.Get<SimpleCommodityData>(good)?.MaxStack ?? 1;
+    private static int Stack(CultCache catalog, CultRecordKey good) =>
+        catalog.Get<ItemData>(good) is CompoundCommodityData compound ? compound.MaxStack : catalog.Get<SimpleCommodityData>(good)?.MaxStack ?? 1;
 
     // The cells the floors take: each good's one-cycle floor in MaxStack units. A hull whose floors exceed its stock room cannot start a cycle
     // of every slot at once.
