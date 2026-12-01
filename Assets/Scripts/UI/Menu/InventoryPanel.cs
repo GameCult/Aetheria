@@ -22,7 +22,6 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 {
     public ConfirmationDialog Dialog;
     public RectTransform DragParent;
-    public bool Flip;
     public GameSettings Settings;
     public ActionGameManager GameManager;
     public ContextMenu ContextMenu;
@@ -34,7 +33,13 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     public Button EditName;
     public Button Current;
     public Button Thermal;
-    public GridLayoutGroup Grid;
+    // The grid on the panel's `Cells` object: it owns layout, pixels, point-to-cell and the hovered cell. Flip is its orientation.
+    public InventoryGrid Grid;
+    // Authored: whether the panel takes pointer input (the menu's panels do, the HUD and the enemy panel do not), and the grid that
+    // draws the item being dragged.
+    public bool Interactive;
+    public InventoryGrid DragGhost;
+    // The oracle of the parity harness until the sprite sheets go: the panel itself reads none of these four.
     public Sprite[] NodeBackgroundTextures;
     public Sprite[] NodeTextures;
     public Sprite[] ThermalTextures;
@@ -49,6 +54,9 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     public Color ToggleEnabledColor;
     public Color ToggleDisabledColor;
     public Color CellBackgroundColor = new Color(0, 0, 0, .75f);
+    // The cargo bay's own background, which the cell prototype's colour gave it (the menu's cargo cells were never set to
+    // CellBackgroundColor): authored from that colour by the migration.
+    public Color CargoBackgroundColor = new Color(0, 0, 0, .85f);
     public float MinTempRange = 1;
     public float DoubleClickTime = .5f;
     public float HitDamageThreshold = 1;
@@ -63,20 +71,23 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     private Entity _displayedEntity;
     private EquippedCargoBay _displayedCargo;
     private Texture2D _temperatureTexture;
-    private RectTransform _firstRect;
 
     public ItemInstance FakeItem;
     public Shape FakeOccupancy;
     public Shape IgnoreOccupancy;
-    public List<GameObject> EmptyCells = new List<GameObject>();
-    public Dictionary<int2, InventoryCell> CellInstances = new Dictionary<int2, InventoryCell>();
+
+    public bool Flip => Grid.Orientation == GridOrientation.UpperRight;
+
+    // The present cells of the shown shape, and the pulse's per-cell background override: RefreshCells reads both.
+    private int2[] _cells = Array.Empty<int2>();
+    private readonly Dictionary<int2, Color> _pulse = new Dictionary<int2, Color>();
     
     private List<IDisposable> _subscriptions = new List<IDisposable>();
     private Dictionary<int2, int> _cellAnimationSequence = new Dictionary<int2, int>();
     private int _hitSequence = 0;
     private bool _thermal = false;
     private int _clickCount;
-    private InventoryCell _clickCell;
+    private int2? _clickCell;
     private float _clickTime;
 
     private bool _hud;
@@ -200,7 +211,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 }
             }
             _temperatureTexture.Apply();
-            TemperatureDisplay.rectTransform.anchoredPosition = _firstRect.anchoredPosition - Vector2.one * Grid.cellSize * 1.5f;
+            TemperatureDisplay.rectTransform.position = Grid.rectTransform.TransformPoint(Grid.CellRect(int2(-1, -1)).min);
         }
     }
 
@@ -215,14 +226,10 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         _displayedCargo = null;
         _displayedEntity = null;
         
-        foreach(var empty in EmptyCells)
-            Destroy(empty);
-        EmptyCells.Clear();
-        
-        foreach(var node in CellInstances.Values)
-            node.GetComponent<Prototype>().ReturnToPool();
-        CellInstances.Clear();
-        
+        Grid.Clear();
+        _cells = Array.Empty<int2>();
+        _pulse.Clear();
+
         foreach(var s in _subscriptions)
             s.Dispose();
         
@@ -238,20 +245,77 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             Title.text = "None";
     }
 
+    // The cell a pointer press began on: a press that began on the grid began on a present cell (the grid passes empty ones through).
+    private bool PressedCell(PointerEventData data, out int2 cell) =>
+        Grid.CellAt(data.pressPosition, data.pressEventCamera, out cell, out _);
+
+    // A click counts only when the release is on the cell the press began on.
+    private bool ClickedCell(PointerEventData data, out int2 cell)
+    {
+        cell = default;
+        return Grid.CellAt(data.pressPosition, data.pressEventCamera, out var pressed, out _) &&
+               Grid.CellAt(data.position, data.pressEventCamera, out cell, out _) && cell.Equals(pressed);
+    }
+
+    private void CountClick(int2 v)
+    {
+        if (!_clickCell.HasValue || !_clickCell.Value.Equals(v) || Time.time - _clickTime > DoubleClickTime)
+            _clickCount = 0;
+        _clickCell = v;
+        _clickTime = Time.time;
+        _clickCount++;
+    }
+
+    // The drag ghost: a copy of what the item's cells draw (before the source cells are ignored), on the union of their rects, parented
+    // under DragParent. Half alpha is its vertex colour.
+    private void BeginGhost(Shape occupancy, PointerEventData data)
+    {
+        var cells = occupancy.Coordinates.ToArray();
+        var min = int2(cells.Min(c => c.x), cells.Min(c => c.y));
+        var max = int2(cells.Max(c => c.x), cells.Max(c => c.y));
+        DragGhost.Resize(max.x - min.x + 1, max.y - min.y + 1, Grid.CellSize, new RectOffset(), Grid.Orientation);
+        var bounds = Grid.CellRect(cells[0]);
+        foreach (var v in cells)
+        {
+            DragGhost.SetCell(v - min, Grid.RecordAt(v));
+            var r = Grid.CellRect(v);
+            bounds = Rect.MinMaxRect(Mathf.Min(bounds.xMin, r.xMin), Mathf.Min(bounds.yMin, r.yMin), Mathf.Max(bounds.xMax, r.xMax), Mathf.Max(bounds.yMax, r.yMax));
+        }
+        var ghost = DragGhost.rectTransform;
+        ghost.SetParent(Grid.rectTransform, false);
+        ghost.anchorMin = ghost.anchorMax = Vector2.zero;
+        ghost.pivot = Vector2.zero;
+        ghost.localRotation = Quaternion.identity;
+        ghost.localScale = Vector3.one;
+        ghost.sizeDelta = bounds.size;
+        ghost.anchoredPosition = bounds.min - Grid.rectTransform.rect.min;
+        ghost.SetParent(DragParent, true);
+        DragGhost.gameObject.SetActive(true);
+        _dragOffset = (Vector2) ghost.position - data.position;
+    }
+
+    private void MoveGhost(PointerEventData data)
+    {
+        if (!DragGhost.gameObject.activeSelf) return;
+        var ghost = DragGhost.rectTransform;
+        ghost.position = new Vector3(data.position.x + _dragOffset.x, data.position.y + _dragOffset.y, ghost.position.z);
+    }
+
+    private void EndGhost() => DragGhost.gameObject.SetActive(false);
+
     public void Display(Entity entity, bool hud = false, bool thermal = false)
     {
         Clear();
-        
+
         _subscriptions.Add(entity.Equipment.ObserveAdd().Subscribe(_ => RefreshCells()));
         _subscriptions.Add(entity.Equipment.ObserveRemove().Subscribe(_ => RefreshCells()));
-        
+
         _thermal = thermal;
         _hud = hud;
 
         _displayedEntity = entity;
         _displayedCargo = null;
-        _firstRect = null;
-        
+
         if (TemperatureRange)
             TemperatureRange.SetActive(true);
 
@@ -264,14 +328,17 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         }
 
         var hullData = GameManager.ItemManager.GetData(entity.Hull) as HullData;
-        
+
+        var cellSize = Grid.CellSize;
         if (FitToContent)
         {
-            var gridRect = Grid.GetComponent<RectTransform>();
-            var rect = gridRect.rect;
-            Grid.cellSize = Vector2.one * (int) min(rect.width / (hullData.Shape.Width + 1), rect.height / (hullData.Shape.Height + 1));
+            var rect = Grid.rectTransform.rect;
+            cellSize = (int) min(rect.width / (hullData.Shape.Width + 1), rect.height / (hullData.Shape.Height + 1));
         }
-        
+        Grid.Resize(hullData.Shape.Width, hullData.Shape.Height, cellSize, Grid.Padding, Grid.Orientation);
+        Grid.Thermal = thermal;
+        _cells = hullData.Shape.AllCoordinates.Where(v => hullData.Shape[v]).ToArray();
+
         if(TemperatureDisplay)
         {
             _temperatureTexture = new Texture2D(
@@ -283,9 +350,9 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             TemperatureDisplay.gameObject.SetActive(true);
             TemperatureDisplay.texture = _temperatureTexture;
             var tempRect = TemperatureDisplay.rectTransform;
-            tempRect.sizeDelta = Grid.cellSize * new Vector2(hullData.Shape.Width + 2, hullData.Shape.Height + 2);
+            tempRect.sizeDelta = Grid.CellSize * new Vector2(hullData.Shape.Width + 2, hullData.Shape.Height + 2);
         }
-        
+
         if (Current)
         {
             Current.gameObject.SetActive(true);
@@ -296,184 +363,145 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             Thermal.gameObject.SetActive(true);
             Thermal.targetGraphic.color = thermal ? ToggleEnabledColor : ToggleDisabledColor;
         }
-        
-        Grid.constraintCount = hullData.Shape.Width;
-        foreach (var v in hullData.Shape.AllCoordinates)
+
+        if (Interactive)
         {
-            if (!hullData.Shape[v])
+            if (!thermal)
             {
-                var empty = new GameObject("Empty Node", typeof(RectTransform));
-                empty.transform.SetParent(Grid.transform);
-                if (!_firstRect)
-                    _firstRect = empty.GetComponent<RectTransform>();
-                EmptyCells.Add(empty);
+                _subscriptions.Add(Grid.OnPointerClickAsObservable()
+                    .Subscribe(data =>
+                    {
+                        if (!ClickedCell(data, out var v)) return;
+                        CountClick(v);
+                        _onClick?.OnNext((new InventoryEntityEventData(data, v, entity), _clickCount));
+                    }));
+                _subscriptions.Add(Grid.OnBeginDragAsObservable()
+                    .Subscribe(data =>
+                    {
+                        if (!PressedCell(data, out var v)) return;
+                        //Debug.Log("Entity Drag Start");
+                        var item = entity.GearOccupancy[v.x, v.y];
+                        if (item != null)
+                        {
+                            var originalOccupancy = hullData.Shape.Inset(item.Data.Shape, item.Position, item.EquippableItem.Rotation);
+                            BeginGhost(originalOccupancy, data);
+                            IgnoreOccupancy = originalOccupancy;
+                            RefreshCells();
+                            _originalRotation = item.EquippableItem.Rotation;
+                            GameManager.BeginDrag(new EquippedItemDragObject(item, entity, item.Position - v));
+                            //AkSoundEngine.PostEvent("Pickup", gameObject);
+                            // TODO: SFX: Pickup Item
+                        }
+                    }));
+                _subscriptions.Add(Grid.OnDragAsObservable().Subscribe(MoveGhost));
+                _subscriptions.Add(Grid.OnEndDragAsObservable()
+                    .Subscribe(data =>
+                    {
+                        if (!PressedCell(data, out var v)) return;
+                        //Debug.Log("Entity Drag End");
+                        IgnoreOccupancy = null;
+                        if (!GameManager.EndDrag())
+                            entity.GearOccupancy[v.x, v.y].EquippableItem.Rotation = _originalRotation;
+                        EndGhost();
+                        RefreshCells();
+                    }));
+                void Hover(int2? was, int2? now)
+                {
+                    if (was.HasValue)
+                    {
+                        //Debug.Log("Entity Pointer Exit");
+                        if (GameManager.DragObject is ItemDragObject)
+                        {
+                            FakeItem = null;
+                            FakeOccupancy = null;
+                            RefreshCells();
+                            GameManager.UnregisterDragTarget();
+                        }
+                    }
+                    if (!now.HasValue) return;
+                    var v = now.Value;
+                    //Debug.Log("Entity Pointer Enter");
+                    if (!(GameManager.DragObject is ItemDragObject itemDragObject)) return;
+                    var item = itemDragObject.Item;
+                    var itemData = GameManager.ItemManager.GetData(item);
+                    if (!(item is EquippableItem equippableItem)) return;
+                    var placementPosition = v + itemDragObject.OriginCellOffset;
+                    if (entity.ItemFits(equippableItem, placementPosition, out var seated))
+                    {
+                        FakeItem = item;
+                        FakeOccupancy = hullData.Shape.Inset(itemData.Shape, placementPosition, seated);
+                        RefreshCells();
+                        GameManager.RegisterDragTarget(drag =>
+                        {
+                            //Debug.Log("Entity Drag Callback");
+                            if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
+                            {
+                                if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
+                                {
+                                    // AkSoundEngine.PostEvent("UI_Fail", gameObject);
+                                    // TODO: SFX: Fail
+                                    Dialog.Clear();
+                                    Dialog.Title.text = "Unable to move item!";
+                                    Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
+                                    Dialog.Show();
+                                    Dialog.MoveToCursor();
+                                }
+                                // else
+                                //     AkSoundEngine.PostEvent("Unequip", gameObject);
+                                // TODO: SFX: Unequip
+                            }
+                            else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
+                                itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
+
+                            FakeOccupancy = null;
+                            var success = entity.TryEquip(equippableItem, placementPosition);
+                            RefreshCells();
+                            // TODO: SFX: Equip
+                            return success;
+                        });
+                    }
+                }
+                Grid.HoveredCellChanged += Hover;
+                _subscriptions.Add(Disposable.Create(() => Grid.HoveredCellChanged -= Hover));
             }
             else
             {
-                var cell = NodePrototype.Instantiate<InventoryCell>();
-                cell.Background.color = CellBackgroundColor;
-                if (!_firstRect)
-                    _firstRect = cell.GetComponent<RectTransform>();
-                if (!thermal)
+                _subscriptions.Add(Grid.OnPointerClickAsObservable().Subscribe(data =>
                 {
-                    if(cell.PointerClickTrigger)
-                    {
-                        cell.PointerClickTrigger.OnPointerClickAsObservable()
-                            .Subscribe(data =>
-                            {
-                                if (cell != _clickCell || Time.time - _clickTime > DoubleClickTime) 
-                                    _clickCount = 0;
-                                _clickCell = cell;
-                                _clickTime = Time.time;
-                                _clickCount++;
-                                _onClick?.OnNext((new InventoryEntityEventData(data, v, entity), _clickCount));
-                            });
-                        cell.BeginDragTrigger.OnBeginDragAsObservable()
-                            .Subscribe(data =>
-                            {
-                                //Debug.Log("Entity Drag Start");
-                                var item = entity.GearOccupancy[v.x, v.y];
-                                if (item != null)
-                                {
-                                    var originalOccupancy = hullData.Shape.Inset(item.Data.Shape, item.Position, item.EquippableItem.Rotation);
-                                    _dragCells = originalOccupancy.Coordinates
-                                        .Select(v1 => Instantiate(CellInstances[v1], DragParent, true).transform).ToArray();
-                                    foreach(var dragCell in _dragCells)
-                                    {
-                                        DestroyImmediate(dragCell.GetComponent<Prototype>());
-                                        foreach (var component in dragCell.GetComponentsInChildren<ObservableTriggerBase>())
-                                            component.enabled = false;
-                                        foreach (var img in dragCell.GetComponentsInChildren<Image>())
-                                            img.color = new Color(img.color.r, img.color.g, img.color.b, img.color.a * .5f);
-                                        dragCell.GetComponentInChildren<Image>().raycastTarget = false;
-                                    }
-                                    _dragOffsets = _dragCells.Select(x => (Vector2) x.position - data.position).ToArray();
-                                    IgnoreOccupancy = originalOccupancy;
-                                    RefreshCells();
-                                    _originalRotation = item.EquippableItem.Rotation;
-                                    GameManager.BeginDrag(new EquippedItemDragObject(item, entity, item.Position - v));
-                                    //AkSoundEngine.PostEvent("Pickup", gameObject);
-                                    // TODO: SFX: Pickup Item
-                                }
-                            });
-                        cell.DragTrigger.OnDragAsObservable()
-                            .Subscribe(data =>
-                            {
-                                for (var i = 0; i < _dragCells.Length; i++)
-                                    _dragCells[i].position = new Vector3(
-                                        data.position.x + _dragOffsets[i].x,
-                                        data.position.y + _dragOffsets[i].y,
-                                        _dragCells[i].position.z);
-                            });
-                        cell.EndDragTrigger.OnEndDragAsObservable()
-                            .Subscribe(data =>
-                            {
-                                //Debug.Log("Entity Drag End");
-                                IgnoreOccupancy = null;
-                                if (!GameManager.EndDrag())
-                                    entity.GearOccupancy[v.x, v.y].EquippableItem.Rotation = _originalRotation;
-                                foreach(var dragObject in _dragCells)
-                                    Destroy(dragObject.gameObject);
-                                _dragCells = null;
-                                RefreshCells();
-                            });
-                        cell.PointerEnterTrigger.OnPointerEnterAsObservable()
-                            .Subscribe(data =>
-                            {
-                                //Debug.Log("Entity Pointer Enter");
-                                if (!(GameManager.DragObject is ItemDragObject itemDragObject)) return;
-                                var item = itemDragObject.Item;
-                                var itemData = GameManager.ItemManager.GetData(item);
-                                if (!(item is EquippableItem equippableItem)) return;
-                                var placementPosition = v + itemDragObject.OriginCellOffset;
-                                if (entity.ItemFits(equippableItem, placementPosition, out var seated))
-                                {
-                                    //foreach (var cell in _dragCells) cell.gameObject.SetActive(false);
-                                    FakeItem = item;
-                                    FakeOccupancy = hullData.Shape.Inset(itemData.Shape, placementPosition, seated);
-                                    RefreshCells();
-                                    GameManager.RegisterDragTarget(drag =>
-                                    {
-                                        //Debug.Log("Entity Drag Callback");
-                                        if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
-                                        {
-                                            if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
-                                            {
-                                                // AkSoundEngine.PostEvent("UI_Fail", gameObject);
-                                                // TODO: SFX: Fail
-                                                Dialog.Clear();
-                                                Dialog.Title.text = "Unable to move item!";
-                                                Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
-                                                Dialog.Show();
-                                                Dialog.MoveToCursor();
-                                            }
-                                            // else 
-                                            //     AkSoundEngine.PostEvent("Unequip", gameObject);
-                                            // TODO: SFX: Unequip
-                                        }
-                                        else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
-                                            itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
-
-                                        FakeOccupancy = null;
-                                        var success = entity.TryEquip(equippableItem, placementPosition);
-                                        RefreshCells();
-                                        // TODO: SFX: Equip
-                                        return success;
-                                    });
-                                }
-                            });
-                        cell.PointerExitTrigger.OnPointerExitAsObservable()
-                            .Subscribe(data =>
-                            {
-                                if (!(GameManager.DragObject is ItemDragObject)) return;
-                                FakeItem = null;
-                                FakeOccupancy = null;
-                                RefreshCells();
-                                GameManager.UnregisterDragTarget();
-                            });
-                    }
-                }
-                else
-                {
-                    cell.PointerClickTrigger.OnPointerClickAsObservable().Subscribe(data =>
-                    {
-                        var rect = cell.GetComponent<RectTransform>();
-                        var point = Rect.PointToNormalized(rect.rect, rect.InverseTransformPoint(data.position));
+                    if (!Grid.CellAt(data.position, data.pressEventCamera, out var v, out var point)) return;
 //                        Debug.Log($"Clicked at pos {data.position}, normalized {point}");
-                        if (hullData.Shape[int2(v.x - 1, v.y)] && point.x < ThermalToggleRegionSize)
-                        {
-                            entity.HullConductivity[v.x - 1, v.y].x = !entity.HullConductivity[v.x - 1, v.y].x;
-                            RefreshCells(new []{v,int2(v.x - 1, v.y)});
-                        }
-                        if (hullData.Shape[int2(v.x + 1, v.y)] && point.x > 1 - ThermalToggleRegionSize)
-                        {
-                            entity.HullConductivity[v.x, v.y].x = !entity.HullConductivity[v.x, v.y].x;
-                            RefreshCells(new []{v,int2(v.x + 1, v.y)});
-                        }
-                        if (hullData.Shape[int2(v.x, v.y - 1)] && point.y < ThermalToggleRegionSize)
-                        {
-                            entity.HullConductivity[v.x, v.y - 1].y = !entity.HullConductivity[v.x, v.y - 1].y;
-                            RefreshCells(new []{v,int2(v.x, v.y - 1)});
-                        }
-                        if (hullData.Shape[int2(v.x, v.y + 1)] && point.y > 1 - ThermalToggleRegionSize)
-                        {
-                            entity.HullConductivity[v.x, v.y].y = !entity.HullConductivity[v.x, v.y].y;
-                            RefreshCells(new []{v,int2(v.x, v.y + 1)});
-                        }
-                    });
-                }
-                CellInstances.Add(v, cell);
+                    if (hullData.Shape[int2(v.x - 1, v.y)] && point.x < ThermalToggleRegionSize)
+                    {
+                        entity.HullConductivity[v.x - 1, v.y].x = !entity.HullConductivity[v.x - 1, v.y].x;
+                        RefreshCells(new []{v,int2(v.x - 1, v.y)});
+                    }
+                    if (hullData.Shape[int2(v.x + 1, v.y)] && point.x > 1 - ThermalToggleRegionSize)
+                    {
+                        entity.HullConductivity[v.x, v.y].x = !entity.HullConductivity[v.x, v.y].x;
+                        RefreshCells(new []{v,int2(v.x + 1, v.y)});
+                    }
+                    if (hullData.Shape[int2(v.x, v.y - 1)] && point.y < ThermalToggleRegionSize)
+                    {
+                        entity.HullConductivity[v.x, v.y - 1].y = !entity.HullConductivity[v.x, v.y - 1].y;
+                        RefreshCells(new []{v,int2(v.x, v.y - 1)});
+                    }
+                    if (hullData.Shape[int2(v.x, v.y + 1)] && point.y > 1 - ThermalToggleRegionSize)
+                    {
+                        entity.HullConductivity[v.x, v.y].y = !entity.HullConductivity[v.x, v.y].y;
+                        RefreshCells(new []{v,int2(v.x, v.y + 1)});
+                    }
+                }));
             }
         }
-        RefreshCells(CellInstances.Keys);
-        
+        RefreshCells();
+
         _subscriptions.Add(entity.ArmorDamage.Subscribe(hit =>
         {
             var hitCells = new[] { hit.pos };
             StartCoroutine(Pulse(hitCells, HitType.Armor, _hitSequence++));
             RefreshCells(hitCells);
         }));
-        
+
         _subscriptions.Add(entity.ItemDamage.Where(hit=>hit.damage > HitDamageThreshold).Subscribe(hit =>
         {
             var hitCells = hit.item.InsetShape.Coordinates;
@@ -499,178 +527,150 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             HitType.Gear => Settings.GearHitColor,
             _ => Color.white
         };
+        // The cells this sequence still owns: a later hit on a cell takes it over. The pulse is a background override RefreshCells reads.
+        int2[] Owned() => cells.Where(cell => _cellAnimationSequence[cell] == sequence).ToArray();
         float startTime = Time.time;
         while (Time.time - startTime < CellHitPulseTime)
         {
             var lerp = (Time.time - startTime) / CellHitPulseTime;
-            foreach(var cell in cells)
-                if(_cellAnimationSequence[cell] == sequence)
-                    if(CellInstances.ContainsKey(cell))
-                        CellInstances[cell].Background.color = Color.Lerp(hitColor, CellBackgroundColor, lerp);
+            var owned = Owned();
+            foreach (var cell in owned)
+                _pulse[cell] = Color.Lerp(hitColor, CellBackgroundColor, lerp);
+            RefreshCells(owned);
             yield return null;
         }
-        foreach (var cell in cells)
-            if(CellInstances.ContainsKey(cell))
-                CellInstances[cell].Background.color = CellBackgroundColor;
+        var still = Owned();
+        foreach (var cell in still)
+            _pulse.Remove(cell);
+        RefreshCells(still);
     }
 
     public void Display(EquippedCargoBay cargo)
     {
         Clear();
-        
+
         _subscriptions.Add(cargo.Cargo.ObserveAdd().Subscribe(_ => RefreshCells()));
         _subscriptions.Add(cargo.Cargo.ObserveRemove().Subscribe(_ => RefreshCells()));
-        
+
         _displayedCargo = cargo;
         _displayedEntity = null;
 
         if(Title)
             Title.text = cargo.Name;
-        
+
         // FakeOccupancy = new Shape(cargo.Data.InteriorShape.Width, cargo.Data.InteriorShape.Height);
         // IgnoreOccupancy = new Shape(cargo.Data.InteriorShape.Width, cargo.Data.InteriorShape.Height);
-        Grid.constraintCount = cargo.Data.InteriorShape.Width;
-        foreach (var v in cargo.Data.InteriorShape.AllCoordinates)
+        var interior = cargo.Data.InteriorShape;
+        Grid.Thermal = false;
+        Grid.Resize(interior.Width, interior.Height, Grid.CellSize, Grid.Padding, Grid.Orientation);
+        _cells = interior.AllCoordinates.Where(v => interior[v]).ToArray();
+        if (Interactive)
         {
-            if (!cargo.Data.InteriorShape[v])
-            {
-                var empty = new GameObject("Empty Node", typeof(RectTransform));
-                empty.transform.SetParent(Grid.transform);
-                EmptyCells.Add(empty);
-            }
-            else
-            {
-                var cell = NodePrototype.Instantiate<InventoryCell>();
-                cell.PointerClickTrigger.OnPointerClickAsObservable()
-                    .Subscribe(data =>
+            _subscriptions.Add(Grid.OnPointerClickAsObservable()
+                .Subscribe(data =>
+                {
+                    if (!ClickedCell(data, out var v)) return;
+                    CountClick(v);
+                    _onClick?.OnNext((new InventoryCargoEventData(data, v, cargo), _clickCount));
+                }));
+            _subscriptions.Add(Grid.OnBeginDragAsObservable()
+                .Subscribe(data =>
+                {
+                    if (!PressedCell(data, out var v)) return;
+                    //Debug.Log("Inventory Drag Start");
+                    var item = cargo.Occupancy[v.x, v.y];
+                    if (item != null)
                     {
-                        if (cell != _clickCell || Time.time - _clickTime > DoubleClickTime) 
-                            _clickCount = 0;
-                        _clickCell = cell;
-                        _clickTime = Time.time;
-                        _clickCount++;
-                        _onClick?.OnNext((new InventoryCargoEventData(data, v, cargo), _clickCount));
-                    });
-                cell.BeginDragTrigger.OnBeginDragAsObservable()
-                    .Subscribe(data =>
-                    {
-                        //Debug.Log("Inventory Drag Start");
-                        var item = cargo.Occupancy[v.x, v.y];
-                        if (item != null)
-                        {
-                            var itemPosition = cargo.Cargo[item];
-                            var itemData = GameManager.ItemManager.GetData(item);
-                            var originalOccupancy = cargo.Data.InteriorShape.Inset(itemData.Shape, itemPosition, item.Rotation);
-                            _dragCells = originalOccupancy.Coordinates
-                                .Select(v1 => Instantiate(CellInstances[v1], DragParent, true).transform).ToArray();
-                            foreach(var dragCell in _dragCells)
-                            {
-                                DestroyImmediate(dragCell.GetComponent<Prototype>());
-                                foreach (var component in dragCell.GetComponentsInChildren<ObservableTriggerBase>())
-                                    component.enabled = false;
-                                foreach (var img in dragCell.GetComponentsInChildren<Image>())
-                                    img.color = new Color(img.color.r, img.color.g, img.color.b, img.color.a * .5f);
-                                dragCell.GetComponentInChildren<Image>().raycastTarget = false;
-                            }
-                            _dragOffsets = _dragCells.Select(x => (Vector2) x.position - data.position).ToArray();
-                            IgnoreOccupancy = originalOccupancy;
-                            RefreshCells();
-                            _originalRotation = item.Rotation;
-                            GameManager.BeginDrag(new ItemInstanceDragObject(item, cargo, cargo.Cargo[item] - v));
-                            // TODO: SFX: Pickup
-                        }
-                    });
-                cell.DragTrigger.OnDragAsObservable()
-                    .Subscribe(data =>
-                    {
-                        for (var i = 0; i < _dragCells.Length; i++)
-                            _dragCells[i].position = new Vector3(
-                                data.position.x + _dragOffsets[i].x,
-                                data.position.y + _dragOffsets[i].y,
-                                _dragCells[i].position.z);
-                    });
-                cell.EndDragTrigger.OnEndDragAsObservable()
-                    .Subscribe(data =>
-                    {
-                        //Debug.Log("Inventory Drag End");
-                        IgnoreOccupancy = null;
-                        GameManager.EndDrag();
-                        foreach(var dragObject in _dragCells)
-                            Destroy(dragObject.gameObject);
-                        _dragCells = null;
-                        RefreshCells();
-                    });
-                cell.PointerEnterTrigger.OnPointerEnterAsObservable()
-                    .Subscribe(data =>
-                    {
-                        //Debug.Log("Inventory Pointer Enter");
-                        if (!(GameManager.DragObject is ItemDragObject itemDragObject)) return;
-                        var item = itemDragObject.Item;
+                        var itemPosition = cargo.Cargo[item];
                         var itemData = GameManager.ItemManager.GetData(item);
-                        var placementPosition = v + itemDragObject.OriginCellOffset;
-                        if (cargo.ItemFits(item, placementPosition))
-                        {
-                            //foreach (var cell in _dragCells) cell.gameObject.SetActive(false);
-                            FakeItem = item;
-                            FakeOccupancy = cargo.Data.InteriorShape.Inset(itemData.Shape, placementPosition, item.Rotation);
-                            RefreshCells();
-                            GameManager.RegisterDragTarget(drag =>
-                            {
-                                //Debug.Log("Inventory Drag Callback");
-                                if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
-                                {
-                                    if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
-                                    {
-                                        // TODO: SFX: Fail
-                                        Dialog.Clear();
-                                        Dialog.Title.text = "Unable to move item!";
-                                        Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
-                                        Dialog.Show();
-                                        Dialog.MoveToCursor();
-                                    }
-                                    //else 
-                                    // TODO: SFX: Unequip
-                                }
-                                else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
-                                    itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
-                                cargo.TryStore(item, placementPosition);
-                                FakeOccupancy = null;
-                                // TODO: SFX: Drop
-                                return true;
-                            });
-                        }
-                    });
-                cell.PointerExitTrigger.OnPointerExitAsObservable()
-                    .Subscribe(data =>
+                        var originalOccupancy = cargo.Data.InteriorShape.Inset(itemData.Shape, itemPosition, item.Rotation);
+                        BeginGhost(originalOccupancy, data);
+                        IgnoreOccupancy = originalOccupancy;
+                        RefreshCells();
+                        _originalRotation = item.Rotation;
+                        GameManager.BeginDrag(new ItemInstanceDragObject(item, cargo, cargo.Cargo[item] - v));
+                        // TODO: SFX: Pickup
+                    }
+                }));
+            _subscriptions.Add(Grid.OnDragAsObservable().Subscribe(MoveGhost));
+            _subscriptions.Add(Grid.OnEndDragAsObservable()
+                .Subscribe(data =>
+                {
+                    //Debug.Log("Inventory Drag End");
+                    IgnoreOccupancy = null;
+                    GameManager.EndDrag();
+                    EndGhost();
+                    RefreshCells();
+                }));
+            void Hover(int2? was, int2? now)
+            {
+                if (was.HasValue)
+                {
+                    if (GameManager.DragObject is ItemDragObject)
                     {
-                        if (!(GameManager.DragObject is ItemDragObject)) return;
                         FakeItem = null;
                         FakeOccupancy = null;
                         RefreshCells();
                         GameManager.UnregisterDragTarget();
+                    }
+                }
+                if (!now.HasValue) return;
+                var v = now.Value;
+                //Debug.Log("Inventory Pointer Enter");
+                if (!(GameManager.DragObject is ItemDragObject itemDragObject)) return;
+                var item = itemDragObject.Item;
+                var itemData = GameManager.ItemManager.GetData(item);
+                var placementPosition = v + itemDragObject.OriginCellOffset;
+                if (cargo.ItemFits(item, placementPosition))
+                {
+                    FakeItem = item;
+                    FakeOccupancy = cargo.Data.InteriorShape.Inset(itemData.Shape, placementPosition, item.Rotation);
+                    RefreshCells();
+                    GameManager.RegisterDragTarget(drag =>
+                    {
+                        //Debug.Log("Inventory Drag Callback");
+                        if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
+                        {
+                            if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
+                            {
+                                // TODO: SFX: Fail
+                                Dialog.Clear();
+                                Dialog.Title.text = "Unable to move item!";
+                                Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
+                                Dialog.Show();
+                                Dialog.MoveToCursor();
+                            }
+                            //else
+                            // TODO: SFX: Unequip
+                        }
+                        else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
+                            itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
+                        cargo.TryStore(item, placementPosition);
+                        FakeOccupancy = null;
+                        // TODO: SFX: Drop
+                        return true;
                     });
-                
-                CellInstances.Add(v, cell);
+                }
             }
+            Grid.HoveredCellChanged += Hover;
+            _subscriptions.Add(Disposable.Create(() => Grid.HoveredCellChanged -= Hover));
         }
         RefreshCells();
     }
 
-    public void RefreshCells()
-    {
-        RefreshCells(CellInstances.Keys);
-    }
+    public void RefreshCells() => RefreshCells(_cells);
 
-    public void RefreshCells(IEnumerable<int2> cells)
+    // The one place a cell's record is composed: the match rules, GetColor (with the selection highlight, which the next refresh clears),
+    // the pulse's background override. The grid draws it.
+    public void RefreshCells(IEnumerable<int2> cells, bool highlight = false)
     {
         if (_displayedEntity != null)
         {
+            var hullData = GameManager.ItemManager.GetData(_displayedEntity.Hull) as HullData;
             foreach (var v in cells)
             {
-                if(!CellInstances.ContainsKey(v)) continue;
-                
-                var hullData = GameManager.ItemManager.GetData(_displayedEntity.Hull) as HullData;
-            
+                if (!hullData.Shape[v]) continue;
+
                 var spriteIndex = 0;
                 var interior = hullData.InteriorCells[v];
                 var item = FakeOccupancy?[v]??false ? FakeItem : IgnoreOccupancy?[v]??false ? null : _displayedEntity.GearOccupancy[v.x, v.y]?.EquippableItem;
@@ -737,17 +737,21 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                             spriteIndex += 1 << i;
                 }
             
-                CellInstances[v].Background.sprite = NodeBackgroundTextures[bgSpriteIndex];
-                CellInstances[v].Icon.sprite = _thermal ? ThermalTextures[spriteIndex] : NodeTextures[spriteIndex];
-                CellInstances[v].Icon.color = GetColor(v);
+                Grid.SetCell(v, new CellRecord
+                {
+                    Mask = (byte) bgSpriteIndex, Present = true, Item = !_thermal && item != null,
+                    Conductivity = (byte) (_thermal ? spriteIndex : 0), Icon = GetColor(v, highlight),
+                    Background = _pulse.TryGetValue(v, out var pulse) ? pulse : CellBackgroundColor
+                });
             }
         }
         else if(_displayedCargo != null)
         {
+            var interior = _displayedCargo.Data.InteriorShape;
             foreach (var v in cells)
             {
-                if(!CellInstances.ContainsKey(v)) continue;
-                
+                if (!interior[v]) continue;
+
                 var spriteIndex = 0;
                 var item = FakeOccupancy?[v]??false ? FakeItem : IgnoreOccupancy?[v]??false ? null : _displayedCargo.Occupancy[v.x, v.y];
 
@@ -767,11 +771,21 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 if (item != null)
                     spriteIndex += 1 << 8;
             
-                CellInstances[v].Background.sprite = NodeBackgroundTextures[bgSpriteIndex];
-                CellInstances[v].Icon.sprite = NodeTextures[spriteIndex];
-                CellInstances[v].Icon.color = GetColor(v);
+                Grid.SetCell(v, new CellRecord
+                {
+                    Mask = (byte) bgSpriteIndex, Present = true, Item = item != null, Icon = GetColor(v, highlight),
+                    Background = CargoBackgroundColor
+                });
             }
         }
+    }
+
+    // Refreshes the cells the item really occupies with the highlight colour; the next refresh of them clears it.
+    public void SetHighlight(ItemInstance item, bool on)
+    {
+        if (item == null) return;
+        ItemInstance Occupant(int2 v) => _displayedEntity != null ? _displayedEntity.GearOccupancy[v.x, v.y]?.EquippableItem : _displayedCargo?.Occupancy[v.x, v.y];
+        RefreshCells(_cells.Where(v => Occupant(v) == item).ToArray(), on);
     }
 
     public Color GetColor(int2 position, bool highlight = false)
@@ -865,8 +879,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     }
 
     public Subject<PointerEventData> OnBackgroundClick = new Subject<PointerEventData>();
-    private Transform[] _dragCells;
-    private Vector2[] _dragOffsets;
+    private Vector2 _dragOffset;
     private ItemRotation _originalRotation;
 
     public Subject<(InventoryEventData data, int clickCount)> OnClickAsObservable() => _onClick ?? (_onClick = new Subject<(InventoryEventData data, int clickCount)>());
