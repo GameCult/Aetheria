@@ -40,8 +40,10 @@ public sealed class IsolineView : MonoBehaviour
     /// <summary>
     /// The sample grid of a view: cellPixels target pixels per sample, the origin snapped down (against the step's sign) to the
     /// world lattice of that step per axis, and two samples more than the target spans so the view stays covered wherever the
-    /// snap lands. Panning therefore never moves a contour, and the grid's size is fixed for a target size. The frame is read
-    /// through ViewportToWorldPoint at pixel centres, as the smokes' field renders were.
+    /// snap lands. The step is exact, 2 x orthographicSize (x aspect) / target pixels, never a difference of two projected points
+    /// (that carries the rounding of the camera's position, so the lattice would shift as the camera moves); only the direction of
+    /// each axis and the first pixel's edge are read through ViewportToWorldPoint. A pan therefore moves a contour's vertices by
+    /// rounding only (origin + n x step rounds differently per n), and the grid's size is fixed for a target size.
     /// </summary>
     public static void Grid(Camera camera, Vector2Int target, int cellPixels, out Vector2 origin, out Vector2 perTexel, out Vector2Int size)
     {
@@ -51,7 +53,10 @@ public sealed class IsolineView : MonoBehaviour
             return new Vector2(p.x, p.z);
         }
         var first = At(0, 0);
-        var perPixel = new Vector2(At(1, 0).x - first.x, At(0, 1).y - first.y);
+        var next = new Vector2(At(1, 0).x, At(0, 1).y);
+        var perPixel = new Vector2(
+            (next.x < first.x ? -1f : 1f) * (float)(2.0 * camera.orthographicSize * camera.aspect / target.x),
+            (next.y < first.y ? -1f : 1f) * (float)(2.0 * camera.orthographicSize / target.y));
         perTexel = perPixel * cellPixels;
         // the view's edge (the first pixel's outer edge) is where the first sample must not lie past
         var edge = first - perPixel * .5f;
