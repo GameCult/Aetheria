@@ -50,6 +50,9 @@ namespace Aetheria.FaunaDisplay
         [ReadOnly] public NativeArray<quaternion> restRot;
         [ReadOnly] public NativeArray<SpringJointParams> param;
         [ReadOnly] public NativeArray<SpringCollider> colliders;
+        // The bone positions drawn last frame; a reset seeds from them when seedDrawn (a return to Full part way through the ease), from rest otherwise.
+        [ReadOnly] public NativeArray<float3> drawn;
+        public bool seedDrawn;
         // Bone-indexed. A chain writes only its own bones; colliders read body bones only.
         [NativeDisableParallelForRestriction] public NativeArray<float3> bonePos, simPos, simPrev;
         [NativeDisableParallelForRestriction] public NativeArray<quaternion> boneRot;
@@ -64,7 +67,7 @@ namespace Aetheria.FaunaDisplay
                 for (int k = 0; k < len; k++)
                 {
                     int bone = chainBone[start + k];
-                    simPos[bone] = simPrev[bone] = bonePos[bone];
+                    simPos[bone] = simPrev[bone] = seedDrawn ? drawn[bone] : bonePos[bone];
                 }
             int root = chainBone[start];
             float3 headPos0 = bonePos[root];
