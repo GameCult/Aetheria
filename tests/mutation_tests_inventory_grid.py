@@ -47,6 +47,8 @@ MUTANTS = {
     "alpha-multiply-dropped": (None, (SHADER, "color *= IN.color.a;", "color *= 1.0;"), "atlas"),
     "clip-multiply-dropped": (None, (SHADER, "color *= UnityGet2DClipping(IN.worldPosition.xy, _ClipRect);", "color *= 1.0;"), "atlas"),
     "modified-material-unpushed": (None, (GRID, "PushUniforms(drawn);", "// PushUniforms(drawn);"), "masked"),
+    "look-notice-deleted": (None, (GRID, "        NoticeLook();", "        // NoticeLook();"), "masked"),
+    "look-trimmed": (None, (GRID, "private const int LookCount = 14;", "private const int LookCount = 5;"), "masked"),
 }
 
 
@@ -95,11 +97,32 @@ def run_harness(log: Path, extra: list[str]) -> tuple[int, str]:
     return code, log.read_text(encoding="utf-8", errors="replace")
 
 
-def summary(text: str) -> tuple[int, int, float, int, int]:
-    m = re.search(r"SUMMARY atlasWorst=(\d+) hullWorst=(\d+) thermalWorstRms=([0-9.]+) maskedWorst=(\d+) alphaClipWorst=(\d+)", text)
+# The Overlay capture (a ScreenSpaceOverlay canvas in play mode) must also see these shader mutants.
+OVERLAY_MUTANTS = {"concave-bracket-dropped", "alpha-multiply-dropped"}
+
+
+def run_overlay(log: Path) -> tuple[int, str]:
+    take_lock()
+    try:
+        proc = subprocess.Popen([UNITY_EXE, "-batchmode", "-projectPath", str(REPO_ROOT), "-executeMethod",
+                                 "InventoryGridOverlayCapture.Run", "-logFile", str(log)])
+        (LOCK / "holder.txt").write_text(f"nibu-hands-invgrid-mutation {proc.pid}\n")
+        code = proc.wait(timeout=1500)
+    finally:
+        release_lock()
+    return code, log.read_text(encoding="utf-8", errors="replace")
+
+
+def overlay_worst(text: str) -> int:
+    m = re.search(r"SUMMARY overlayWorst=(\d+)", text)
+    return int(m.group(1)) if m else -1
+
+
+def summary(text: str) -> tuple[int, int, float, int, int, float]:
+    m = re.search(r"SUMMARY atlasWorst=(\d+) hullWorst=(\d+) thermalWorstRms=([0-9.]+) thermalHullRms=([0-9.]+) maskedWorst=(\d+) alphaClipWorst=(\d+)", text)
     if not m:
         raise SystemExit("no SUMMARY line in the harness log")
-    return int(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4)), int(m.group(5))
+    return int(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(5)), int(m.group(6)), float(m.group(4))
 
 
 def replace_unique(path: Path, anchor: str, mutated: str) -> str:
@@ -115,6 +138,7 @@ def main() -> int:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
     readings: dict[str, tuple[int, float]] = {}
+    thermal_hull_readings: dict[str, float] = {}
 
     print("\n=== control: unmutated tree ===")
     code, text = run_harness(SCRATCH / "control.log", [])
@@ -123,9 +147,14 @@ def main() -> int:
         print("control FAILED")
     else:
         print("control OK: exit 0, PASS")
-    atlas_c, hull_c, thermal_c, masked_c, alphaclip_c = summary(text)
+    atlas_c, hull_c, thermal_c, masked_c, alphaclip_c, thermal_hull_c = summary(text)
     shipped = max(atlas_c, hull_c, alphaclip_c)
+    code_o, text_o = run_overlay(SCRATCH / "overlay-control.log")
+    if code_o != 0 or "[InventoryGridOverlay] PASS" not in text_o:
+        failures.append("overlay control: expected exit 0 and PASS")
+    print(f"overlay control: exit {code_o}, worst {overlay_worst(text_o)} (bound 16)")
     bound_atlas = int(re.search(r"private static int AtlasBound = (\d+);", HARNESS.read_text(encoding="utf-8")).group(1))
+    bound_thermal_hull = float(re.search(r"private static double ThermalHullBound = ([0-9.]+);", HARNESS.read_text(encoding="utf-8")).group(1))
     bound_thermal = float(re.search(r"private static double ThermalBound = ([0-9.]+);", HARNESS.read_text(encoding="utf-8")).group(1))
     print(f"shipped worst: {shipped} (atlas {atlas_c}, hull {hull_c}), thermal rms {thermal_c}; bounds {bound_atlas}, {bound_thermal}")
 
@@ -137,9 +166,19 @@ def main() -> int:
         finally:
             if edit:
                 edit[0].write_bytes(original.encode("utf-8"))
-        atlas_m, hull_m, thermal_m, masked_m, alphaclip_m = summary(text)
+        atlas_m, hull_m, thermal_m, masked_m, alphaclip_m, thermal_hull_m = summary(text)
+        thermal_hull_readings[name] = thermal_hull_m
         reading = {"atlas": max(atlas_m, hull_m, alphaclip_m), "thermal": thermal_m, "masked": masked_m}[kind]
         readings[name] = (kind, reading)
+        if name in OVERLAY_MUTANTS:
+            original_o = replace_unique(*edit[:1], edit[1], edit[2])
+            try:
+                code_om, text_om = run_overlay(SCRATCH / f"overlay-{name}.log")
+            finally:
+                edit[0].write_bytes(original_o.encode("utf-8"))
+            print(f"{name} on the Overlay capture: exit {code_om}, worst {overlay_worst(text_om)}")
+            if code_om != 1 or "BOUND BREACHED" not in text_om:
+                failures.append(f"{name}: not killed by the Overlay capture (exit {code_om})")
         killed = code == 1 and "BOUND BREACHED" in text
         claimed = kind in ("thermal", "masked") or reading >= 1.2 * bound_atlas
         print(f"{name}: exit {code}, reading {reading} ({kind}), killed={killed}, claimed={claimed}")
@@ -158,6 +197,10 @@ def main() -> int:
         print(f"thermal: shipped {thermal_c}, bound {bound_thermal}, mutant {thermal_least:.4f}, geometric mean {math.sqrt(thermal_c * thermal_least):.4f}")
         if bound_thermal < 1.2 * thermal_c or thermal_least < 1.2 * bound_thermal:
             failures.append("thermal bound is not separated by 1.2 on each side")
+        hull_least = thermal_hull_readings.get("pipe-width-minus")
+        print(f"thermal hull: shipped {thermal_hull_c}, bound {bound_thermal_hull}, mutant {hull_least}")
+        if hull_least is not None and (bound_thermal_hull < 1.2 * thermal_hull_c or hull_least < 1.2 * bound_thermal_hull):
+            failures.append("thermal hull bound is not separated by 1.2 on each side")
     for name, (kind, reading) in readings.items():
         if kind == "atlas" and reading < 1.2 * bound_atlas:
             print(f"UNCLAIMED: {name} reads {reading}, under 1.2 x the bound {bound_atlas}")

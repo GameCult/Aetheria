@@ -17,7 +17,8 @@ public static class InventoryGridOverlayCapture
 {
     private const string Pending = "InventoryGridOverlayCapture.pending";
     private const string PngKey = "InventoryGridOverlayCapture.png";
-    private const int Bound = 22;
+    // The parity harness's atlas bound (InventoryGridParityCapture.AtlasBound): sqrt(4 x 66).
+    private const int Bound = 16;
 
     public static void Run()
     {
@@ -66,6 +67,7 @@ public static class InventoryGridOverlayCapture
         private IEnumerator Capture()
         {
             var failed = false;
+            var overallWorst = 0;
             var png = SessionState.GetString(PngKey, "");
             var prefab = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Prefabs/UI/Inventory.prefab");
             var panel = prefab.GetComponentInChildren<InventoryPanel>(true);
@@ -83,7 +85,7 @@ public static class InventoryGridOverlayCapture
                 yield return new WaitForEndOfFrame();
                 watchdog.Disarm();
             }
-            foreach (var (name, size, multiplier) in new[] { ("S32m1", 32f, 1f), ("S16m1.5", 16f, 1.5f) })
+            foreach (var (name, size, multiplier, alpha) in new[] { ("S32m1", 32f, 1f, 1f), ("S16m1.5", 16f, 1.5f, 1f), ("S32m1-halfalpha", 32f, 1f, .5f) })
             {
                 var canvasObject = new GameObject("Overlay canvas", typeof(RectTransform));
                 canvasObject.layer = LayerMask.NameToLayer("UI");
@@ -126,10 +128,10 @@ public static class InventoryGridOverlayCapture
                     rect.sizeDelta = new Vector2(size, size);
                     var node = cell.GetComponent<InventoryCell>();
                     node.Background.sprite = panel.NodeBackgroundTextures[masks[k] & 255];
-                    node.Background.color = bgColor;
+                    node.Background.color = new Color(bgColor.r, bgColor.g, bgColor.b, bgColor.a * alpha);
                     node.Icon.sprite = panel.NodeTextures[masks[k]];
                     node.Icon.pixelsPerUnitMultiplier = multiplier;
-                    node.Icon.color = iconColor;
+                    node.Icon.color = new Color(iconColor.r, iconColor.g, iconColor.b, iconColor.a * alpha);
                 }
                 yield return null;
                 watchdog.Arm("end of frame, sprite cells");
@@ -149,6 +151,7 @@ public static class InventoryGridOverlayCapture
                     rect.sizeDelta = new Vector2(size, size);
                     var grid = go.AddComponent<InventoryGrid>();
                     grid.Shader = shader;
+                    grid.color = new Color(1, 1, 1, alpha);
                     grid.IconTexel = InventoryGrid.TexelOf(66f, multiplier);
                     grid.BgTexel = InventoryGrid.TexelOf(100f, 1f);
                     grid.Resize(1, 1, size, new RectOffset(), GridOrientation.LowerLeft);
@@ -178,6 +181,7 @@ public static class InventoryGridOverlayCapture
                         if (a[i].r + a[i].g + a[i].b > 30) lit++;
                     }
                 }
+                overallWorst = Mathf.Max(overallWorst, worst);
                 Log($"overlay {name}: {masks.Count} masks, scale {scale:F3}, max8bitDiff={worst}, {lit} lit pixels in the sprite render");
                 if (lit == 0 || worst > Bound)
                 {
@@ -207,6 +211,7 @@ public static class InventoryGridOverlayCapture
                 Destroy(canvasObject);
                 yield return null;
             }
+            Log($"SUMMARY overlayWorst={overallWorst} bound={Bound}");
             Log(failed ? "FAIL" : "PASS");
             EditorApplication.Exit(failed ? 1 : 0);
         }
