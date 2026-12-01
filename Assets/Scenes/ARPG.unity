@@ -4583,7 +4583,6 @@ MonoBehaviour:
   Transform: {fileID: 332734006}
   Fill: {fileID: 965868421}
   Place: {fileID: 332734007}
-  Label: {fileID: 0}
 --- !u!114 &332734009
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -16233,7 +16232,6 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
-  OwnSignatureFullScale: 10
   DeathPostTransitionTime: 1
   DeathPost: {fileID: 803284856}
   HeatstrokePost: {fileID: 1404901906}
@@ -16250,6 +16248,7 @@ MonoBehaviour:
   ZoneRenderer: {fileID: 1009503731}
   DockCamera: {fileID: 393266593}
   FollowCamera: {fileID: 887677622}
+  WormholeCamera: {fileID: 1644480539}
   SectorMap: {fileID: 2132980328}
   MainMenu: {fileID: 588628536}
   Menu: {fileID: 1726632268}
@@ -16268,8 +16267,6 @@ MonoBehaviour:
   ViewDot: {fileID: 146394778}
   LockIndicator: {fileID: 1876420642}
   IncomingLockIndicatorDistance: 30
-  BearingMarkerDistance: 40
-  SearchFlashSeconds: 0.6
   Crosshairs:
   - {fileID: 1914685583}
   - {fileID: 1284802339}
@@ -16291,7 +16288,6 @@ MonoBehaviour:
   NoShieldColor: {r: 0.6, g: 0.6, b: 0.6, a: 1}
   ShieldIcon: {fileID: 21300000, guid: 2a61aee34fcf7e640a093cb4c4fa56bc, type: 3}
   NoShieldIcon: {fileID: 21300000, guid: bc1017eafc2627f4aaa4e247f14347fd, type: 3}
-  KeyboardTurnRampTime: 0.4
 --- !u!4 &1009503730
 Transform:
   m_ObjectHideFlags: 0
@@ -24771,7 +24767,7 @@ MonoBehaviour:
   m_OnCullStateChanged:
     m_PersistentCalls:
       m_Calls: []
-  m_text: 
+  m_text: ""
   m_isRightToLeft: 0
   m_fontAsset: {fileID: 11400000, guid: 53555f7a2d5e745428813f1b1118734f, type: 2}
   m_sharedMaterial: {fileID: -2804126062856497447, guid: 53555f7a2d5e745428813f1b1118734f,
@@ -27738,7 +27734,6 @@ MonoBehaviour:
   Transform: {fileID: 1787772780}
   Fill: {fileID: 582989122}
   Place: {fileID: 1787772781}
-  Label: {fileID: 0}
 --- !u!114 &1787772783
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -30925,11 +30920,7 @@ MonoBehaviour:
   m_BeforeStackBundles:
   - assemblyQualifiedName: UnityEngine.Rendering.PostProcessing.DepthOfField, Assembly-CSharp,
       Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
-  m_AfterStackBundles:
-  - assemblyQualifiedName: TacticalFade, Assembly-CSharp, Version=0.0.0.0, Culture=neutral,
-      PublicKeyToken=null
-  - assemblyQualifiedName: WormholeWarp, Assembly-CSharp, Version=0.0.0.0, Culture=neutral,
-      PublicKeyToken=null
+  m_AfterStackBundles: []
 --- !u!114 &2115559092
 MonoBehaviour:
   m_ObjectHideFlags: 0
