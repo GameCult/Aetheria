@@ -85,8 +85,10 @@ public sealed class IsolineExtractor
     /// Larger only where a check needs room past the guard.</param>
     public IsolineExtractor(ComputeShader shader, int capacity, int backing = 0)
     {
-        // the chain kernels dispatch one thread per segment indirectly: 64 to a group, at most 65535 groups
-        if (capacity > 65535 * 64) throw new System.ArgumentOutOfRangeException(nameof(capacity), capacity, "more segments than one indirect dispatch covers");
+        // Finish sizes the table at the next power of two of 4 x count and ChainClear runs 256 slots to a group, at most 65535 groups:
+        // the table may not pass 2^23 slots, so the count (at most Capacity) may not pass 2^21. Per-segment dispatches, 64 to a group,
+        // then stay under 32768 groups.
+        if (capacity > 1 << 21) throw new System.ArgumentOutOfRangeException(nameof(capacity), capacity, "ChainClear would need more than 65535 groups");
         _shader = shader;
         Capacity = capacity;
         _sample = shader.FindKernel("Sample");
@@ -149,6 +151,14 @@ public sealed class IsolineExtractor
         cmd.SetComputeBufferParam(_shader, _march, CountId, Count);
         cmd.DispatchCompute(_shader, _march, groupsX, groupsY, 1);
 
+        RecordFinishAndChains(cmd, size, upTo);
+    }
+
+    /// <summary>Records Finish and, unless upTo stops short, the chain kernels over the segments and Count already in the buffers: what
+    /// Extract appends after March. Fixtures call it over segments they wrote themselves (Count[0] and [1] set).</summary>
+    public void RecordFinishAndChains(CommandBuffer cmd, Vector2Int size, Stage upTo = Stage.Chains)
+    {
+        cmd.SetComputeIntParam(_shader, "_Capacity", Capacity);
         cmd.SetComputeBufferParam(_shader, _finish, CountId, Count);
         cmd.SetComputeBufferParam(_shader, _finish, ArgsId, _args);
         cmd.DispatchCompute(_shader, _finish, 1, 1, 1);

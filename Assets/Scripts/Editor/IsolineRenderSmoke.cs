@@ -681,8 +681,13 @@ namespace Aetheria.EditorTools
         // is |ln(mutant / reference)| 1.10, 1.48 and 0.103. The shipped frames equal the reference frames to the pixel at both poses
         // (|ln| 0 at every percentile), so the shipped reading is floored at one pixel of run length: ln(7/6) 0.154, ln(45/44) 0.0225,
         // ln(52/51) 0.0194. Bounds at the geometric means: p5 0.412 (separation 7.1), p25 0.182 (66), p50 0.0447 (5.3). The flow
-        // frame's mutant readings were not taken at 3d8a0d1d3; the same bounds apply to it.
-        const double DashP5Bound = 0.412, DashP25Bound = 0.182, DashP50Bound = 0.0447;
+        // Flow pose (verdict cut-isoline-chain-arclength.s1, finding flow-p5-bound-below-its-floor): p5 is 1 px there, so one pixel of
+        // quantisation is |ln| 0.693, above any bound a mutant could fall under: the p5 gate is dropped. p25 and p50 take Soul's
+        // real-shader mutants (mutA and mutB soul.txt) at the flow pose, those the one-pixel floor separates by 1.2: p25 floor
+        // ln(13/12) 0.080 against the least claimed, M8 (the tail has a rank) 0.405, bound 0.180, separation 5.1 (M3 0.734, M5 1.39;
+        // M2 J = 8 reads 0.080, unclaimed); p50 floor ln(31/30) 0.0328 against M3 (rank counts segments) 0.105, bound 0.0587,
+        // separation 3.2 (M5 2.01; M2 0.0328, M8 0, M4 0 unclaimed).
+        const double DashP5Bound = 0.412, DashP25Bound = 0.182, DashP50Bound = 0.0447, FlowP25Bound = 0.180, FlowP50Bound = 0.0587;
 
         // The map pose (Period 160 u, 78.5 px) and Soul's flow pose (Period 60 u at 1.17 u/px), rays only: the dash run lengths of
         // the frame drawn from the extractor's segments against the frame drawn from the same segments with s replaced by the CPU
@@ -711,7 +716,10 @@ namespace Aetheria.EditorTools
                     Info($"dashes {name} pose, loops included: run length px shipped {Pcts(DashRuns(segs, chains, view, shippedFrame, ppx, true))}; reference {Pcts(DashRuns(segs, chains, view, referenceFrame, ppx, true))}");
                     if (shippedRuns.Count < 40 || referenceRuns.Count < 40) { Fail("dashes", $"{name}: {shippedRuns.Count} and {referenceRuns.Count} dash runs, the check would be vacuous"); continue; }
                     Info($"dashes {name} pose: {segs.Count(s => ((s.key >> 8) & 1u) != 0)} ray segments, {chains.Count} chains of which {chains.Count(c => IsClosed(EdgesOf(segs, c)))} closed loops of {chains.Where(c => IsClosed(EdgesOf(segs, c))).Sum(c => c.Seg.Count)} segments (not measured); run length px shipped {Pcts(shippedRuns)} ({shippedRuns.Count} runs); reference (CPU arclength) {Pcts(referenceRuns)} ({referenceRuns.Count} runs)");
-                    foreach (var (label, q, bound) in new[] { ("p5", .05, DashP5Bound), ("p25", .25, DashP25Bound), ("p50", .5, DashP50Bound) })
+                    var gates = name == "map"
+                        ? new[] { ("p5", .05, DashP5Bound), ("p25", .25, DashP25Bound), ("p50", .5, DashP50Bound) }
+                        : new[] { ("p25", .25, FlowP25Bound), ("p50", .5, FlowP50Bound) };
+                    foreach (var (label, q, bound) in gates)
                     {
                         var gap = Math.Abs(Math.Log(Pct(shippedRuns, q) / Pct(referenceRuns, q)));
                         Info($"dashes {name} {label}: shipped {Pct(shippedRuns, q):G3} reference {Pct(referenceRuns, q):G3} |ln(shipped/reference)| {gap:G3} (bound {bound:G3})");

@@ -246,7 +246,7 @@ namespace Aetheria.EditorTools
         // segment's s the arclength from its chain's tail, taken from the CPU in double: sA = -(length from this segment's start to
         // the tail's start), sB = sA + |b - a|. A chain that BuildChains walks b to a throughout is reversed first; one that mixes
         // directions holds an orientation conflict and is skipped here (Orientation fails it).
-        static void ChainsAreArclength(string what, Result result, int rayConflicts)
+        static void ChainsAreArclength(string what, Result result, int rayConflicts, int minCompared = 100)
         {
             var segs = result.Segments;
             var chains = IsolineRenderSmoke.BuildChains(segs, 1u);
@@ -333,7 +333,7 @@ namespace Aetheria.EditorTools
             var stats = result.ChainStats;
             Info($"chains {what}: {segs.Count(s => IsRay(s.key))} ray segments, {chains.Count} chains (longest {longest} segments), {loops} closed loops of {loopSegments} segments, {mixed} mixed-direction; GPU stats heads {stats[0]} conflicts {stats[1]} unterminated {stats[2]} overflow {stats[3]}; "
                  + $"s error / chain length: position worst {positionShipped:G3} (mutants first-found {positionFirst:G3} on {firstWrong} segments, J = 8 {positionJ8:G3}), joint worst {jointShipped:G3} (mutants {jointFirst:G3}, {jointJ8Worst:G3}); |sB - sA| = |b - a| worst relative {edgeWorst:G3}");
-            if (compared < 100) Fail("chains", $"{what}: only {compared} ray segments compared, the check is vacuous");
+            if (compared < minCompared) Fail("chains", $"{what}: only {compared} ray segments compared, the check is vacuous");
             if (mixed != 0) Fail("chains", $"{what}: {mixed} chains run both ways");
             if (stats[0] != chains.Count - loops) Fail("chains", $"{what}: the GPU counted {stats[0]} chain heads, the CPU {chains.Count - loops} open chains");
             if (stats[1] != rayConflicts) Fail("chains", $"{what}: the GPU counted {stats[1]} orientation conflicts, the CPU {rayConflicts}");
@@ -388,6 +388,7 @@ namespace Aetheria.EditorTools
                 var terms = GravityLowering.Lower(zone, 0f, ref wells);
                 field = GravityLowering.CreateField(material);
                 Guarded("real zone", () => RealZone(zone, orbits, terms));
+                Guarded("chain junctions", ChainJunctions);
                 Guarded("chains are arclength", () => ChainCases(zone, orbits, terms));
                 Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
                 Guarded("chain cost", () => ChainCostCases(zone, orbits, terms));
@@ -855,6 +856,7 @@ namespace Aetheria.EditorTools
                 ContoursAreNotRanked("stress 60 wells", result.Segments);
             }
             finally { Free(stress); }
+            ChainFramesReuse(zone, orbits, terms);
             ChainBounds();
         }
 
@@ -863,6 +865,122 @@ namespace Aetheria.EditorTools
         {
             var ranked = segments.Count(s => !IsRay(s.key) && (s.sA != 0f || s.sB != 0f));
             if (ranked != 0) Fail("contours", $"{what}: {ranked} contour segments carry an s other than 0");
+        }
+
+        // ---- chain junctions and frame reuse (verdict cut-isoline-chain-arclength.s1) ----------------------------------------------
+
+        static IsolineExtractor.IsoSegment RaySegment(Vector2 a, Vector2 b) => new IsolineExtractor.IsoSegment
+        {
+            a = a, b = b, key = 1u << 8, cell = 0, slopeA = 1f, slopeB = 1f, depthA = 0f, depthB = 0f
+        };
+
+        // An arm of n segments of vector step meeting the junction P: arriving (the last segment ends at P) or leaving (the first
+        // starts at P). Coordinates are small integers, so every shared point is bit-equal.
+        static void Arm(List<IsolineExtractor.IsoSegment> into, Vector2 p, Vector2 step, int n, bool arriving)
+        {
+            for (var k = 0; k < n; k++)
+            {
+                var a = arriving ? p - step * (n - k) : p + step * k;
+                into.Add(RaySegment(a, a + step));
+            }
+        }
+
+        // Hand-made ray segments through the real chain kernels (RecordFinishAndChains over a buffer the fixture wrote), read back.
+        static Result ChainsOver(IsolineExtractor.IsoSegment[] segments)
+        {
+            var extractor = new IsolineExtractor(Shader, Math.Max(segments.Length, 16));
+            var command = new CommandBuffer { name = "IsolineChainFixture" };
+            try
+            {
+                var padded = new IsolineExtractor.IsoSegment[extractor.Segments.count];
+                Array.Copy(segments, padded, segments.Length);
+                extractor.Segments.SetData(padded);
+                extractor.Count.SetData(new[] { (uint)segments.Length, (uint)segments.Length });
+                extractor.ChainStats.SetData(new uint[4]);
+                extractor.RecordFinishAndChains(command, new Vector2Int(64, 64));
+                Graphics.ExecuteCommandBuffer(command);
+                var all = new IsolineExtractor.IsoSegment[extractor.Segments.count];
+                extractor.Segments.GetData(all);
+                var stats = new uint[4];
+                extractor.ChainStats.GetData(stats);
+                return new Result { Segments = all.Take(segments.Length).ToArray(), ChainStats = stats, Written = (uint)segments.Length, Requested = (uint)segments.Length };
+            }
+            finally
+            {
+                command.Release();
+                extractor.Release();
+            }
+        }
+
+        // The junction rule through the real kernels: a point shared by three or more ray endpoints ends every chain touching it, so
+        // each arm is its own chain; a point of exactly one end and one start joins its two arms. Arms of different lengths, so a
+        // wrong link changes a rank. Every case is compared with the CPU rule (BuildChains) by ChainsAreArclength; linking at a
+        // junction through the first start found reads far off here (Soul: 8, 4 and 8 segments of 12, 12 and 16 off).
+        static void ChainJunctions()
+        {
+            var p = Vector2.zero;
+            var cases = new (string name, int[] arriving, int[] leaving)[]
+            {
+                ("Y two ends one start", new[] { 4, 3 }, new[] { 4 }),
+                ("Y one end two starts", new[] { 4 }, new[] { 4, 5 }),
+                ("X two ends two starts", new[] { 4, 3 }, new[] { 4, 5 }),
+                ("control one end one start", new[] { 4 }, new[] { 4 }),
+            };
+            var arrivingSteps = new[] { new Vector2(1f, 0f), new Vector2(0f, -1f) };
+            var leavingSteps = new[] { new Vector2(1f, 1f), new Vector2(1f, -1f) };
+            foreach (var (name, arriving, leaving) in cases)
+            {
+                var list = new List<IsolineExtractor.IsoSegment>();
+                for (var i = 0; i < arriving.Length; i++) Arm(list, p, arrivingSteps[i], arriving[i], true);
+                for (var i = 0; i < leaving.Length; i++) Arm(list, p, leavingSteps[i], leaving[i], false);
+                ChainsAreArclength("junction " + name, ChainsOver(list.ToArray()), 0, list.Count);
+            }
+        }
+
+        // One extractor over several frames with changing fields, as the renderer drives it: the table, the ping-pong links and the
+        // stats are per-frame scratch the kernels must clear or overwrite every frame. Every frame is judged like a fresh one (heads,
+        // conflicts, unterminated against the CPU, s against the CPU arclength). A table left uncleared after the first frame reads
+        // 63546 of the stress frame's 64573 ray segments off (Soul's probe).
+        static void ChainFramesReuse(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
+        {
+            var range = Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
+            var zoneLevels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
+            var stress = WellsFrom(IsolineRenderSmoke.StressWells(out var stressRange));
+            var stressLevels = new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon);
+            var extractor = new IsolineExtractor(Shader, ChainCapacity);
+            try
+            {
+                TopFrame(ZoneCentre, 1100f, 1920, 1080, out var zoneOrigin, out var zonePerTexel);
+                var frames = new (string what, GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size, IsolineExtractor.IsolineLevels levels)[]
+                {
+                    ("stress", stress, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), stressLevels),
+                    ("stress moved by (13.3, 7.7)", stress, new Vector2(13.8f, 8.2f), Vector2.one, new Vector2Int(1920, 1080), stressLevels),
+                    ("real zone 1920 x 1080", terms, zoneOrigin, zonePerTexel, new Vector2Int(1920, 1080), zoneLevels),
+                    ("stress again", stress, new Vector2(.5f, .5f), Vector2.one, new Vector2Int(1920, 1080), stressLevels),
+                };
+                for (var i = 0; i < frames.Length; i++)
+                {
+                    var (what, t, origin, perTexel, size, levels) = frames[i];
+                    var command = new CommandBuffer { name = "IsolineExtractReuse" };
+                    extractor.Extract(command, t, origin, perTexel, size, levels);
+                    Graphics.ExecuteCommandBuffer(command);
+                    command.Release();
+                    var count = new uint[2];
+                    extractor.Count.GetData(count);
+                    var all = new IsolineExtractor.IsoSegment[extractor.Segments.count];
+                    extractor.Segments.GetData(all);
+                    var stats = new uint[4];
+                    extractor.ChainStats.GetData(stats);
+                    var result = new Result { Segments = all.Take((int)count[0]).ToArray(), Written = count[0], Requested = count[1], ChainStats = stats };
+                    var (conflicts, _) = Orientation($"reused extractor, frame {i + 1} ({what})", result.Segments);
+                    ChainsAreArclength($"reused extractor, frame {i + 1} ({what})", result, conflicts);
+                }
+            }
+            finally
+            {
+                extractor.Release();
+                Free(stress);
+            }
         }
 
         // ---- chain cost (reported, not gated) ---------------------------------------------------------------------------------
