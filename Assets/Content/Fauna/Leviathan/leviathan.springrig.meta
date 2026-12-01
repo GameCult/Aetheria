@@ -1,0 +1,19 @@
+fileFormatVersion: 2
+guid: c3c31de84cff91c419b3d8e5f848b0d2
+ScriptedImporter:
+  internalIDToNameTable: []
+  externalObjects: {}
+  serializedVersion: 2
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+  script: {fileID: 11500000, guid: 467b0d4c17afeb24e8a27b9be8f80f59, type: 3}
+  Swim:
+    AmplitudeDegrees: 9
+    PeriodSeconds: 3.2
+    PhasePerBone: 0.1
+    Axis:
+      x: 1
+      y: 0
+      z: 0
+  MaxTextureSize: 4096
