@@ -187,7 +187,7 @@ public sealed partial class RunStartTests
     }
 
     // A hauler loads toward what the door took on its last visit, not a whole hold: with a fresh sight of 3 units taken, a call at a From that
-    // holds twenty loads three; with no sight it loads what the hold takes.
+    // holds twenty loads six, twice what was taken (it probes upward).
     [Fact]
     public void ALoadFollowsWhatTheDoorTook()
     {
@@ -196,8 +196,9 @@ public sealed partial class RunStartTests
         Stock(leg.From, leg.Good, 20);
         leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(leg.Good), At = leg.FromZone.Contents.ExactTime, Took = 3 } } };
         Assert.True(HaulRun.Call(leg.Hauler, leg.From));
-        Assert.Equal(3, Held(new[] { leg.Hauler }, leg.Good));
-        Assert.False(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order) && Held(new[] { leg.Hauler }, leg.Good) >= 3 && HaulRun.Leg(leg.Hauler, leg.Order).Equals(leg.From.OrbitData));
+        Assert.Equal(6, Held(new[] { leg.Hauler }, leg.Good));
+        Assert.Equal(2, HaulRun.ProbeFactor);
+        Assert.False(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order) && Held(new[] { leg.Hauler }, leg.Good) >= 6 && HaulRun.Leg(leg.Hauler, leg.Order).Equals(leg.From.OrbitData));
     }
 
     // No ping-pong: over 24 sim h on seed 2 a hauler never turns straight back through the wormhole it came by without a call between (the
