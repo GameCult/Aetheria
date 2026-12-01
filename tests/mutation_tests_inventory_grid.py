@@ -13,7 +13,7 @@ side. A mutant whose reading is not 1.2 above the bound is recorded as UNCLAIMED
 One Unity batch instance runs on Starfire at a time, so each launch takes the lock directory F:/aeth-wt/unity.lock.d first.
 
 Run from the repo root: python tests/mutation_tests_inventory_grid.py
-The switch's mutants (SWITCH_MUTANTS) run with: python tests/mutation_tests_inventory_grid.py --switch <golden.json>
+The switch's mutants (SWITCH_MUTANTS) run with: python tests/mutation_tests_inventory_grid.py --switch <golden.json> [mutant ...]
 Exit code 0 only if the control passes, every claimed mutant is killed, and the bound sits where the margin rule puts it.
 """
 from __future__ import annotations
@@ -153,7 +153,7 @@ def replace_unique(path: Path, anchor: str, mutated: str, occurrences: int = 1) 
     return original
 
 
-def run_switch(golden: str) -> int:
+def run_switch(golden: str, only: list[str]) -> int:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     args = ["-hullOnly", "-recordsIn", golden]
     failures: list[str] = []
@@ -185,8 +185,8 @@ def run_switch(golden: str) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) == 3 and sys.argv[1] == "--switch":
-        return run_switch(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--switch":
+        return run_switch(sys.argv[2], sys.argv[3:])
     SCRATCH.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
     readings: dict[str, tuple[int, float]] = {}

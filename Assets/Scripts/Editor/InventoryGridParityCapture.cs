@@ -914,6 +914,8 @@ public static class InventoryGridParityCapture
         var iconMultiplier = panel.NodePrototype.GetComponent<InventoryCell>().Icon.pixelsPerUnitMultiplier;
         var grid = panel.Grid;
         state.Setup?.Invoke(panel, fixture);
+        // A bay shown after the thermal view on the same panel must not draw pipes.
+        if (state.Cargo) panel.Display(fixture.Ship, false, true);
         if (state.Cargo) panel.Display(fixture.Ship.CargoBays.First());
         else panel.Display(fixture.Ship, state.Hud, state.Thermal);
         MutateLook(panel, state);
