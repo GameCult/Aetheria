@@ -39,12 +39,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     // draws the item being dragged.
     public bool Interactive;
     public InventoryGrid DragGhost;
-    // The oracle of the parity harness until the sprite sheets go: the panel itself reads none of these four.
-    public Sprite[] NodeBackgroundTextures;
-    public Sprite[] NodeTextures;
-    public Sprite[] ThermalTextures;
     public float ThermalToggleRegionSize = .2f;
-    public Prototype NodePrototype;
     public RawImage TemperatureDisplay;
     public Texture2D TemperatureColor;
     public ExponentialLerp TemperatureColorCurve;
