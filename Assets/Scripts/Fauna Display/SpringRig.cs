@@ -34,6 +34,8 @@ namespace Aetheria.FaunaDisplay
         public float FrozenAbove = 0.015f;
         [Tooltip("A level is left only once the projected height is this fraction below the threshold that entered it.")]
         [Range(0f, 0.5f)] public float Hysteresis = 0.15f;
+        [Tooltip("Drawn seconds over which the tendrils ease to rest when the level leaves Full.")]
+        public float BlendSeconds = 0.25f;
         public Camera LodCamera;
 
         public SpringRigData Data { get; private set; }
@@ -56,7 +58,10 @@ namespace Aetheria.FaunaDisplay
         long _lastIndex;
         float3 _lastPosition;
         float _pad;
-        float _lodDiameter;
+        float _lodDiameter, _restWeight = 1f, _lastFrac;
+        double _lastTime;
+        bool _everFull;
+        NativeArray<float3> _minMax;
 
         readonly System.Collections.Generic.List<IDisposable> _owned = new System.Collections.Generic.List<IDisposable>();
 
@@ -87,6 +92,7 @@ namespace Aetheria.FaunaDisplay
             _simPrev = Own<float3>(n);
             _boneRot = Own<quaternion>(n);
             _skin = Own<float4x4>(n);
+            _minMax = Own<float3>(2);
             SkinBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, n, 64);
             var block = new MaterialPropertyBlock();
             block.SetBuffer("_SpringBones", SkinBuffer);
@@ -106,6 +112,8 @@ namespace Aetheria.FaunaDisplay
             // One radius all round (the mesh turns with its bones): the rest mesh's largest margin past its bones, per axis, as a length.
             _pad = math.length(math.max(math.max(lo - (float3)meshBounds.min, (float3)meshBounds.max - hi), 0f));
             _started = false;
+            _everFull = false;
+            _restWeight = 1f;
         }
 
         // The one entry: swim pose, solver substeps, skin write, upload, bounds. drawnTime is DrawAhead.Time.
@@ -122,6 +130,13 @@ namespace Aetheria.FaunaDisplay
             _lastIndex = index;
             float frac = (float)(drawnTime * SubstepRate - index);
 
+            // Leaving Full the tendrils ease to rest over BlendSeconds of drawn time (no snap); the solver still draws, with no steps.
+            double dt = _started ? math.max(drawnTime - _lastTime, 0) : 0;
+            _lastTime = drawnTime;
+            if (full) { _restWeight = 0f; _everFull = true; _lastFrac = frac; }
+            else if (_everFull) _restWeight = (float)math.min(1.0, _restWeight + dt / math.max(BlendSeconds, 1e-4f));
+            bool easing = !full && _everFull && _restWeight < 1f;
+
             bool reset = !_started || (full && !_wasFull) || math.distance(_lastPosition, position) > Data.MaxChainLength * scale;
             _started = true;
             _wasFull = full;
@@ -135,7 +150,7 @@ namespace Aetheria.FaunaDisplay
                 order = _order, parent = _parent, spine = _spine, restPos = _restPos, restRot = _restRot,
                 swim = Swim, time = drawnTime, rootPos = pos, rootRot = rot, scale = scale, bonePos = _bonePos, boneRot = _boneRot,
             }.Schedule();
-            if (full)
+            if (full || easing)
             {
                 SolveJobsScheduled++;
                 SubstepsRun += steps;
@@ -144,13 +159,14 @@ namespace Aetheria.FaunaDisplay
                     chainStart = _chainStart, chainLen = _chainLen, chainBone = _chainBone, chainColStart = _chainColStart, chainColLen = _chainColLen,
                     chainCol = _chainCol, restPos = _restPos, restRot = _restRot, param = _param, colliders = _colliders,
                     bonePos = _bonePos, boneRot = _boneRot, simPos = _simPos, simPrev = _simPrev,
-                    substeps = steps, step = 1f / SubstepRate, scale = scale, frac = frac, reset = reset,
+                    substeps = steps, step = 1f / SubstepRate, scale = scale, frac = full ? frac : _lastFrac, blend = full ? 0f : _restWeight, reset = reset,
                 }.Schedule(Data.ChainCount, 4, pose);
             }
-            new SkinJob
+            var skinned = new SkinJob
             {
                 bonePos = _bonePos, boneRot = _boneRot, bind = _bind, rootInverse = math.inverse(float4x4.TRS(pos, rot, new float3(scale))), scale = scale, skin = _skin,
-            }.Schedule(Data.BoneCount, 64, pose).Complete();
+            }.Schedule(Data.BoneCount, 64, pose);
+            new BoundsJob { bonePos = _bonePos, rootPos = pos, rootRot = rot, scale = scale, minMax = _minMax }.Schedule(skinned).Complete();
             SkinBuffer.SetData(_skin);
 
             var t = Renderer.transform;
@@ -158,14 +174,7 @@ namespace Aetheria.FaunaDisplay
             t.localScale = new Vector3(scale, scale, scale);
 
             // Bounds follow the pose: every bone in object space, plus the rest mesh's margin around the bones.
-            var inverse = math.inverse(rot);
-            float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
-            for (int i = 0; i < _bonePos.Length; i++)
-            {
-                float3 local = math.mul(inverse, _bonePos[i] - pos) / scale;
-                min = math.min(min, local); max = math.max(max, local);
-            }
-            min -= _pad; max += _pad;
+            float3 min = _minMax[0] - _pad, max = _minMax[1] + _pad;
             Renderer.localBounds = new Bounds((min + max) * 0.5f, max - min);
             return Level;
         }
