@@ -124,6 +124,25 @@ Each fact is a probe or a source read, named so specs can cite it.
   already in `Assets/Fonts/Emoji/LICENSE.txt`. Aetheria itself is MPL-2.0. All of
   these are permissive and compatible; the player build needs one third-party
   notices file.
+- **F18 Plugin timestamps work in batchmode (probed 2026-12-01, Imagination).** A
+  20-line mingw DLL built in the probe image in 5 s (imports KERNEL32 and msvcrt
+  only; D3D11 is reached through COM vtables, no d3d11.dll import), loaded with
+  `LoadLibraryW` from an editor script in Unity 6000.3.24f1 `-batchmode
+  -force-d3d11`, got the device from `RenderTexture.GetNativeTexturePtr()` and
+  `ID3D11DeviceChild::GetDevice`. `CommandBuffer.IssuePluginEventAndData` called it
+  in order with the buffer's draws. `SystemInfo.renderingThreadingMode` is
+  SingleThreaded: every callback ran on the main thread, so a resolve event can
+  spin on `GetData`. Disjoint frequency 1 GHz, disjoint never set. 50 clears of a
+  4096² float target read 16.7-17.1 ms and 100 read 34.3 ms (x2.06); an empty
+  bracket read 0.000 ms; wall clock to a 1-pixel readback was GPU + about 1 ms.
+- **F19 Load 3's key count (CPU simulation, exact, not a timing).** Paragraph text
+  in a 266 x 75 grid (15,327 non-space instances, 65 distinct characters), axes as
+  sine waves across the grid (wght period 2 s, wdth 3 s, slnt 5 s, 60 fps).
+  Snapped keys per frame: 8,800 (double step), 13,200 (wght 25, wdth 2.5, slnt 1),
+  14,700 (half step). Median new keys per frame over frames 61-120: 35, 475, 3,524.
+  Keys after 120 frames: 28,622, 161,288, 648,615, which at the 2.7 KB median
+  blob is about 75 MB, 425 MB and 1.7 GB. An unbounded cache does not fit at the
+  half step, so the probe's cache has a budget.
 
 ## Probe design
 
@@ -153,9 +172,9 @@ nothing on master can reach it.
      quantisation.
 
   **GPU time** comes from D3D11 timestamp queries (`TIMESTAMP_DISJOINT` around two
-  `TIMESTAMP`s) issued on the render thread by the probe's plugin, through
+  `TIMESTAMP`s) issued by a separate `atp_gpu_timer.dll`, through
   `CommandBuffer.IssuePluginEventAndData` before and after each load's draws, with
-  the device from `IUnityGraphicsD3D11`. They are read back after a fence
+  the device from `GetNativeTexturePtr` and `GetDevice` (F18). They are read back after a fence
   (`GetData` on a buffer), and disjoint samples are dropped. This works without a
   frame loop, which is why Unity's `Recorder.gpuElapsedNanoseconds` reads 0 in
   batchmode (the isoline cut's finding). The figure is the median of 21 interleaved
@@ -165,6 +184,14 @@ nothing on master can reach it.
   `IsolineExtractSmoke` on `nibu/isoline-extraction`, is reported beside it as a
   cross-check. Captures of loads 1 and 2, plus an overlap crop, go to scratch for
   the operator to look at.
+
+  Part 1 (`cut-text-probe-gpu-overlap`) answered the overlap question; ruling
+  `no-overlap-removal-for-text` encodes glyphs as shipped, so part 2
+  (`cut-text-probe-gpu-loads`) has no removal anywhere in its encode path. Part 2
+  adds a fourth load, a Twemoji line through the paint shader, and pairs load 1
+  with TMP twice (plain and with the game's live underlay) against hb-gpu twice
+  (plain and with a shadow pass), per ruling `text-effects-parity-shadow`. Load 3
+  runs at three axis steps with a budgeted encode cache (F19).
 
 ## Rulings in force that bear on text
 
