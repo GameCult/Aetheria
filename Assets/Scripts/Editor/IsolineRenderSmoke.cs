@@ -604,12 +604,13 @@ namespace Aetheria.EditorTools
         // Dash run lengths along the ray chains: over every chain longer than 150 px, the 3 x 3 maximum of the frame's alpha sampled
         // once per pixel along the chain, taken as on where it exceeds half the chain's peak; the lengths of the runs of on and
         // of off, in px.
-        static List<double> DashRuns(Seg[] segs, List<Chain> chains, View view, Frame frame, float ppx)
+        static List<double> DashRuns(Seg[] segs, List<Chain> chains, View view, Frame frame, float ppx, bool withLoops = false)
         {
             var runs = new List<double>();
             foreach (var chain in chains)
             {
                 var e = EdgesOf(segs, chain);
+                if (!withLoops && IsClosed(e)) continue;
                 if (e.Sum(x => x.L) / ppx < 150f) continue;
                 var samples = new List<float>();
                 foreach (var edge in e)
@@ -640,6 +641,11 @@ namespace Aetheria.EditorTools
             }
             return runs;
         }
+
+        // A closed loop of ray segments (the iso-angle curve around a local extremum of the gradient angle) has no tail: the junction rule
+        // gives it no start for the ranking, so its s is not arclength and its dashes break at every joint. Dash runs are read along open
+        // chains; the loops are counted beside them.
+        static bool IsClosed(List<Edge> edges) => edges.Count >= 2 && PointKey(edges[0].P0) == PointKey(edges[edges.Count - 1].P1);
 
         // The reference: the same segments with s replaced by the cumulative arclength along BuildChains' chain, from its first
         // edge (the dash phase differs from the shipped one, the spacing does not).
@@ -692,8 +698,9 @@ namespace Aetheria.EditorTools
                     var referenceFrame = Draw(view, reference, rayLook, false, levels: levels, pool: ShippedPool);
                     var shippedRuns = DashRuns(segs, chains, view, shippedFrame, ppx);
                     var referenceRuns = DashRuns(segs, chains, view, referenceFrame, ppx);
+                    Info($"dashes {name} pose, loops included: run length px shipped {Pcts(DashRuns(segs, chains, view, shippedFrame, ppx, true))}; reference {Pcts(DashRuns(segs, chains, view, referenceFrame, ppx, true))}");
                     if (shippedRuns.Count < 40 || referenceRuns.Count < 40) { Fail("dashes", $"{name}: {shippedRuns.Count} and {referenceRuns.Count} dash runs, the check would be vacuous"); continue; }
-                    Info($"dashes {name} pose: {segs.Count(s => ((s.key >> 8) & 1u) != 0)} ray segments, {chains.Count} chains; run length px shipped {Pcts(shippedRuns)} ({shippedRuns.Count} runs); reference (CPU arclength) {Pcts(referenceRuns)} ({referenceRuns.Count} runs)");
+                    Info($"dashes {name} pose: {segs.Count(s => ((s.key >> 8) & 1u) != 0)} ray segments, {chains.Count} chains of which {chains.Count(c => IsClosed(EdgesOf(segs, c)))} closed loops of {chains.Where(c => IsClosed(EdgesOf(segs, c))).Sum(c => c.Seg.Count)} segments (not measured); run length px shipped {Pcts(shippedRuns)} ({shippedRuns.Count} runs); reference (CPU arclength) {Pcts(referenceRuns)} ({referenceRuns.Count} runs)");
                     foreach (var (label, q, bound) in new[] { ("p5", .05, DashP5Bound), ("p25", .25, DashP25Bound), ("p50", .5, DashP50Bound) })
                     {
                         var gap = Math.Abs(Math.Log(Pct(shippedRuns, q) / Pct(referenceRuns, q)));

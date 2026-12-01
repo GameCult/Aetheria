@@ -32,9 +32,17 @@ namespace Aetheria.EditorTools
     {
         const string Tag = "[IsolineExtractSmoke]";
         const float SlopeEpsilon = 1e-3f;
-        // PROVISIONAL, set by the first reading: the chain bounds below.
-        const float EdgeBound = 1e-4f, PositionBound = 1e9f, JointBound = 1e9f;
-        const float RaySBound = 1e9f;
+        // Chain bounds, margin rule (readings of the run that set them, real zone at 256 x 256, 1920 x 1080 and 3840 x 2160 and the
+        // 60-well stress set; errors are fractions of the chain's length, mutants emulated on the CPU from the same segments).
+        // Position (s against the CPU arclength from the tail): shipped worst 1.6e-7; least claimed mutant, linking through the
+        // first segment found at a junction, 0.199 (J = 8 reads 0.853): bound 1.8e-4, separation 1.2e6.
+        // Joint (sB_i against sA of the next): shipped worst 2.0e-7; the mutant J = 8 reads 6.3e-3 (first-found does not move a
+        // joint the truth links: unclaimed here): bound 3.5e-5, separation 3.2e4.
+        // Edge, |sB - sA| against |b - a| over the edge's own scale: shipped worst 5.9e-8; the mutant sB = sA reads 1 by
+        // construction: bound 2.4e-4.
+        // Ray s on the log wells, ||sB - sA| - radial change| over the edge: shipped worst 9.9e-4; the mutant s from d / |grad d|
+        // (the curvature radius this cut deleted) reads 0.996: bound 0.0314, separation 1.0e3.
+        const float PositionBound = 1.8e-4f, JointBound = 3.5e-5f, EdgeBound = 2.4e-4f, RaySBound = 0.0314f;
         const int Contours = 21;
 
         // Margin rule (lodur:ruling:deterministic-bound-margin): a bound sits at the geometric mean of the shipped worst and
@@ -245,7 +253,7 @@ namespace Aetheria.EditorTools
             Array.Fill(truth, double.NaN);
             Array.Fill(link, -1);
             double Len(int i) => Math.Sqrt(Math.Pow((double)segs[i].b.x - segs[i].a.x, 2) + Math.Pow((double)segs[i].b.y - segs[i].a.y, 2));
-            int mixed = 0, longest = 0;
+            int mixed = 0, longest = 0, loops = 0, loopSegments = 0;
             double jointJ8Worst = 0;
             foreach (var chain in chains)
             {
@@ -254,6 +262,8 @@ namespace Aetheria.EditorTools
                 else if (chain.Rev.All(r => r)) order = chain.Seg.AsEnumerable().Reverse().ToList();
                 else { mixed++; continue; }
                 var n = order.Count;
+                // a closed loop of ray segments has no tail: the GPU ranks it as it can and counts its segments unterminated
+                if (n >= 2 && PointKey(segs[order[0]].a) == PointKey(segs[order[n - 1]].b)) { loops++; loopSegments += n; continue; }
                 longest = Math.Max(longest, n);
                 var prefix = new double[n + 1];
                 for (var k = 0; k < n; k++) prefix[k + 1] = prefix[k] + Len(order[k]);
@@ -317,13 +327,13 @@ namespace Aetheria.EditorTools
             _jointShipped = Math.Max(_jointShipped, jointShipped); _jointFirst = Math.Max(_jointFirst, jointFirst); _jointJ8 = Math.Max(_jointJ8, jointJ8Worst);
 
             var stats = result.ChainStats;
-            Info($"chains {what}: {segs.Count(s => IsRay(s.key))} ray segments, {chains.Count} chains (longest {longest} segments), {mixed} mixed-direction; GPU stats heads {stats[0]} conflicts {stats[1]} unterminated {stats[2]} overflow {stats[3]}; "
+            Info($"chains {what}: {segs.Count(s => IsRay(s.key))} ray segments, {chains.Count} chains (longest {longest} segments), {loops} closed loops of {loopSegments} segments, {mixed} mixed-direction; GPU stats heads {stats[0]} conflicts {stats[1]} unterminated {stats[2]} overflow {stats[3]}; "
                  + $"s error / chain length: position worst {positionShipped:G3} (mutants first-found {positionFirst:G3} on {firstWrong} segments, J = 8 {positionJ8:G3}), joint worst {jointShipped:G3} (mutants {jointFirst:G3}, {jointJ8Worst:G3}); |sB - sA| = |b - a| worst relative {edgeWorst:G3}");
             if (compared < 100) Fail("chains", $"{what}: only {compared} ray segments compared, the check is vacuous");
             if (mixed != 0) Fail("chains", $"{what}: {mixed} chains run both ways");
-            if (stats[0] != chains.Count) Fail("chains", $"{what}: the GPU counted {stats[0]} chain heads, the CPU {chains.Count} chains");
+            if (stats[0] != chains.Count - loops) Fail("chains", $"{what}: the GPU counted {stats[0]} chain heads, the CPU {chains.Count - loops} open chains");
             if (stats[1] != rayConflicts) Fail("chains", $"{what}: the GPU counted {stats[1]} orientation conflicts, the CPU {rayConflicts}");
-            if (stats[2] != 0) Fail("chains", $"{what}: {stats[2]} segments are unterminated");
+            if (stats[2] != loopSegments) Fail("chains", $"{what}: the GPU counted {stats[2]} unterminated segments, the CPU {loopSegments} in closed loops");
             if (stats[3] != 0) Fail("chains", $"{what}: the hash table overflowed {stats[3]} times");
             if (edgeWorst > EdgeBound) Fail("chains", $"{what}: |sB - sA| is off |b - a| by {edgeWorst:G3} > {EdgeBound:G3}");
         }
