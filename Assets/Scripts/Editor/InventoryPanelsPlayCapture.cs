@@ -96,7 +96,22 @@ public static class InventoryPanelsPlayCapture
         SessionState.SetBool(Flag, false);
         EditorSceneManager.playModeStartScene = null;
         Log(code == 0 ? "PASS" : "FAILED");
+        ClearDirtyAssets();
         EditorApplication.Exit(code);
+    }
+
+    // A play session modifies the assets it loads (render texture descriptors, material properties set from code) and the exit saves them.
+    // The capture leaves the project as it found it: the dirty flag of every persistent object is cleared first, and logged by path.
+    private static void ClearDirtyAssets()
+    {
+        var cleared = new SortedSet<string>();
+        foreach (var asset in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
+        {
+            if (!EditorUtility.IsPersistent(asset) || !EditorUtility.IsDirty(asset)) continue;
+            EditorUtility.ClearDirty(asset);
+            cleared.Add(AssetDatabase.GetAssetPath(asset));
+        }
+        Log($"cleared the dirty flag of persistent assets: {(cleared.Count == 0 ? "none" : string.Join(", ", cleared))}");
     }
 
     private static void Require(bool condition, string what)
