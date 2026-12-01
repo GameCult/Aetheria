@@ -27,7 +27,9 @@ namespace Aetheria.EditorTools
     /// MeshFilter, MeshRenderer and SpringRig. SpringRigData.FromGlb decides whether the rig is acceptable and adds no rule here; glTFast
     /// supplies the mesh in the same handedness as the rig (SpringRigData's mirror) and is used here and in VerifyGlb only.
     /// </summary>
-    [ScriptedImporter(1, "springrig")]
+    // The version is bumped whenever the importer's product changes (a Library keeps what an older importer made); the dependency on this
+    // script's own file reimports on any edit of it, so a forgotten bump cannot leave a stale asset behind.
+    [ScriptedImporter(2, "springrig")]
     public sealed class SpringRigImporter : ScriptedImporter
     {
         public SwimSettings Swim = new SwimSettings { AmplitudeDegrees = 9f, PeriodSeconds = 3.2f, PhasePerBone = 0.1f, Axis = new float3(1, 0, 0) };
@@ -45,6 +47,7 @@ namespace Aetheria.EditorTools
             if (mesh == null) { ctx.LogImportError($"{ctx.assetPath}: {refusal}"); return; }
             mesh.name = "mesh";
 
+            ctx.DependsOnSourceAsset("Assets/Scripts/Editor/SpringRigImporter.cs");
             ctx.DependsOnSourceAsset("Assets/Shaders/FaunaSkinned.shader");   // the material needs the shader imported first, and reimports with it
             var material = new Material(Shader.Find("Aetheria/FaunaSkinned")) { name = "material" };
             var materialIndex = json["meshes"]?[0]?["primitives"]?[0]?["material"];
@@ -158,25 +161,45 @@ namespace Aetheria.EditorTools
             return bytes;
         }
 
-        // sRGB, mips, BC7. Scaled down first when larger than max.
+        // sRGB, mips, BC7. Scaled down first when larger than max. Every step is CPU work on the image's pixels (decode, area average,
+        // mip chain, BC7), so the product is the same with or without a graphics device (-nographics batch imports, CI, cache producers).
         static Texture2D Albedo(byte[] image, int max)
         {
             var decoded = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
             if (!decoded.LoadImage(image, false)) { UnityEngine.Object.DestroyImmediate(decoded); return null; }
             int w = decoded.width, h = decoded.height, side = Math.Max(w, h);
-            if (side > max) { w = Math.Max(1, w * max / side); h = Math.Max(1, h * max / side); }
-            var rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-            var previous = RenderTexture.active;
-            Graphics.Blit(decoded, rt);
-            var texture = new Texture2D(w, h, TextureFormat.RGBA32, true, false);
-            RenderTexture.active = rt;
-            texture.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-            RenderTexture.active = previous;
-            RenderTexture.ReleaseTemporary(rt);
+            var pixels = decoded.GetPixels32();
             UnityEngine.Object.DestroyImmediate(decoded);
+            if (side > max)
+            {
+                int tw = Math.Max(1, w * max / side), th = Math.Max(1, h * max / side);
+                pixels = AreaAverage(pixels, w, h, tw, th);
+                w = tw; h = th;
+            }
+            var texture = new Texture2D(w, h, TextureFormat.RGBA32, true, false);
+            texture.SetPixels32(pixels);
             texture.Apply(true);
             EditorUtility.CompressTexture(texture, TextureFormat.BC7, TextureCompressionQuality.Normal);
             return texture;
+        }
+
+        // Each target pixel is the mean of the source pixels it covers (box filter by source index ranges).
+        static Color32[] AreaAverage(Color32[] src, int w, int h, int tw, int th)
+        {
+            var dst = new Color32[tw * th];
+            for (int y = 0; y < th; y++)
+            {
+                int y0 = y * h / th, y1 = Math.Max(y0 + 1, (y + 1) * h / th);
+                for (int x = 0; x < tw; x++)
+                {
+                    int x0 = x * w / tw, x1 = Math.Max(x0 + 1, (x + 1) * w / tw);
+                    int r = 0, g = 0, bl = 0, a = 0, n = 0;
+                    for (int sy = y0; sy < y1; sy++)
+                        for (int sx = x0; sx < x1; sx++) { var p = src[sy * w + sx]; r += p.r; g += p.g; bl += p.b; a += p.a; n++; }
+                    dst[y * tw + x] = new Color32((byte)((r + n / 2) / n), (byte)((g + n / 2) / n), (byte)((bl + n / 2) / n), (byte)((a + n / 2) / n));
+                }
+            }
+            return dst;
         }
 
         // The JSON chunk and the offset of the BIN chunk's data (the container SpringRigData.FromGlb reads).
