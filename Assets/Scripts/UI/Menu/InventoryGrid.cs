@@ -181,7 +181,7 @@ public class InventoryGrid : MaskableGraphic, ILayoutElement, ICanvasRaycastFilt
         if (changed) SetMaterialDirty();
     }
 
-    // The block of cells inside this rect as GridLayoutGroup places a middle-centre block with this padding.
+    // The block of cells inside this rect: middle-centre, inside this padding.
     private Rect Block()
     {
         var rect = rectTransform.rect;
