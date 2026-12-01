@@ -136,7 +136,7 @@ public static class MapPresenterSmoke
         ship.Direction = float2(Mathf.Sin(40 * Mathf.Deg2Rad), Mathf.Cos(40 * Mathf.Deg2Rad));
         typeof(Ship).GetProperty("Rotation", Any).GetSetMethod(true).Invoke(ship, new object[] { new CultMath.quaternion(pose.x, pose.y, pose.z, pose.w) });
 
-        var map = new MapPresenter(new Material[0], AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/MapAsteroid.mat"), 4, 4, 3f);
+        var map = new MapPresenter(AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/MapAsteroid.mat"), 4, 4, 3f);
         var roots = new GameObject("Smoke Roots").transform;
         EntityInstance Bound(Entity entity)
         {
@@ -152,7 +152,6 @@ public static class MapPresenterSmoke
             instance.MapIcon = NewIcon(body.transform, flatIcons);
             var zoneRenderer = new GameObject("Smoke Zone Renderer").AddComponent<ZoneRenderer>();
             zoneRenderer.Settings = settings;
-            zoneRenderer.MapGravityMaterials = new Material[0];
             Awaken(zoneRenderer);
             typeof(ZoneRenderer).GetProperty("Map").GetSetMethod(true).Invoke(zoneRenderer, new object[] { map });
             instance.SetEntity(zoneRenderer, entity);

@@ -369,32 +369,61 @@ namespace Aetheria.EditorTools
             return found;
         }
 
+        // Both isoline views: the map screen's Gravity Lines Image (UI/MaskedWorldSpaceUI, posed by MapRenderer.MapOverlayCamera) and
+        // the minimap's Gravity Fields RawImage (no material, posed by the minimap camera that targets Minimap).
+        static void CheckIsolineViews(MapRenderer map, ZoneRenderer renderer)
+        {
+            var views = UnityEngine.Object.FindObjectsByType<IsolineView>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            if (views.Length != 2) Fail("wiring", $"{views.Length} IsolineViews in ARPG.unity, expected 2");
+            foreach (var kind in new[] { IsolineView.Kind.Map, IsolineView.Kind.Minimap })
+            {
+                var view = views.FirstOrDefault(v => v.View == kind);
+                if (view == null) { Fail("wiring", $"no {kind} IsolineView in ARPG.unity"); continue; }
+                if (view.ZoneRenderer != renderer) Fail("wiring", $"{kind} IsolineView.ZoneRenderer is not the scene's ZoneRenderer");
+                if (view.Extract == null || view.Render == null) Fail("wiring", $"{kind} IsolineView lacks its compute shaders");
+                if (kind == IsolineView.Kind.Map)
+                {
+                    if (view.name != "Gravity Lines" || !(view.GetComponent<UnityEngine.UI.Graphic>() is UnityEngine.UI.Image image))
+                        Fail("wiring", "the Map IsolineView is not on the Image named Gravity Lines");
+                    else if (image.material == null || image.material.shader.name != "UI/MaskedWorldSpaceUI")
+                        Fail("wiring", "Gravity Lines does not draw with a UI/MaskedWorldSpaceUI material");
+                    if (map == null || view.PoseCamera != map.MapOverlayCamera) Fail("wiring", "the Map IsolineView's PoseCamera is not MapRenderer.MapOverlayCamera");
+                }
+                else
+                {
+                    if (view.name != "Gravity Fields" || !(view.GetComponent<UnityEngine.UI.Graphic>() is UnityEngine.UI.RawImage raw))
+                        Fail("wiring", "the Minimap IsolineView is not on the RawImage named Gravity Fields");
+                    else if (raw.material.shader.name != "UI/Default")
+                        Fail("wiring", "Gravity Fields draws with a material other than UI/Default");
+                    var pose = renderer == null ? null : renderer.MinimapCameras.FirstOrDefault(c => c.targetTexture != null && c.targetTexture.name == "Minimap");
+                    if (pose == null || view.PoseCamera != pose) Fail("wiring", "the Minimap IsolineView's PoseCamera is not the minimap camera that targets Minimap");
+                }
+            }
+        }
+
         static void CheckWiring(GameSettings settings)
         {
             var scene = EditorSceneManager.OpenScene("Assets/Scenes/ARPG.unity", OpenSceneMode.Single);
             try
             {
-                var gravityTargets = new[] { "Fog Surface Displacement", "Slime Gravity", "MinimapGravity" };
-                var seen = 0;
+                // The layer-9 cameras are exactly the fog's and the slime's: the isolines read no camera (cut isoline-wiring).
+                var gravityTargets = new[] { "Fog Surface Displacement", "Slime Gravity" };
+                var seen = new List<string>();
                 foreach (var camera in UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None))
                 {
-                    if (camera.targetTexture == null || !gravityTargets.Contains(camera.targetTexture.name)) continue;
-                    seen++;
-                    if (camera.cullingMask != 1 << GravityLowering.FieldLayer)
-                        Fail("wiring", $"camera {camera.name} (target {camera.targetTexture.name}) culls mask {camera.cullingMask}, not layer {GravityLowering.FieldLayer} alone");
+                    if (camera.name == "Map Gravity") Fail("wiring", "a camera named Map Gravity is back in ARPG.unity");
+                    if (camera.cullingMask != 1 << GravityLowering.FieldLayer) continue;
+                    seen.Add(camera.targetTexture != null ? camera.targetTexture.name : "(no target) " + camera.name);
                 }
-                if (seen < gravityTargets.Length) Fail("wiring", $"only {seen} gravity cameras found in ARPG.unity");
+                if (seen.Count != gravityTargets.Length || gravityTargets.Any(t => !seen.Contains(t)))
+                    Fail("wiring", $"the layer-9 cameras are [{string.Join(", ", seen)}], not exactly [{string.Join(", ", gravityTargets)}]");
 
                 // The patch texture is half-float: it holds the patch layers only, the nebula reads gravity from the R32 surface.
                 if (CheckPatchCameras("ARPG.unity") != 1) Fail("wiring", "ARPG.unity does not have exactly 1 Fog Patch Displacement camera");
 
-                // The map screen's gravity camera has no target until MapRenderer gives it one at run time.
                 var map = UnityEngine.Object.FindFirstObjectByType<MapRenderer>(FindObjectsInactive.Include);
-                if (map == null || map.GravityCamera == null) Fail("wiring", "no MapRenderer.GravityCamera in ARPG.unity");
-                else if (map.GravityCamera.cullingMask != 1 << GravityLowering.FieldLayer)
-                    Fail("wiring", $"MapRenderer.GravityCamera culls mask {map.GravityCamera.cullingMask}, not layer {GravityLowering.FieldLayer} alone");
-
                 var renderer = UnityEngine.Object.FindFirstObjectByType<ZoneRenderer>(FindObjectsInactive.Include);
+                CheckIsolineViews(map, renderer);
                 if (renderer == null) Fail("wiring", "no ZoneRenderer in ARPG.unity");
                 else if (renderer.GravityField == null || renderer.GravityField.shader.name != "Brushes/Gravity Field")
                     Fail("wiring", "ZoneRenderer.GravityField is not a Brushes/Gravity Field material");

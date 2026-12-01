@@ -24,6 +24,18 @@ public class GameSettings : ScriptableObject
     public int AsteroidMeshCount = 5;
     public float MinimapAsteroidSize = 3;
     public float MinimapIconSize = 1f / 32;
+    // One isoline view's settings (IsolineView reads them every frame). The look is the operator's to tune by eye;
+    // CellPixels is the target pixels per field sample; the capacities are sized from the smokes' readings (IsolineRenderSmoke
+    // 'shipped capacities hold'): the next power of two at or above twice the worst reading at the view's largest pose.
+    [Serializable]
+    public struct IsolineViewSettings
+    {
+        public IsolineLook Look;
+        public int CellPixels;
+        public int SegmentCapacity;
+        public int PoolCapacity;
+    }
+    public IsolineViewSettings MapIsolines, MinimapIsolines;
     // Tactical view (rulings tactical-view-distinct-mode, tactical-view-in-runs-slow-time): one wheel notch multiplies the
     // camera distance by this, in either view. Every feel constant here (step, band, detent, ease, pitch) is a placeholder
     // the operator tunes by eye.
