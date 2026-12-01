@@ -26,6 +26,8 @@ namespace Aetheria.FaunaDisplay
         public const int SubstepRate = 120;
         public const int MaxSubsteps = 4;
 
+        [Tooltip("The rig's GLB (a .springrig the importer wraps). Awake initializes from it when set; callers that Initialize by hand leave it null.")]
+        public TextAsset Rig;
         public MeshRenderer Renderer;
         public SwimSettings Swim = SwimSettings.Default;
         [Tooltip("Projected height of the whale as a fraction of the viewport at or above which the tendrils are solved.")]
@@ -34,8 +36,8 @@ namespace Aetheria.FaunaDisplay
         public float FrozenAbove = 0.015f;
         [Tooltip("A level is left only once the projected height is this fraction below the threshold that entered it.")]
         [Range(0f, 0.5f)] public float Hysteresis = 0.15f;
-        [Tooltip("Drawn seconds over which the tendrils ease to rest when the level leaves Full.")]
-        public float BlendSeconds = 0.25f;
+        [Tooltip("Drawn seconds over which the tendrils ease to rest when the level leaves Full: 0.5 to 1 reads as settling, a quarter second as a flare.")]
+        public float BlendSeconds = 0.75f;
         public Camera LodCamera;
 
         public SpringRigData Data { get; private set; }
@@ -49,7 +51,7 @@ namespace Aetheria.FaunaDisplay
         public quaternion BoneRotation(int bone) => _boneRot[bone];
 
         NativeArray<int> _order, _parent, _spine, _chainStart, _chainLen, _chainBone, _chainColStart, _chainColLen, _chainCol;
-        NativeArray<float3> _restPos, _bonePos, _simPos, _simPrev;
+        NativeArray<float3> _restPos, _bonePos, _simPos, _simPrev, _drawn;
         NativeArray<quaternion> _restRot, _boneRot;
         NativeArray<float4x4> _bind, _skin;
         NativeArray<SpringJointParams> _param;
@@ -90,6 +92,7 @@ namespace Aetheria.FaunaDisplay
             _bonePos = Own<float3>(n);
             _simPos = Own<float3>(n);
             _simPrev = Own<float3>(n);
+            _drawn = Own<float3>(n);
             _boneRot = Own<quaternion>(n);
             _skin = Own<float4x4>(n);
             _minMax = Own<float3>(2);
@@ -133,11 +136,14 @@ namespace Aetheria.FaunaDisplay
             // Leaving Full the tendrils ease to rest over BlendSeconds of drawn time (no snap); the solver still draws, with no steps.
             double dt = _started ? math.max(drawnTime - _lastTime, 0) : 0;
             _lastTime = drawnTime;
+            bool midEase = _everFull && _restWeight < 1f;   // a return to Full from here starts from the pose last drawn, not from rest
             if (full) { _restWeight = 0f; _everFull = true; _lastFrac = frac; }
             else if (_everFull) _restWeight = (float)math.min(1.0, _restWeight + dt / math.max(BlendSeconds, 1e-4f));
             bool easing = !full && _everFull && _restWeight < 1f;
 
-            bool reset = !_started || (full && !_wasFull) || math.distance(_lastPosition, position) > Data.MaxChainLength * scale;
+            bool jumped = math.distance(_lastPosition, position) > Data.MaxChainLength * scale;
+            bool reset = !_started || (full && !_wasFull) || jumped;
+            bool seedDrawn = reset && _started && !jumped && full && !_wasFull && midEase;
             _started = true;
             _wasFull = full;
             _lastPosition = position;
@@ -159,6 +165,7 @@ namespace Aetheria.FaunaDisplay
                     chainStart = _chainStart, chainLen = _chainLen, chainBone = _chainBone, chainColStart = _chainColStart, chainColLen = _chainColLen,
                     chainCol = _chainCol, restPos = _restPos, restRot = _restRot, param = _param, colliders = _colliders,
                     bonePos = _bonePos, boneRot = _boneRot, simPos = _simPos, simPrev = _simPrev,
+                    drawn = _drawn, seedDrawn = seedDrawn,
                     substeps = steps, step = 1f / SubstepRate, scale = scale, frac = full ? frac : _lastFrac, blend = full ? 0f : _restWeight, reset = reset,
                 }.Schedule(Data.ChainCount, 4, pose);
             }
@@ -168,6 +175,7 @@ namespace Aetheria.FaunaDisplay
             }.Schedule(Data.BoneCount, 64, pose);
             new BoundsJob { bonePos = _bonePos, rootPos = pos, rootRot = rot, scale = scale, minMax = _minMax }.Schedule(skinned).Complete();
             SkinBuffer.SetData(_skin);
+            _drawn.CopyFrom(_bonePos);
 
             var t = Renderer.transform;
             t.SetPositionAndRotation(position, rotation);
@@ -197,6 +205,15 @@ namespace Aetheria.FaunaDisplay
             _owned.Clear();
             SkinBuffer?.Release();
             SkinBuffer = null;
+        }
+
+        // From the serialized Rig and this object's mesh. Awake calls it in play; an editor tool that instantiates the asset outside play
+        // (Awake does not run there) calls it itself.
+        public void Initialize() => Initialize(SpringRigData.FromGlb(Rig.bytes), GetComponent<MeshFilter>().sharedMesh.bounds);
+
+        void Awake()
+        {
+            if (Rig != null && Data == null) Initialize();
         }
 
         void OnDestroy() => Release();
