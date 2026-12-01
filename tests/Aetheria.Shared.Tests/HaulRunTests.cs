@@ -162,7 +162,7 @@ public sealed partial class RunStartTests
     }
 
     // A hauler docks only when the call would move a unit: with the silo empty it never docks and keeps its pilot; with the refinery's
-    // bays full of something else, a loaded hauler never docks at the refinery, which refuses its cargo, and heads for Zenith with it
+    // bays full of something else, a loaded hauler docks once at the refinery, which refuses its cargo, writes the refusal down, and heads for Zenith with it
     // (ruling leftover-unloads-at-from): the 5 units are the hauler's or Zenith's silo's, none the refinery's.
     [Fact]
     public void AHaulerDocksOnlyToMoveSomething()
@@ -184,7 +184,7 @@ public sealed partial class RunStartTests
         var atRefinery = 0;
         world.Hauler.Docked.Subscribe(station => { if (ReferenceEquals(station, world.Refinery)) atRefinery++; });
         Fly(world.Arena, 60);
-        Assert.Equal(0, atRefinery);
+        Assert.Equal(1, atRefinery); // one visit to learn the refusal, then it goes home
         Assert.Equal(5, Units(world.Hauler.CargoBays, world.Good) + Units(new[] { world.Silo }, world.Good));
         Assert.Equal(0, Units(world.Refinery.CargoBays, world.Good));
     }

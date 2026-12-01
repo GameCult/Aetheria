@@ -1,0 +1,170 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using CultMath;
+using GameCult.Caching;
+using UniRx;
+using Xunit;
+
+// What a hauler remembers of its To station's door (aetheria-living-world, cut region-haul-legs fix batch; ruling hauler-remembers-what-it-saw,
+// findings hauler-reads-to-bays-across-zones, return-and-mixed-hold-unpinned, pace-parity-is-one-crossing): a hauler acts on what it saw
+// itself, dated and saved with it, and never reads another zone's bays.
+public sealed partial class RunStartTests
+{
+    private static void FillStock(OrbitalEntity station, CultRecordKey filler)
+    {
+        foreach (var bay in station.CargoBays.Where(bay => !(bay.Data is SiloData)))
+            while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(filler), Quantity = 1 })) { }
+    }
+
+    private CultRecordKey FillerFor(OrbitalEntity station) =>
+        _cache.GetAll<SimpleCommodityData>().Select(data => _cache.RefOf(data).Key).First(key => !StationWants.Consumed(station).Contains(key));
+
+    private static HashSet<Zone> AllZones(Galaxy galaxy) => new HashSet<Zone>(galaxy.Zones.Select(zone => zone.Contents));
+
+    // A hauler learns at the To door, carries what it saw home and gives it back: with the To's stock bays full it flies to To, tries the
+    // door once (a visit that moves nothing and writes down the refusal), returns to From, and gives the load back to the output bays.
+    [Fact]
+    public void AHaulerLearnsAtTheDoorAndCarriesItHome()
+    {
+        var (galaxy, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 2);
+        Stock(leg.From, leg.Good, 10);
+        var before = Held(new[] { leg.From }, leg.Good);
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        var carried = Held(new[] { leg.Hauler }, leg.Good);
+        Assert.True(carried > 0);
+        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        FillStock(leg.To, FillerFor(leg.To));
+        var visits = 0;
+        leg.Hauler.Docked.Subscribe(station => { if (ReferenceEquals(station, leg.To)) visits++; });
+        HaulRun.Fly(leg.Hauler, 6000, null, AllZones(galaxy));
+        Assert.Equal(1, visits);
+        Assert.Equal(0, Held(new[] { leg.To }, leg.Good));
+        Assert.NotNull(leg.Hauler.HaulSeen);
+        Assert.Contains(leg.Hauler.HaulSeen.Refusals, refusal => refusal.Good.Key.Equals(leg.Good));
+        Assert.Equal(0, Held(new[] { leg.Hauler }, leg.Good));
+        Assert.Equal(before, Held(new[] { leg.From }, leg.Good));
+        Assert.Same(leg.FromZone.Contents, leg.Hauler.Zone);
+        Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+    }
+
+    // No decision of a hauler reads another zone's bays: with the hauler loaded at From, filling the To station's stock bays in another zone
+    // changes neither its leg nor its waypoint nor what a call at From would do.
+    [Fact]
+    public void NoLegReadsAnotherZonesBays()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 2);
+        Stock(leg.From, leg.Good, 10);
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        Stock(leg.From, leg.Good, 10);
+        var legBefore = HaulRun.Leg(leg.Hauler, leg.Order);
+        var wayBefore = HaulRun.Waypoint(leg.Hauler, leg.Order);
+        var canBefore = HaulRun.CanCall(leg.Hauler, leg.From, leg.Order);
+        Assert.Equal(leg.To.OrbitData, legBefore);
+        FillStock(leg.To, FillerFor(leg.To));
+        Assert.Equal(legBefore, HaulRun.Leg(leg.Hauler, leg.Order));
+        Assert.Equal(wayBefore, HaulRun.Waypoint(leg.Hauler, leg.Order));
+        Assert.Equal(canBefore, HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
+    }
+
+    // The memory decides the leg: a hold with one refused good and one not heads for To (any), only refused goods head for From (all), and a
+    // refusal past its life is no refusal.
+    [Fact]
+    public void TheMemoryDecidesTheLegAndExpires()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Order.Goods.Count >= 2 && candidate.Path.Length >= 2);
+        var (a, b) = (leg.Order.Goods[0].Key, leg.Order.Goods[1].Key);
+        var zone = leg.FromZone.Contents;
+        Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(a), Quantity = 1 }));
+        Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(b), Quantity = 1 }));
+        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(a), At = zone.ExactTime } } };
+        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        foreach (var bay in leg.Hauler.CargoBays)
+            foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(b)).ToArray())
+                bay.Remove((ItemInstance) stack);
+        Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        leg.Hauler.HaulSeen.Refusals[0].At = zone.ExactTime - HaulRun.RefusalLife - 1;
+        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+    }
+
+    // What a hauler gives back at From lands where the From's outputs land (OutputBays: its silo), never in a stock bay.
+    [Fact]
+    public void ReturnedGoodsLandInTheOutputBays()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.From.CargoBays.Any(bay => bay.Data is SiloData) && candidate.From.CargoBays.Any(bay => !(bay.Data is SiloData)));
+        var good = leg.Good;
+        Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 3 }));
+        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(good), At = leg.FromZone.Contents.ExactTime } } };
+        var stock = leg.From.CargoBays.Where(bay => !(bay.Data is SiloData)).Sum(bay => bay.Count(good));
+        var silo = leg.From.CargoBays.Where(bay => bay.Data is SiloData).Sum(bay => bay.Count(good));
+        Assert.True(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        Assert.Equal(0, Held(new[] { leg.Hauler }, good));
+        Assert.Equal(silo + 3, leg.From.CargoBays.Where(bay => bay.Data is SiloData).Sum(bay => bay.Count(good)));
+        Assert.Equal(stock, leg.From.CargoBays.Where(bay => !(bay.Data is SiloData)).Sum(bay => bay.Count(good)));
+    }
+
+    // The dive is charged at every jump: a crossing of two zones costs the distances over speed and two dives.
+    [Fact]
+    public void TheDiveIsChargedAtEveryJump()
+    {
+        var (galaxy, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 3);
+        Stock(leg.From, leg.Good, 10);
+        var first = leg.Path[0].Contents;
+        var second = leg.Path[1].Contents;
+        var speed = Agent.TopSpeedOf(leg.Hauler);
+        var distance = math.length(first.WormholeTo(leg.Path[1]) - first.GetOrbitPosition(leg.From.OrbitData))
+            + math.length(second.WormholeTo(leg.Path[2]) - second.WormholeTo(leg.Path[0]));
+        var advanced = new HashSet<Zone>(galaxy.Zones.Select(zone => zone.Contents).Where(zone => zone != leg.Path[2].Contents));
+        var spent = 100000 - HaulRun.Fly(leg.Hauler, 100000, null, advanced);
+        Assert.Same(leg.Path[2].Contents, leg.Hauler.Zone);
+        Assert.Equal(distance / speed + 2 * _items.GameplaySettings.WormholeAnimationDuration, spent, 1);
+    }
+
+    // The memory is saved with the hauler: a pack and an unpacked ship carry the same dated refusals, as copies the ship's own visits do not change.
+    [Fact]
+    public void TheMemoryIsSavedWithTheHauler()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First();
+        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(leg.Good), At = 123.5 } } };
+        var pack = EntitySerializer.Pack(leg.Hauler);
+        leg.Hauler.HaulSeen.Refusals[0].At = 999;
+        var restored = (Ship) EntitySerializer.Unpack(_items, leg.FromZone.Contents, pack);
+        var refusal = Assert.Single(restored.HaulSeen.Refusals);
+        Assert.Equal((leg.Good, 123.5), (refusal.Good.Key, refusal.At));
+        Assert.NotSame(pack.HaulSeen, restored.HaulSeen);
+    }
+
+    // No ping-pong: over 24 sim h on seed 2 the haulers cross wormholes 4262 times shipped (Starfire, Debug; the live read of h3 gave 1558: a
+    // hauler learning at the door spends a round trip every refusal life), not by the
+    // hundred thousand a memory-less own-zone read gave (131398, Soul's mutant r5). Bound by the margin rule: sqrt(4262 * 131398) = 23665, 5.5
+    // from each. Counted as admissions of a hauler into a zone it was not in.
+    private const int TransferBound = 23665;
+    [Fact]
+    public void WormholeTransfersStayNearTheBase()
+    {
+        var (galaxy, _, legs) = SeededRegion(2);
+        var last = legs.ToDictionary(leg => leg.Hauler, leg => leg.FromZone.Contents);
+        var transfers = 0;
+        foreach (var zone in galaxy.Zones.Select(candidate => candidate.Contents))
+        {
+            var member = zone;
+            member.Entities.ObserveAdd().Subscribe(add =>
+            {
+                if (add.Value is Ship ship && last.TryGetValue(ship, out var was) && was != member) { transfers++; last[ship] = member; }
+            });
+        }
+        AdvanceBy(galaxy, null, 0, 24 * 3600);
+        Assert.InRange(transfers, 1, TransferBound);
+    }
+}

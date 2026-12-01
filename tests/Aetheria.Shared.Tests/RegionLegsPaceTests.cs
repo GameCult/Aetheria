@@ -105,26 +105,6 @@ public sealed partial class RunStartTests
         Assert.Equal(1, galaxy.Zones.Count(candidate => candidate.Contents.Entities.Contains(leg.Hauler)));
     }
 
-    // CanCall at the To station reads the physical space: with the stock bays full of other goods a carried good that the station wants has
-    // no place to land and the call is refused (a call allowed here docks, stores nothing and undocks, once per step of Fly).
-    [Fact]
-    public void ACallAtAFullStockBayIsRefused()
-    {
-        var (_, _, legs) = SeededRegion(1, quiet: true);
-        var leg = legs.First(candidate => candidate.Path.Length >= 2);
-        Stock(leg.From, leg.Good, 10);
-        Assert.True(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
-        Assert.True(HaulRun.Call(leg.Hauler, leg.From) > 0);
-        Assert.True(Held(new[] { leg.Hauler }, leg.Good) > 0);
-        Assert.NotEmpty(StationWants.Landing(leg.To, leg.Good));
-        Assert.True(HaulRun.CanCall(leg.Hauler, leg.To, leg.Order));
-        var filler = _cache.GetAll<SimpleCommodityData>().First(data => !StationWants.Consumed(leg.To).Contains(_cache.RefOf(data).Key) && data.MaxStack > 0);
-        foreach (var bay in leg.To.CargoBays.Where(bay => !(bay.Data is SiloData)))
-            while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(_cache.RefOf(filler).Key), Quantity = 1 })) { }
-        Assert.NotEmpty(StationWants.Landing(leg.To, leg.Good).Where(landing => landing.Room > 0));
-        Assert.False(HaulRun.CanCall(leg.Hauler, leg.To, leg.Order));
-    }
-
     // An order carries only goods its To station's installed recipes consume, and a hauler holds nothing else: after 24 sim h on seed 1 every
     // hauler's cargo of its order's goods is something its To station draws.
     [Fact]
@@ -178,27 +158,4 @@ public sealed partial class RunStartTests
         Assert.Empty(refused);
     }
 
-    // A call at From returns what the hold carries that To refuses to the output bays, then loads what To takes: a hauler holding only a
-    // good its To's bays cannot take is called at From, gives it back, and carries none of it away.
-    [Fact]
-    public void ACallAtFromReturnsWhatToRefuses()
-    {
-        var (_, _, legs) = SeededRegion(1, quiet: true);
-        var leg = legs.First(candidate => candidate.Path.Length >= 2 && !candidate.From.CargoBays.Any(bay => bay.Data is SiloData));
-        Stock(leg.From, leg.Good, 10);
-        Assert.True(HaulRun.Call(leg.Hauler, leg.From) > 0);
-        var carried = Held(new[] { leg.Hauler }, leg.Good);
-        Assert.True(carried > 0);
-        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
-        var filler = _cache.GetAll<SimpleCommodityData>().First(data => !StationWants.Consumed(leg.To).Contains(_cache.RefOf(data).Key) && data.MaxStack > 0);
-        foreach (var bay in leg.To.CargoBays.Where(bay => !(bay.Data is SiloData)))
-            while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(_cache.RefOf(filler).Key), Quantity = 1 })) { }
-        Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
-        var fromBefore = Held(new[] { leg.From }, leg.Good);
-        Assert.True(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
-        HaulRun.Call(leg.Hauler, leg.From);
-        Assert.Equal(0, Held(new[] { leg.Hauler }, leg.Good));
-        Assert.Equal(fromBefore + carried, Held(new[] { leg.From }, leg.Good));
-        Assert.False(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
-    }
 }

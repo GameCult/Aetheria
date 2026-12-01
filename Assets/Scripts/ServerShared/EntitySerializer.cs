@@ -38,6 +38,7 @@ public static class EntitySerializer
         pack.Settings = entity.Settings;
         pack.Boss = entity.IsBoss;
         pack.Haul = entity.Haul;
+        pack.HaulSeen = entity.HaulSeen?.Copy();
 
         pack.Hull = entity.Hull;
         pack.Name = entity.Name;
@@ -139,6 +140,7 @@ public static class EntitySerializer
         entity.Name = pack.Name;
         entity.IsBoss = pack.Boss;
         entity.Haul = pack.Haul;
+        entity.HaulSeen = pack.HaulSeen?.Copy();
         entity.Faction = itemManager.ItemData.Get(pack.Faction);
         entity.Children = pack.Children.Select(c =>
         {
@@ -252,9 +254,10 @@ public abstract class EntityPack
     [Key(14)] public EntitySettings Settings;
     [Key(15)] public CultRecordRef<Faction> Faction;
     [Key(16)] public int[][] WeaponGroups;
-    // Keys 17-20 belong to the subclasses; the base's next free key is 25 (Id is 23, Haul is 24, Boss is 21, the orbital pack's Kind is 22).
+    // Keys 17-20 belong to the subclasses; the base's next free key is 26 (Haul seen is 25, Id is 23, Haul is 24, Boss is 21, the orbital pack's Kind is 22).
     [Key(21)] public bool Boss;
     [Key(24)] public CultRecordRef<HaulOrderData> Haul;
+    [Key(25)] public HaulSeen HaulSeen;
 
     private int _price;
 
