@@ -142,7 +142,7 @@ public class HaulOrderData
 }
 
 // What a hauler last saw at its To station's door (ruling hauler-remembers-what-it-saw): for each good of its order that it carried there,
-// when (zone time of the visit), how many units the station took (Took) and how many it refused (Left). The hauler's own knowledge, set
+// whether the station refused it (Left, units refused) and when (zone time of the visit). The hauler's own knowledge, set
 // at the door and read to choose its leg and its load; saved with it (EntityPack Key 25). A sight lives HaulRun.SightLife seconds.
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class HaulSeen
@@ -150,7 +150,7 @@ public class HaulSeen
     [JsonProperty("sights"), Key(0)] public List<HaulSight> Sights = new List<HaulSight>();
 
     // A copy no later visit changes: what a pack holds and what the ship holds are never one list.
-    public HaulSeen Copy() => new HaulSeen { Sights = Sights.Select(sight => new HaulSight { Good = sight.Good, At = sight.At, Took = sight.Took, Left = sight.Left }).ToList() };
+    public HaulSeen Copy() => new HaulSeen { Sights = Sights.Select(sight => new HaulSight { Good = sight.Good, At = sight.At, Left = sight.Left }).ToList() };
 }
 
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]
@@ -158,8 +158,7 @@ public class HaulSight
 {
     [JsonProperty("good"), Key(0)] public CultRecordRef<ItemData> Good;
     [JsonProperty("at"), Key(1)] public double At;
-    [JsonProperty("took"), Key(3)] public int Took;
-    [JsonProperty("left"), Key(4)] public int Left;
+    [JsonProperty("left"), Key(3)] public int Left;
     // Element identity: minted by the cache on write; "" means unset.
     [Key(2)] [CultElementId] public string Id = "";
 }

@@ -43,23 +43,15 @@ public static class HaulRun
         return refused;
     }
 
-    // How many units of the good the hauler loads: up to ProbeFactor times what To took of it on its last visit while that sight is fresh (a
-    // carrier that brings only what was taken last time never finds a door that has grown hungrier), none of a good it saw refused
-    // outright, and the whole hold of a good it has no fresh sight of (it learns by trying). The hold and what From has cap it further.
-    public const int ProbeFactor = 2;
-
-    private static int LoadLimit(Ship ship, CultRecordKey good)
+    // A sight is fresh or stale by Fresh alone. Prune drops the stale ones the hold does not carry, before a call at From loads: a stale sight
+    // of a good is no sight of it, so the good loads whole and the hauler learns it again at the door. Refused counts a stale sight only
+    // while the good is aboard, so the two never read one sight two ways (a load of a stale-sighted good was returned at the next dock,
+    // for ever, every 660 s: Soul s4).
+    private static void Prune(Ship ship, HaulOrderData order)
     {
-        var sight = ship.HaulSeen?.Sights.FirstOrDefault(candidate => candidate.Good.Key.Equals(good));
-        if (sight == null || !Fresh(ship, sight)) return int.MaxValue;
-        return sight.Took > 0 ? Math.Max(1, ProbeFactor * sight.Took) : sight.Left > 0 ? 0 : int.MaxValue;
-    }
-
-    // The units of the good the hold may still take at From: its load limit less what it carries.
-    private static int Allowance(Ship ship, CultRecordKey good)
-    {
-        var limit = LoadLimit(ship, good);
-        return limit == int.MaxValue ? int.MaxValue : Math.Max(0, limit - Held(ship, good));
+        if (ship.HaulSeen == null) return;
+        var carried = Carried(ship, order).Select(stack => ((ItemInstance) stack).Data.Key).ToHashSet();
+        ship.HaulSeen.Sights.RemoveAll(sight => !Fresh(ship, sight) && !carried.Contains(sight.Good.Key));
     }
 
     private static int Held(Ship ship, CultRecordKey good) => ship.CargoBays.Sum(bay => bay.Count(good));
@@ -95,7 +87,7 @@ public static class HaulRun
         if (orbit.Equals(order.From.Key))
             return Carried(ship, order).Any(stack => refused.Contains(((ItemInstance) stack).Data.Key)
                     && StationWants.OutputBays(station, ((ItemInstance) stack).Data.Key).Any(bay => bay.TryFindSpace(stack.Split(1))))
-                || Goods(order).Where(good => Held(ship, good) < LoadLimit(ship, good)).Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
+                || Goods(order).Where(good => !refused.Contains(good)).Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
                     .Any(stack => ((ItemInstance) stack).Data.Key.Equals(good) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
         if (orbit.Equals(order.To.Key))
         {
@@ -118,40 +110,34 @@ public static class HaulRun
         var now = ship.Zone?.ExactTime ?? 0;
         if (depot.OrbitData.Equals(order.From.Key))
         {
+            Prune(ship, order);
             var refused = Refused(ship, order);
             StationServices.Return(depot, Goods(order).Where(refused.Contains).ToArray(), ship);
             // The sight's clock starts at the unload: a refusal governs the next load, not the trip home.
             foreach (var sight in ship.HaulSeen?.Sights.Where(sight => refused.Contains(sight.Good.Key)) ?? Enumerable.Empty<HaulSight>())
-            {
                 sight.At = now;
-                if (sight.Took > 0) sight.Left = 0;
-            }
-            StationServices.Load(depot, Goods(order), ship, good => Allowance(ship, good));
+            StationServices.Load(depot, Goods(order).Where(good => !refused.Contains(good)).ToArray(), ship);
         }
         else
         {
             var carried = Carried(ship, order).Select(stack => ((ItemInstance) stack).Data.Key).Distinct().ToArray();
             var takes = taken;
-            var delivered = carried.ToDictionary(good => good, good => 0);
             foreach (var bay in ship.CargoBays.ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => takes.Contains(((ItemInstance) stack).Data.Key)).ToArray())
-                    delivered[((ItemInstance) stack).Data.Key] += StationServices.TryStorePart(bay, depot, stack).Sold;
-            Saw(ship, now, carried.Select(good => (good, delivered[good], Held(ship, good))));
+                    StationServices.TryStorePart(bay, depot, stack);
+            Saw(ship, now, carried, carried.Where(good => Held(ship, good) > 0));
         }
         depot.TryUndock(ship, piloted: true);
         return true;
     }
 
-    // Writes down at the To door, for each good the hold carried there: now, the units taken, the units refused. A good is one sight.
-    private static void Saw(Ship ship, double now, IEnumerable<(CultRecordKey Good, int Took, int Left)> goods)
+    // Writes down at the To door, for each good the hold carried there (`visited`), whether it was refused (`refused`: still in the hold after
+    // the delivery) and when. A good is one sight; a good delivered whole has none.
+    private static void Saw(Ship ship, double now, IReadOnlyCollection<CultRecordKey> visited, IEnumerable<CultRecordKey> refused)
     {
         var seen = ship.HaulSeen ?? (ship.HaulSeen = new HaulSeen());
-        seen.Sights.RemoveAll(sight => now - sight.At > SightLife);
-        foreach (var (good, took, left) in goods)
-        {
-            seen.Sights.RemoveAll(sight => sight.Good.Key.Equals(good));
-            seen.Sights.Add(new HaulSight { Good = new CultRecordRef<ItemData>(good), At = now, Took = took, Left = left });
-        }
+        seen.Sights.RemoveAll(sight => now - sight.At > SightLife || visited.Contains(sight.Good.Key));
+        foreach (var good in refused) seen.Sights.Add(new HaulSight { Good = new CultRecordRef<ItemData>(good), At = now, Left = 1 });
     }
 
     // The GalaxyZone whose live contents hold the orbit; null when none does.
