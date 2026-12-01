@@ -26,6 +26,8 @@ public abstract class Entity
     // it at admission (HaulRun.TaskOf). Interim actor state (target r3, L-actors), deleted with EntityPack Key 24 when offices
     // issue haul acts (follow-up haul-run-to-offices).
     public CultRecordRef<HaulOrderData> Haul;
+    // What this ship last saw at its To door (HaulRun.Saw): its own dated knowledge, null before its first visit. Saved with it.
+    public HaulSeen HaulSeen;
     public EquippableItem Hull;
     public EquippedItem EquippedHull;
     

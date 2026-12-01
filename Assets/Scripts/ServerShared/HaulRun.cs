@@ -22,80 +22,100 @@ public static class HaulRun
     public static HaulingTask TaskOf(Ship ship) =>
         ship.Haul.Key.IsSet() && OrderOf(ship.ItemManager, ship.Haul.Key) != null ? new HaulingTask { Order = ship.Haul.Key } : null;
 
-    // The orbit to steer for: the To station's while the hold holds a good of the order the To station would take now, the From
-    // station's otherwise (empty, or holding only what To refuses: ruling leftover-unloads-at-from). A To that is not live takes the
-    // order as written.
+    // How long a refusal a hauler saw at its To station's door holds (sim seconds): one cycle of the usual recipe. After it the hauler
+    // tries the good again, a real round trip when the memory was stale (ruling hauler-remembers-what-it-saw).
+    public const double RefusalLife = 600;
+
+    // The goods of the order the hauler remembers being refused at its To station's door, as of the zone it flies in now. What it knows
+    // is what it saw itself (Ship.HaulSeen, saved with it): no station's bays are read from afar (ruling comms-cells-are-zones).
+    public static HashSet<CultRecordKey> Refused(Ship ship)
+    {
+        var refused = new HashSet<CultRecordKey>();
+        var now = ship.Zone?.ExactTime ?? 0;
+        if (ship.HaulSeen != null)
+            foreach (var refusal in ship.HaulSeen.Refusals)
+                if (now - refusal.At <= RefusalLife) refused.Add(refusal.Good.Key);
+        return refused;
+    }
+
+    // The orbit to steer for: the To station's while the hold holds a good of the order it does not remember being refused there, the
+    // From station's otherwise (empty, or holding only what it saw To refuse: ruling leftover-unloads-at-from).
     public static CultRecordKey Leg(Ship ship, HaulOrderData order)
     {
         var carried = Carried(ship, order).ToArray();
         if (carried.Length == 0) return order.From.Key;
-        var taken = Taken(ToStation(ship, order), Goods(order));
-        return carried.Any(stack => taken.Contains(((ItemInstance) stack).Data.Key)) ? order.To.Key : order.From.Key;
-    }
-
-    // The order's To station wherever it stands in the region; null when no live zone holds it.
-    private static OrbitalEntity ToStation(Ship ship, HaulOrderData order)
-    {
-        var zone = ship.Zone;
-        if (zone == null) return null;
-        if (!zone.Orbits.ContainsKey(order.To.Key)) zone = ZoneOf(zone.Galaxy, order.To.Key)?.Contents;
-        return zone == null ? null : Station(zone, order.To.Key);
+        var refused = Refused(ship);
+        return carried.Any(stack => !refused.Contains(((ItemInstance) stack).Data.Key)) ? order.To.Key : order.From.Key;
     }
 
     public static OrbitalEntity Station(Zone zone, CultRecordKey orbit) =>
         zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(station => station.OrbitData.Equals(orbit));
 
-    // Whether a call at this station would move a unit: read-only, stored nowhere. The bay TryDock would take (the first with no docked
+    // Whether a call at this station would do something: read-only, stored nowhere. The bay TryDock would take (the first with no docked
     // ship) must exist and hold no cargo, or TryUndock would refuse the ship its way out (finding call-ignores-undock-failure). At the From
-    // station the bays its outputs land in hold a good of the order the hold has room for; at the To station the station wants a carried
-    // good and has room for a unit of it.
+    // station a call returns what the hold carries that the hauler remembers To refusing, if the output bays have a place for a unit of it,
+    // and loads what it does not remember being refused, if the hold has a place for a unit of it. At the To station (read here, in its own
+    // zone) a call delivers a carried good the station takes, or learns: a carried good the hauler has no fresh memory of is tried at the door.
     public static bool CanCall(Ship ship, OrbitalEntity station, HaulOrderData order)
     {
         var dock = station.DockingBays.FirstOrDefault(bay => bay.DockedShip == null);
         if (dock == null || dock.Cargo.Any()) return false;
         var orbit = station.OrbitData;
+        var refused = Refused(ship);
         if (orbit.Equals(order.From.Key))
-        {
-            var to = ToStation(ship, order);
-            // A call here returns what the hold carries that To refuses, if the output bays have a place for a unit of it, and loads what To
-            // would take, if the hold has a place for a unit of it.
-            var taken = Taken(to, Goods(order));
-            return Carried(ship, order).Any(stack => !taken.Contains(((ItemInstance) stack).Data.Key)
+            return Carried(ship, order).Any(stack => refused.Contains(((ItemInstance) stack).Data.Key)
                     && StationWants.OutputBays(station, ((ItemInstance) stack).Data.Key).Any(bay => bay.TryFindSpace(stack.Split(1))))
-                || taken.Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
+                || Goods(order).Where(good => !refused.Contains(good)).Any(good => StationWants.OutputBays(station, good).SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>()
                     .Any(stack => ((ItemInstance) stack).Data.Key.Equals(good) && ship.CargoBays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
-        }
         if (orbit.Equals(order.To.Key))
-            return Carried(ship, order).Any(stack => StationWants.Landing(station, ((ItemInstance) stack).Data.Key).Any(landing => landing.Room > 0 && landing.Bays.Any(bay => bay.TryFindSpace(stack.Split(1)))));
+        {
+            var carried = Carried(ship, order).Select(stack => ((ItemInstance) stack).Data.Key).Distinct().ToArray();
+            var taken = StationWants.Takable(station, carried);
+            return carried.Any(good => taken.Contains(good) || !refused.Contains(good));
+        }
         return false;
     }
 
-    // Which of the goods the To station would take now (all of them when it is not live): StationWants.Takable, which derives what the
-    // station wants once for all the goods, because this runs on every call, update and pass of every hauler.
-    private static HashSet<CultRecordKey> Taken(OrbitalEntity to, IReadOnlyCollection<CultRecordKey> goods) =>
-        to == null ? goods.ToHashSet() : StationWants.Takable(to, goods);
-    // Docks at the station, loads at the From station or delivers at the To station, and undocks piloted: a ship that cannot
-    // move a unit does not dock. At the From station it first returns what To refuses, then loads what To takes. The pilot's Call verb and
-    // Fly are the callers. Returns the units moved.
-    public static int Call(Ship ship, Entity station)
+    // Docks at the station, loads at the From station or delivers at the To station, and undocks piloted: a ship that has nothing to
+    // do there does not dock. At the From station it first returns what it remembers To refusing, then loads the rest. At the To station
+    // it delivers what the station takes and writes down what it saw refused, and when (Ship.HaulSeen). The pilot's Call verb and Fly are
+    // the callers. Returns whether it docked.
+    public static bool Call(Ship ship, Entity station)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
-        if (order == null || !(station is OrbitalEntity depot) || !CanCall(ship, depot, order) || depot.TryDock(ship) == null) return 0;
-        var moved = 0;
+        if (order == null || !(station is OrbitalEntity depot) || !CanCall(ship, depot, order) || depot.TryDock(ship) == null) return false;
         if (depot.OrbitData.Equals(order.From.Key))
         {
-            var to = ToStation(ship, order);
-            var taken = Taken(to, Goods(order));
-            moved = StationServices.Return(depot, Goods(order).Where(good => !taken.Contains(good)).ToArray(), ship) + StationServices.Load(depot, taken.ToArray(), ship);
+            var refused = Refused(ship);
+            StationServices.Return(depot, Goods(order).Where(refused.Contains).ToArray(), ship);
+            StationServices.Load(depot, Goods(order).Where(good => !refused.Contains(good)).ToArray(), ship);
         }
         else
+        {
+            var carried = Carried(ship, order).Select(stack => ((ItemInstance) stack).Data.Key).Distinct().ToArray();
+            var taken = StationWants.Takable(depot, carried);
             foreach (var bay in ship.CargoBays.ToArray())
-                foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => Goods(order).Contains(((ItemInstance) stack).Data.Key)).ToArray())
-                    moved += StationServices.TryStorePart(bay, depot, stack).Sold;
+                foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => taken.Contains(((ItemInstance) stack).Data.Key)).ToArray())
+                    StationServices.TryStorePart(bay, depot, stack);
+            Saw(ship, carried.Where(good => !taken.Contains(good)));
+            ship.HaulSeen?.Refusals.RemoveAll(refusal => taken.Contains(refusal.Good.Key));
+        }
         depot.TryUndock(ship, piloted: true);
-        return moved;
+        return true;
     }
 
+    // Writes down at the To door that these goods were refused now; entries past their life are dropped.
+    private static void Saw(Ship ship, IEnumerable<CultRecordKey> refused)
+    {
+        var now = ship.Zone?.ExactTime ?? 0;
+        var seen = ship.HaulSeen ?? (ship.HaulSeen = new HaulSeen());
+        seen.Refusals.RemoveAll(refusal => now - refusal.At > RefusalLife);
+        foreach (var good in refused)
+        {
+            seen.Refusals.RemoveAll(refusal => refusal.Good.Key.Equals(good));
+            seen.Refusals.Add(new HaulRefusal { Good = new CultRecordRef<ItemData>(good), At = now });
+        }
+    }
 
     // The GalaxyZone whose live contents hold the orbit; null when none does.
     public static GalaxyZone ZoneOf(Galaxy galaxy, CultRecordKey orbit) =>
@@ -176,7 +196,7 @@ public static class HaulRun
             {
                 var station = Station(zone, orbit);
                 if (station == null || !CanCall(ship, station, order)) return seconds;
-                if (Call(ship, station) == 0) return seconds; // a call that moved nothing would repeat until the step guard
+                if (!Call(ship, station)) return seconds;
                 continue;
             }
             var origin = zone.GalaxyZone;

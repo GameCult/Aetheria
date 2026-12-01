@@ -140,3 +140,24 @@ public class HaulOrderData
 
     public static CultRecordKey KeyOf(string id) => new CultRecordKey("haul-order:" + id);
 }
+
+// What a hauler last saw at its To station's door (ruling hauler-remembers-what-it-saw): the goods of its order that were refused there and
+// when (zone time of the visit). The hauler's own knowledge, set at the door and read to choose its leg and its load; saved with it
+// (EntityPack Key 25). A refusal lives HaulRun.RefusalLife seconds.
+[MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class HaulSeen
+{
+    [JsonProperty("refusals"), Key(0)] public List<HaulRefusal> Refusals = new List<HaulRefusal>();
+
+    // A copy no later visit changes: what a pack holds and what the ship holds are never one list.
+    public HaulSeen Copy() => new HaulSeen { Refusals = Refusals.Select(refusal => new HaulRefusal { Good = refusal.Good, At = refusal.At }).ToList() };
+}
+
+[MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class HaulRefusal
+{
+    [JsonProperty("good"), Key(0)] public CultRecordRef<ItemData> Good;
+    [JsonProperty("at"), Key(1)] public double At;
+    // Element identity: minted by the cache on write; "" means unset.
+    [Key(2)] [CultElementId] public string Id = "";
+}
