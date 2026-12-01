@@ -63,7 +63,7 @@ public static class MapBeltPerf
         }, pack, new GalaxyZone { Name = "Perf", Owner = null }, null);
 
         var transforms = new float4[count];
-        var presenter = new MapPresenter(new Material[0], AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/MapAsteroid.mat"), 4, 4, 3f);
+        var presenter = new MapPresenter(AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/MapAsteroid.mat"), 4, 4, 3f);
         presenter.RegisterBelt(beltKey, transforms);
         var baseBelt = new MapBeltPerfBase(zone, zone.AsteroidBelts[beltKey], 4, 4, 3f);
 

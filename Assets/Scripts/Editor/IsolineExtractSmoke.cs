@@ -20,8 +20,8 @@ namespace Aetheria.EditorTools
     /// contours and iso-angle rays into IsolineExtractor's buffer. Each check reads the buffer back (here only; the runtime
     /// never reads back) and compares it with what the field says: the real zone's own lowered terms, judged by Zone.GetHeight,
     /// and synthetic well sets whose answer is a formula over the same records (GravityField on the records read back from
-    /// the buffer). It also writes before.png and segments.png (the minimap field through today's line shader, and the
-    /// extracted segments over the same frame) and reports the cost of an extraction; neither is gated.
+    /// the buffer). It also writes segments.png (the extracted segments over the real zone's 128 x 128 frame) and
+    /// reports the cost of an extraction; neither is gated.
     ///
     /// Renders and dispatches compute, so it needs a graphics device: run WITHOUT -nographics.
     ///   Unity -batchmode -projectPath &lt;repo&gt; -executeMethod Aetheria.EditorTools.IsolineExtractSmoke.Run -logFile &lt;path&gt;
@@ -378,6 +378,7 @@ namespace Aetheria.EditorTools
                 Guarded("along-line", AlongLine);
                 Guarded("ray window", RayWindow);
                 Guarded("overflow", Overflow);
+                Guarded("capacity guard", CapacityGuard);
 
                 EditorSceneManager.OpenScene("Assets/Scenes/ARPG.unity", OpenSceneMode.Single);
                 var settings = AssetDatabase.LoadAssetAtPath<GameSettings>("Assets/Resources/Settings.asset")
@@ -698,6 +699,22 @@ namespace Aetheria.EditorTools
             finally { Free(terms); }
         }
 
+        // The extractor's one capacity limit: the chain table may not pass 2^23 slots, so a capacity above 2^21 throws before
+        // anything is allocated, and 2^21 itself constructs (finding cut-isoline-chain-arclength.s2.capacity-guard-unpinned).
+        static void CapacityGuard()
+        {
+            const int Limit = 1 << 21;
+            try
+            {
+                new IsolineExtractor(Shader, Limit + 1).Release();
+                Fail("capacity guard", $"a capacity of {Limit + 1} constructed; the guard must refuse above {Limit}");
+            }
+            catch (ArgumentOutOfRangeException) { }
+            try { new IsolineExtractor(Shader, Limit).Release(); }
+            catch (ArgumentOutOfRangeException) { Fail("capacity guard", $"a capacity of {Limit} was refused"); }
+            Info($"capacity guard: {Limit + 1} refused, {Limit} constructs");
+        }
+
         // ---- the analytic sample ----------------------------------------------------------------------------------------------
 
         // Per sample of the grid: d against the law (truthD, Zone.GetHeight for the real zone; the CPU closed form over the same
@@ -728,37 +745,6 @@ namespace Aetheria.EditorTools
         // ---- the real zone -----------------------------------------------------------------------------------------------
 
         static Vector2 At(Orbit orbit) => new Vector2(orbit.Position.x, orbit.Position.y);
-
-        // Renders the field through a downward orthographic camera that culls layer 9 only; the world frame of the texels is
-        // asked of the camera, as GravityFieldParityVerify does.
-        static RenderTexture RenderField(Camera camera, int width, int height, out Vector2 origin, out Vector2 perTexel)
-        {
-            var target = new RenderTexture(width, height, 0, RenderTextureFormat.RFloat) { filterMode = FilterMode.Point };
-            target.Create();
-            var previousTarget = camera.targetTexture;
-            var previousMask = camera.cullingMask;
-            var previousClear = camera.clearFlags;
-            var previousColor = camera.backgroundColor;
-            camera.targetTexture = target;
-            camera.cullingMask = 1 << GravityLowering.FieldLayer;
-            camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = Color.black;
-            camera.allowHDR = false;
-            camera.allowMSAA = false;
-            camera.Render();
-            Vector2 Texel(float x, float y)
-            {
-                var p = camera.ViewportToWorldPoint(new Vector3((x + .5f) / width, (y + .5f) / height, 100f));
-                return new Vector2(p.x, p.z);
-            }
-            origin = Texel(0, 0);
-            perTexel = new Vector2(Texel(1, 0).x - origin.x, Texel(0, 1).y - origin.y);
-            camera.targetTexture = previousTarget;
-            camera.cullingMask = previousMask;
-            camera.clearFlags = previousClear;
-            camera.backgroundColor = previousColor;
-            return target;
-        }
 
         // The planet's family: sun, planet and planetoid in one 256 x 256 window; contours from depth 0 to the deepest body's
         // depth, as MapPresenter.Draw sets the map's range.
@@ -1047,32 +1033,9 @@ namespace Aetheria.EditorTools
 
         static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
-            // before.png: the ARPG scene's own Map Gravity camera draws the minimap field (as authored, 128 x 128, here over
-            // the fixture zone), and Minimap Gravity Lines.mat draws it as it does today.
-            var mapCamera = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None)
-                .FirstOrDefault(c => c.name == "Map Gravity") ?? throw new InvalidOperationException("No camera named Map Gravity in ARPG.unity.");
-            var camera = mapCamera;
-            camera.transform.position = new Vector3(ZoneCentre.x, camera.transform.position.y, ZoneCentre.y);
-            var field = RenderField(camera, 128, 128, out var origin, out var perTexel);
-            var linesAsset = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/Minimap Gravity Lines.mat")
-                ?? throw new InvalidOperationException("No Minimap Gravity Lines.mat.");
+            // segments.png: the extracted segments over the real zone's 128 x 128 frame, contours cyan and rays magenta.
+            TopFrame(ZoneCentre, ZoneHalf, 128, 128, out var origin, out var perTexel);
             var range = Math.Max(1f, orbits.Max(o => -zone.GetHeight(new float2(o.Position.x, o.Position.y))));
-            var lines = new Material(linesAsset);
-            lines.SetTexture("_DetailTex", field);
-            lines.SetFloat("_StartDepth", 0f);
-            lines.SetFloat("_DepthRange", range);
-            var picture = new RenderTexture(CaptureSize, CaptureSize, 0, RenderTextureFormat.ARGB32);
-            var previous = RenderTexture.active;
-            RenderTexture.active = picture;
-            GL.Clear(true, true, Color.black);
-            Graphics.Blit(Texture2D.whiteTexture, picture, lines);
-            var before = new Texture2D(CaptureSize, CaptureSize, TextureFormat.RGBA32, false);
-            before.ReadPixels(new Rect(0, 0, CaptureSize, CaptureSize), 0, 0);
-            before.Apply();
-            RenderTexture.active = previous;
-            File.WriteAllBytes(Path.Combine(_out, "before.png"), before.EncodeToPNG());
-
-            // segments.png: the extracted segments over the same frame, contours cyan and rays magenta.
             var levels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
             var result = Extract(terms, origin, perTexel, new Vector2Int(128, 128), levels, 1 << 18);
             var raster = new Texture2D(CaptureSize, CaptureSize, TextureFormat.RGBA32, false);
@@ -1082,12 +1045,8 @@ namespace Aetheria.EditorTools
                 Line(raster, Pixel(s.a), Pixel(s.b), IsRay(s.key) ? new Color32(255, 0, 220, 255) : new Color32(0, 170, 255, 255));
             raster.Apply();
             File.WriteAllBytes(Path.Combine(_out, "segments.png"), raster.EncodeToPNG());
-            Info($"captures: {Path.Combine(_out, "before.png")}, {Path.Combine(_out, "segments.png")}; 128 x 128 field extracted {result.Written} segments (requested {result.Requested}), frame centre {ZoneCentre}, half {camera.orthographicSize}, range {range:G6}");
-            UnityEngine.Object.DestroyImmediate(before);
+            Info($"capture: {Path.Combine(_out, "segments.png")}; 128 x 128 field extracted {result.Written} segments (requested {result.Requested}), frame centre {ZoneCentre}, half {ZoneHalf}, range {range:G6}");
             UnityEngine.Object.DestroyImmediate(raster);
-            UnityEngine.Object.DestroyImmediate(lines);
-            picture.Release();
-            UnityEngine.Object.DestroyImmediate(picture);
 
             // cost: paired interleaved medians of one Extract at 128 x 128 and at 1920 x 1080, each timed to a fence (the
             // count read back). Wall clock around the recorded dispatches and the fence; the GPU recorder only advances
@@ -1130,8 +1089,6 @@ namespace Aetheria.EditorTools
                 recorder.enabled = false;
                 small.Release();
                 large.Release();
-                field.Release();
-                UnityEngine.Object.DestroyImmediate(field);
             }
         }
 

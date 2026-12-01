@@ -88,7 +88,6 @@ public static class CapabilityPresentationSmoke
         // The scene's map: an entity registers its icon with the ZoneRenderer's presenter, so each instance carries a quad.
         var mapRenderer = new GameObject("Smoke Zone Renderer").AddComponent<ZoneRenderer>();
         mapRenderer.Settings = AssetDatabase.LoadAssetAtPath<GameSettings>("Assets/Resources/Settings.asset");
-        mapRenderer.MapGravityMaterials = new Material[0];
         Awaken(mapRenderer);
         (GameObject Object, EntityInstance Instance, TractorBeam Beam) Bound(string name, Entity entity)
         {

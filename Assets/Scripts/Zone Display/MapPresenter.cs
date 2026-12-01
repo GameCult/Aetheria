@@ -11,7 +11,7 @@ using float4 = CultMath.float4;
 using quaternion = CultMath.quaternion;
 
 // The one owner of map-space projection (ruling map-icons-placed-in-2d): where every map icon and belt asteroid is
-// drawn, its yaw, its size, its fade, and the contour's depth range. Icons are not world objects: each is a mesh,
+// drawn, its yaw, its size, its fade, and the contour's depth range (ContourRange, which IsolineView reads). Icons are not world objects: each is a mesh,
 // a material instance and an authored rotation read once from the icon child at registration (the child is then
 // destroyed), drawn every frame on the Minimap layer at the map plane from sim state through DrawAhead. Roll and
 // pitch never reach an icon, and field depth never decides whether one is seen. Both map cameras (the minimap's
@@ -46,7 +46,6 @@ public class MapPresenter
 
     private readonly List<Icon> _icons = new List<Icon>();
     private readonly Dictionary<Entity, Icon> _entityIcons = new Dictionary<Entity, Icon>();
-    private readonly Material[] _gravityMaterials;
     private readonly int _layer = LayerMask.NameToLayer("Minimap");
     private float _minimapScale = 1, _mapScreenScale, _tacticalScale;
     private bool _mapScreenOpen;
@@ -54,10 +53,9 @@ public class MapPresenter
     private readonly Vector4 _spriteSheet;
     private readonly float _asteroidSize;
 
-    public MapPresenter(Material[] gravityMaterials, Material asteroidMaterial, int spriteColumns, int spriteRows,
+    public MapPresenter(Material asteroidMaterial, int spriteColumns, int spriteRows,
         float asteroidSize)
     {
-        _gravityMaterials = gravityMaterials;
         _asteroidMaterial = asteroidMaterial;
         _spriteSheet = new Vector4(spriteColumns, spriteRows, 0, 0);
         _asteroidSize = asteroidSize;
@@ -65,6 +63,9 @@ public class MapPresenter
 
     // The icon size: the map screen's scale while it is open, else the tactical scale while the schematic shows, else
     // the minimap's zoom.
+    // The deepest drawn planet's field depth, at least 1; set by Draw.
+    public float ContourRange { get; private set; } = 1f;
+
     public float IconSize => _mapScreenOpen ? _mapScreenScale : _tacticalScale > 0 ? _tacticalScale : _minimapScale;
     public void SetTacticalScale(float scale) => _tacticalScale = scale;
     public void SetMinimapScale(float scale) => _minimapScale = scale;
@@ -190,7 +191,7 @@ public class MapPresenter
     }
 
     // Every registered icon and belt for this frame, from sim state at the drawn time; and the contour's depth range,
-    // the deepest drawn planet's field depth (the map gravity materials' normalisation, not a camera bound).
+    // the deepest drawn planet's field depth (the isolines' normalisation, not a camera bound).
     public void Draw(Zone zone, float lead)
     {
         var size = IconSize;
@@ -224,12 +225,7 @@ public class MapPresenter
             IconDraws++;
         }
 
-        var depthRange = Mathf.Max(maxDepth, 1f);
-        foreach (var material in _gravityMaterials)
-        {
-            material.SetFloat("_StartDepth", 0f);
-            material.SetFloat("_DepthRange", depthRange);
-        }
+        ContourRange = Mathf.Max(maxDepth, 1f);
 
         foreach (var belt in _belts.Values) DrawBelt(belt);
     }

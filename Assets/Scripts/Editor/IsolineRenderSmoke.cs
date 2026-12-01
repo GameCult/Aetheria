@@ -28,9 +28,10 @@ namespace Aetheria.EditorTools
     {
         const string Tag = "[IsolineRenderSmoke]";
         const float SlopeEpsilon = 1e-3f;
-        // The shipped sizes: segments the extractor and the screen scratch hold, and tile-list entries the pool holds.
-        const int ShippedSegments = 1 << 20;
-        const int ShippedPool = 1 << 22;
+        // The fixtures' sizes (hand-made segments, stress, tactical and flow): segments the extractor and the screen scratch hold,
+        // and tile-list entries the pool holds. The views' own are GameSettings.MapIsolines and MinimapIsolines.
+        const int FixtureSegments = 1 << 20;
+        const int FixturePool = 1 << 22;
 
         // Margin rule (lodur:ruling:deterministic-bound-margin): a bound sits at the geometric mean of the shipped reading and
         // the least claimed mutant's reading, at least 1.2 apart on each side. Each constant's comment gives both readings
@@ -43,6 +44,9 @@ namespace Aetheria.EditorTools
         const float PerspectiveSBound = 33.5f;
         const float WrongWayBound = 0.045f;
         const float FlowLagBound = 3.5f;
+        // Cost gate (cut isoline-wiring): Extract plus Draw per view at its shipped settings, 1.2 x the readings of 08b1a13cd
+        // (map 1920 x 1080 2.289 ms, minimap 0.329 ms; F:/aeth-wt/isoline-chain-g.IsolineRenderSmoke.log, GTX 1070 D3D11).
+        const double MapCostBound = 2.75, MinimapCostBound = 0.40;
 
         static bool _ok = true;
         static string _out;
@@ -282,7 +286,11 @@ namespace Aetheria.EditorTools
                 Guarded("flow follows depth near the real-zone saddle", () => FlowOnRealZone(zone, orbits, terms));
                 Guarded("dashes match true arclength", () => DashesMatchTrueArclength(zone, orbits, terms));
                 Guarded("stress field and the shipped pool", StressAndPool);
-                Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms));
+                var views = new IsolineExtractor.IsolineLevels(0f, ContourRange(zone, orbits), SlopeEpsilon);
+                Guarded("grid is world-anchored", () => GridIsWorldAnchored(settings, terms, views));
+                Guarded("shipped capacities hold", () => ShippedCapacitiesHold(settings, terms, views));
+                Guarded("overflow message", () => OverflowMessageNamesTheNumbers(settings, terms, views));
+                Guarded("captures and cost", () => CapturesAndCost(zone, orbits, terms, settings));
                 Info(_ok ? "PASS" : "FAIL: see errors above");
             }
             catch (Exception e)
@@ -567,7 +575,7 @@ namespace Aetheria.EditorTools
         static Frame RecordFrame(in GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size,
             IsolineExtractor.IsolineLevels levels, View view, IsolineLook look, string name, float time = 0f)
         {
-            var renderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
+            var renderer = new IsolineRenderer(ExtractShader, RenderShader, FixtureSegments, FixturePool);
             var target = HalfTarget(view.W, view.H);
             try
             {
@@ -584,7 +592,7 @@ namespace Aetheria.EditorTools
 
         static Seg[] ExtractThrough(in GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size, IsolineExtractor.IsolineLevels levels)
         {
-            var extractor = new IsolineExtractor(ExtractShader, ShippedSegments);
+            var extractor = new IsolineExtractor(ExtractShader, FixtureSegments);
             var command = new CommandBuffer { name = "IsolineSQuality" };
             try
             {
@@ -709,8 +717,8 @@ namespace Aetheria.EditorTools
                     var rayLook = IsolineLook.Default;
                     rayLook.Contour.W = 0f; rayLook.Contour.G = 0f; rayLook.Contour.Bloom = 0f; rayLook.Ray.Bloom = 0f;
                     rayLook.Ray.Period = period; rayLook.Ray.Speed = speed;
-                    var shippedFrame = Draw(view, segs, rayLook, false, levels: levels, pool: ShippedPool);
-                    var referenceFrame = Draw(view, reference, rayLook, false, levels: levels, pool: ShippedPool);
+                    var shippedFrame = Draw(view, segs, rayLook, false, levels: levels, pool: FixturePool);
+                    var referenceFrame = Draw(view, reference, rayLook, false, levels: levels, pool: FixturePool);
                     var shippedRuns = DashRuns(segs, chains, view, shippedFrame, ppx);
                     var referenceRuns = DashRuns(segs, chains, view, referenceFrame, ppx);
                     Info($"dashes {name} pose, loops included: run length px shipped {Pcts(DashRuns(segs, chains, view, shippedFrame, ppx, true))}; reference {Pcts(DashRuns(segs, chains, view, referenceFrame, ppx, true))}");
@@ -731,8 +739,8 @@ namespace Aetheria.EditorTools
                         // the operator's pictures: Soul's flow pose in the default look, shipped and reference
                         var flowLook = IsolineLook.Default;
                         flowLook.Ray.Period = period; flowLook.Ray.Speed = speed;
-                        SaveFrame("flow-after.png", Draw(view, segs, flowLook, false, levels: levels, pool: ShippedPool));
-                        SaveFrame("flow-reference.png", Draw(view, reference, flowLook, false, levels: levels, pool: ShippedPool));
+                        SaveFrame("flow-after.png", Draw(view, segs, flowLook, false, levels: levels, pool: FixturePool));
+                        SaveFrame("flow-reference.png", Draw(view, reference, flowLook, false, levels: levels, pool: FixturePool));
                     }
                 }
                 finally { view.Dispose(); }
@@ -1166,7 +1174,7 @@ namespace Aetheria.EditorTools
         // Rays only, over the real zone's saddle: raw dir against the depth change along +s judged by Zone.GetHeight.
         static void FlowOnRealZone(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
         {
-            var renderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
+            var renderer = new IsolineRenderer(ExtractShader, RenderShader, FixtureSegments, FixturePool);
             var view = Ortho(Saddle, 240f, 512, 512);
             var target = new RenderTexture(512, 512, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear) { enableRandomWrite = true, filterMode = FilterMode.Point };
             target.Create();
@@ -1259,7 +1267,7 @@ namespace Aetheria.EditorTools
         {
             var terms = IsolineExtractSmoke.WellsFrom(StressWells(out var range));
             var view = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
-            var renderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
+            var renderer = new IsolineRenderer(ExtractShader, RenderShader, FixtureSegments, FixturePool);
             var target = new RenderTexture(1920, 1080, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { enableRandomWrite = true };
             target.Create();
             var command = new CommandBuffer { name = "IsolineStress" };
@@ -1272,10 +1280,10 @@ namespace Aetheria.EditorTools
                 var stats = new uint[6];
                 renderer.Stats.GetData(stats);
                 var (_, counts) = ReadExtraction(renderer.Extractor);
-                Info($"stress 1920 x 1080: Stats [{string.Join(", ", stats)}], extraction Count [{counts[0]}, {counts[1]}] (capacity {ShippedSegments}), pool use {stats[1]} of {ShippedPool} ({stats[1] / (double)ShippedPool:P1})");
+                Info($"stress 1920 x 1080: Stats [{string.Join(", ", stats)}], extraction Count [{counts[0]}, {counts[1]}] (capacity {FixtureSegments}), pool use {stats[1]} of {FixturePool} ({stats[1] / (double)FixturePool:P1})");
                 if (stats[2] != 0) Fail("pool guard", $"the shipped pool truncated {stats[2]} entries at the stress field");
                 if (stats[4] != counts[0] || stats[5] != counts[1]) Fail("pool guard", $"Stats[4..5] {stats[4]},{stats[5]} differ from the extractor's {counts[0]},{counts[1]}");
-                if (counts[1] > ShippedSegments) Fail("pool guard", $"the stress field requests {counts[1]} segments > capacity {ShippedSegments}");
+                if (counts[1] > FixtureSegments) Fail("pool guard", $"the stress field requests {counts[1]} segments > capacity {FixtureSegments}");
                 Save("stress.png", target, 1920, 1080);
             }
             finally
@@ -1314,21 +1322,6 @@ namespace Aetheria.EditorTools
             Info($"wrote {path}");
         }
 
-        static void SaveBlit(string name, RenderTexture picture)
-        {
-            var read = new Texture2D(picture.width, picture.height, TextureFormat.RGBA32, false);
-            var previous = RenderTexture.active;
-            RenderTexture.active = picture;
-            read.ReadPixels(new Rect(0, 0, picture.width, picture.height), 0, 0);
-            read.Apply();
-            RenderTexture.active = previous;
-            var path = Path.Combine(_out, name);
-            File.WriteAllBytes(path, read.EncodeToPNG());
-            UnityEngine.Object.DestroyImmediate(read);
-            _wrote += path + "\n";
-            Info($"wrote {path}");
-        }
-
         static RenderTexture HalfTarget(int w, int h)
         {
             var t = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { enableRandomWrite = true };
@@ -1336,134 +1329,239 @@ namespace Aetheria.EditorTools
             return t;
         }
 
-        static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms)
+        // The pose cameras are ARPG.unity's own (cut isoline-wiring): the map screen's MapOverlayCamera and the minimap camera whose
+        // target is Minimap. A pose is a position over a world point, a half height and an aspect; everything else is the scene's.
+        static Camera MapPoseCamera() => UnityEngine.Object.FindFirstObjectByType<MapRenderer>(FindObjectsInactive.Include)?.MapOverlayCamera
+            ?? throw new InvalidOperationException("No MapRenderer.MapOverlayCamera in ARPG.unity.");
+
+        static Camera MinimapPoseCamera() => UnityEngine.Object.FindFirstObjectByType<ZoneRenderer>(FindObjectsInactive.Include)?.MinimapCameras
+            .FirstOrDefault(c => c.targetTexture != null && c.targetTexture.name == "Minimap")
+            ?? throw new InvalidOperationException("No minimap camera targeting Minimap in ARPG.unity.");
+
+        static Camera Pose(Camera camera, Vector2 centre, float halfHeight, float aspect)
+        {
+            camera.transform.position = new Vector3(centre.x, camera.transform.position.y, centre.y);
+            camera.orthographicSize = halfHeight;
+            camera.aspect = aspect;
+            return camera;
+        }
+
+        static Matrix4x4 ViewProjection(Camera camera) => GL.GetGPUProjectionMatrix(camera.projectionMatrix, true) * camera.worldToCameraMatrix;
+
+        // One view's frame as IsolineView draws it: the pose camera's grid at the view's CellPixels and its view-projection.
+        sealed class ViewFrame
+        {
+            public Vector2 Origin, PerTexel;
+            public Vector2Int Size;
+            public Matrix4x4 ViewProjection;
+        }
+
+        static ViewFrame FrameOf(Camera camera, Vector2Int target, int cellPixels)
+        {
+            IsolineView.Grid(camera, target, cellPixels, out var origin, out var perTexel, out var size);
+            return new ViewFrame { Origin = origin, PerTexel = perTexel, Size = size, ViewProjection = ViewProjection(camera) };
+        }
+
+        static void RecordFrame(IsolineRenderer renderer, in GravityLowering.GravityTerms terms, ViewFrame frame, IsolineExtractor.IsolineLevels levels,
+            RenderTexture target, IsolineLook look, float time = 0f)
+        {
+            var command = new CommandBuffer { name = "IsolineFrame" };
+            renderer.Record(command, terms, frame.Origin, frame.PerTexel, frame.Size, levels, frame.ViewProjection, target, look, time);
+            Graphics.ExecuteCommandBuffer(command);
+            command.Release();
+        }
+
+        // Stats of a view's frame at a pose on a renderer of the given capacities. Requested counts (Stats[5] segments, Stats[0] tile
+        // entries) keep counting past a capacity, so any capacity reads them.
+        static uint[] PoseStats(Camera camera, Vector2Int target, GameSettings.IsolineViewSettings view, in GravityLowering.GravityTerms terms,
+            IsolineExtractor.IsolineLevels levels, int segmentCapacity, int poolCapacity)
+        {
+            var renderer = new IsolineRenderer(ExtractShader, RenderShader, segmentCapacity, poolCapacity);
+            var picture = HalfTarget(target.x, target.y);
+            try
+            {
+                RecordFrame(renderer, terms, FrameOf(camera, target, view.CellPixels), levels, picture, view.Look);
+                var stats = new uint[6];
+                renderer.Stats.GetData(stats);
+                return stats;
+            }
+            finally
+            {
+                renderer.Release();
+                picture.Release();
+                UnityEngine.Object.DestroyImmediate(picture);
+            }
+        }
+
+        // Per view at its largest pose (map 3840 x 2160, minimap 256 x 256) on the real zone: the requested segments and tile entries
+        // fit within half of the capacities Settings.asset ships, so a pan or a zoom never reaches them. Logs the readings the
+        // capacities were sized from (the next power of two at or above twice each).
+        static void ShippedCapacitiesHold(GameSettings settings, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        {
+            var map = settings.MapIsolines;
+            var mini = settings.MinimapIsolines;
+            var mapStats = PoseStats(Pose(MapPoseCamera(), ZoneCentre, 1100f, 16f / 9f), new Vector2Int(3840, 2160), map, terms, levels, map.SegmentCapacity, map.PoolCapacity);
+            var miniStats = PoseStats(Pose(MinimapPoseCamera(), ZoneCentre, 1000f, 1f), new Vector2Int(256, 256), mini, terms, levels, mini.SegmentCapacity, mini.PoolCapacity);
+            static long Pow2(uint v) { long p = 1; while (p < 2L * v) p <<= 1; return p; }
+            Info($"shipped capacities: map 3840 x 2160 requested segments {mapStats[5]} (capacity {map.SegmentCapacity}, sizing rule gives {Pow2(mapStats[5])}), tile entries {mapStats[0]} (pool {map.PoolCapacity}, rule {Pow2(mapStats[0])}); " +
+                 $"minimap 256 x 256 requested segments {miniStats[5]} (capacity {mini.SegmentCapacity}, rule {Pow2(miniStats[5])}), tile entries {miniStats[0]} (pool {mini.PoolCapacity}, rule {Pow2(miniStats[0])})");
+            void Hold(string view, uint[] stats, GameSettings.IsolineViewSettings v)
+            {
+                if (stats[5] > v.SegmentCapacity / 2) Fail("shipped capacities hold", $"{view}: {stats[5]} requested segments exceed half the segment capacity {v.SegmentCapacity}");
+                if (stats[0] > v.PoolCapacity / 2) Fail("shipped capacities hold", $"{view}: {stats[0]} tile entries exceed half the pool {v.PoolCapacity}");
+                var message = IsolineView.OverflowMessage(stats, v.SegmentCapacity, v.PoolCapacity);
+                if (message != null) Fail("overflow message", $"{view}: a shipped reading overflowed: {message}");
+            }
+            Hold("map", mapStats, map);
+            Hold("minimap", miniStats, mini);
+        }
+
+        // OverflowMessage over the real zone, once with a renderer of segment capacity 100 (pool ample, so only the extraction overflows) and
+        // once with a pool of 100 (segments ample): each names requested, written, truncated and both capacities. A message that
+        // compared written to the segment capacity (written never passes it) would read null for the first.
+        static void OverflowMessageNamesTheNumbers(GameSettings settings, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        {
+            var camera = Pose(MinimapPoseCamera(), ZoneCentre, 1000f, 1f);
+            var target = new Vector2Int(256, 256);
+            var view = settings.MinimapIsolines;
+            var segments = PoseStats(camera, target, view, terms, levels, 100, 1 << 20);
+            var segmentMessage = IsolineView.OverflowMessage(segments, 100, 1 << 20);
+            Info($"overflow message at segment capacity 100: Stats [{string.Join(", ", segments)}]: {segmentMessage ?? "(null)"}");
+            if (segments[2] != 0 || segments[4] != 100) Fail("overflow message", $"the segment fixture is vacuous: truncated {segments[2]}, written {segments[4]}");
+            if (segmentMessage == null) Fail("overflow message", "a renderer of segment capacity 100 over the real zone read as no overflow");
+            else foreach (var number in new uint[] { segments[5], segments[4], 100 })
+                if (!segmentMessage.Contains(number.ToString())) Fail("overflow message", $"the segment message does not name {number}: {segmentMessage}");
+            var pool = PoseStats(camera, target, view, terms, levels, 1 << 18, 100);
+            var poolMessage = IsolineView.OverflowMessage(pool, 1 << 18, 100);
+            Info($"overflow message at pool 100: Stats [{string.Join(", ", pool)}]: {poolMessage ?? "(null)"}");
+            if (pool[2] == 0) Fail("overflow message", "the pool fixture is vacuous: nothing was truncated");
+            if (poolMessage == null) Fail("overflow message", "a pool of 100 over the real zone read as no overflow");
+            else foreach (var number in new uint[] { pool[0], pool[1], pool[2], 100 })
+                if (!poolMessage.Contains(number.ToString())) Fail("overflow message", $"the pool message does not name {number}: {poolMessage}");
+        }
+
+        // The grid is anchored to the world lattice of its step, so a pan moves no contour: the same pose and the pose moved by
+        // (0.37, 0.61) of a step give the same segments wherever both grids reach, compared bit for bit on a, b, depths, slopes and
+        // key (s is a chain property and cell a grid index: both depend on where a grid ends). Shipped reads 0 differing; the mutant
+        // takes its origin from the camera frame's first pixel centre without the snap and must read more.
+        static void GridIsWorldAnchored(GameSettings settings, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        {
+            var view = settings.MapIsolines;
+            var target = new Vector2Int(1920, 1080);
+            var camera = MapPoseCamera();
+            var extractor = new IsolineExtractor(ExtractShader, FixtureSegments);
+            try
+            {
+                void GridAt(Vector2 centre, bool snap, out Vector2 origin, out Vector2 perTexel, out Vector2Int size)
+                {
+                    Pose(camera, centre, 1100f, 16f / 9f);
+                    IsolineView.Grid(camera, target, view.CellPixels, out origin, out perTexel, out size);
+                    if (snap) return;
+                    var first = camera.ViewportToWorldPoint(new Vector3(.5f / target.x, .5f / target.y, 100f));
+                    origin = new Vector2(first.x, first.z);
+                }
+                (Vector2 lo, Vector2 hi) Reach(Vector2 o, Vector2 p, Vector2Int n)
+                {
+                    var end = o + new Vector2((n.x - 1) * p.x, (n.y - 1) * p.y);
+                    return (Vector2.Min(o, end), Vector2.Max(o, end));
+                }
+                HashSet<(Vector4, Vector4, uint)> Inside(Vector2 o, Vector2 p, Vector2Int n, Vector2 lo, Vector2 hi)
+                {
+                    var command = new CommandBuffer { name = "IsolineAnchored" };
+                    extractor.Extract(command, terms, o, p, n, levels);
+                    Graphics.ExecuteCommandBuffer(command);
+                    command.Release();
+                    var (segments, _) = ReadExtraction(extractor);
+                    bool In(Vector2 q) => q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y;
+                    return new HashSet<(Vector4, Vector4, uint)>(segments.Where(s => In(s.a) && In(s.b))
+                        .Select(s => (new Vector4(s.a.x, s.a.y, s.b.x, s.b.y), new Vector4(s.depthA, s.depthB, s.slopeA, s.slopeB), s.key)));
+                }
+                int Differing(bool snap)
+                {
+                    GridAt(ZoneCentre, snap, out var o1, out var p1, out var n1);
+                    GridAt(ZoneCentre + new Vector2(.37f * Mathf.Abs(p1.x), .61f * Mathf.Abs(p1.y)), snap, out var o2, out var p2, out var n2);
+                    var r1 = Reach(o1, p1, n1);
+                    var r2 = Reach(o2, p2, n2);
+                    var lo = Vector2.Max(r1.lo, r2.lo);
+                    var hi = Vector2.Min(r1.hi, r2.hi);
+                    var a = Inside(o1, p1, n1, lo, hi);
+                    var b = Inside(o2, p2, n2, lo, hi);
+                    var differing = a.Count(x => !b.Contains(x)) + b.Count(x => !a.Contains(x));
+                    Info($"grid anchor ({(snap ? "shipped" : "no-snap mutant")}): {a.Count} and {b.Count} segments inside both grids, {differing} differing");
+                    if (a.Count < 1000) Fail("grid is world-anchored", $"only {a.Count} segments lie inside both grids: the fixture is vacuous");
+                    return differing;
+                }
+                var shipped = Differing(true);
+                if (shipped != 0) Fail("grid is world-anchored", $"{shipped} segments differ between a pose and the pose moved by a fraction of a step");
+                if (Differing(false) == 0) Fail("grid is world-anchored", "the no-snap mutant reads 0 differing: the fixture does not separate it");
+            }
+            finally { extractor.Release(); }
+        }
+
+        static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms, GameSettings settings)
         {
             var range = ContourRange(zone, orbits);
             var levels = new IsolineExtractor.IsolineLevels(0f, range, SlopeEpsilon);
-            var look = IsolineLook.Default;
-            var minimapMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/Minimap Gravity Lines.mat") ?? throw new InvalidOperationException("No Minimap Gravity Lines.mat.");
-            var mapMaterial = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/UI/Map Gravity Lines.mat") ?? throw new InvalidOperationException("No Map Gravity Lines.mat.");
+            var map = settings.MapIsolines;
+            var mini = settings.MinimapIsolines;
 
-            // minimap: the ARPG scene's own Map Gravity camera draws the 128 x 128 field over the fixture zone
-            var sceneCamera = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None)
-                .FirstOrDefault(c => c.name == "Map Gravity") ?? throw new InvalidOperationException("No camera named Map Gravity in ARPG.unity.");
-            sceneCamera.transform.position = new Vector3(ZoneCentre.x, sceneCamera.transform.position.y, ZoneCentre.y);
-            var minimapField = RenderField(sceneCamera, 128, 128, out var miniOrigin, out var miniPerTexel);
-            sceneCamera.aspect = 1f;     // the minimap camera renders into a square texture; its matrices must say so off-target too
-            Blit(minimapMaterial, minimapField, 256, 256, range, 10f, "minimap-before.png");
-            var miniRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
+            // minimap: the ARPG scene's own minimap pose over the fixture zone, a 256 x 256 target at the shipped settings
+            var miniFrame = FrameOf(Pose(MinimapPoseCamera(), ZoneCentre, 1000f, 1f), new Vector2Int(256, 256), mini.CellPixels);
+            var miniRenderer = new IsolineRenderer(ExtractShader, RenderShader, mini.SegmentCapacity, mini.PoolCapacity);
             var miniTarget = HalfTarget(256, 256);
-            var miniVp = GL.GetGPUProjectionMatrix(sceneCamera.projectionMatrix, true) * sceneCamera.worldToCameraMatrix;
-            RecordAndSave(miniRenderer, terms, miniOrigin, miniPerTexel, new Vector2Int(128, 128), levels, miniVp, miniTarget, look, "minimap-after.png");
+            RecordFrame(miniRenderer, terms, miniFrame, levels, miniTarget, mini.Look);
+            Save("minimap-after.png", miniTarget, 256, 256);
 
-            // map screen: a screen-sized field over the same zone, ortho size = height * Scale / 2, material _Scale = Scale / 2
-            var mapView = Ortho(ZoneCentre, 1100f, 1920, 1080);
-            var mapField = RenderField(mapView.Camera, 1920, 1080, out var mapOrigin, out var mapPerTexel);
-            var mapScale = 2200f / 1080f;
-            Blit(mapMaterial, mapField, 1920, 1080, range, mapScale / 2f, "map-before.png");
-            var mapRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
+            // map screen: a 1920 x 1080 target at the shipped settings, 2200 u over the height
+            var mapFrame = FrameOf(Pose(MapPoseCamera(), ZoneCentre, 1100f, 1920f / 1080f), new Vector2Int(1920, 1080), map.CellPixels);
+            var mapRenderer = new IsolineRenderer(ExtractShader, RenderShader, map.SegmentCapacity, map.PoolCapacity);
             var mapTarget = HalfTarget(1920, 1080);
-            RecordAndSave(mapRenderer, terms, mapOrigin, mapPerTexel, new Vector2Int(1920, 1080), levels, mapView.ViewProjection, mapTarget, look, "map-after.png");
-            var (mapSegments, mapCounts) = ReadExtraction(mapRenderer.Extractor);
+            RecordFrame(mapRenderer, terms, mapFrame, levels, mapTarget, map.Look);
+            Save("map-after.png", mapTarget, 1920, 1080);
+            var (_, mapCounts) = ReadExtraction(mapRenderer.Extractor);
             var mapStats = new uint[6];
             mapRenderer.Stats.GetData(mapStats);
-            Info($"map 1920 x 1080 real zone: Stats [{string.Join(", ", mapStats)}], extraction Count [{mapCounts[0]}, {mapCounts[1]}] (capacity {ShippedSegments}); pool use {mapStats[1]} of {ShippedPool}");
-            if (mapStats[2] != 0 || mapCounts[1] > ShippedSegments) Fail("pool guard", $"map: truncated {mapStats[2]}, requested {mapCounts[1]}");
+            Info($"map 1920 x 1080 real zone: Stats [{string.Join(", ", mapStats)}], extraction Count [{mapCounts[0]}, {mapCounts[1]}] (capacity {map.SegmentCapacity}); pool use {mapStats[1]} of {map.PoolCapacity}");
+            if (mapStats[2] != 0 || mapCounts[1] > map.SegmentCapacity) Fail("pool guard", $"map: truncated {mapStats[2]}, requested {mapCounts[1]}");
             if (mapStats[4] != mapCounts[0] || mapStats[5] != mapCounts[1]) Fail("pool guard", "map: Stats[4..5] differ from the extractor's Count");
 
-            // tactical: the follow lens at pitch 55 over the zone, from a 1024 x 1024 field of it
+            // tactical: the follow lens at pitch 55 over the zone, from a 1024 x 1024 field of it (a fixture renderer: not a shipped view yet)
+            var fixture = new IsolineRenderer(ExtractShader, RenderShader, FixtureSegments, FixturePool);
             var tacticalCamera = Ortho(ZoneCentre, ZoneHalf, 1024, 1024);
             var tacticalField = RenderField(tacticalCamera.Camera, 1024, 1024, out var tOrigin, out var tPerTexel);
             var tacticalView = Tactical(new Vector2(380f, -100f), 900f, 55f, 20f, 1280, 720);
             var tacticalTarget = HalfTarget(1280, 720);
-            RecordAndSave(mapRenderer, terms, tOrigin, tPerTexel, new Vector2Int(1024, 1024), levels, tacticalView.ViewProjection, tacticalTarget, look, "tactical.png");
+            RecordAndSave(fixture, terms, tOrigin, tPerTexel, new Vector2Int(1024, 1024), levels, tacticalView.ViewProjection, tacticalTarget, IsolineLook.Default, "tactical.png");
 
             // flowing rays: six phases of one dash period around the saddle, from a 512 x 512 field
             var flowView = Ortho(Saddle, 300f, 512, 512);
             var flowField = RenderField(flowView.Camera, 512, 512, out var fOrigin, out var fPerTexel);
-            var flowLook = look;
+            var flowLook = mini.Look;
             flowLook.Ray.Period = 60f;
             flowLook.Ray.Speed = 1f;
             var flowTarget = HalfTarget(512, 512);
-            var flowRenderer = new IsolineRenderer(ExtractShader, RenderShader, ShippedSegments, ShippedPool);
             for (var phase = 0; phase < 6; phase++)
-                RecordAndSave(flowRenderer, terms, fOrigin, fPerTexel, new Vector2Int(512, 512), levels, flowView.ViewProjection, flowTarget, flowLook, $"flow-{phase}.png", phase / 6f);
+                RecordAndSave(fixture, terms, fOrigin, fPerTexel, new Vector2Int(512, 512), levels, flowView.ViewProjection, flowTarget, flowLook, $"flow-{phase}.png", phase / 6f);
 
-            Info($"cost camera field render (the path the extractor replaces), wall clock to a fence, median of 31: 128 x 128 {FieldRenderMs(sceneCamera, 128, 128):F3} ms; 1920 x 1080 {FieldRenderMs(mapView.Camera, 1920, 1080):F3} ms");
-            Cost("256 x 256 (minimap)", miniRenderer, terms, new Vector2Int(128, 128), minimapField, miniOrigin, miniPerTexel, levels, miniVp, miniTarget, look, minimapMaterial, 10f, range);
-            Cost("1920 x 1080 (map)", mapRenderer, terms, new Vector2Int(1920, 1080), mapField, mapOrigin, mapPerTexel, levels, mapView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, range);
+            Info("old path at 08b1a13cd (F:\\aeth-wt\\isoline-chain-g.IsolineRenderSmoke.log, GTX 1070 D3D11): map camera field 1.188 + blit 0.378 = 1.566 ms; minimap 0.383 + 0.079 = 0.462 ms; new path at that commit: map Extract 1.234 + renderer 1.055 = 2.289 ms, minimap 0.167 + 0.162 = 0.329 ms");
+            var miniCost = Cost("256 x 256 (minimap)", miniRenderer, terms, miniFrame, levels, miniTarget, mini.Look);
+            var mapCost = Cost("1920 x 1080 (map)", mapRenderer, terms, mapFrame, levels, mapTarget, map.Look);
+            if (mapCost > MapCostBound) Fail("cost gate", $"map Extract plus Draw {mapCost:F3} ms > {MapCostBound} ms");
+            if (miniCost > MinimapCostBound) Fail("cost gate", $"minimap Extract plus Draw {miniCost:F3} ms > {MinimapCostBound} ms");
             var stressTerms = IsolineExtractSmoke.WellsFrom(StressWells(out var stressRange));
-            var stressField = RenderField(mapView.Camera, 1920, 1080, out _, out _);   // the old material's input; it only times the blit
             var stressView = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
-            Cost("1920 x 1080 (stress)", mapRenderer, stressTerms, new Vector2Int(1920, 1080), stressField, new Vector2(.5f, .5f), Vector2.one,
-                new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon), stressView.ViewProjection, mapTarget, look, mapMaterial, mapScale / 2f, stressRange);
+            var stressFrame = new ViewFrame { Origin = new Vector2(.5f, .5f), PerTexel = Vector2.one, Size = new Vector2Int(1920, 1080), ViewProjection = stressView.ViewProjection };
+            Cost("1920 x 1080 (stress, reported not gated)", fixture, stressTerms, stressFrame, new IsolineExtractor.IsolineLevels(0f, stressRange, SlopeEpsilon), mapTarget, IsolineLook.Default);
             stressTerms.Buffer.Release();
             Info("captures:\n" + _wrote);
 
-            foreach (var r in new[] { miniRenderer, mapRenderer, flowRenderer }) r.Release();
-            foreach (var t in new[] { miniTarget, mapTarget, tacticalTarget, flowTarget, minimapField, mapField, tacticalField, flowField, stressField })
+            foreach (var r in new[] { miniRenderer, mapRenderer, fixture }) r.Release();
+            foreach (var t in new[] { miniTarget, mapTarget, tacticalTarget, flowTarget, tacticalField, flowField })
             {
                 t.Release();
                 UnityEngine.Object.DestroyImmediate(t);
             }
-            mapView.Dispose(); tacticalCamera.Dispose(); tacticalView.Dispose(); flowView.Dispose(); stressView.Dispose();
-        }
-
-        // Wall clock of one camera render of the gravity field (the path the extractor replaces) into an RFloat target of the same
-        // size, timed to a 1 pixel readback: median of 31 after 2 warm-ups.
-        static double FieldRenderMs(Camera camera, int w, int h)
-        {
-            var target = new RenderTexture(w, h, 0, RenderTextureFormat.RFloat) { filterMode = FilterMode.Point };
-            target.Create();
-            var previousTarget = camera.targetTexture;
-            var previousMask = camera.cullingMask;
-            var previousClear = camera.clearFlags;
-            var previousColour = camera.backgroundColor;
-            camera.targetTexture = target;
-            camera.cullingMask = 1 << GravityLowering.FieldLayer;
-            camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = Color.black;
-            var one = new Texture2D(1, 1, TextureFormat.RFloat, false);
-            var times = new List<double>();
-            for (var i = -2; i < 31; i++)
-            {
-                var clock = Stopwatch.StartNew();
-                camera.Render();
-                var previous = RenderTexture.active;
-                RenderTexture.active = target;
-                one.ReadPixels(new Rect(0, 0, 1, 1), 0, 0);
-                RenderTexture.active = previous;
-                clock.Stop();
-                if (i >= 0) times.Add(clock.Elapsed.TotalMilliseconds);
-            }
-            camera.targetTexture = previousTarget;
-            camera.cullingMask = previousMask;
-            camera.clearFlags = previousClear;
-            camera.backgroundColor = previousColour;
-            UnityEngine.Object.DestroyImmediate(one);
-            target.Release();
-            UnityEngine.Object.DestroyImmediate(target);
-            return Median(times);
-        }
-
-        // Today's look: the field through a gravity-lines material into an ARGB32 target.
-        static void Blit(Material asset, RenderTexture field, int w, int h, float range, float scale, string name)
-        {
-            var lines = new Material(asset);
-            lines.SetTexture("_DetailTex", field);
-            lines.SetFloat("_StartDepth", 0f);
-            lines.SetFloat("_DepthRange", range);
-            lines.SetFloat("_Scale", scale);
-            var picture = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32);
-            var previous = RenderTexture.active;
-            RenderTexture.active = picture;
-            GL.Clear(true, true, Color.black);
-            Graphics.Blit(Texture2D.whiteTexture, picture, lines);
-            RenderTexture.active = previous;
-            SaveBlit(name, picture);
-            picture.Release();
-            UnityEngine.Object.DestroyImmediate(picture);
-            UnityEngine.Object.DestroyImmediate(lines);
+            tacticalCamera.Dispose(); tacticalView.Dispose(); flowView.Dispose(); stressView.Dispose();
         }
 
         static void RecordAndSave(IsolineRenderer renderer, in GravityLowering.GravityTerms terms, Vector2 origin, Vector2 perTexel, Vector2Int size,
@@ -1476,29 +1574,22 @@ namespace Aetheria.EditorTools
             Save(name, target, target.width, target.height);
         }
 
-        // GPU time per kernel and Extract. The recorder reads 0 in batchmode (no frame loop), so each pass is timed to a fence
-        // (a Stats readback) on the wall clock: the kernels are recorded as prefixes (0..6 of Args Clear Bin Scan Scatter Shade),
-        // each prefix repeated Reps times in one command buffer, and a kernel's cost is the paired difference of two
-        // neighbouring prefixes in the same iteration. Median of 31 interleaved iterations, ms per pass; the old material blit
-        // at the same size is timed beside them through a 1 pixel readback.
-        static void Cost(string label, IsolineRenderer renderer, GravityLowering.GravityTerms terms, Vector2Int size, RenderTexture field, Vector2 origin, Vector2 perTexel,
-            IsolineExtractor.IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, IsolineLook look,
-            Material oldMaterial, float oldScale, float oldRange)
+        // GPU time per kernel, Extract and Extract plus Draw at a view's shipped settings. The recorder reads 0 in batchmode (no frame
+        // loop), so each pass is timed to a fence (a Stats readback) on the wall clock: the kernels are recorded as prefixes (0..6 of
+        // Args Clear Bin Scan Scatter Shade), each prefix repeated Reps times in one command buffer, and a kernel's cost is the paired
+        // difference of two neighbouring prefixes in the same iteration. Median of 31 interleaved iterations, ms per pass. Returns the
+        // Extract median plus the renderer total, the definition of the 08b1a13cd readings the gate is set from (each one fenced);
+        // the same two recorded in one pass (renderer.Record, one fence) are reported beside it.
+        static double Cost(string label, IsolineRenderer renderer, GravityLowering.GravityTerms terms, ViewFrame frame, IsolineExtractor.IsolineLevels levels,
+            RenderTexture target, IsolineLook look)
         {
             const int Reps = 8, Iterations = 31;
-            var blitTarget = new RenderTexture(target.width, target.height, 0, RenderTextureFormat.ARGB32);
-            var lines = new Material(oldMaterial);
-            lines.SetTexture("_DetailTex", field);
-            lines.SetFloat("_StartDepth", 0f);
-            lines.SetFloat("_DepthRange", oldRange);
-            lines.SetFloat("_Scale", oldScale);
-            var one = new Texture2D(1, 1, TextureFormat.RGBA32, false);
             var recorder = Recorder.Get("IsolineRender");
             recorder.enabled = true;
             var scratch = new uint[6];
             // fill the buffers once so the kernel prefixes have segments
             var fill = new CommandBuffer();
-            renderer.Extractor.Extract(fill, terms, origin, perTexel, size, levels);
+            renderer.Extractor.Extract(fill, terms, frame.Origin, frame.PerTexel, frame.Size, levels);
             Graphics.ExecuteCommandBuffer(fill);
             fill.Release();
 
@@ -1514,30 +1605,23 @@ namespace Aetheria.EditorTools
                 return clock.Elapsed.TotalMilliseconds / Reps;
             }
             void StatsFence() => renderer.Stats.GetData(scratch);
-            void PixelFence()
-            {
-                var previous = RenderTexture.active;
-                RenderTexture.active = blitTarget;
-                one.ReadPixels(new Rect(0, 0, 1, 1), 0, 0);
-                RenderTexture.active = previous;
-            }
             var prefixes = Enumerable.Range(0, 7).Select(_ => new List<double>()).ToArray();
             var extract = new List<double>();
-            var blit = new List<double>();
+            var full = new List<double>();
             var sampleAlone = new List<double>();
             for (var iteration = -2; iteration < Iterations; iteration++)
             {
                 for (var k = 0; k <= 6; k++)
                 {
                     var stop = k;
-                    var t = Time(c => renderer.Draw(c, renderer.Extractor.Segments, renderer.Extractor.Count, levels, viewProjection, target, look, 0f, false, 0, stop), StatsFence);
+                    var t = Time(c => renderer.Draw(c, renderer.Extractor.Segments, renderer.Extractor.Count, levels, frame.ViewProjection, target, look, 0f, false, 0, stop), StatsFence);
                     if (iteration >= 0) prefixes[k].Add(t);
                 }
                 // Sample alone first: it clears Count, so the full Extract after it leaves the segments the next prefixes draw
-                var sa = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels, IsolineExtractor.Stage.Sample), () => renderer.Extractor.Count.GetData(new uint[2]));
-                var e = Time(c => renderer.Extractor.Extract(c, terms, origin, perTexel, size, levels), () => renderer.Extractor.Count.GetData(new uint[2]));
-                var b = Time(c => c.Blit(Texture2D.whiteTexture, blitTarget, lines), PixelFence);
-                if (iteration >= 0) { extract.Add(e); blit.Add(b); sampleAlone.Add(sa); }
+                var sa = Time(c => renderer.Extractor.Extract(c, terms, frame.Origin, frame.PerTexel, frame.Size, levels, IsolineExtractor.Stage.Sample), () => renderer.Extractor.Count.GetData(new uint[2]));
+                var e = Time(c => renderer.Extractor.Extract(c, terms, frame.Origin, frame.PerTexel, frame.Size, levels), () => renderer.Extractor.Count.GetData(new uint[2]));
+                var f = Time(c => renderer.Record(c, terms, frame.Origin, frame.PerTexel, frame.Size, levels, frame.ViewProjection, target, look, 0f), StatsFence);
+                if (iteration >= 0) { extract.Add(e); full.Add(f); sampleAlone.Add(sa); }
             }
             var names = new[] { "Args", "Clear", "Bin", "Scan", "Scatter", "Shade" };
             var parts = new List<string>();
@@ -1550,12 +1634,11 @@ namespace Aetheria.EditorTools
                 parts.Add($"{names[k - 1]} {m:F3}");
             }
             var total = Median(prefixes[6].Select((v, i) => v - prefixes[0][i]).ToList());
-            Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3} (Sample alone {Median(sampleAlone):F3}); old material blit {Median(blit):F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
+            var recordMs = Median(full);
+            var extractMs = Median(extract);
+            Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3} (Sample alone {Median(sampleAlone):F3}); Extract plus Draw {extractMs + total:F3} (sum of the two medians, the definition of the 08b1a13cd readings), recorded in one pass {recordMs:F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
             recorder.enabled = false;
-            blitTarget.Release();
-            UnityEngine.Object.DestroyImmediate(blitTarget);
-            UnityEngine.Object.DestroyImmediate(lines);
-            UnityEngine.Object.DestroyImmediate(one);
+            return extractMs + total;
         }
     }
 }

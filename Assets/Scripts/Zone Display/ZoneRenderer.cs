@@ -45,7 +45,6 @@ public class ZoneRenderer : MonoBehaviour
     public ItemPickup WeaponPickup;
     public MineInstance MinePrefab;
     public VapourCloudInstance CloudPrefab;
-    public Material[] MapGravityMaterials;
     // The gravity field's material (Brushes/Gravity Field): GravityLowering makes the one quad that draws it.
     public Material GravityField;
 
@@ -104,6 +103,8 @@ public class ZoneRenderer : MonoBehaviour
 
     // The one owner of map-space projection: every map icon and belt sprite is drawn by it.
     public MapPresenter Map { get; private set; }
+    // The gravity terms Update lowered at the drawn time; IsolineView extracts the map's and minimap's isolines from them.
+    public GravityLowering.GravityTerms Terms { get; private set; }
     public Zone Zone { get; private set; }
     public ItemManager ItemManager { get; set; }
 
@@ -172,13 +173,12 @@ public class ZoneRenderer : MonoBehaviour
             foreach (var camera in MinimapCameras)
                 camera.orthographicSize = value;
             Map.SetMinimapScale(value * Settings.MinimapIconSize);
-            // MinimapGravityQuad.transform.localScale = value * 2 * Vector3.one;
         }
     }
 
     void Awake()
     {
-        Map = new MapPresenter(MapGravityMaterials, MapAsteroidMaterial, AsteroidSpritesheetWidth,
+        Map = new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
             AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
     }
 
@@ -578,7 +578,7 @@ public class ZoneRenderer : MonoBehaviour
     {
         if (!ActionGameManager.RunLive) return;
         var lead = ActionGameManager.Clock.Lead;
-        GravityLowering.Lower(Zone, lead, ref _gravityWells);
+        Terms = GravityLowering.Lower(Zone, lead, ref _gravityWells);
         foreach (var loot in _floatingItems.Values)
         {
             loot.ViewOrigin = DrawAhead.Position(PerspectiveEntity, lead);
@@ -634,10 +634,6 @@ public class ZoneRenderer : MonoBehaviour
             wormhole.icon.gameObject.SetActive(distance > _minimapDistance);
             wormhole.icon.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(difference.y, difference.x) * Mathf.Rad2Deg - 90);
         }
-
-        // var gravPos = MinimapGravityQuad.transform.position;
-        // MinimapGravityQuad.transform.position = gravPos;
-        // MinimapTintQuad.transform.position = gravPos - Vector3.up*10;
     }
 }
 
