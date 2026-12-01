@@ -1368,10 +1368,11 @@ public static class InventoryGridParityCapture
 
     // ---- The live panel against the golden -----------------------------------------------------------------------------
 
-    // The bound on a cell rect or the temperature display's rect against the golden, in page canvas units. The shipped reading is 0 (rects
-    // are the same floats as the sprite panels', or within the float spacing near 1000, 6e-5), taken as 1e-4; mutant temperature-anchor-0
-    // moves the display one cell, 8 units at the HUD's smallest cell. lodur:ruling:deterministic-bound-margin: sqrt(1e-4 x 8) = 0.028.
-    private const float RectBound = .028f;
+    // The bound on a cell rect or the temperature display's rect against the golden, in page canvas units. The shipped worst reading is
+    // 2.4e-4 (cell rects 1.2e-4: float spacing near 1000 is 6e-5; the HUD's temperature rect at 2560 wide); mutant temperature-anchor-0 moves
+    // the display one cell, 8.0 units at the HUD's smallest cell (32 at the menu's). lodur:ruling:deterministic-bound-margin: sqrt(2.4e-4 x
+    // 8.0) = 0.044, a separation of 183 on each side.
+    private const float RectBound = .044f;
 
     [Serializable] private sealed class GoldenCell
     {
