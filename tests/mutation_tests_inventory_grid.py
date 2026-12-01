@@ -163,6 +163,8 @@ def run_switch(golden: str, only: list[str]) -> int:
         failures.append("switch control: expected exit 0 and PASS on the unmutated tree")
     print(f"switch control: exit {code}")
     for name, (arg, edit, kills) in SWITCH_MUTANTS.items():
+        if only and name not in only:
+            continue
         print(f"\n=== switch mutant {name} (killed by: {kills}) ===")
         original = replace_unique(*edit) if edit else None
         try:
