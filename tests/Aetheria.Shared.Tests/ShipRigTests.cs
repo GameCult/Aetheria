@@ -247,6 +247,31 @@ public sealed class ShipRigTests : IDisposable
     private static Node[] Reparent(string name, string parent) =>
         RigNodes.Select(node => node.Name == name ? node with { Parent = parent } : node).ToArray();
 
+    // The assembly "A": the gun's cell is its region, its root anchor "aroot" names joint arm, which sweeps the assembly's whole arc.
+    private static void WithAssembly(ShipParts ship)
+    {
+        var arm = ship.Visual.Joints.Single(joint => joint.Id == "arm");
+        (arm.Min[0], arm.Max[0]) = (-90f, 90f);
+        var gun = ship.Hull.Hardpoints.Single(hardpoint => hardpoint.Transform == "gun");
+        var region = new Shape(1, 1);
+        region.Cells[0, 0] = true;
+        ship.Hull.Assemblies.Add(new AssemblyData { Id = "A", Position = gun.Position, Shape = region, Min = -60f, Max = 60f, Slew = 30f });
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "A", Role = "assembly-root", ModelNodeId = "aroot", Joint = "arm" });
+    }
+
+    private static readonly Node[] AssemblyNodes = RigNodes.Append(new Node("aroot", "aroot", "arm")).ToArray();
+
+    // Bind's nearest-joint rule applies to an assembly's root as it does to a mount (Soul s1 B1-B4).
+    [Fact]
+    public void BindHoldsAnAssemblyRootToTheNearestJointAboveItsNode()
+    {
+        ShipModCatalog.ReadPackage(Package(WithAssembly, AssemblyNodes));
+        const string rule = "assembly root A must name the nearest joint above its model node as its Joint";
+        Assert.Contains(rule, BindRefusal(Package(WithAssembly, AssemblyNodes.Select(node => node.Name == "aroot" ? node with { Parent = null } : node).ToArray())));
+        Assert.Contains(rule, BindRefusal(Package(WithAssembly, AssemblyNodes.Select(node => node.Name == "aroot" ? node with { Parent = "elbow" } : node).ToArray())));
+        Assert.Contains(rule, BindRefusal(Package(ship => { WithAssembly(ship); ship.Visual.Anchors.Single(anchor => anchor.Id == "A").Joint = "elbow"; }, AssemblyNodes)));
+    }
+
     [Fact]
     public void BindAcceptsARigTheModelHasEvenWithAnUntaggedNodeBetween()
     {

@@ -190,9 +190,108 @@ public sealed class AssemblyTests
         var ship = Fixture();
         ship.Visual.Joints.Single(joint => joint.Id == "root").Min[0] = -60f;
         ship.Visual.Joints.Single(joint => joint.Id == "root").Max[0] = 59f;
-        Assert.Contains("joint root chain reaches 119 degrees of yaw, short of the 120 degree arc of assembly A", Refusal(ship));
+        Assert.Contains("joint root chain sweeps yaw -60 to 59, short of the -60 to 60 arc of assembly A", Refusal(ship));
         ship.Visual.Joints.Single(joint => joint.Id == "root").Max[0] = 60f;
         ship.Validate();
+    }
+
+    // The assembly's arc is a range, not a span: 0..90 is no 90 degrees of a joint that sweeps -45..45.
+    [Fact]
+    public void TheRootJointMustSweepTheArcRangeNotOnlyItsSpan()
+    {
+        var ship = Fixture();
+        var root = ship.Visual.Joints.Single(joint => joint.Id == "root");
+        (root.Min[0], root.Max[0]) = (-45f, 45f);
+        (Only(ship).Min, Only(ship).Max) = (-45f, 45f);
+        ship.Validate();
+        (Only(ship).Min, Only(ship).Max) = (0f, 90f);
+        Assert.Contains("chain sweeps yaw -45 to 45, short of the 0 to 90 arc of assembly A", Refusal(ship));
+        (Only(ship).Min, Only(ship).Max) = (-90f, 0f);
+        Assert.Contains("short of the -90 to 0 arc", Refusal(ship));
+        // A joint whose axis points down turns the other way: its 0..90 is yaw -90..0, and its -90..0 is yaw 0..90.
+        root.Axes = new[] { 0f, -1f, 0f };
+        (Only(ship).Min, Only(ship).Max) = (-90f, 0f);
+        (root.Min[0], root.Max[0]) = (0f, 90f);
+        ship.Validate();
+        (root.Min[0], root.Max[0]) = (-90f, 0f);
+        Assert.Contains("chain sweeps yaw 0 to 90, short of the -90 to 0 arc", Refusal(ship));
+    }
+
+    // A member's motion composes on top of the assembly's pose: its own reach is its own joints', never the root's
+    // (Soul s1 P1 and P1b).
+    [Fact]
+    public void AMembersReachIsItsOwnJointsAndNotTheAssembliesYaw()
+    {
+        var gun = Fixture();
+        var gj = gun.Visual.Joints.Single(joint => joint.Id == "gj");
+        (gj.Min[0], gj.Max[0]) = (0f, 0f);
+        Assert.Contains("joint gj chain reaches 0 degrees of yaw, short of the 90 degree firing arc of g0", Refusal(gun));
+        (gj.Min[0], gj.Max[0]) = (-45f, 44f);
+        Assert.Contains("reaches 89 degrees", Refusal(gun));
+        (gj.Min[0], gj.Max[0]) = (-45f, 45f);
+        gun.Validate();
+
+        var row = Fixture();
+        var tj = row.Visual.Joints.Single(joint => joint.Id == "tj");
+        (tj.Min[0], tj.Max[0]) = (0f, 0f);
+        Assert.Contains("joint tj chain reaches 0 degrees of yaw, short of the 90 degree gimbal arc of t0", Refusal(row));
+    }
+
+    [Fact]
+    public void AssembliesMembershipNeedsEveryCellInTheRegion()
+    {
+        var ship = Fixture();
+        var across = new HardpointData { Type = HardpointType.Thruster, Position = new int2(1, 0), Shape = new Shape(2, 1), Transform = "x" };
+        across.Shape.Cells[0, 0] = across.Shape.Cells[1, 0] = true;
+        Assert.Null(Assemblies.Of(ship.Hull, across));
+    }
+
+    [Fact]
+    public void ASpanOverATurnIsRefusedHoweverLittle()
+    {
+        var ship = Fixture();
+        (Only(ship).Min, Only(ship).Max) = (-180f, 180.25f);
+        Assert.Contains("at most 360", Refusal(ship));
+    }
+
+    [Fact]
+    public void EachAssemblyNeedsItsOwnRootAnchorAndItsOwnActuator()
+    {
+        // B's root is missing: A's root is no root of B.
+        var ship = Fixture();
+        ship.Hull.Shape = new Shape(4, 1);
+        for (var x = 0; x < 4; x++) ship.Hull.Shape.Cells[x, 0] = true;
+        ship.Hull.Assemblies.Add(new AssemblyData { Id = "B", Position = new int2(3, 0), Shape = new Shape(), Min = -10f, Max = 10f, Slew = 5f });
+        Assert.Contains("assembly B needs an assembly-root anchor of that id", Refusal(ship));
+
+        // Two roots on one joint are two actuators, and B's root may not hang under A's root joint.
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "B", Role = "assembly-root", ModelNodeId = "B-root", Joint = "root" });
+        Assert.Contains("joint root carries more than one actuator (A and B)", Refusal(ship));
+        ship.Visual.Joints.Add(Joint("bj", "root", -45f, 45f));
+        ship.Visual.Anchors.Single(anchor => anchor.Id == "B").Joint = "bj";
+        Assert.Contains("reaches through joint root", Refusal(ship));
+        ship.Visual.Joints.Single(joint => joint.Id == "bj").Parent = null;
+        ship.Validate();
+    }
+
+    [Fact]
+    public void OnlyTheAssemblyRootRoleIsExemptFromTheMountRule()
+    {
+        foreach (var role in new[] { "weapon-mount", "thruster-emitter", "radiator-mesh" })
+        {
+            var ship = Fixture();
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "loose", Role = role, ModelNodeId = "loose" });
+            Assert.Contains("must be the mount of a hardpoint", Refusal(ship));
+        }
+        foreach (var role in new[] { "Assembly-Root", "assembly-root ", "assembly_root" })
+        {
+            var ship = Fixture();
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "loose", Role = role, ModelNodeId = "loose" });
+            Assert.Contains("unknown role", Refusal(ship));
+        }
+        var shared = Fixture();
+        shared.Hull.Hardpoints.Add(new HardpointData { Type = HardpointType.Hull, Position = new int2(1, 0), Shape = new Shape(), Transform = "A" });
+        Refusal(shared);
     }
 
     [Fact]
