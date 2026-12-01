@@ -46,7 +46,7 @@ public sealed partial class RunStartTests
         Assert.Equal(1, visits);
         Assert.Equal(0, Held(new[] { leg.To }, leg.Good));
         Assert.NotNull(leg.Hauler.HaulSeen);
-        Assert.Contains(leg.Hauler.HaulSeen.Refusals, refusal => refusal.Good.Key.Equals(leg.Good));
+        Assert.Contains(leg.Hauler.HaulSeen.Sights, refusal => refusal.Good.Key.Equals(leg.Good));
         Assert.Equal(0, Held(new[] { leg.Hauler }, leg.Good));
         Assert.Equal(before, Held(new[] { leg.From }, leg.Good));
         Assert.Same(leg.FromZone.Contents, leg.Hauler.Zone);
@@ -84,14 +84,25 @@ public sealed partial class RunStartTests
         var zone = leg.FromZone.Contents;
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(a), Quantity = 1 }));
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(b), Quantity = 1 }));
-        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(a), At = zone.ExactTime } } };
+        leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(a), At = zone.ExactTime, Left = 1 } } };
         Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
         foreach (var bay in leg.Hauler.CargoBays)
             foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(b)).ToArray())
                 bay.Remove((ItemInstance) stack);
         Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
-        leg.Hauler.HaulSeen.Refusals[0].At = zone.ExactTime - HaulRun.RefusalLife - 1;
-        Assert.Equal(leg.To.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        // A sight does not expire under its own cargo: the trip home outlasts its life and the hauler goes on home with what it carries.
+        leg.Hauler.HaulSeen.Sights[0].At = zone.ExactTime - 601;
+        Assert.Equal(leg.From.OrbitData, HaulRun.Leg(leg.Hauler, leg.Order));
+        Assert.Equal(600, HaulRun.SightLife);
+        // At From the unload gives it back and starts the clock; a sight older than 600 s that the hold no longer carries is no refusal.
+        leg.Hauler.HaulSeen.Sights[0].At = zone.ExactTime - 601;
+        Stock(leg.From, a, 1);
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        Assert.Equal(0, Held(new[] { leg.Hauler }, a));
+        Assert.Equal(zone.ExactTime, leg.Hauler.HaulSeen.Sights[0].At);
+        Assert.Contains(a, HaulRun.Refused(leg.Hauler, leg.Order));
+        leg.Hauler.HaulSeen.Sights[0].At = zone.ExactTime - 601;
+        Assert.DoesNotContain(a, HaulRun.Refused(leg.Hauler, leg.Order));
     }
 
     // What a hauler gives back at From lands where the From's outputs land (OutputBays: its silo) and nowhere else: with the silo full but
@@ -110,7 +121,7 @@ public sealed partial class RunStartTests
         silos.First(bay => bay.Cargo.ContainsKey((ItemInstance) freed)).Remove((ItemInstance) freed);
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = max }));
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 2 }));
-        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(good), At = leg.FromZone.Contents.ExactTime } } };
+        leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(good), At = leg.FromZone.Contents.ExactTime, Left = 1 } } };
         var stock = leg.From.CargoBays.Where(bay => !(bay.Data is SiloData)).Sum(bay => bay.Count(good));
         var silo = silos.Sum(bay => bay.Count(good));
         Assert.True(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order));
@@ -144,35 +155,80 @@ public sealed partial class RunStartTests
     {
         var (_, _, legs) = SeededRegion(1, quiet: true);
         var leg = legs.First();
-        leg.Hauler.HaulSeen = new HaulSeen { Refusals = { new HaulRefusal { Good = new CultRecordRef<ItemData>(leg.Good), At = 123.5 } } };
+        leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(leg.Good), At = 123.5, Took = 4, Left = 2 } } };
         var pack = EntitySerializer.Pack(leg.Hauler);
-        leg.Hauler.HaulSeen.Refusals[0].At = 999;
+        leg.Hauler.HaulSeen.Sights[0].At = 999;
         var restored = (Ship) EntitySerializer.Unpack(_items, leg.FromZone.Contents, pack);
-        var refusal = Assert.Single(restored.HaulSeen.Refusals);
-        Assert.Equal((leg.Good, 123.5), (refusal.Good.Key, refusal.At));
+        var refusal = Assert.Single(restored.HaulSeen.Sights);
+        Assert.Equal((leg.Good, 123.5, 4, 2), (refusal.Good.Key, refusal.At, refusal.Took, refusal.Left));
         Assert.NotSame(pack.HaulSeen, restored.HaulSeen);
     }
 
-    // No ping-pong: over 24 sim h on seed 2 the haulers cross wormholes 4262 times shipped (Starfire, Debug; the live read of h3 gave 1558: a
-    // hauler learning at the door spends a round trip every refusal life), not by the
-    // hundred thousand a memory-less own-zone read gave (131398, Soul's mutant r5). Bound by the margin rule: sqrt(4262 * 131398) = 23665, 5.5
-    // from each. Counted as admissions of a hauler into a zone it was not in.
-    private const int TransferBound = 23665;
+    // The visit writes down what the door took and refused, and when: with the To bays free the hauler delivers, the sight reads the units it
+    // gave and none refused, dated by the To zone's clock, and a delivered good is no refusal.
     [Fact]
-    public void WormholeTransfersStayNearTheBase()
+    public void AVisitWritesWhatTheDoorTookAndWhen()
+    {
+        var (galaxy, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 2);
+        RegionClock.Advance(galaxy, null, 1000);
+        Stock(leg.From, leg.Good, 10);
+        var before = Held(new[] { leg.To }, leg.Good);
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        var carried = Held(new[] { leg.Hauler }, leg.Good);
+        HaulRun.Fly(leg.Hauler, 6000, null, AllZones(galaxy));
+        var delivered = Held(new[] { leg.To }, leg.Good) - before;
+        Assert.True(delivered > 0);
+        var sight = leg.Hauler.HaulSeen.Sights.First(candidate => candidate.Good.Key.Equals(leg.Good));
+        Assert.Equal((delivered, 0), (sight.Took, sight.Left));
+        Assert.Equal(leg.ToZone.Contents.ExactTime, sight.At);
+        Assert.Equal(carried, delivered + Held(new[] { leg.Hauler }, leg.Good));
+        Assert.DoesNotContain(leg.Good, HaulRun.Refused(leg.Hauler, leg.Order));
+    }
+
+    // A hauler loads toward what the door took on its last visit, not a whole hold: with a fresh sight of 3 units taken, a call at a From that
+    // holds twenty loads three; with no sight it loads what the hold takes.
+    [Fact]
+    public void ALoadFollowsWhatTheDoorTook()
+    {
+        var (_, _, legs) = SeededRegion(1, quiet: true);
+        var leg = legs.First(candidate => candidate.Path.Length >= 2);
+        Stock(leg.From, leg.Good, 20);
+        leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(leg.Good), At = leg.FromZone.Contents.ExactTime, Took = 3 } } };
+        Assert.True(HaulRun.Call(leg.Hauler, leg.From));
+        Assert.Equal(3, Held(new[] { leg.Hauler }, leg.Good));
+        Assert.False(HaulRun.CanCall(leg.Hauler, leg.From, leg.Order) && Held(new[] { leg.Hauler }, leg.Good) >= 3 && HaulRun.Leg(leg.Hauler, leg.Order).Equals(leg.From.OrbitData));
+    }
+
+    // No ping-pong: over 24 sim h on seed 2 a hauler never turns straight back through the wormhole it came by without a call between (the
+    // refusal expiring under its own cargo made it do so 238 times). Counted per hauler from the admissions into zones and its docks.
+    // Bound (margin rule): 1518 wormhole transfers shipped on seed 2 over 24 sim h; the refusal expiring under its cargo gave 4262.
+    // sqrt(1518 * 4262) = 2543, 1.7 from each.
+    private const int TransferBound = 2543;
+
+    [Fact]
+    public void NoHaulerTurnsBackWithoutACall()
     {
         var (galaxy, _, legs) = SeededRegion(2);
-        var last = legs.ToDictionary(leg => leg.Hauler, leg => leg.FromZone.Contents);
+        var path = legs.ToDictionary(leg => leg.Hauler, leg => new List<Zone> { leg.FromZone.Contents });
+        var called = legs.ToDictionary(leg => leg.Hauler, leg => false);
+        var turns = 0;
         var transfers = 0;
+        foreach (var leg in legs) leg.Hauler.Docked.Subscribe(_ => called[leg.Hauler] = true);
         foreach (var zone in galaxy.Zones.Select(candidate => candidate.Contents))
         {
             var member = zone;
             member.Entities.ObserveAdd().Subscribe(add =>
             {
-                if (add.Value is Ship ship && last.TryGetValue(ship, out var was) && was != member) { transfers++; last[ship] = member; }
+                if (!(add.Value is Ship ship) || !path.TryGetValue(ship, out var visited) || visited[visited.Count - 1] == member) return;
+                transfers++;
+                if (visited.Count >= 2 && visited[visited.Count - 2] == member && !called[ship]) turns++;
+                visited.Add(member);
+                called[ship] = false;
             });
         }
         AdvanceBy(galaxy, null, 0, 24 * 3600);
+        Assert.Equal(0, turns);
         Assert.InRange(transfers, 1, TransferBound);
     }
 }

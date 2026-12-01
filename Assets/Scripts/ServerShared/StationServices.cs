@@ -144,14 +144,22 @@ public static class StationServices
     // The bays where the station's outputs land (StationWants.OutputBays: its silo, or every bay with no silo) giving the ship the units of
     // `goods` they hold, as far as the ship's bays take them. The one writer of a station-to-hauler move; a hauler docks to call it (ruling
     // docking-is-enclosed-bays). Returns the units moved.
-    public static int Load(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship)
+    public static int Load(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship, Func<CultRecordKey, int> allowance = null)
     {
         var into = ship.CargoBays.ToArray();
         var loaded = 0;
         foreach (var good in goods)
+        {
+            var left = allowance?.Invoke(good) ?? int.MaxValue;
             foreach (var bay in StationWants.OutputBays(station, good).ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(good)).ToArray())
-                    loaded += MoveParts(bay, into, stack, null);
+                {
+                    if (left <= 0) break;
+                    var moved = MoveParts(bay, into, stack, null, left);
+                    loaded += moved;
+                    left -= moved;
+                }
+        }
         return loaded;
     }
 
