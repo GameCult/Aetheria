@@ -33,6 +33,8 @@ public sealed class RegionStation
     public List<RegionFacility> Facilities = new List<RegionFacility>();
     // Units held of each good any facility here makes, at the start and at the end of the horizon.
     public SortedDictionary<string, (int Start, int End)> Held = new SortedDictionary<string, (int, int)>(StringComparer.Ordinal);
+    // Units held at the end of each good the station draws (every bay) and the units it will hold of it (StationWants.Holding).
+    public SortedDictionary<string, (int Held, int Holding)> Inputs = new SortedDictionary<string, (int, int)>(StringComparer.Ordinal);
 }
 
 // One (faction, kind) of the region's non-entrance stations: how many, and the depth toward the gate they sit at.
@@ -205,6 +207,12 @@ public static class EconomyRegion
                 var name = Good(tracked[s].outputs[o]);
                 tracked[s].station.Held[name] = (tracked[s].station.Held[name].Start, heldLast[s][o]);
             }
+        foreach (var (station, entity, _, _) in tracked)
+        {
+            var end = new EntityHold(entity);
+            foreach (var (good, holding) in StationWants.Holding(entity))
+                station.Inputs[Good(good)] = (end.Held(good), holding);
+        }
         foreach (var recipe in sample.Recipes)
         {
             recipe.Made = made.TryGetValue(recipe.Output, out var units) ? units : 0;
@@ -308,6 +316,8 @@ public static class EconomyRegion
                 output.WriteLine($"    facility {facility.Name}: {(total == 0 ? "no spans" : string.Join(", ", facility.Stalls.Select(kv => string.Format(inv, "{0} {1:0.#}%", kv.Key, 100.0 * kv.Value / total))))}");
             }
             output.WriteLine("    held at start -> end: " + string.Join("; ", station.Held.Select(kv => $"{kv.Key} {kv.Value.Start} -> {kv.Value.End}")));
+            var inputs = station.Inputs.Where(kv => kv.Value.Held > 0).ToArray();
+            if (inputs.Length > 0) output.WriteLine("    inputs held at end: " + string.Join("; ", inputs.Select(kv => $"{kv.Key} {kv.Value.Held}/{kv.Value.Holding}")));
         }
         output.WriteLine("  recipes of the facilities the region holds (output | facilities | made: a lower bound, at least N from held-unit rises, so a unit another recipe takes in the same span is missed | ran | facility ends | cycle)");
         foreach (var recipe in sample.Recipes.OrderBy(r => r.Output, StringComparer.Ordinal))
