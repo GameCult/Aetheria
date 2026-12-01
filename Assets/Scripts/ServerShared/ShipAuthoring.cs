@@ -518,10 +518,12 @@ public static class ShipAuthoringStore
                 throw new InvalidOperationException($"{ship.Id}: joint {onJoint.Key} carries more than one actuator ({lead.Id} and {other.Id}); a joint has one actuator.");
         }
         var driven = RigChains.Driven(ship);
+        // The root joint of the assembly a hardpoint belongs to, or null for a hardpoint outside every assembly.
+        string RootJointOf(HardpointData hardpoint) => Assemblies.Of(hull, hardpoint) is { } home
+            ? all.FirstOrDefault(drive => drive.Anchor.Role == "assembly-root" && drive.Anchor.Id == home.Id).Joint : null;
         foreach (var (joint, anchor) in all)
         {
-            var own = anchor.Role == "assembly-root" ? null
-                : Assemblies.Of(hull, mounts[anchor.Id]) is { } home ? all.FirstOrDefault(drive => drive.Anchor.Role == "assembly-root" && drive.Anchor.Id == home.Id).Joint : null;
+            var own = anchor.Role == "assembly-root" ? null : RootJointOf(mounts[anchor.Id]);
             var through = RigChains.Chain(ship, joint).SkipLast(1).FirstOrDefault(step => driven.Contains(step) && step != own);
             if (through != null)
                 throw new InvalidOperationException($"{ship.Id}: joint {joint} reaches through joint {through}, which another actuator drives; a joint has one actuator.");
@@ -529,9 +531,9 @@ public static class ShipAuthoringStore
         foreach (var (joint, anchor) in all.Where(drive => drive.Anchor.Role == "assembly-root"))
         {
             var assembly = hull.Assemblies.Single(candidate => candidate.Id == anchor.Id);
-            var reach = YawReach(ship, joint);
-            if (reach < assembly.Max - assembly.Min)
-                throw new InvalidOperationException($"{ship.Id}: joint {joint} chain reaches {reach} degrees of yaw, short of the {assembly.Max - assembly.Min} degree arc of assembly {assembly.Id}.");
+            var (low, high) = YawRange(ship, joint, null);
+            if (low > assembly.Min || high < assembly.Max)
+                throw new InvalidOperationException($"{ship.Id}: joint {joint} chain sweeps yaw {low} to {high}, short of the {assembly.Min} to {assembly.Max} arc of assembly {assembly.Id}.");
         }
         var drives = all.Where(drive => drive.Anchor.Role != "assembly-root").Select(drive => (drive.Joint, Hardpoint: mounts[drive.Anchor.Id])).ToArray();
 
@@ -545,7 +547,8 @@ public static class ShipAuthoringStore
             foreach (var (_, hardpoint) in group)
                 if (hardpoint.Rotation != lead.Rotation || hardpoint.FiringArc != lead.FiringArc)
                     throw new InvalidOperationException($"{ship.Id}: weapon hardpoints {lead.Transform} and {hardpoint.Transform} ride joint {group.Key} and must share Rotation and FiringArc.");
-            var reach = YawReach(ship, group.Key);
+            // A member's motion composes on top of its assembly's pose, so its reach is its own joints', never the root's.
+            var reach = YawReach(ship, group.Key, RootJointOf(lead));
             if (reach < lead.FiringArc)
                 throw new InvalidOperationException($"{ship.Id}: joint {group.Key} chain reaches {reach} degrees of yaw, short of the {lead.FiringArc} degree firing arc of {lead.Transform}.");
         }
@@ -564,22 +567,32 @@ public static class ShipAuthoringStore
             foreach (var member in members)
                 if (!tilted.Any(drive => drive.Hardpoint == member && drive.Joint == onJoint.Key))
                     throw new InvalidOperationException($"{ship.Id}: thruster hardpoint {member.Transform} is in the row of {lead.Transform} on joint {onJoint.Key} and must ride it too; a row rides one joint whole.");
-            var reach = YawReach(ship, onJoint.Key);
+            var reach = YawReach(ship, onJoint.Key, RootJointOf(lead));
             if (reach < lead.FiringArc)
                 throw new InvalidOperationException($"{ship.Id}: joint {onJoint.Key} chain reaches {reach} degrees of yaw, short of the {lead.FiringArc} degree gimbal arc of {lead.Transform}.");
         }
     }
 
     // The yaw a driven joint's chain can sweep: the summed range of every degree of freedom whose axis is yaw, capped at a turn.
-    private static float YawReach(ShipAuthoring ship, string jointId)
+    // With above set, the chain stops below that joint (an assembly's root): its yaw is the assembly's, not the member's.
+    private static float YawReach(ShipAuthoring ship, string jointId, string above)
+    {
+        var (low, high) = YawRange(ship, jointId, above);
+        return MathF.Min(high - low, 360f);
+    }
+
+    // The lowest and highest yaw the chain below `above` (or the whole chain when null) can reach, from the authored pose.
+    private static (float Low, float High) YawRange(ShipAuthoring ship, string jointId, string above)
     {
         var joints = ship.Joints.ToDictionary(joint => joint.Id, StringComparer.Ordinal);
-        var reach = 0f;
-        foreach (var joint in RigChains.Chain(ship, jointId).Select(id => joints[id]))
+        var chain = RigChains.Chain(ship, jointId);
+        var (low, high) = (0f, 0f);
+        foreach (var joint in chain.Skip(above == null ? 0 : Array.IndexOf(chain, above) + 1).Select(id => joints[id]))
             for (var dof = 0; dof < joint.Min.Length; dof++)
                 if (MathF.Abs(joint.Axes[3 * dof + 1]) >= YawAxisCos)
-                    reach += joint.Max[dof] - joint.Min[dof];
-        return MathF.Min(reach, 360f);
+                    // An axis pointing down turns the other way, so its limits mirror.
+                    (low, high) = joint.Axes[3 * dof + 1] > 0f ? (low + joint.Min[dof], high + joint.Max[dof]) : (low - joint.Max[dof], high - joint.Min[dof]);
+        return (low, high);
     }
 }
 
