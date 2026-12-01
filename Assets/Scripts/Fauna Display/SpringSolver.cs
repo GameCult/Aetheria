@@ -54,7 +54,7 @@ namespace Aetheria.FaunaDisplay
         [NativeDisableParallelForRestriction] public NativeArray<float3> bonePos, simPos, simPrev;
         [NativeDisableParallelForRestriction] public NativeArray<quaternion> boneRot;
         public int substeps;
-        public float step, scale, frac;
+        public float step, scale, frac, blend;
         public bool reset;
 
         public void Execute(int c)
@@ -109,7 +109,7 @@ namespace Aetheria.FaunaDisplay
                 float3 axis = math.normalizesafe(restPos[bone], new float3(0, -1, 0));
                 var jp = param[start + k - 1];
                 float3 fall = math.mul(rest, axis);
-                float3 p = Reproject(head, math.lerp(simPrev[bone], simPos[bone], frac), seg, fall);
+                float3 p = Reproject(head, math.lerp(math.lerp(simPrev[bone], simPos[bone], frac), bonePos[bone], blend), seg, fall);   // blend: weight toward rest (bonePos still holds it)
                 int cs = chainColStart[c], cn = chainColLen[c];
                 // A blend of two pushed-out points can dip into a collider; two rounds of push-out and length settle it.
                 for (int round = 0; round < 2 && cn > 0; round++)
@@ -159,6 +159,29 @@ namespace Aetheria.FaunaDisplay
             }
             float3 c = math.cross(a, b);
             return math.normalize(new quaternion(c.x, c.y, c.z, 1f + d));
+        }
+    }
+
+    // The renderer's bounds: every bone's place in the whale's object space, min and max.
+    [BurstCompile(CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct BoundsJob : IJob
+    {
+        [ReadOnly] public NativeArray<float3> bonePos;
+        public float3 rootPos;
+        public quaternion rootRot;
+        public float scale;
+        public NativeArray<float3> minMax;
+
+        public void Execute()
+        {
+            quaternion inverse = math.inverse(rootRot);
+            float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
+            for (int i = 0; i < bonePos.Length; i++)
+            {
+                float3 local = math.mul(inverse, bonePos[i] - rootPos) / scale;
+                min = math.min(min, local); max = math.max(max, local);
+            }
+            minMax[0] = min; minMax[1] = max;
         }
     }
 
