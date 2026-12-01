@@ -46,7 +46,7 @@ echo "$(lock twemoji_sha256)  $REPO/$(lock twemoji_path)" | sha256sum -c --quiet
 [ "$(ninja --version | cut -d. -f1-3)" = "$(lock tool_ninja)" ] || { echo "ninja pin mismatch" >&2; exit 1; }
 
 # ---- 2. extract, each upstream into its own empty directory ----
-rm -rf "$OUT/src" "$OUT/bin" "$OUT/build.json" "$WORK"
+rm -rf "$OUT/src" "$OUT/bin" "$OUT/hlsl" "$OUT/build.json" "$WORK"
 mkdir -p "$OUT/src/harfbuzz" "$OUT/src/icu" "$OUT/src/skia" "$OUT/src/monaspace" "$OUT/bin" "$WORK"
 SKIAT=$OUT/dl/skia/$(lock skia_file); HBT=$OUT/dl/harfbuzz/$(lock harfbuzz_file); ICUT=$OUT/dl/icu/$(lock icu_file); MONZ=$OUT/dl/monaspace/$(lock monaspace_file)
 log "extracting"
@@ -158,6 +158,10 @@ pristine "$HBT" "$OUT/src/harfbuzz" J
 pristine "$ICUT" "$OUT/src/icu" z
 pristine "$SKIAT" "$OUT/src/skia" z
 
+# The shipped hb-gpu shaders, from the verified tree, for the GPU probe (native/text-probe/gpu).
+mkdir -p "$OUT/hlsl"
+for f in hb-gpu-vertex hb-gpu-fragment hb-gpu-draw-fragment hb-gpu-paint-fragment; do cp "$HB/src/$f.hlsl" "$OUT/hlsl/$f.hlsl"; done
+
 # ---- 7. build.json (exports, imports, sizes, tool versions) ----
 log "build.json"
 python3 -I - "$OUT" "$WORK" "$FULLDAT" "$DAT" <<'PY'
@@ -175,7 +179,7 @@ items_kept = open(os.path.join(work, "items-kept.txt")).read().split()
 dict_bytes = 0
 res = {
   "m6_dll": {"dll_bytes": os.path.getsize(dll), "dll_sha256": sha(dll), "exports": exports, "only_atp_exports": all(e.startswith("atp_") for e in exports),
-             "imports": imports, "bench_exe_bytes": os.path.getsize(os.path.join(out, "bin", "text_probe_bench.exe")),
+             "imports": imports, "hlsl_sha256": {f: sha(os.path.join(out, "hlsl", f)) for f in sorted(os.listdir(os.path.join(out, "hlsl")))}, "bench_exe_bytes": os.path.getsize(os.path.join(out, "bin", "text_probe_bench.exe")),
              "benchmark_gpu_exe_bytes": os.path.getsize(os.path.join(out, "bin", "benchmark-gpu.exe")),
              "removal_bench_bytes": os.path.getsize(os.path.join(out, "bin", "removal_bench")), "libskia_a_bytes": os.path.getsize(os.path.join(work, "skia-out", "libskia.a")),
              "icu_data_full_bytes": os.path.getsize(full), "icu_data_filtered_bytes": os.path.getsize(kept),

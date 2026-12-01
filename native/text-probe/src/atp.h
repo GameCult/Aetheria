@@ -36,6 +36,10 @@ ATP_API int32_t atp_set_variations(atp_face *f, const uint32_t *tags, const floa
 ATP_API int32_t atp_draw_encode(atp_face *f, uint32_t gid, uint8_t *out, uint32_t cap, atp_extents *ext);
 /* hb_gpu_paint_glyph, hb_gpu_paint_encode, copy, hb_gpu_paint_recycle_blob; same returns. */
 ATP_API int32_t atp_paint_encode(atp_face *f, uint32_t gid, uint32_t palette, uint8_t *out, uint32_t cap, atp_extents *ext);
+/* An outline given as verbs (0 move, 1 line, 2 quad, 3 cubic, 4 close) and points (x, y pairs) in font units at the
+ * face's scale (move/line take 1 point, quad 2, cubic 3, close 0), fed through hb_gpu_draw_get_funcs and hb_draw_*,
+ * then encoded as atp_draw_encode does; same returns. ATP_ENCODE_FAILED when verbs and points disagree. */
+ATP_API int32_t atp_draw_encode_path(atp_face *f, const uint8_t *verbs, uint32_t nverbs, const float *pts, uint32_t npts, uint8_t *out, uint32_t cap, atp_extents *ext);
 
 /* hb_shape over UTF-8 with comma-separated features ("calt=1,liga=1"; NULL: none).
  * Returns the glyph count; writes at most cap glyph ids and advances (either may be NULL). */

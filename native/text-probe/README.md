@@ -89,3 +89,27 @@ default.
 
 See the cut_report's `deviations`; the machine-readable record is `results/probe-results.json` (`build_repro`,
 `gpu_encode_limit`, `harness_vs_upstream`).
+
+## GPU overlap probe (`gpu/`, part 1)
+
+`gpu/` is a standalone Unity 6000.3.24f1 project (only `com.unity.ugui`, Built-in RP, linear colour space, D3D11), separate
+from the game: nothing under the repository's Assets, Packages or ProjectSettings changes. It draws every Krypton glyph
+through the shipped hb-gpu HLSL (`hb-gpu-fragment.hlsl`, `hb-gpu-draw-fragment.hlsl`, `hb-gpu-vertex.hlsl`, copied by
+`build.sh` to `$OUT/hlsl` with their sha256 in `build.json`) three ways at the same subpixel origin: the shipped outline
+(`atp_draw_encode`), the original outline through `atp_draw_encode_path`, and the overlap-removed outline
+(`overlaps.simplified`, nonzero fill) through `atp_draw_encode_path`. Raw coverage goes to an RFloat target (no blending,
+gamma or stem darkening); the captures use the display pass (white over a dark ground, linear blending, sRGB target).
+
+Rerun, from the repository root, with `$OUT` the `build.sh` output directory and `$RUN` an output directory:
+
+1. `docker run --rm -v "$PWD":/repo:ro -v $RUN:/o aetheria-text-probe-build:2 python -I /repo/tools/text-probe/outlines.py --font /o/inputs/Krypton.ttf --out /o/inputs`
+   (Krypton.ttf is `Variable Fonts/Monaspace Krypton/Monaspace Krypton Var.ttf` from the pinned zip): the outline files for
+   the default and wght-max instances and the three controls.
+2. Take `F:\aeth-wt\unity.lock.d`, then `Unity -batchmode -force-d3d11 -projectPath native/text-probe/gpu -executeMethod Setup.Configure -atpHlsl $OUT/hlsl -atpData <dir with aetheria_text_probe.dll and the outline files>`
+   (copies the inputs in, pins linear colour space, checks D3D11 and the shader).
+3. The same Unity command with `-executeMethod OverlapHarm.Run -harmOut $RUN`: writes `$RUN/gpu-overlap.json` and
+   `$RUN/captures/*.png`. The committed copy of the numbers is `results/gpu-overlap.json`; captures are not committed.
+
+The cut reports the numbers without deciding whether overlap removal is needed; that question is admitted from these
+numbers and captures after review.
+Captures: `F:\aeth-wt\text-probe-gpu-out\captures` (worst24, named, worst8 at 400 px, paragraph pairs; each sheet has a .txt naming its glyphs).

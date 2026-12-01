@@ -122,6 +122,37 @@ int32_t atp_paint_encode(atp_face *f, uint32_t gid, uint32_t palette, uint8_t *o
   return r;
 }
 
+int32_t atp_draw_encode_path(atp_face *f, const uint8_t *verbs, uint32_t nverbs, const float *pts, uint32_t npts, uint8_t *out, uint32_t cap, atp_extents *ext) {
+  hb_gpu_draw_clear(f->draw);
+  int xs, ys;
+  hb_font_get_scale(f->font, &xs, &ys);
+  hb_gpu_draw_set_scale(f->draw, xs, ys);
+  hb_draw_funcs_t *funcs = hb_gpu_draw_get_funcs(f->draw);
+  hb_draw_state_t st = HB_DRAW_STATE_DEFAULT;
+  uint32_t p = 0;
+  bool ok = true;
+  for (uint32_t i = 0; i < nverbs && ok; i++) {
+    uint32_t need = verbs[i] == 0 || verbs[i] == 1 ? 1 : verbs[i] == 2 ? 2 : verbs[i] == 3 ? 3 : 0;
+    if (verbs[i] > 4 || p + need > npts) { ok = false; break; }
+    const float *q = pts + 2 * p;
+    switch (verbs[i]) {
+      case 0: hb_draw_move_to(funcs, f->draw, &st, q[0], q[1]); break;
+      case 1: hb_draw_line_to(funcs, f->draw, &st, q[0], q[1]); break;
+      case 2: hb_draw_quadratic_to(funcs, f->draw, &st, q[0], q[1], q[2], q[3]); break;
+      case 3: hb_draw_cubic_to(funcs, f->draw, &st, q[0], q[1], q[2], q[3], q[4], q[5]); break;
+      case 4: hb_draw_close_path(funcs, f->draw, &st); break;
+    }
+    p += need;
+  }
+  if (!ok || p != npts) { hb_gpu_draw_clear(f->draw); return ATP_ENCODE_FAILED; }
+  hb_glyph_extents_t e = {};
+  hb_blob_t *blob = hb_gpu_draw_encode(f->draw, ext ? &e : nullptr);
+  int32_t r = copy_blob(blob, out, cap);
+  hb_gpu_draw_recycle_blob(f->draw, blob);
+  if (ext) { ext->x_bearing = e.x_bearing; ext->y_bearing = e.y_bearing; ext->width = e.width; ext->height = e.height; }
+  return r;
+}
+
 int32_t atp_shape(atp_face *f, const char *utf8, uint32_t len, const char *features, uint32_t *gids, int32_t *adv, uint32_t cap) {
   hb_feature_t feats[32];
   unsigned nf = 0;
