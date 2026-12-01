@@ -28,6 +28,14 @@ CXX=$TRIPLE-g++-posix
 lock() { grep -m1 "^$1=" "$LOCK" | cut -d= -f2-; }
 log() { echo "[build.sh $(date -u +%H:%M:%S)] $*"; }
 
+# GPU timer for the Unity probe; built alone by ATP_ONLY=timer (seconds), and by the full path in step 5.
+build_timer() {
+  $CXX -O2 -shared -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -s "$SRC/atp_gpu_timer.cc" -o "$OUT/bin/atp_gpu_timer.dll"
+  sha256sum "$OUT/bin/atp_gpu_timer.dll"
+  x86_64-w64-mingw32-objdump -p "$OUT/bin/atp_gpu_timer.dll" | grep -E "DLL Name:|atp_gpu_timer"
+}
+if [ "${ATP_ONLY:-}" = timer ]; then mkdir -p "$OUT/bin"; build_timer; exit 0; fi
+
 # ---- 1. pins ----
 fetch_verify() { # name
   local name=$1 file url sha dir
@@ -144,6 +152,7 @@ $CXX -O2 -std=c++17 -shared -DATP_BUILD_DLL -DU_STATIC_IMPLEMENTATION -DATP_ICU_
 $CXX -O2 -std=c++17 -I"$SRC" "$SRC/bench.cc" -o "$OUT/bin/text_probe_bench.exe" \
   -static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -s -lbcrypt
 cp "$WORK/hb-bench/perf/benchmark-gpu.exe" "$OUT/bin/benchmark-gpu.exe"
+build_timer
 
 # ---- 6. upstream is unpatched ----
 log "pristine check"

@@ -113,3 +113,28 @@ Rerun, from the repository root, with `$OUT` the `build.sh` output directory and
 The cut reports the numbers without deciding whether overlap removal is needed; that question is admitted from these
 numbers and captures after review.
 Captures: `F:\aeth-wt\text-probe-gpu-out\captures` (worst24, named, worst8 at 400 px, paragraph pairs; each sheet has a .txt naming its glyphs).
+
+## GPU loads (`gpu/`, part 2)
+
+Same project and shaders as part 1, plus a GPU timer. `HbGpuPaint.shader` draws paint blobs (`hb_gpu_paint` returns a premultiplied
+colour, blended `One OneMinusSrcAlpha`), `Calib.shader` is a dependent ALU loop of `_Iters` steps, and `HbGpuQuad.hlsl` holds the
+quad vertex stage that `HbGpuDraw.shader` and `HbGpuPaint.shader` share. `ProbeKit.cs` holds the native-ABI wrapper, the PNG writer and
+the `nvidia-smi` reading that `OverlapHarm.cs` and `GpuLoads.cs` use.
+
+Inputs: `data/paragraph.txt`, `data/emoji-line.txt` (40 clusters that `atp_shape` on Twemoji.ttf returns as 40 glyphs), the part 1 DLL,
+`Krypton.ttf`, `Twemoji.ttf` (`Assets/Fonts/Emoji/Twemoji.ttf` in the repository, an LFS file; smudge it first) and
+`atp_gpu_timer.dll`.
+
+1. Build the timer alone (seconds, same pinned image; the full `build.sh` path calls the same `build_timer`):
+   `docker run --rm -e ATP_BUILD_IMAGE=aetheria-text-probe-build:2 -e ATP_ONLY=timer -v "$PWD":/repo:ro -v $TIMER_OUT:/out aetheria-text-probe-build:2 bash /repo/native/text-probe/build.sh`
+   writes `$TIMER_OUT/bin/atp_gpu_timer.dll` and prints its sha256, exports and imports.
+2. Put `aetheria_text_probe.dll`, `atp_gpu_timer.dll`, `Krypton.ttf` and `Twemoji.ttf` in one directory `$DATA`. Take
+   `F:\aeth-wt\unity.lock.d`, then `Unity -batchmode -force-d3d11 -projectPath native/text-probe/gpu -executeMethod Setup.Configure -atpHlsl $OUT/hlsl -atpData $DATA`
+   (copies the inputs in, imports TMP Essential Resources into the probe project only, checks the three shaders).
+3. The same Unity command with `-executeMethod GpuLoads.Run -loadsOut $RUN` (optionally `-loadsOnly calibration,load1,load2,load4,load3,aetheria`).
+   Calibration runs first; a failing bound writes `$RUN/gpu-loads.json` and stops before the loads. Output: `$RUN/gpu-loads.json`
+   (also per phase in `$RUN/parts`), `$RUN/captures/*.png`, and frame PNGs in `$RUN/sequences/<name>/f001.png...f120.png`.
+4. Encode each sequence with ffmpeg: `ffmpeg -framerate 60 -i $RUN/sequences/<name>/f%03d.png -c:v libx264 -pix_fmt yuv420p -crf 18 $RUN/sequences/<name>.mp4`.
+
+Where things are: the committed numbers are `results/gpu-loads.json`; captures and MP4s are not committed (`F:\aeth-wt\text-probe-gpu-loads-out\captures`
+and `...\sequences`).
