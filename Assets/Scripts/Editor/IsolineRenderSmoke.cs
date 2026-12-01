@@ -44,9 +44,19 @@ namespace Aetheria.EditorTools
         const float PerspectiveSBound = 33.5f;
         const float WrongWayBound = 0.045f;
         const float FlowLagBound = 3.5f;
-        // Cost gate (cut isoline-wiring): Extract plus Draw per view at its shipped settings, 1.2 x the readings of 08b1a13cd
-        // (map 1920 x 1080 2.289 ms, minimap 0.329 ms; F:/aeth-wt/isoline-chain-g.IsolineRenderSmoke.log, GTX 1070 D3D11).
-        const double MapCostBound = 2.75, MinimapCostBound = 0.40;
+        // Cost gate (cut isoline-wiring), Extract plus Draw per view at its shipped settings. Map: the median of 7 warm runs of 31 x 8 reps
+        // (the first Cost of a session is cold and discarded), shipped 2.237 to 2.400 over four sessions (baseline of 08b1a13cd 2.289),
+        // bound 2.75 = 1.2 x baseline. The minimap's absolute reading drifts with the GPU's load, clock and the session (medians 0.347,
+        // 0.383, 0.446, 0.487; single runs 0.29 to 0.76), so it is gated on a ratio from one interleaved loop, which cancels the load: the
+        // view over the same view at CellPixels 1 (double the sampling density, the regression claimed), paired per iteration. Shipped
+        // 0.684 (pairs 0.620 to 0.810; unpaired sessions 0.62 to 0.68, one 0.90 from a clock ramp), the regression 1.0: margin rule
+        // sqrt(0.684 x 1.0) = 0.83, taken as 0.82, separation 1.20 and 1.22. Its absolute reading is reported.
+        const double MapCostBound = 2.75, MinimapCostRatioBound = 0.82;
+        // Pan bound, in steps (margin rule, lodur:ruling:deterministic-bound-margin): shipped worst 0.0024 (the live duel's 31 map poses,
+        // the soul pass; this smoke's 31 map poses read 0.0014, the minimap's 0), least claimed mutant 0.934 (the step differenced from two
+        // projected points, run on this smoke's map poses; the soul pass read 1.3 live; the no-snap origin reads 27.3);
+        // sqrt(0.0024 x 0.934) = 0.047, taken as 0.05: separation 21 and 19.
+        internal const double AnchorBound = 0.05;
 
         static bool _ok = true;
         static string _out;
@@ -1440,62 +1450,80 @@ namespace Aetheria.EditorTools
                 if (!poolMessage.Contains(number.ToString())) Fail("overflow message", $"the pool message does not name {number}: {poolMessage}");
         }
 
-        // The grid is anchored to the world lattice of its step, so a pan moves no contour: the same pose and the pose moved by
-        // (0.37, 0.61) of a step give the same segments wherever both grids reach, compared bit for bit on a, b, depths, slopes and
-        // key (s is a chain property and cell a grid index: both depend on where a grid ends). Shipped reads 0 differing; the mutant
-        // takes its origin from the camera frame's first pixel centre without the snap and must read more.
-        static void GridIsWorldAnchored(GameSettings settings, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        // A pan moves no contour: over many poses of each pose camera, the grid at a pose and at the pose moved by (0.37, 0.61) of a
+        // step give vertices that lie on the same contours. Bit-equality cannot hold (origin + n x step rounds differently per n), so
+        // the pin is geometric: the worst distance, in steps, of a moved grid's interior vertex from the first grid's polyline of the
+        // same key. The mutant takes its origin from the camera frame's first pixel centre without the snap and reads far more.
+        static double PanDeviation(Camera camera, Vector2Int target, int cellPixels, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels,
+            int poses, bool snap, int seed, out int usable)
         {
-            var view = settings.MapIsolines;
-            var target = new Vector2Int(1920, 1080);
-            var camera = MapPoseCamera();
             var extractor = new IsolineExtractor(ExtractShader, FixtureSegments);
+            var rng = new System.Random(seed);
+            var aspect = target.x / (float)target.y;
+            var halfHeight = camera.orthographicSize;
+            usable = 0;
+            double worst = 0;
             try
             {
-                void GridAt(Vector2 centre, bool snap, out Vector2 origin, out Vector2 perTexel, out Vector2Int size)
+                (Seg[] segments, Vector2 origin, Vector2 perTexel, Vector2Int size) Frame(Vector2 centre)
                 {
-                    Pose(camera, centre, 1100f, 16f / 9f);
-                    IsolineView.Grid(camera, target, view.CellPixels, out origin, out perTexel, out size);
-                    if (snap) return;
-                    var first = camera.ViewportToWorldPoint(new Vector3(.5f / target.x, .5f / target.y, 100f));
-                    origin = new Vector2(first.x, first.z);
-                }
-                (Vector2 lo, Vector2 hi) Reach(Vector2 o, Vector2 p, Vector2Int n)
-                {
-                    var end = o + new Vector2((n.x - 1) * p.x, (n.y - 1) * p.y);
-                    return (Vector2.Min(o, end), Vector2.Max(o, end));
-                }
-                HashSet<(Vector4, Vector4, uint)> Inside(Vector2 o, Vector2 p, Vector2Int n, Vector2 lo, Vector2 hi)
-                {
-                    var command = new CommandBuffer { name = "IsolineAnchored" };
+                    Pose(camera, centre, halfHeight, aspect);
+                    IsolineView.Grid(camera, target, cellPixels, out var o, out var p, out var n);
+                    if (!snap)
+                    {
+                        var first = camera.ViewportToWorldPoint(new Vector3(.5f / target.x, .5f / target.y, 100f));
+                        o = new Vector2(first.x, first.z);
+                    }
+                    var command = new CommandBuffer { name = "IsolinePan" };
                     extractor.Extract(command, terms, o, p, n, levels);
                     Graphics.ExecuteCommandBuffer(command);
                     command.Release();
-                    var (segments, _) = ReadExtraction(extractor);
-                    bool In(Vector2 q) => q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y;
-                    return new HashSet<(Vector4, Vector4, uint)>(segments.Where(s => In(s.a) && In(s.b))
-                        .Select(s => (new Vector4(s.a.x, s.a.y, s.b.x, s.b.y), new Vector4(s.depthA, s.depthB, s.slopeA, s.slopeB), s.key)));
+                    return (ReadExtraction(extractor).segments, o, p, n);
                 }
-                int Differing(bool snap)
+                for (var i = 0; i < poses; i++)
                 {
-                    GridAt(ZoneCentre, snap, out var o1, out var p1, out var n1);
-                    GridAt(ZoneCentre + new Vector2(.37f * Mathf.Abs(p1.x), .61f * Mathf.Abs(p1.y)), snap, out var o2, out var p2, out var n2);
-                    var r1 = Reach(o1, p1, n1);
-                    var r2 = Reach(o2, p2, n2);
-                    var lo = Vector2.Max(r1.lo, r2.lo);
-                    var hi = Vector2.Min(r1.hi, r2.hi);
-                    var a = Inside(o1, p1, n1, lo, hi);
-                    var b = Inside(o2, p2, n2, lo, hi);
-                    var differing = a.Count(x => !b.Contains(x)) + b.Count(x => !a.Contains(x));
-                    Info($"grid anchor ({(snap ? "shipped" : "no-snap mutant")}): {a.Count} and {b.Count} segments inside both grids, {differing} differing");
-                    if (a.Count < 1000) Fail("grid is world-anchored", $"only {a.Count} segments lie inside both grids: the fixture is vacuous");
-                    return differing;
+                    var at = ZoneCentre + new Vector2((float)(rng.NextDouble() * 2 - 1) * 1500f, (float)(rng.NextDouble() * 2 - 1) * 1500f);
+                    var a = Frame(at);
+                    var b = Frame(at + new Vector2(.37f * Mathf.Abs(a.perTexel.x), .61f * Mathf.Abs(a.perTexel.y)));
+                    var step = Mathf.Abs(a.perTexel.x);
+                    Vector2 End(Vector2 o, Vector2 p, Vector2Int n) => o + new Vector2((n.x - 1) * p.x, (n.y - 1) * p.y);
+                    var lo = Vector2.Max(Vector2.Min(a.origin, End(a.origin, a.perTexel, a.size)), Vector2.Min(b.origin, End(b.origin, b.perTexel, b.size))) + Vector2.one * (2 * step);
+                    var hi = Vector2.Min(Vector2.Max(a.origin, End(a.origin, a.perTexel, a.size)), Vector2.Max(b.origin, End(b.origin, b.perTexel, b.size))) - Vector2.one * (2 * step);
+                    bool In(Vector2 q) => q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y;
+                    var byKey = a.segments.Where(s => In(s.a) || In(s.b)).GroupBy(s => s.key).ToDictionary(g => g.Key, g => g.ToArray());
+                    var vertices = b.segments.Where(s => In(s.a) && In(s.b)).Where((_, k) => k % 6 == 0).ToArray();
+                    if (vertices.Length < 30) continue;
+                    usable++;
+                    foreach (var s in vertices)
+                    {
+                        if (!byKey.TryGetValue(s.key, out var list)) { worst = Math.Max(worst, 1e3); continue; }
+                        var best = float.MaxValue;
+                        foreach (var t in list) best = Mathf.Min(best, DistanceToSegment(s.a, t.a, t.b));
+                        worst = Math.Max(worst, best / step);
+                    }
                 }
-                var shipped = Differing(true);
-                if (shipped != 0) Fail("grid is world-anchored", $"{shipped} segments differ between a pose and the pose moved by a fraction of a step");
-                if (Differing(false) == 0) Fail("grid is world-anchored", "the no-snap mutant reads 0 differing: the fixture does not separate it");
             }
             finally { extractor.Release(); }
+            return worst;
+        }
+
+        static void GridIsWorldAnchored(GameSettings settings, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        {
+            foreach (var (name, camera, target, view, poses) in new[]
+            {
+                ("map", MapPoseCamera(), new Vector2Int(1920, 1080), settings.MapIsolines, 31),
+                ("minimap", MinimapPoseCamera(), new Vector2Int(256, 256), settings.MinimapIsolines, 20),
+            })
+            {
+                var half = name == "map" ? 1100f : 1000f;
+                Pose(camera, ZoneCentre, half, target.x / (float)target.y);
+                var shipped = PanDeviation(camera, target, view.CellPixels, terms, levels, poses, true, 5, out var usable);
+                var mutant = PanDeviation(camera, target, view.CellPixels, terms, levels, poses, false, 5, out _);
+                Info($"grid anchor {name}: {usable} usable poses of {poses}; worst vertex deviation of a 0.37-step pan {shipped:G3} step (bound {AnchorBound}); no-snap mutant {mutant:G3}");
+                if (usable < poses / 2) Fail("grid is world-anchored", $"{name}: only {usable} of {poses} poses hold enough segments: the fixture is vacuous");
+                if (shipped > AnchorBound) Fail("grid is world-anchored", $"{name}: a pan moved a vertex {shipped:G3} step off its contour (> {AnchorBound})");
+                if (mutant <= AnchorBound) Fail("grid is world-anchored", $"{name}: the no-snap mutant reads {mutant:G3}, inside the bound: the fixture does not separate it");
+            }
         }
 
         static void CapturesAndCost(Zone zone, Orbit[] orbits, GravityLowering.GravityTerms terms, GameSettings settings)
@@ -1544,10 +1572,21 @@ namespace Aetheria.EditorTools
                 RecordAndSave(fixture, terms, fOrigin, fPerTexel, new Vector2Int(512, 512), levels, flowView.ViewProjection, flowTarget, flowLook, $"flow-{phase}.png", phase / 6f);
 
             Info("old path at 08b1a13cd (F:\\aeth-wt\\isoline-chain-g.IsolineRenderSmoke.log, GTX 1070 D3D11): map camera field 1.188 + blit 0.378 = 1.566 ms; minimap 0.383 + 0.079 = 0.462 ms; new path at that commit: map Extract 1.234 + renderer 1.055 = 2.289 ms, minimap 0.167 + 0.162 = 0.329 ms");
-            var miniCost = Cost("256 x 256 (minimap)", miniRenderer, terms, miniFrame, levels, miniTarget, mini.Look);
-            var mapCost = Cost("1920 x 1080 (map)", mapRenderer, terms, mapFrame, levels, mapTarget, map.Look);
+            // The first Cost of a session is cold (the GPU clock ramps: 0.4 to 0.8 ms on the minimap), so each view is warmed by one
+            // logged Cost and gated on the median of CostRepeats further ones; the distribution is reported. The minimap's claimed
+            // regression is double the sampling density (CellPixels 1), timed the same way in the same process: the gate is the ratio.
+            Cost("256 x 256 (minimap, warm-up)", miniRenderer, terms, miniFrame, levels, miniTarget, mini.Look);
+            var denseFrame = FrameOf(MinimapPoseCamera(), new Vector2Int(256, 256), 1);
+            var denseRenderer = new IsolineRenderer(ExtractShader, RenderShader, mini.SegmentCapacity, mini.PoolCapacity);
+            var denseTarget = HalfTarget(256, 256);
+            var miniRatio = PairedRatio("minimap 256 x 256 over the same view at CellPixels 1", miniRenderer, miniFrame, mini.Look, miniTarget, denseRenderer, denseFrame, denseTarget, terms, levels);
+            Cost("1920 x 1080 (map, warm-up)", mapRenderer, terms, mapFrame, levels, mapTarget, map.Look);
+            var mapCost = CostRepeats("map 1920 x 1080", mapRenderer, terms, mapFrame, levels, mapTarget, map.Look);
             if (mapCost > MapCostBound) Fail("cost gate", $"map Extract plus Draw {mapCost:F3} ms > {MapCostBound} ms");
-            if (miniCost > MinimapCostBound) Fail("cost gate", $"minimap Extract plus Draw {miniCost:F3} ms > {MinimapCostBound} ms");
+            if (miniRatio > MinimapCostRatioBound) Fail("cost gate", $"minimap Extract plus Draw is {miniRatio:F3} of the same view at CellPixels 1, over {MinimapCostRatioBound}");
+            denseRenderer.Release();
+            denseTarget.Release();
+            UnityEngine.Object.DestroyImmediate(denseTarget);
             var stressTerms = IsolineExtractSmoke.WellsFrom(StressWells(out var stressRange));
             var stressView = Ortho(new Vector2(960f, 540f), 540f, 1920, 1080);
             var stressFrame = new ViewFrame { Origin = new Vector2(.5f, .5f), PerTexel = Vector2.one, Size = new Vector2Int(1920, 1080), ViewProjection = stressView.ViewProjection };
@@ -1580,6 +1619,55 @@ namespace Aetheria.EditorTools
         // difference of two neighbouring prefixes in the same iteration. Median of 31 interleaved iterations, ms per pass. Returns the
         // Extract median plus the renderer total, the definition of the 08b1a13cd readings the gate is set from (each one fenced);
         // the same two recorded in one pass (renderer.Record, one fence) are reported beside it.
+        const int CostRepeats_ = 7;
+
+        // Extract plus Draw of view A over view B, paired and interleaved in one loop so the GPU's clock and load are the same for both:
+        // per iteration one run of 8 passes of each (A then B, B then A on odd iterations), the ratio of the pair, the median of 31 pair
+        // ratios after 5 discarded. Reports both medians and the ratio's spread.
+        static double PairedRatio(string label, IsolineRenderer a, ViewFrame frameA, IsolineLook lookA, RenderTexture targetA, IsolineRenderer b, ViewFrame frameB,
+            RenderTexture targetB, GravityLowering.GravityTerms terms, IsolineExtractor.IsolineLevels levels)
+        {
+            const int Reps = 8, Iterations = 31, Discard = 5;
+            var scratch = new uint[6];
+            double Time(IsolineRenderer renderer, ViewFrame frame, RenderTexture target)
+            {
+                var command = new CommandBuffer { name = "IsolinePaired" };
+                for (var i = 0; i < Reps; i++) renderer.Record(command, terms, frame.Origin, frame.PerTexel, frame.Size, levels, frame.ViewProjection, target, lookA, 0f);
+                var clock = Stopwatch.StartNew();
+                Graphics.ExecuteCommandBuffer(command);
+                renderer.Stats.GetData(scratch);
+                clock.Stop();
+                command.Release();
+                return clock.Elapsed.TotalMilliseconds / Reps;
+            }
+            var ratios = new List<double>();
+            var timesA = new List<double>();
+            var timesB = new List<double>();
+            for (var i = -Discard; i < Iterations; i++)
+            {
+                double ta, tb;
+                if (i % 2 == 0) { ta = Time(a, frameA, targetA); tb = Time(b, frameB, targetB); }
+                else { tb = Time(b, frameB, targetB); ta = Time(a, frameA, targetA); }
+                if (i < 0) continue;
+                ratios.Add(ta / tb); timesA.Add(ta); timesB.Add(tb);
+            }
+            var median = Median(ratios);
+            Info($"cost gate {label}: paired interleaved ratio median {median:F3} (min {ratios.Min():F3}, max {ratios.Max():F3}) of {Iterations} pairs x {Reps} reps; A median {Median(timesA):F3} ms, B median {Median(timesB):F3} ms");
+            return median;
+        }
+
+        // Median of CostRepeats_ further Cost runs (each its own median of 31), after a warm-up the caller ran; reports the spread.
+        static double CostRepeats(string label, IsolineRenderer renderer, GravityLowering.GravityTerms terms, ViewFrame frame, IsolineExtractor.IsolineLevels levels,
+            RenderTexture target, IsolineLook look)
+        {
+            var readings = new List<double>();
+            for (var i = 0; i < CostRepeats_; i++) readings.Add(Cost(null, renderer, terms, frame, levels, target, look));
+            var text = string.Join(" ", readings.Select(v => v.ToString("F3")));
+            var median = Median(readings);
+            Info($"cost gate {label}: Extract plus Draw median of {CostRepeats_} runs {median:F3} ms (min {readings.Min():F3}, max {readings.Max():F3}); runs {text}");
+            return median;
+        }
+
         static double Cost(string label, IsolineRenderer renderer, GravityLowering.GravityTerms terms, ViewFrame frame, IsolineExtractor.IsolineLevels levels,
             RenderTexture target, IsolineLook look)
         {
@@ -1636,7 +1724,7 @@ namespace Aetheria.EditorTools
             var total = Median(prefixes[6].Select((v, i) => v - prefixes[0][i]).ToList());
             var recordMs = Median(full);
             var extractMs = Median(extract);
-            Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3} (Sample alone {Median(sampleAlone):F3}); Extract plus Draw {extractMs + total:F3} (sum of the two medians, the definition of the 08b1a13cd readings), recorded in one pass {recordMs:F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
+            if (label != null) Info($"cost {label}: ms per pass, median of {Iterations} interleaved iterations x {Reps} reps, wall clock to a fence, kernel = paired difference of prefixes: {string.Join(", ", parts)}; renderer total {total:F3} (kernel sum {sum:F3}); Extract {Median(extract):F3} (Sample alone {Median(sampleAlone):F3}); Extract plus Draw {extractMs + total:F3} (sum of the two medians, the definition of the 08b1a13cd readings), recorded in one pass {recordMs:F3}; fence alone {Median(prefixes[0]):F3}; recorder {(recorder.isValid ? recorder.gpuElapsedNanoseconds / 1e6 + " ms" : "unmeasured (no frame loop)")}");
             recorder.enabled = false;
             return extractMs + total;
         }
