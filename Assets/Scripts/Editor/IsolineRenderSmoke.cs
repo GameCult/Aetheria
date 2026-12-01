@@ -676,7 +676,7 @@ namespace Aetheria.EditorTools
             return copy;
         }
 
-        // Margin rule against the s = rho mutant (3d8a0d1d3; its run lengths at the map pose, measured by this same code, read p5 2,
+        // Margin rule against the curvature-radius mutant (s = the level set radius, 3d8a0d1d3: its run lengths at the map pose, measured by this same code, read p5 2,
         // p25 10 and p50 46 px, Soul's unity-mut.log base run). Against this reference (p5 6, p25 44, p50 51 px at the map pose) that
         // is |ln(mutant / reference)| 1.10, 1.48 and 0.103. The shipped frames equal the reference frames to the pixel at both poses
         // (|ln| 0 at every percentile), so the shipped reading is floored at one pixel of run length: ln(7/6) 0.154, ln(45/44) 0.0225,
