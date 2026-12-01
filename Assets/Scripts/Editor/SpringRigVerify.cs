@@ -1082,7 +1082,7 @@ namespace Aetheria.EditorTools
 
         // The imported base colour is a function of the file's bytes alone: the SHA-256 of its raw BC7 data with mips is the same in a session
         // with a graphics device and in a -nographics one (SpringRigVerify.ImportNoGfx forces a reimport there and runs the same check).
-        const string AlbedoRawSha = "E204A8B6B6CD1F93185B6AACCD2D1B95A61508B498F8ABA302C57E34049498AE";
+        const string AlbedoRawSha = "975E8E8458CCBA274F94B777745265291530F26F4E42EFA9F3FFDD85D3BF28C4";
 
         static string AlbedoHash()
         {
