@@ -175,7 +175,7 @@ public sealed class ShipRigTests : IDisposable
         ship = Armed("j");
         ship.Visual.Joints.Add(Joint("j", null, (Up, -180f, 180f)));
         ship.Visual.Anchors.Single(anchor => anchor.Id == "g0.muzzle").Joint = "j";
-        Assert.Contains("only a weapon mount or a thruster emitter rides one", Refusal(ship));
+        Assert.Contains("only a weapon mount, a thruster emitter or an assembly root rides one", Refusal(ship));
 
         var thruster = Thrusting((null, 90f, "ghost"));
         Assert.Contains("thruster-emitter anchor t0 names an unknown joint", Refusal(thruster));
