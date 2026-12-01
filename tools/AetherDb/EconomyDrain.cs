@@ -225,7 +225,9 @@ public static class EconomyDrain
                 foreach (var facility in station.Facilities.Where(f => sample.Supplied && f.Saturated.Count > 0 && f.HorizonEnd == Stall.Room))
                     faults.Add(new EconomyFault(HSaturated, where, $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled Room with {string.Join(", ", facility.Saturated)} at their share of the silo (first at {(station.FirstSaturated ?? 0) / 3600:0.##} h) and nothing taking them out: the station buys {station.WantedEnd} of the {station.WantedStart} goods it wanted and cannot use the ore it holds. Outflow is follow-up demo-fabricator-region and region-haul-legs."));
                 foreach (var facility in station.Facilities.Where(f => !(sample.Supplied && f.Saturated.Count > 0 && f.HorizonEnd == Stall.Room) && f.OresLeft.Count > 0 && (f.HorizonEnd == Stall.Room || f.HorizonEnd == Stall.Inputs)))
-                    faults.Add(new EconomyFault(HStall, where, $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled {facility.HorizonEnd} with {string.Join(", ", facility.OresLeft)} still held: the station does not drain what it took."));
+                    faults.Add(new EconomyFault(HStall, where, facility.HorizonEnd == Stall.Inputs
+                        ? $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled Inputs holding {string.Join(", ", facility.OresLeft)}: no recipe that takes them can start, because a partner input has not arrived (supply-bound; the station is not failing to drain)."
+                        : $"{facility.Name} ends the {sample.HorizonHours:0.##} h horizon stalled {facility.HorizonEnd} with {string.Join(", ", facility.OresLeft)} still held: the station does not drain what it took."));
                 if (station.WindowDisagreements.Count > 0)
                     faults.Add(new EconomyFault(HSim, where, $"the {sample.WindowSeconds:0.##} s window by steps and by spans disagree: {string.Join("; ", station.WindowDisagreements)}."));
             }

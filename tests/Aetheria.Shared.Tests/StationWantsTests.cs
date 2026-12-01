@@ -278,12 +278,21 @@ public sealed partial class RunStartTests
     // A ratio of whole numbers that is 8 to the last digit floors to 8.
     private static int Floored(double share) => (int) Math.Floor(share + 1e-9);
 
-    private static int StockCells(Entity station) =>
-        station.CargoBays.Where(bay => !(bay.Data is SiloData)).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+    // A good's floor (the largest count of a slot it fills) and its weight (the slots' rates, each shared by the slot's fillers), from the slots above.
+    private static (int Floor, double Weight) FloorAndWeight(List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good)
+    {
+        var fills = slots.Where(slot => slot.Goods.Contains(good)).ToArray();
+        return (fills.Max(slot => slot.Count), fills.Sum(slot => slot.Rate / slot.Goods.Length));
+    }
 
-    // The proportional share of a good before the floor, from the slots read above.
-    private double Proportional(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good) =>
-        StationWants.IngredientShare * StockCells(station) * MaxStack(good) * slots.Where(slot => slot.Goods.Contains(good)).Sum(slot => slot.Rate) / slots.Sum(slot => slot.Rate);
+    // What a good holds by the rule, worked out here from the catalog: its floor, and its weight's part of what the floors leave of the target.
+    private int Expected(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good)
+    {
+        var goods = slots.SelectMany(slot => slot.Goods).Distinct().ToArray();
+        var left = StationWants.IngredientShare * StationWants.StockRoom(station) - goods.Sum(other => (double) FloorAndWeight(slots, other).Floor / MaxStack(other));
+        var (floor, weight) = FloorAndWeight(slots, good);
+        return floor + (left > 0 ? Floored(left * MaxStack(good) * weight / slots.Sum(slot => slot.Rate)) : 0);
+    }
 
     // Puts exactly `units` of the good in the station's stock bays, after taking out what is there.
     private static void Hold(Entity station, CultRecordKey good, int units)
@@ -334,33 +343,26 @@ public sealed partial class RunStartTests
         Assert.Equal(SaleRefusal.NoRoom, StationServices.TrySellPart(hold, refinery, left, ref credits).Refusal);
     }
 
-    // The split is by the rate the installed recipes consume each slot at: every drawn good holds its slots' part of the stock cells, so the
-    // iron ore Steel takes three to one over the other inputs holds three times what they do, and the two metal roles add their fillers' slots.
+    // The split is by the rate the installed recipes consume each slot at: after its one-cycle floor, every drawn good holds its slots' part of what
+    // the floors leave of the target, so the ore Steel takes three to one over the others holds more of it, and a role's fillers share the role's part.
     [Fact]
     public void TheShareFollowsTheRecipesSlots()
     {
         var refinery = DemoStation("processing");
         var slots = SlotsOf(refinery);
+        // The generated gear stock leaves the shipped refinery next to no room over its floors, so the split is read with the gear put away.
+        foreach (var bay in refinery.CargoBays)
+            foreach (var gear in bay.Cargo.Keys.Where(item => !(item is ICommodityStack)).ToList()) bay.Remove(gear);
         var holding = StationWants.Holding(refinery);
         Assert.Equal(slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal), holding.Keys.OrderBy(good => good.Value, StringComparer.Ordinal));
-        foreach (var good in holding.Keys)
-        {
-            var count = slots.Where(slot => slot.Goods.Contains(good)).Max(slot => slot.Count);
-            Assert.Equal(Math.Max(Floored(Proportional(refinery, slots, good)), count), holding[good]);
-        }
-        // Two goods whose shares are above their floors hold units in the ratio of their slot rates, to a unit of rounding.
-        var free = holding.Keys.Where(good => Floored(Proportional(refinery, slots, good)) > slots.Where(slot => slot.Goods.Contains(good)).Max(slot => slot.Count)).ToArray();
-        Assert.True(free.Length >= 2, $"{free.Length} goods above their floor");
-        var most = free.OrderByDescending(good => Proportional(refinery, slots, good)).First();
-        var least = free.OrderBy(good => Proportional(refinery, slots, good)).First();
-        Assert.True(Proportional(refinery, slots, most) > 1.5 * Proportional(refinery, slots, least), "the split is not even");
-        Assert.True(holding[most] > holding[least]);
+        foreach (var good in holding.Keys) Assert.Equal(Expected(refinery, slots, good), holding[good]);
+        var extra = holding.Keys.ToDictionary(good => good, good => holding[good] - FloorAndWeight(slots, good).Floor);
+        Assert.True(extra.Values.Max() > 2 * Math.Max(1, extra.Values.Where(units => units > 0).Min()), "the split is not even");
     }
 
-    // A role slot may be filled by any one of its fillers, so each filler may fill the whole slot: the fillers of a role that fill nothing
-    // else all hold the slot's own share.
+    // A role slot is one slot, not one per filler: the fillers of a role that fill nothing else hold the same, each its even part of the slot's rate.
     [Fact]
-    public void ARoleFillerHoldsItsRolesShare()
+    public void ARoleFillerHoldsItsPartOfTheRole()
     {
         var refinery = DemoStation("processing");
         var slots = SlotsOf(refinery);
@@ -371,43 +373,58 @@ public sealed partial class RunStartTests
             var alone = slot.Goods.Where(good => slots.Count(other => other.Goods.Contains(good)) == 1).ToArray();
             if (alone.Length < 2) continue;
             checkedRoles++;
-            var own = Math.Max(Floored(StationWants.IngredientShare * StockCells(refinery) * MaxStack(alone[0]) * slot.Rate / slots.Sum(other => other.Rate)), slot.Count);
-            Assert.All(alone, good => Assert.Equal(own, holding[good]));
+            Assert.All(alone, good => Assert.Equal(holding[alone[0]], holding[good]));
+            Assert.Equal(Expected(refinery, slots, alone[0]), holding[alone[0]]);
         }
         Assert.True(checkedRoles > 0, "no role slot has two fillers that fill nothing else");
     }
 
-    // Every slot can start a cycle: a good holds at least the most any slot it fills takes. No shipped facility has enough slots to push a
-    // proportional share under one cycle, so the catalog is edited (a recipe gains an input of 400 units a cycle) until some slots do.
+    // Every slot can start a cycle: a good holds at least the most any slot it fills takes, and on the shipped refinery the target leaves so
+    // little over the floors that some goods sit at theirs.
     [Fact]
     public void AShareIsAtLeastOneCycle()
     {
         var refinery = DemoStation("processing");
-        void Holds(bool floorBinds)
-        {
-            var slots = SlotsOf(refinery);
-            var holding = StationWants.Holding(refinery);
-            var floored = 0;
-            foreach (var good in holding.Keys)
-            {
-                var count = slots.Where(slot => slot.Goods.Contains(good)).Max(slot => slot.Count);
-                Assert.True(holding[good] >= count, $"{_cache.Get<ItemData>(good).Name}: {holding[good]} held for a slot of {count}");
-                if (Floored(Proportional(refinery, slots, good)) < count)
-                {
-                    floored++;
-                    Assert.Equal(count, holding[good]);
-                }
-            }
-            Assert.Equal(floorBinds, floored > 0);
-        }
-        Holds(floorBinds: false);
+        var slots = SlotsOf(refinery);
+        var holding = StationWants.Holding(refinery);
+        foreach (var good in holding.Keys)
+            Assert.True(holding[good] >= FloorAndWeight(slots, good).Floor, $"{_cache.Get<ItemData>(good).Name}: {holding[good]} held for a slot of {FloorAndWeight(slots, good).Floor}");
+        Assert.Contains(holding.Keys, good => holding[good] == FloorAndWeight(slots, good).Floor);
+    }
 
+    // The shares together never exceed the target, IngredientShare of the stock room the gear stock leaves: in cells, whatever the room (gear
+    // put away widens it) and the shape of the slots. The first goods to arrive cannot fill a bay the shares overcommit.
+    [Fact]
+    public void SharesNeverSumAboveTheTarget()
+    {
+        var refinery = DemoStation("processing");
+        double Cells() => StationWants.Holding(refinery).Where(share => SlotsOf(refinery).Any(slot => slot.Goods.Contains(share.Key))).Sum(share => (double) share.Value / MaxStack(share.Key));
+        var room = StationWants.StockRoom(refinery);
+        Assert.True(room > 0);
+        Assert.True(Cells() <= StationWants.IngredientShare * room + 1e-9, $"{Cells()} cells of shares for a target of {StationWants.IngredientShare * room}");
+        Assert.True(Cells() > StationWants.IngredientShare * room - 1.5, "the shares leave most of the target unused");
+        foreach (var bay in refinery.CargoBays)
+            foreach (var gear in bay.Cargo.Keys.Where(item => !(item is ICommodityStack)).ToList()) bay.Remove(gear);
+        var wider = StationWants.StockRoom(refinery);
+        Assert.True(wider > room);
+        Assert.True(Cells() <= StationWants.IngredientShare * wider + 1e-9, $"{Cells()} cells of shares for a target of {StationWants.IngredientShare * wider}");
+        Assert.True(Cells() > StationWants.IngredientShare * wider - 1.5);
+    }
+
+    // A hull whose one-cycle floors exceed its stock room cannot start a cycle of every slot at once: FloorCells reads the excess, and the shares
+    // are the floors. The catalog is edited (a refinery recipe gains an input of 400 units a cycle) to make the shipped hull overflow.
+    [Fact]
+    public void FloorsBeyondTheRoomAreAHullFault()
+    {
+        var refinery = DemoStation("processing");
+        Assert.True(StationWants.FloorCells(refinery) <= StationWants.StockRoom(refinery), $"the shipped refinery's floors take {StationWants.FloorCells(refinery)} of {StationWants.StockRoom(refinery)} cells");
         var design = refinery.Equipment.Select(unit => _items.GetData(unit.EquippableItem)).Single(data => StationKinds.IsRecipeFacility(data));
         var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
-        var ballast = GoodNamed("Regolith");
-        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(ballast), Count = 400 });
+        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 400 });
         _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
-        Holds(floorBinds: true);
+        Assert.True(StationWants.FloorCells(refinery) > StationWants.StockRoom(refinery));
+        var slots = SlotsOf(refinery);
+        Assert.All(StationWants.Holding(refinery), share => Assert.Equal(FloorAndWeight(slots, share.Key).Floor, share.Value));
     }
 
     // One cap for every buyer: at its share a good is refused by the player's sale, the ore sale, a hauler's delivery and the hauler's door
@@ -419,7 +436,7 @@ public sealed partial class RunStartTests
         var station = world.Refinery;
         var good = world.Good;
         var share = StationWants.Holding(station)[good];
-        Assert.InRange(share, 2, 70);
+        Assert.InRange(share, 1, 70);
         var hold = world.Player.CargoBays[0];
         var credits = 0;
         void Carry(EquippedCargoBay bay, int units)

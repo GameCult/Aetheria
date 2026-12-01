@@ -51,14 +51,14 @@ public sealed class EconomyDrainTests
 
     // The sortie rig after Boot was lifted out of it, on the shipped catalog, read at the commit before the extraction; re-read at the authored starter
     // (131/73/58, 1295, 131 mined at the generated one): Light Lasers on the Energy mounts instead of the seed-1 draw. What the refinery buys of the
-    // 120 mined units is its shares of the stock bay (cut stationwants-ingredient-share): 37 sold and 83 refused (971 credits: the shares let the dear ores land that a Nickel-Iron intake crowded out,
-    // against 72 sold and 970 unbounded); the mined units and the sortie's time are the rig's own and did not move.
+    // 120 mined units is its shares of the stock room the gear stock leaves (cut stationwants-ingredient-share): 10 sold and 110 refused for 851
+    // credits, against 72 sold for 970 with an unbounded intake; the mined units and the sortie's time are the rig's own and did not move.
     [Fact]
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 37, 83), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(971, sample.SellValue);
+        Assert.Equal((120, 10, 110), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(851, sample.SellValue);
         Assert.Equal(150, sample.SimSeconds, 3);
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
