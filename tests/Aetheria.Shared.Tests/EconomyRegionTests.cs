@@ -290,8 +290,10 @@ public sealed class EconomyRegionTests
 
     // Bound (ruling lodur:ruling:deterministic-bound-margin, measured at the head on Starfire, Debug, seed 1, 24 sim h): the share of spans a
     // served rig is not stalled by Room. Without legs it reads 9.7 to 11 (the hold fills and nothing leaves); shipped, the least of the four
-    // served rigs reads 26.3. sqrt(26.3 * 11) = 17.0, 1.55 from each.
-    private const double RigRunningShare = 0.17;
+    // served rigs reads 26.3. sqrt(26.3 * 11) = 17.0, 1.55 from each. Re-measured with the ingredient shares (cut stationwants-ingredient-share): a
+    // refinery takes only its shares, so less leaves the rigs; shipped, the least of the four reads 16.5 and without legs the most reads 11.0 (no
+    // legs: nothing leaves a hold, whatever the stations take). sqrt(16.5 * 11.0) = 13.5, 1.22 from each.
+    private const double RigRunningShare = 0.135;
 
     // The legs feed the chain: haulers carry what the mining stations make to the refineries of their faction, so those rigs drain (their
     // holds stop being full) and the refineries of the Pirates and Zhestokost run. An AU or Lucent rig is not required to drain.
