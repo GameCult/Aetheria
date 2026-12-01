@@ -35,6 +35,7 @@ namespace Aetheria.EditorTools
         const double CostBoundMs = 2.47;
 
         static readonly List<GameObject> Scrap = new List<GameObject>();
+        static readonly SwimSettings NoSwim = new SwimSettings { PeriodSeconds = 1, Axis = new float3(1, 0, 0) };
 
         public static void Run()
         {
@@ -49,6 +50,9 @@ namespace Aetheria.EditorTools
                 ("vrmc-parse", VrmcParse), ("rest-holds", RestHolds), ("length-holds", LengthHolds), ("collider-pushes-out", ColliderPushesOut),
                 ("fixed-substeps", FixedSubsteps), ("pause-freezes", PauseFreezes), ("swim-closed-form", SwimClosedForm),
                 ("freeze-and-reset", FreezeAndReset), ("skin-matches-cpu", SkinMatchesCpu), ("cost-bound", CostBound),
+                ("lengths-hold-at-any-rate", LengthsHoldAtAnyRate), ("steady-motion-is-smooth", SteadyMotionIsSmooth), ("skin-matches-fk", SkinMatchesFk),
+                ("capsule-is-finite", CapsuleIsFinite), ("gravity-sags", GravitySags), ("reset-honours-scale", ResetHonoursScale),
+                ("bounds-follow-the-swim", BoundsFollowTheSwim), ("lod-hysteresis", LodHysteresis),
             };
             int failed = 0;
             foreach (var (name, body) in checks)
@@ -60,8 +64,15 @@ namespace Aetheria.EditorTools
                 if (verdict == null) Debug.Log($"{Tag} PASS {name}");
                 else { Debug.LogError($"{Tag} FAIL {name}: {verdict}"); failed++; }
             }
-            Debug.Log(failed == 0 ? $"{Tag} PASS all" : $"{Tag} FAIL {failed} check(s)");
-            EditorApplication.Exit(failed == 0 ? 0 : 1);
+            Handedness(verdict =>
+            {
+                foreach (var go in Scrap) if (go != null) UnityEngine.Object.DestroyImmediate(go);
+                Scrap.Clear();
+                if (verdict == null) Debug.Log($"{Tag} PASS handedness");
+                else { Debug.LogError($"{Tag} FAIL handedness: {verdict}"); failed++; }
+                Debug.Log(failed == 0 ? $"{Tag} PASS all" : $"{Tag} FAIL {failed} check(s)");
+                EditorApplication.Exit(failed == 0 ? 0 : 1);
+            });
         }
 
         // ---------------------------------------------------------------- the checks (null is a pass)
@@ -95,7 +106,7 @@ namespace Aetheria.EditorTools
             var j2 = d.ChainJoint(0, 2);
             if (j2.Stiffness != 1f || j2.DragForce != 0.5f || j2.GravityPower != 0f) return "joint 2 defaults";
             if (d.Colliders.Count != 2 || d.Colliders[0].Capsule || d.Colliders[0].Bone != 0 || d.Colliders[0].Radius != 0.4f || !d.Colliders[0].Offset.Equals(new float3(0, 0, 0.1f))) return "sphere collider";
-            if (!d.Colliders[1].Capsule || d.Colliders[1].Bone != 1 || !d.Colliders[1].Tail.Equals(new float3(0.5f, 0, 0))) return "capsule collider";
+            if (!d.Colliders[1].Capsule || d.Colliders[1].Bone != 1 || !d.Colliders[1].Tail.Equals(new float3(-0.5f, 0, 0))) return "capsule collider (glTF x 0.5 is Unity x -0.5)";
             if (!d.ChainColliders(0).SequenceEqual(new[] { 0, 1 })) return "collider group";
             if (!d.RestPosition[3].Equals(new float3(0, -0.5f, 0)) || d.SpineIndex[0] != 0 || d.SpineIndex[1] != 1 || d.SpineIndex[2] != -1) return "rest or spine";
 
@@ -105,6 +116,12 @@ namespace Aetheria.EditorTools
                 catch (InvalidDataException e) { return e.Message.Contains(expect) ? null : $"'{expect}' mutant refused with: {e.Message}"; }
             }
             return Refused(f => f.Replace("\"sphere\"", "\"cone\""), "unknown shape 'cone'")
+                ?? Refused(f => f.Replace("{\"name\":\"fin\",\"translation\":[1,0,0]}", "{\"name\":\"fin\",\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1]}"), "uses a matrix")
+                ?? Refused(f => f.Replace("{\"name\":\"fin\",\"translation\":[1,0,0]}", "{\"name\":\"fin\",\"scale\":[2,1,1]}"), "non-unit scale")
+                ?? Refused(f => f.Replace("{\"node\":1,\"shape\"", "{\"node\":9,\"shape\""), "Collider 1 sits on node 9, which is not a skin joint")
+                ?? Refused(f => f.Replace("{\"node\":4,\"hitRadius\":0.07}", "{\"node\":3,\"hitRadius\":0.07}"), "named twice")
+                ?? Refused(f => f.Replace("{\"node\":0,\"shape\"", "{\"node\":3,\"shape\""), "a spring joint; colliders ride body bones")
+                ?? Refused(f => f.Replace("{\"name\":\"t1\",\"translation\":[0,-0.5,0]", "{\"name\":\"t1\",\"translation\":[0,0,0]"), "sits on its predecessor")
                 ?? Refused(f => f.Replace("{\"node\":3,\"hitRadius\":0.06", "{\"node\":4,\"hitRadius\":0.06").Replace("{\"node\":4,\"hitRadius\":0.07}", "{\"node\":3,\"hitRadius\":0.07}"), "not its predecessor")
                 ?? Refused(f => f.Replace("\"children\":[1,2]", "\"children\":[1]").Replace("\"children\":[3]", "\"children\":[3]").Replace("\"children\":[4]", "\"children\":[4,2]"), "Cycle in the node tree");
         }
@@ -149,9 +166,22 @@ namespace Aetheria.EditorTools
             return worst <= 1e-3 ? null : $"worst relative segment error {worst}";
         }
 
-        static string ColliderPushesOut()
+        // Push-out then length again cannot hold a joint exactly on the surface: the rest pull fights the push each substep, so a
+        // residual remains that grows with stiffness (Soul, readings of the shipped solver: 0.84% at 2, 0.97% at 8, 1.64% at 20,
+        // 3.92% at 60 of radius + hit radius). Bounds follow lodur:ruling:deterministic-bound-margin: the geometric mean of the
+        // shipped reading and the least claimed mutant (push-out removed, 100% at every stiffness), except at 8 where a partial
+        // mutant (Soul m20, 2.8%) is claimed and the bound stays 2%; stiffness 2 -> 9%, 20 -> 13%, 60 -> 20%.
+        static string ColliderPushesOut() =>
+            ColliderCase(8, 0.02, 1, Quaternion.identity, Vector3.zero)
+            ?? ColliderCase(2, 0.09, 1, Quaternion.identity, Vector3.zero)
+            ?? ColliderCase(20, 0.13, 1, Quaternion.identity, Vector3.zero)
+            ?? ColliderCase(60, 0.20, 1, Quaternion.identity, Vector3.zero)
+            // A scaled, rotated whale: a collider that ignores the whale's scale or its bone's rotation is far from the tendril.
+            ?? ColliderCase(8, 0.02, 2.2f, Quaternion.Euler(25, 70, 15), new Vector3(4, -3, 9));
+
+        static string ColliderCase(float stiffness, double bound, float scale, Quaternion rootRot, Vector3 rootPos)
         {
-            var s = new Synth { Gravity = 0, Stiffness = 8 };
+            var s = new Synth { Gravity = 0, Stiffness = stiffness };
             var hostA = s.Host(0); var hostB = s.Host(1);
             s.Colliders = new JArray
             {
@@ -160,28 +190,27 @@ namespace Aetheria.EditorTools
             };
             var w = Whale(s, out var data);
             w.Swim.AmplitudeDegrees = 0;
-            w.Present(0, Vector3.zero, Quaternion.identity, 1);
+            w.Present(0, rootPos, rootRot, scale);
             double worst = 0; // deepest penetration as a fraction of radius + hit radius
             for (int i = 1; i < 240; i++)
             {
-                w.Present(i * Dt, Vector3.zero, Quaternion.identity, 1);
+                w.Present(i * Dt, rootPos, rootRot, scale);
                 foreach (var col in data.Colliders)
                     for (int c = 0; c < data.ChainCount; c++)
                     {
                         var bones = data.ChainBones(c);
                         for (int k = 1; k < bones.Count; k++)
                         {
-                            float3 origin = w.BonePosition(col.Bone), a = origin + math.mul(w.BoneRotation(col.Bone), col.Offset), b = origin + math.mul(w.BoneRotation(col.Bone), col.Tail);
+                            float3 origin = w.BonePosition(col.Bone), a = origin + math.mul(w.BoneRotation(col.Bone), col.Offset * scale), b = origin + math.mul(w.BoneRotation(col.Bone), col.Tail * scale);
                             float3 seg = b - a, p = w.BonePosition(bones[k]);
                             float3 near = col.Capsule ? a + seg * math.saturate(math.dot(p - a, seg) / math.max(math.lengthsq(seg), 1e-12f)) : a;
-                            float reach = col.Radius + data.ChainJoint(c, k - 1).HitRadius;
+                            float reach = (col.Radius + data.ChainJoint(c, k - 1).HitRadius) * scale;
                             worst = math.max(worst, (reach - math.distance(p, near)) / reach);
                         }
                     }
             }
-            // Push-out then length again cannot hold a joint exactly on the surface when the length constraint pulls it back in (the
-            // rest pull fights the push each substep); the residual measured here is 1% of the reach. Without push-out it is 100%.
-            return worst <= 0.02 ? null : $"a joint ends a frame {worst:P1} of its reach inside a collider";
+            Debug.Log($"{Tag} collider residual: stiffness {stiffness}, scale {scale}: {worst:P2} of reach");
+            return worst <= bound ? null : $"stiffness {stiffness}, scale {scale}: a joint ends a frame {worst:P1} of its reach inside a collider (bound {bound:P0})";
         }
 
         static string FixedSubsteps()
@@ -194,6 +223,9 @@ namespace Aetheria.EditorTools
             }
             long a = Run(30, 3), b = Run(144, 3);
             if (a != 360 || b != 360) return $"3 s ran {a} substeps at 30 fps and {b} at 144 fps; floor(3 x 120) = 360";
+            // Below 30 fps a frame owes more than the 4 it may run: the tendrils run slow (the clamp), they do not spiral.
+            long slow = Run(24, 3);
+            if (slow != 4 * 24 * 3) return $"3 s at 24 fps ran {slow} substeps, not the clamped {4 * 24 * 3}";
             var hitch = Whale(new Synth(), out _);
             hitch.Present(0, Vector3.zero, Quaternion.identity, 1);
             hitch.Present(0.5, Vector3.zero, Quaternion.identity, 1);
@@ -294,18 +326,7 @@ namespace Aetheria.EditorTools
             Scrap.Add(go);
             var rig = go.AddComponent<SpringRig>();
             var data = SpringRigData.FromGlbJson(s.Build(out var bin), bin);
-            Fk(data, 0, SwimSettings.Default, default, quaternion.identity, 1, out var restPos, out _);
-            var verts = new List<Vertex>();
-            var tris = new List<int>();
-            for (int i = 0; i < data.BoneCount; i++)
-            {
-                int other = data.Parent[i] >= 0 ? data.Parent[i] : i;
-                foreach (var o in new[] { new float3(0, 0.12f, 0), new float3(0, -0.12f, 0), new float3(0, 0, 0.3f) })
-                {
-                    tris.Add(verts.Count);
-                    verts.Add(new Vertex { p = restPos[i] + o, n = Vector3.right, uv = new Vector2(0.5f, 0.5f), w = new Vector4(0.6f, 0.4f, 0, 0), b0 = (uint)i, b1 = (uint)other });
-                }
-            }
+            var (verts, tris) = BoneTriangles(data);
             var mesh = MakeMesh(verts, tris);
             Scrap.Add(go);
             go.AddComponent<MeshFilter>().sharedMesh = mesh;
@@ -423,6 +444,260 @@ namespace Aetheria.EditorTools
             return null;
         }
 
+
+        // ---------------------------------------------------------------- checks added after Soul's pass
+
+        // The drawn pose holds segment length on every rendered frame at any refresh rate, including frames that owe no substep
+        // (144 fps runs one frame in six of them) and uneven frame times.
+        static string LengthsHoldAtAnyRate()
+        {
+            var rng = new System.Random(7);
+            foreach (var (name, next) in new (string, Func<double>)[] { ("144 fps", () => 1.0 / 144), ("165 fps", () => 1.0 / 165), ("240 fps", () => 1.0 / 240),
+                         ("uneven", () => 1.0 / (45 + rng.Next(0, 200))) })
+            {
+                var s = new Synth { Gravity = 0.3f, Stiffness = 3 };
+                var w = Whale(s, out var data);
+                w.Swim.AmplitudeDegrees = 20;
+                double t = 0, worst = 0;
+                long zero = 0;
+                for (int i = 0; i < 700; i++, t += next())
+                {
+                    long before = w.SubstepsRun;
+                    w.Present(t, new Vector3(Mathf.Sin((float)t * 3) * 2, 0, (float)t * 8), Quaternion.Euler(0, Mathf.Sin((float)t * 2) * 30, 0), 1.5f);
+                    if (i > 0 && w.SubstepsRun == before) zero++;
+                    for (int c = 0; c < data.ChainCount; c++)
+                    {
+                        var bones = data.ChainBones(c);
+                        for (int k = 1; k < bones.Count; k++)
+                        {
+                            double rest = math.length(data.RestPosition[bones[k]]) * 1.5, len = math.distance(w.BonePosition(bones[k]), w.BonePosition(bones[k - 1]));
+                            worst = math.max(worst, math.abs(len - rest) / rest);
+                        }
+                    }
+                }
+                if (zero < 20) return $"{name}: only {zero} frames owed no substep (vacuous)";
+                if (worst > 1e-3) return $"{name}: worst relative segment error {worst} over {zero} no-substep frames";
+            }
+            return null;
+        }
+
+        // A tendril on a body moving steadily trails it by a constant offset; the offset must not beat with the frame rate. At 144 fps
+        // an un-interpolated pose holds the tail for the frames that owe no step. Bound per lodur:ruling:deterministic-bound-margin:
+        // shipped worst, least mutant (pose not interpolated: frac forced to 0), separation and the bound are in BeatBound's comment.
+        const double BeatBound = 1.0;
+        static string SteadyMotionIsSmooth()
+        {
+            var s = new Synth { Gravity = 0, Stiffness = 3, Drag = 0.5f };
+            var w = Whale(s, out var data);
+            w.Swim.AmplitudeDegrees = 0;
+            double t = 0, lo = double.MaxValue, hi = double.MinValue;
+            int tip = data.ChainBones(0)[data.ChainBones(0).Count - 1];
+            for (int i = 0; i < 144 * 6; i++, t += 1.0 / 144)
+            {
+                var pos = new Vector3(0, 0, (float)t * 6f);
+                w.Present(t, pos, Quaternion.identity, 1);
+                if (i >= 144 * 4) { double lag = pos.z - w.BonePosition(tip).z; lo = math.min(lo, lag); hi = math.max(hi, lag); }
+            }
+            Debug.Log($"{Tag} steady-motion: tip lag spread {hi - lo:F5} u at 6 u/s, 144 fps");
+            return hi - lo <= BeatBound ? null : $"the tip's lag behind a steadily moving body beats by {hi - lo} u (bound {BeatBound})";
+        }
+
+        // The skin matrices are the product they claim to be, checked against forward kinematics that shares no code with the jobs,
+        // on a rig with rotated rest bones, exact inverse bind matrices, a swimming body and a scaled, rotated root.
+        static string SkinMatchesFk()
+        {
+            var s = new Synth { Spine = 4, Chains = 3, Joints = 4, Rot = true, Colliders = new JArray() };
+            var w = Whale(s, out var data);
+            w.Swim = new SwimSettings { AmplitudeDegrees = 20, PeriodSeconds = 2, PhasePerBone = 0.15f, Axis = new float3(0.3f, 1, 0.5f) };
+            var pos = new Vector3(3, -2, 5); var rot = Quaternion.Euler(25, 70, 15); const float scale = 2.5f; const double t = 1.3;
+            w.Present(t, pos, rot, scale); // the first frame: tendrils reset to rest on the posed body
+            Fk(data, t, w.Swim, pos, rot, scale, out var fp, out var fr);
+            var inverse = math.inverse(float4x4.TRS(pos, rot, new float3(scale)));
+            double worst = 0;
+            for (int i = 0; i < data.BoneCount; i++)
+            {
+                var expect = math.mul(inverse, math.mul(float4x4.TRS(fp[i], fr[i], new float3(scale)), data.BindPose[i]));
+                var got = w.Skin[i];
+                worst = math.max(worst, math.max(math.cmax(math.abs(expect.c0 - got.c0)), math.max(math.cmax(math.abs(expect.c1 - got.c1)), math.max(math.cmax(math.abs(expect.c2 - got.c2)), math.cmax(math.abs(expect.c3 - got.c3))))));
+            }
+            if (worst > 1e-3) return $"skin matrices are {worst} from rootInverse x boneWorld x bindPose";
+            // Exact inverse bind matrices: the unswum, unmoved rig at rest has the identity for every skin matrix.
+            var rest = Whale(s, out _);
+            rest.Swim.AmplitudeDegrees = 0;
+            rest.Present(0, pos, rot, scale);
+            for (int i = 0; i < data.BoneCount; i++)
+                if (math.cmax(math.abs(rest.Skin[i].c0 - float4x4.identity.c0)) + math.cmax(math.abs(rest.Skin[i].c3 - float4x4.identity.c3)) > 1e-3) return $"bone {i} at rest is not the identity";
+            return null;
+        }
+
+        // A capsule ends where its tail ends: a joint on the axis line beyond the tail is left alone (an infinite line would push it).
+        static string CapsuleIsFinite()
+        {
+            var s = new Synth { Chains = 2, Gravity = 0, Stiffness = 8 };
+            var host = s.Host(1);
+            s.Colliders = new JArray { Collider(host, "capsule", s.JointRest(1, 3) + new float3(-0.35f, 0, 0), s.JointRest(1, 3) + new float3(-0.12f, 0, 0), 0.05f) };
+            var w = Whale(s, out var data);
+            w.Swim.AmplitudeDegrees = 0;
+            for (int i = 0; i < 240; i++) w.Present(i * Dt, Vector3.zero, Quaternion.identity, 1);
+            double moved = Displacement(w, data, 0, default, quaternion.identity);
+            return moved <= 1e-3 ? null : $"a joint beyond the capsule's tail moved {moved}";
+        }
+
+        // Gravity moves the tendrils along the world direction, whatever the whale's orientation.
+        static string GravitySags()
+        {
+            var s = new Synth { Chains = 4, Gravity = 3, Stiffness = 6, GravityDir = new float3(0, 0, 1), Colliders = new JArray() };
+            var w = Whale(s, out var data);
+            w.Swim.AmplitudeDegrees = 0;
+            var rot = Quaternion.Euler(0, 90, 0);
+            for (int i = 0; i < 300; i++) w.Present(i * Dt, Vector3.zero, rot, 1);
+            Fk(data, 0, w.Swim, default, rot, 1, out var rest, out _);
+            double sag = 0; int n = 0;
+            for (int b = 0; b < data.BoneCount; b++)
+                if (!data.IsBody[b]) { sag += w.BonePosition(b).z - rest[b].z; n++; }
+            sag /= n;
+            return sag >= 0.05 ? null : $"mean sag along the world gravity direction is {sag}, expected at least 0.05";
+        }
+
+        // The root-jump threshold is a chain length in world units: a whale scaled 4x moving 3 u a frame is not jumping.
+        static string ResetHonoursScale()
+        {
+            var w = Whale(new Synth(), out _);
+            for (int i = 0; i < 60; i++) w.Present(i * Dt, new Vector3(3 * i, 0, 0), Quaternion.identity, 4);
+            var jumped = Whale(new Synth(), out _);
+            for (int i = 0; i < 60; i++) jumped.Present(i * Dt, new Vector3(i == 30 ? 500 : 0, 0, 0), Quaternion.identity, 4);
+            if (w.Resets != 1) return $"steady motion at scale 4 reset {w.Resets} times, not once";
+            return jumped.Resets == 3 ? null : $"a jump of 500 u at scale 4 reset {jumped.Resets - 1} extra times, expected 2 (out and back)";
+        }
+
+        // Bounds follow the pose: every skinned vertex stays inside the renderer's bounds at a swim amplitude that moves the body.
+        static string BoundsFollowTheSwim()
+        {
+            var s = new Synth { Gravity = 0.5f, Stiffness = 2, Colliders = new JArray() };
+            var go = new GameObject("boundsTest");
+            Scrap.Add(go);
+            var rig = go.AddComponent<SpringRig>();
+            var data = SpringRigData.FromGlbJson(s.Build(out var bin), bin);
+            var (verts, tris) = BoneTriangles(data);
+            var mesh = MakeMesh(verts, tris);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            rig.Renderer = go.AddComponent<MeshRenderer>();
+            rig.Swim = new SwimSettings { AmplitudeDegrees = 25, PeriodSeconds = 2, PhasePerBone = 0.15f, Axis = new float3(1, 0, 0) };
+            rig.Initialize(data, mesh.bounds);
+            double worst = 0; Bounds first = default, last = default;
+            for (int f = 0; f < 300; f++)
+            {
+                rig.Present(f * Dt, new Vector3(0, 0, f * 0.05f), Quaternion.Euler(0, f * 0.5f, 0), 1.5f);
+                var b = rig.Renderer.localBounds;
+                if (f == 0) first = b; last = b;
+                for (int v = 0; v < verts.Count; v++)
+                {
+                    float4 p = new float4(verts[v].p, 1);
+                    float3 skinned = verts[v].w.x * math.mul(rig.Skin[(int)verts[v].b0], p).xyz + verts[v].w.y * math.mul(rig.Skin[(int)verts[v].b1], p).xyz;
+                    float3 outside = math.max(math.abs(skinned - (float3)b.center) - (float3)b.extents, 0f);
+                    worst = math.max(worst, math.cmax(outside));
+                }
+            }
+            if (worst > 1e-3) return $"a skinned vertex lies {worst} outside the bounds";
+            return first.size != last.size ? null : "the bounds never changed (vacuous)";
+        }
+
+        // Hovering at the Full threshold must not flip the level every frame.
+        static string LodHysteresis()
+        {
+            var cam = new GameObject("lodCam").AddComponent<Camera>();
+            Scrap.Add(cam.gameObject);
+            cam.fieldOfView = 60;
+            var w = Whale(new Synth(), out _);
+            w.LodCamera = cam;
+            float threshold = 8.485f / (2f * Mathf.Tan(30 * Mathf.Deg2Rad) * w.FullAbove); // the Whale bounds' diameter over the visible height
+            int flips = 0; var level = SpringLod.Hidden;
+            for (int i = 0; i < 120; i++)
+            {
+                cam.transform.position = new Vector3(0, 0, -threshold * (i % 2 == 0 ? 0.99f : 1.01f));
+                var now = w.Present(i * Dt, Vector3.zero, Quaternion.identity, 1);
+                if (i > 0 && now != level) flips++;
+                level = now;
+            }
+            if (flips > 1) return $"hovering at the threshold flipped the level {flips} times in 120 frames";
+            cam.transform.position = new Vector3(0, 0, -threshold * 1.4f);
+            return w.Present(121 * Dt, Vector3.zero, Quaternion.identity, 1) == SpringLod.Full ? "a whale 40% farther than the threshold is still Full (vacuous)" : null;
+        }
+
+        // The rig and a glTFast-imported mesh share one space. glTFast mirrors x on everything it imports; SpringRigData is the one
+        // owner of the same mirror for the rig. A real GLB (rotated rest bones, swim about an oblique axis) is imported by glTFast
+        // and parsed by SpringRigData; the bind poses and rest bone poses must agree, and the vertices Unity skins from the bone poses
+        // the rig computed must land where the rig's own skin matrices put them.
+        static void Handedness(Action<string> done)
+        {
+            var s = new Synth { Spine = 4, Chains = 3, Joints = 4, Rot = true, Stiffness = 5, Gravity = 0.2f, Colliders = new JArray() };
+            var glb = s.Glb();
+            var data = SpringRigData.FromGlb(glb);
+            var root = new GameObject("imported");
+            Scrap.Add(root);
+            var gltf = new GLTFast.GltfImport(deferAgent: new GLTFast.UninterruptedDeferAgent());
+            // glTFast resumes on the main thread, so the import is driven by the editor's update loop, not waited on.
+            var load = gltf.LoadGltfBinary(glb, new Uri("file:///spring-rig.glb"));
+            System.Threading.Tasks.Task<bool> instantiate = null;
+            var clock = Stopwatch.StartNew();
+            EditorApplication.CallbackFunction poll = null;
+            poll = () =>
+            {
+                if (instantiate == null && load.IsCompleted) instantiate = load.Result ? gltf.InstantiateMainSceneAsync(root.transform) : null;
+                bool failed = (load.IsCompleted && !load.Result) || clock.Elapsed.TotalSeconds > 120;
+                if (!failed && (instantiate == null || !instantiate.IsCompleted)) return;
+                EditorApplication.update -= poll;
+                string verdict;
+                try { verdict = failed ? "glTFast did not import the GLB" : HandednessCompare(s, data, root, instantiate.Result); }
+                catch (Exception e) { verdict = "exception: " + e; }
+                done(verdict);
+            };
+            EditorApplication.update += poll;
+        }
+
+        static string HandednessCompare(Synth s, SpringRigData data, GameObject root, bool instantiated)
+        {
+            if (!instantiated) return "glTFast did not instantiate the scene";
+            var smr = root.GetComponentInChildren<SkinnedMeshRenderer>();
+            if (smr == null || smr.bones.Length != data.BoneCount) return "glTFast made no skinned mesh with the rig's bones";
+            var mesh = smr.sharedMesh;
+            double bind = 0, pose = 0;
+            Fk(data, 0, new SwimSettings { AmplitudeDegrees = 0, PeriodSeconds = 1, Axis = new float3(1, 0, 0) }, default, quaternion.identity, 1, out var rp, out var rr);
+            for (int i = 0; i < data.BoneCount; i++)
+            {
+                var a = (float4x4)mesh.bindposes[i]; var b = data.BindPose[i];
+                bind = math.max(bind, math.max(math.cmax(math.abs(a.c0 - b.c0)), math.max(math.cmax(math.abs(a.c1 - b.c1)), math.max(math.cmax(math.abs(a.c2 - b.c2)), math.cmax(math.abs(a.c3 - b.c3))))));
+                pose = math.max(pose, math.distance(smr.bones[i].position, (Vector3)rp[i]) + Quaternion.Angle(smr.bones[i].rotation, (Quaternion)rr[i]) * 0.01);
+            }
+            if (bind > 1e-4) return $"glTFast's bind poses differ from the rig's by {bind}";
+            if (pose > 1e-4) return $"glTFast's rest bone poses differ from the rig's by {pose}";
+
+            var holder = new GameObject("rig");
+            Scrap.Add(holder);
+            var rig = holder.AddComponent<SpringRig>();
+            rig.Renderer = holder.AddComponent<MeshRenderer>();
+            rig.Swim = new SwimSettings { AmplitudeDegrees = 22, PeriodSeconds = 2, PhasePerBone = 0.15f, Axis = new float3(0.3f, 1, 0.5f) };
+            rig.Initialize(data, mesh.bounds);
+            for (int f = 0; f < 90; f++) rig.Present(f * Dt, Vector3.zero, Quaternion.identity, 1);
+            for (int i = 0; i < data.BoneCount; i++) smr.bones[i].SetPositionAndRotation((Vector3)rig.BonePosition(i), (Quaternion)rig.BoneRotation(i));
+            var baked = new Mesh();
+            smr.BakeMesh(baked, true);
+            var bakedVerts = baked.vertices; var vertices = mesh.vertices; var weights = mesh.boneWeights;
+            double worst = 0, spread = 0;
+            for (int v = 0; v < vertices.Length; v++)
+            {
+                var p = new float4(vertices[v], 1);
+                var w = weights[v];
+                float3 mine = w.weight0 * math.mul(rig.Skin[w.boneIndex0], p).xyz + w.weight1 * math.mul(rig.Skin[w.boneIndex1], p).xyz
+                              + w.weight2 * math.mul(rig.Skin[w.boneIndex2], p).xyz + w.weight3 * math.mul(rig.Skin[w.boneIndex3], p).xyz;
+                var unity = smr.transform.TransformPoint(bakedVerts[v]);
+                worst = math.max(worst, math.distance(mine, unity));
+                spread = math.max(spread, math.distance(mine, vertices[v]));
+            }
+            if (spread < 0.1) return $"the posed mesh moved only {spread} from rest (vacuous)";
+            return worst <= 1e-3 ? null : $"Unity skins a vertex {worst} from where the rig's skin matrices put it";
+        }
+
         // ---------------------------------------------------------------- capture
 
         public static void Capture()
@@ -480,28 +755,43 @@ namespace Aetheria.EditorTools
 
         // ---------------------------------------------------------------- the synthetic rig
 
-        // A glTF skin built in code: a spine along +z (body bones) and Chains tendrils of Joints joints hanging from it
-        // in a ring, one VRMC_springBone spring each. All rest rotations are identity, so rest world = summed translations.
+        // A glTF skin built in code, in glTF (right-handed) space: a spine along +z (body bones) and Chains tendrils of Joints
+        // joints hanging from it in a ring, one VRMC_springBone spring each. Rest rotations are identity unless Rot, which gives
+        // every node a fixed non-trivial rotation (inverse bind matrices are always the exact inverse of the rest world).
         sealed class Synth
         {
             public int Spine = 4, Chains = 8, Joints = 5;
             public float Stiffness = 8, Drag = 0.4f, Gravity = 0, Hit = 0.02f, Ring = 0.4f;
             public Vector3 Seg = new Vector3(0, -0.1f, -0.3f);
+            public float3 GravityDir = new float3(0, -1, 0);
+            public bool Rot;
             public JArray Colliders;   // null: a sphere on every spine bone but the root
+
+            public float3[] World;     // rest world position and rotation per node, glTF space, set by Build
+            public quaternion[] WorldRot;
+            public int[] ParentOf;
 
             public int Host(int chain) => 1 + chain % Math.Max(1, Spine - 1);
             float Theta(int chain) => ((chain * 0.618f) % 1f - 0.5f) * 2.4f;
             public float3 JointRest(int chain, int k) => new float3(Ring * Mathf.Sin(Theta(chain)), -Ring * Mathf.Cos(Theta(chain)), 0) + (float3)Seg * k;
+            quaternion NodeRot(int node) => Rot ? quaternion.AxisAngle(math.normalize(new float3(1 + node % 3, 2 - node % 2, 1 + node % 5)), 0.25f + 0.1f * (node % 7)) : quaternion.identity;
 
             public JObject Build(out byte[] bin)
             {
                 int n = Spine + Chains * Joints;
-                var nodes = new JArray(); var world = new List<float3>();
-                for (int i = 0; i < Spine; i++)
+                var nodes = new JArray(); var pos = new float3[n]; var rot = new quaternion[n]; ParentOf = new int[n];
+                void Node(int i, string name, int parent, float3 local)
                 {
-                    nodes.Add(new JObject { ["name"] = "spine" + i, ["translation"] = Arr(i == 0 ? default : new float3(0, 0, 1)), ["children"] = new JArray() });
-                    world.Add(new float3(0, 0, i));
+                    var q = NodeRot(i);
+                    var node = new JObject { ["name"] = name, ["translation"] = Arr(local), ["children"] = new JArray() };
+                    if (Rot) node["rotation"] = new JArray(q.value.x, q.value.y, q.value.z, q.value.w);
+                    nodes.Add(node);
+                    ParentOf[i] = parent;
+                    pos[i] = parent < 0 ? local : pos[parent] + math.mul(rot[parent], local);
+                    rot[i] = parent < 0 ? q : math.mul(rot[parent], q);
+                    if (parent >= 0) ((JArray)nodes[parent]["children"]).Add(i);
                 }
+                for (int i = 0; i < Spine; i++) Node(i, "spine" + i, i - 1, i == 0 ? default : new float3(0, 0, 1));
                 var springs = new JArray();
                 for (int c = 0; c < Chains; c++)
                 {
@@ -509,26 +799,24 @@ namespace Aetheria.EditorTools
                     for (int k = 0; k < Joints; k++)
                     {
                         int node = Spine + c * Joints + k;
-                        var local = k == 0 ? JointRest(c, 0) : (float3)Seg;
-                        nodes.Add(new JObject { ["name"] = $"t{c}_{k}", ["translation"] = Arr(local), ["children"] = new JArray() });
-                        var parent = k == 0 ? Host(c) : node - 1;
-                        ((JArray)nodes[parent]["children"]).Add(node);
-                        world.Add(world[parent] + local);
-                        joints.Add(new JObject { ["node"] = node, ["hitRadius"] = Hit, ["stiffness"] = Stiffness, ["gravityPower"] = Gravity, ["gravityDir"] = Arr(new float3(0, -1, 0)), ["dragForce"] = Drag });
+                        Node(node, $"t{c}_{k}", k == 0 ? Host(c) : node - 1, k == 0 ? JointRest(c, 0) : (float3)Seg);
+                        joints.Add(new JObject { ["node"] = node, ["hitRadius"] = Hit, ["stiffness"] = Stiffness, ["gravityPower"] = Gravity, ["gravityDir"] = Arr(GravityDir), ["dragForce"] = Drag });
                     }
                     springs.Add(new JObject { ["name"] = "tendril" + c, ["joints"] = joints, ["colliderGroups"] = new JArray(0) });
                 }
-                for (int i = 1; i < Spine; i++) ((JArray)nodes[i - 1]["children"]).Add(i);
+                World = pos; WorldRot = rot;
                 var colliders = Colliders ?? new JArray(Enumerable.Range(1, Spine - 1).Select(i => Collider(i, "sphere", default, null, Ring * 0.8f)));
                 var bytes = new byte[n * 64];
                 for (int i = 0; i < n; i++)
                 {
-                    var m = new[] { 1f, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -world[i].x, -world[i].y, -world[i].z, 1 };
-                    Buffer.BlockCopy(m, 0, bytes, i * 64, 64);
+                    var m = math.inverse(float4x4.TRS(pos[i], rot[i], new float3(1)));   // glTF stores column-major
+                    var f = new[] { m.c0.x, m.c0.y, m.c0.z, m.c0.w, m.c1.x, m.c1.y, m.c1.z, m.c1.w, m.c2.x, m.c2.y, m.c2.z, m.c2.w, m.c3.x, m.c3.y, m.c3.z, m.c3.w };
+                    Buffer.BlockCopy(f, 0, bytes, i * 64, 64);
                 }
                 bin = bytes;
                 return new JObject
                 {
+                    ["asset"] = new JObject { ["version"] = "2.0" },
                     ["nodes"] = nodes,
                     ["skins"] = new JArray(new JObject { ["joints"] = new JArray(Enumerable.Range(0, n)), ["inverseBindMatrices"] = 0 }),
                     ["accessors"] = new JArray(new JObject { ["bufferView"] = 0, ["componentType"] = 5126, ["count"] = n, ["type"] = "MAT4" }),
@@ -543,6 +831,55 @@ namespace Aetheria.EditorTools
                     },
                 };
             }
+
+            // A real GLB: the rig plus one skinned mesh node (a triangle around every bone, weights 0.6 the bone and 0.4 its parent).
+            public byte[] Glb()
+            {
+                var json = Build(out var ibm);
+                int n = World.Length, v = 3 * n;
+                if (n > 255) throw new InvalidOperationException("Glb joints are bytes.");
+                var positions = new List<float>(); var normals = new List<float>(); var joints = new List<byte>(); var weights = new List<float>();
+                for (int i = 0; i < n; i++)
+                    foreach (var o in new[] { new float3(0, 0.12f, 0), new float3(0, -0.12f, 0), new float3(0, 0, 0.3f) })
+                    {
+                        var p = World[i] + math.mul(WorldRot[i], o);
+                        positions.AddRange(new[] { p.x, p.y, p.z }); normals.AddRange(new[] { 1f, 0, 0 });
+                        joints.AddRange(new[] { (byte)i, (byte)(ParentOf[i] >= 0 ? ParentOf[i] : i), (byte)0, (byte)0 }); weights.AddRange(new[] { 0.6f, 0.4f, 0, 0 });
+                    }
+                var chunks = new[] { ibm, Bytes(positions), Bytes(normals), joints.ToArray(), Bytes(weights), Bytes(Enumerable.Range(0, v).ToArray()) };
+                var views = (JArray)json["bufferViews"]; var accessors = (JArray)json["accessors"];
+                int at = 0;
+                for (int i = 0; i < chunks.Length; i++)
+                {
+                    if (i > 0) views.Add(new JObject { ["buffer"] = 0, ["byteOffset"] = at, ["byteLength"] = chunks[i].Length });
+                    at += chunks[i].Length;
+                }
+                JObject Acc(int view, int type, string kind) => new JObject { ["bufferView"] = view, ["componentType"] = type, ["count"] = v, ["type"] = kind };
+                accessors.Add(Acc(1, 5126, "VEC3")); accessors.Add(Acc(2, 5126, "VEC3")); accessors.Add(Acc(3, 5121, "VEC4"));
+                accessors.Add(Acc(4, 5126, "VEC4")); accessors.Add(Acc(5, 5125, "SCALAR"));
+                accessors[1]["min"] = new JArray(Enumerable.Range(0, 3).Select(a => positions.Where((_, i) => i % 3 == a).Min() - 1));
+                accessors[1]["max"] = new JArray(Enumerable.Range(0, 3).Select(a => positions.Where((_, i) => i % 3 == a).Max() + 1));
+                json["buffers"] = new JArray(new JObject { ["byteLength"] = at });
+                json["meshes"] = new JArray(new JObject { ["primitives"] = new JArray(new JObject
+                {
+                    ["attributes"] = new JObject { ["POSITION"] = 1, ["NORMAL"] = 2, ["JOINTS_0"] = 3, ["WEIGHTS_0"] = 4 }, ["indices"] = 5,
+                }) });
+                ((JArray)json["nodes"]).Add(new JObject { ["name"] = "mesh", ["mesh"] = 0, ["skin"] = 0 });
+                json["scenes"] = new JArray(new JObject { ["nodes"] = new JArray(0, n) });
+                json["scene"] = 0;
+                var jsonBytes = Pad(System.Text.Encoding.UTF8.GetBytes(json.ToString(Newtonsoft.Json.Formatting.None)), 32);
+                var bin = Pad(chunks.SelectMany(c => c).ToArray(), 0);
+                var glb = new List<byte>();
+                glb.AddRange(BitConverter.GetBytes(0x46546C67u)); glb.AddRange(BitConverter.GetBytes(2u));
+                glb.AddRange(BitConverter.GetBytes((uint)(12 + 8 + jsonBytes.Length + 8 + bin.Length)));
+                glb.AddRange(BitConverter.GetBytes((uint)jsonBytes.Length)); glb.AddRange(BitConverter.GetBytes(0x4E4F534Au)); glb.AddRange(jsonBytes);
+                glb.AddRange(BitConverter.GetBytes((uint)bin.Length)); glb.AddRange(BitConverter.GetBytes(0x004E4942u)); glb.AddRange(bin);
+                return glb.ToArray();
+            }
+
+            static byte[] Bytes(List<float> f) { var b = new byte[f.Count * 4]; Buffer.BlockCopy(f.ToArray(), 0, b, 0, b.Length); return b; }
+            static byte[] Bytes(int[] f) { var b = new byte[f.Length * 4]; Buffer.BlockCopy(f, 0, b, 0, b.Length); return b; }
+            static byte[] Pad(byte[] b, byte fill) { var r = new byte[(b.Length + 3) / 4 * 4]; for (int i = 0; i < r.Length; i++) r[i] = i < b.Length ? b[i] : fill; return r; }
         }
 
         static JArray Arr(float3 v) => new JArray(v.x, v.y, v.z);
@@ -629,7 +966,8 @@ namespace Aetheria.EditorTools
                 new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.Float32, 2, 1),
                 new VertexAttributeDescriptor(VertexAttribute.BlendWeight, VertexAttributeFormat.Float32, 4, 2),
                 new VertexAttributeDescriptor(VertexAttribute.BlendIndices, VertexAttributeFormat.UInt32, 4, 2));
-            // A skinned mesh keeps position and normal, texcoords, and the blend pair in streams 0, 1, 2.
+            // Unity wants position and normal, texcoords and the blend pair in streams 0, 1, 2 for a skinned mesh, and warns otherwise;
+            // other layouts render the same (Soul, four layouts). The contract with a glTFast mesh is BlendWeight Float32x4 and BlendIndices UInt32x4.
             mesh.SetVertexBufferData(verts.Select(v => new PosNormal { p = v.p, n = v.n }).ToArray(), 0, 0, verts.Count, 0);
             mesh.SetVertexBufferData(verts.Select(v => v.uv).ToArray(), 0, 0, verts.Count, 1);
             mesh.SetVertexBufferData(verts.Select(v => new Blend { w = v.w, b0 = v.b0, b1 = v.b1, b2 = v.b2, b3 = v.b3 }).ToArray(), 0, 0, verts.Count, 2);
@@ -650,6 +988,23 @@ namespace Aetheria.EditorTools
             m.SetTexture("_MainTex", tex);
             m.SetFloat("_Cull", cull);
             return m;
+        }
+
+        // One triangle around every bone at its rest place, weights 0.6 the bone and 0.4 its parent.
+        static (List<Vertex>, List<int>) BoneTriangles(SpringRigData data)
+        {
+            Fk(data, 0, NoSwim, default, quaternion.identity, 1, out var rest, out var restRot);
+            var verts = new List<Vertex>(); var tris = new List<int>();
+            for (int i = 0; i < data.BoneCount; i++)
+            {
+                int other = data.Parent[i] >= 0 ? data.Parent[i] : i;
+                foreach (var o in new[] { new float3(0, 0.12f, 0), new float3(0, -0.12f, 0), new float3(0, 0, 0.3f) })
+                {
+                    tris.Add(verts.Count);
+                    verts.Add(new Vertex { p = rest[i] + math.mul(restRot[i], o), n = Vector3.right, uv = new Vector2(0.5f, 0.5f), w = new Vector4(0.6f, 0.4f, 0, 0), b0 = (uint)i, b1 = (uint)other });
+                }
+            }
+            return (verts, tris);
         }
 
         // A closed-ish whale: rings of body skinned to the spine, a thin tube along every tendril skinned joint by joint.
@@ -681,7 +1036,7 @@ namespace Aetheria.EditorTools
                     bodySides, new Vector4(1 - f, f, 0, 0), (uint)lo, (uint)hi, new Vector2(0.25f, 0.5f));
                 if (k > 0) Join(firstBody + (k - 1) * bodySides, firstBody + k * bodySides, bodySides);
             }
-            Fk(d, 0, SwimSettings.Default, default, quaternion.identity, 1, out var rest, out _);
+            Fk(d, 0, NoSwim, default, quaternion.identity, 1, out var rest, out _);
             const int tubeSides = 5;
             for (int c = 0; c < d.ChainCount; c++)
             {
