@@ -2467,8 +2467,8 @@ public class EquippedCargoBay : EquippedItem
     // Check whether the given item will fit when its origin is placed at the given coordinate
     public bool ItemFits(ItemInstance item, int2 cargoCoord)
     {
-        // A silo holds bulk only: gear, consumables and crafted sales never land in it.
-        if (Data is SiloData && !(item is ICommodityStack)) return false;
+        // An ingredient or product bay (a silo is one) holds bulk only: gear, consumables and crafted sales never land in it.
+        if (Data.Role != BayRole.Stock && !(item is ICommodityStack)) return false;
         var itemData = ItemManager.GetData(item);
         // Check every cell of the item's shape
         foreach (var i in itemData.Shape.Coordinates)

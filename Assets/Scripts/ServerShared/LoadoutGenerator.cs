@@ -21,9 +21,9 @@ public class LoadoutGenerator
     // station draws 1 to the maximum.
     public const float StationConsumableChance = .25f;
     public const int StationConsumableUnits = 2;
-    // The share of a station's stock bay its generated gear may fill; the rest stays free for what the station buys (rulings
-    // no-market-absorption, station-intake-few-sorties). A first value of a sim-tuned knob (economy-numbers-are-sim-tuned-knobs):
-    // follow-up economy-balance-station-drain tunes it.
+    // The share of a station's Stock bays its generated gear may fill; pawned gear lands in the rest (ruling pawn-stock-in-stock-bay-share,
+    // read as the gear-stock bays), and what the station buys never does: that goes to its ingredient and product bays (ruling
+    // station-bays-by-category). A first value of a sim-tuned knob (economy-numbers-are-sim-tuned-knobs).
     public const float StationStockShare = .5f;
     public const float ShipConsumableChance = .1f;
     public const int ShipConsumableUnits = 1;
@@ -138,18 +138,19 @@ public class LoadoutGenerator
             throw new InvalidLoadoutException("Failed to equip selected heater!");
 
         FillInterior(entity);
+        FitRoleBays(entity);
 
         // The consumable goes in before the gear stock: sixteen gear picks drawn with replacement can fill a real hold,
         // and a roll that hit must leave the entity holding one (the ruled rate is the rule). With no consumable on
         // offer nothing is drawn here, so the gear draws are exactly what they were.
         StockConsumables(entity, StationConsumableChance, StationConsumableUnits);
 
-        // The gear stock goes to the first bay that is not a silo and stops short of StationStockShare of its cells, so a
-        // station's hold keeps room for what it buys (ruling no-market-absorption). All sixteen picks are still drawn, so no
-        // random stream moves; only storing stops.
-        var cargo = entity.CargoBays.First(bay => !(bay.Data is SiloData));
-        var stockCells = (int) (cargo.Data.InteriorShape.Coordinates.Length * StationStockShare);
-        var stocked = cargo.Data.InteriorShape.Coordinates.Count(cell => cargo.Occupancy[cell.x, cell.y] != null);
+        // The gear stock goes to the Stock bays and stops short of StationStockShare of their cells together, so the rest stays free
+        // for pawned gear (ruling pawn-stock-in-stock-bay-share). All sixteen picks are still drawn, so no random stream moves;
+        // only storing stops.
+        var stockBays = entity.CargoBays.Where(bay => bay.Data.Role == BayRole.Stock).ToArray();
+        var stockCells = (int) (stockBays.Sum(bay => bay.Data.InteriorShape.Coordinates.Length) * StationStockShare);
+        var stocked = stockBays.Sum(bay => bay.Data.InteriorShape.Coordinates.Count(cell => bay.Occupancy[cell.x, cell.y] != null));
         var inventory = RandomProducts<EquippableItemData>(16, 1,
             data => !(data is HullData hull && hull.HullType != HullType.Ship) && !(data is CargoBayData))
             .OrderByDescending(entry => entry.design.Shape.Coordinates.Length);
@@ -158,7 +159,7 @@ public class LoadoutGenerator
             var instance = ItemManager.CreateInstance(entry.product);
             var cells = entry.design.Shape.Coordinates.Length;
             if (stocked + cells > stockCells) continue;
-            if (cargo.TryStore(instance)) stocked += cells;
+            if (stockBays.Any(bay => bay.TryStore(instance))) stocked += cells;
         }
 
         entity.CanTow = hullData.CanTow;
@@ -402,6 +403,31 @@ public class LoadoutGenerator
         }
     }
 
+    // Fits the ingredient bays then the product bays the station needs (StationWants.Need), one role bay at a time, into the interior
+    // FillInterior left. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
+    // fit is a hull fault, named.
+    //
+    // CONJURE (ruling economy-is-never-faked): like EquipFacilities, every station is handed bays from a not-offered product no facility
+    // makes. Interim scaffolding, deleted with follow-up conjuring-site-deletions once bays come from production.
+    private void FitRoleBays(Entity entity)
+    {
+        var hullName = ItemManager.GetData(entity.Hull).Name;
+        foreach (var (role, type) in new[] { (BayRole.Ingredients, typeof(IngredientBayData)), (BayRole.Products, typeof(ProductBayData)) })
+        {
+            var design = ItemManager.ItemData.GetAll<CargoBayData>().Where(bay => bay.GetType() == type).OrderBy(bay => bay.Name, StringComparer.Ordinal).FirstOrDefault();
+            var need = StationWants.Need(entity, role);
+            while (need > 0 && entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < need)
+            {
+                var product = design == null ? null : InstalledProduct(design);
+                if (product == null || !entity.TryEquip(ItemManager.CreateInstance(product) as EquippableItem))
+                {
+                    var cells = entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                    throw new InvalidLoadoutException($"Station hull '{hullName}' has no room for a {role} bay: needs {need} cells, has {cells}.");
+                }
+            }
+        }
+    }
+
     // The product an installed design is made through, which may be not offered: this faction's own when it has one, else the first by
     // name. Null when no product makes it. The one choice of product for gear that is installed rather than drawn.
     private FactionProductData InstalledProduct(EquippableItemData design)
@@ -463,7 +489,7 @@ public class LoadoutGenerator
         var emptyShape = entity.UnoccupiedSpace;
 
         var (cargoProduct, cargoData) = RandomProduct<CargoBayData>(3, item =>
-            !(item is DockingBayData) && !(item is SiloData) &&
+            !(item is DockingBayData) && item.Role == BayRole.Stock &&
             item.Shape.FitsWithin(emptyShape, out _, out _), required: true);
         if (cargoData == null) throw new InvalidLoadoutException("No compatible cargo bay found for entity!");
 

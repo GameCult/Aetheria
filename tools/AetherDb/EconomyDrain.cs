@@ -16,7 +16,7 @@ using GameCult.Caching;
 public sealed class BayIntake
 {
     public string Name;
-    public bool Silo;
+    public BayRole Role;
     public int Cells, Free;
     // Units of wanted ore the bay holds after the fill.
     public int Taken;
@@ -246,7 +246,7 @@ public static class EconomyDrain
         {
             output.WriteLine($"  {station.Role} {station.Name} ({station.Kind})");
             foreach (var bay in station.Bays)
-                output.WriteLine($"    bay {bay.Name} | {(bay.Silo ? "silo" : "stock")} | cells {bay.Cells} | free {bay.Free} | ore units at MaxStack: {(bay.Capacity.Count == 0 ? "none wanted" : string.Join("; ", bay.Capacity.GroupBy(c => c.Units).Select(g => $"{g.Key} each of {string.Join(", ", g.Select(c => c.Ore))}")))} | wanted ore held after the fill: {bay.Taken}");
+                output.WriteLine($"    bay {bay.Name} | {bay.Role.ToString().ToLowerInvariant()} | cells {bay.Cells} | free {bay.Free} | ore units at MaxStack: {(bay.Capacity.Count == 0 ? "none wanted" : string.Join("; ", bay.Capacity.GroupBy(c => c.Units).Select(g => $"{g.Key} each of {string.Join(", ", g.Select(c => c.Ore))}")))} | wanted ore held after the fill: {bay.Taken}");
             output.WriteLine(station.Sorties.Count == 0
                 ? "    sorties to fill: none (no usable sortie)"
                 : $"    sorties to fill: {station.Sorties.Count}{(station.Filled ? "" : "+ (the station took the whole hold of the last one or the cap on sorties ended it)")} | per sortie (hold as mined | wanted sold refused): {string.Join("; ", station.Sorties.Select(s => $"{s.Hold} | {s.Held} {s.Sold} {s.Refused}"))}");
@@ -299,7 +299,7 @@ public static class EconomyDrain
         var shape = bay.Data.InteriorShape;
         var cells = shape.AllCoordinates.Count(v => shape[v]);
         var used = shape.AllCoordinates.Count(v => shape[v] && bay.Occupancy[v.x, v.y] != null);
-        var intake = new BayIntake { Name = bay.Name, Silo = bay.Data is SiloData, Cells = cells, Free = cells - used };
+        var intake = new BayIntake { Name = bay.Name, Role = bay.Data.Role, Cells = cells, Free = cells - used };
         var at = station.CargoBays.ToList().IndexOf(bay);
         foreach (var ore in ores)
         {

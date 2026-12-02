@@ -162,7 +162,7 @@ public class ZoneStage
         placement.Knows = target;
     }
 
-    // Items in the entity's first cargo bay, one per name. A name is an equippable or consumable design (open: the stage
+    // Items in the entity's first cargo bay (a station's commodities in the bays it lands them), one per name. A name is an equippable or consumable design (open: the stage
     // chooses its product) or a product of one (pinned), or a commodity (one unit: the crates an AmmoType weapon reloads
     // from); a name that is none of these is a failure.
     public void Cargo(Entity entity, params string[] names)
@@ -176,7 +176,12 @@ public class ZoneStage
             var commodity = _items.ItemData.GetAll<SimpleCommodityData>().FirstOrDefault(data => data.Name == name);
             if (commodity != null)
             {
-                if (bay == null || !bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(_items.ItemData.RefOf<ItemData>(commodity).Key), Quantity = 1 }))
+                // A commodity staged into a station lands where the station would put it (StationWants.Bays: the demo fabricator's opening
+                // powder and nitrate reach its ingredient bays); a ship, or a good the station does not want, keeps the first bay.
+                var key = _items.ItemData.RefOf<ItemData>(commodity).Key;
+                var landing = StationWants.Bays(entity, key).ToArray();
+                var part = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = 1 };
+                if (landing.Length > 0 ? !landing.Any(into => into.TryStore(part)) : bay == null || !bay.TryStore(part))
                     _failures.Add($"{where}: no room for {name}");
                 continue;
             }

@@ -35,6 +35,14 @@ public sealed class Facilities : EconomyBatch
     private static readonly (string[] Kinds, string Id, string Name, string Description) Silo =
         (new[] { "trade-hub", "processing" }, "ore-silo", "Silo", "A sealed bulk store for the goods a station hauls or makes.");
 
+    // The role bays (ruling station-bays-by-category): every generated station is fitted the ingredient and product bays it needs
+    // (LoadoutGenerator.FitRoleBays). Plain crates, 1x1 on the hull with a 2x2 interior (four cells), each with a NotOffered product.
+    private static readonly (string Id, string Name, string Description, Func<CargoBayData> New)[] RoleBays =
+    {
+        ("ingredient", "Ingredient Bay", "A sealed crate for the goods a station's facilities and crew draw.", () => new IngredientBayData()),
+        ("product", "Product Bay", "A sealed crate for the goods a station's facilities make.", () => new ProductBayData()),
+    };
+
     // The kind's first facility design, or unset: the one lookup the recipe-writing batches use.
     public static CultRecordRef<ItemData> Of(CultCache catalog, string kindId)
     {
@@ -83,6 +91,7 @@ public sealed class Facilities : EconomyBatch
 
         }
         AuthorSilo(author, catalog, (wanted, key) => Put(wanted, key));
+        AuthorRoleBays(author, catalog, (wanted, key) => Put(wanted, key));
         foreach (var kindKey in kinds.Concat(Silo.Kinds.Select(id => StationKindData.KeyOf(id).Value)).Distinct(StringComparer.Ordinal))
         {
             var kind = catalog.Get<StationKindData>(new CultRecordKey(kindKey)) ?? throw new InvalidOperationException($"Station kind '{kindKey}' is not in the catalog.");
@@ -145,5 +154,36 @@ public sealed class Facilities : EconomyBatch
             Name = $"{maker.Faction.Name} {name}", Description = description, Design = new CultRecordRef<CraftedItemData>(designKey),
             Manufacturer = new CultRecordRef<Faction>(maker.Key), NotOffered = true
         }, new CultRecordKey("product:facility:" + id));
+    }
+
+    // The two role bay designs and their NotOffered products, each only where it differs, compared by fields as the silo is.
+    private static void AuthorRoleBays(EconomyAuthor author, CultCache catalog, Action<FactionProductData, CultRecordKey> put)
+    {
+        var shape = new Shape(1, 1);
+        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
+        var interior = new Shape(2, 2);
+        foreach (var cell in interior.AllCoordinates) interior[cell] = true;
+        var maker = MakerOf(catalog, StationKindData.KeyOf(Silo.Kinds[0]).Value);
+        foreach (var (id, name, description, create) in RoleBays)
+        {
+            var designKey = new CultRecordKey("bay:" + id);
+            var type = create().GetType();
+            if (!(catalog.Get(designKey) is CargoBayData held && held.GetType() == type && held.Name == name && held.Description == description
+                  && held.Durability == 20 && held.Mass == 20 && held.Price == 50 && held.Shape.Width == 1 && held.Shape.Height == 1 && held.Shape.Coordinates.Length == 1
+                  && held.InteriorShape.Width == 2 && held.InteriorShape.Height == 2 && held.InteriorShape.Coordinates.Length == 4
+                  && held.MinimumTemperature == ThermalMin && held.MaximumTemperature == ThermalMax && held.OptimalTemperature == ThermalOptimal && held.PlateauWidth == ThermalPlateau))
+            {
+                var design = create();
+                design.Name = name; design.Description = description; design.Shape = shape; design.InteriorShape = interior;
+                design.Durability = 20; design.Mass = 20; design.Price = 50;
+                design.MinimumTemperature = ThermalMin; design.MaximumTemperature = ThermalMax; design.OptimalTemperature = ThermalOptimal; design.PlateauWidth = ThermalPlateau;
+                author.Put(design, designKey);
+            }
+            put(new FactionProductData
+            {
+                Name = $"{maker.Faction.Name} {name}", Description = description, Design = new CultRecordRef<CraftedItemData>(designKey),
+                Manufacturer = new CultRecordRef<Faction>(maker.Key), NotOffered = true
+            }, new CultRecordKey("product:bay:" + id));
+        }
     }
 }

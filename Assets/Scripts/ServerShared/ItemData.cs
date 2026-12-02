@@ -479,6 +479,28 @@ public class CargoBayData : EquippableItemData
     public Shape InteriorShape;
     
     [IgnoreMember] public override HardpointType HardpointType => HardpointType.Tool;
+
+    // What the bay is for, the design's and never an instance's (ruling station-bays-by-category): read from the type, the way HardpointType is.
+    // A plain cargo bay is the general hold; the role bays hold commodity stacks only.
+    [IgnoreMember] public virtual BayRole Role => BayRole.Stock;
+}
+
+// A cargo bay's role (ruling station-bays-by-category): Stock holds anything (ship holds, a station's gear stock), Ingredients holds
+// the goods a station's facilities and crew draw, Products the goods it makes and the goods its haul orders name.
+public enum BayRole { Stock, Ingredients, Products }
+
+// A bay for what a station's facilities and crew draw (StationWants). Commodity stacks only.
+[CultDocument("aetheria.ingredientbaydata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class IngredientBayData : CargoBayData
+{
+    [IgnoreMember] public override BayRole Role => BayRole.Ingredients;
+}
+
+// A bay for what a station's facilities make and what its haul orders name (StationWants). Commodity stacks only.
+[CultDocument("aetheria.productbaydata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class ProductBayData : CargoBayData
+{
+    [IgnoreMember] public override BayRole Role => BayRole.Products;
 }
 
 [CultDocument("aetheria.dockingbaydata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
@@ -488,11 +510,10 @@ public class DockingBayData : CargoBayData
     public int2 MaxSize;
 }
 
-// A silo: bulk storage seated on a Facility row (idea stations-gear-map.one-mount-for-station-gear). It is a cargo bay that holds
-// commodity stacks only, so gear, consumables and crafted sales never land in it; what a station buys for one is its haul
-// orders' goods (StationWants).
+// A silo: a product bay seated on a Facility row (idea stations-gear-map.one-mount-for-station-gear), listed by the kinds that
+// carry it. Commodity stacks only, so gear, consumables and crafted sales never land in it.
 [CultDocument("aetheria.silodata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
-public class SiloData : CargoBayData
+public class SiloData : ProductBayData
 {
     [IgnoreMember] public override HardpointType HardpointType => HardpointType.Facility;
 }
