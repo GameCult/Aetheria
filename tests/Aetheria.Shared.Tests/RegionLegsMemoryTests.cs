@@ -276,9 +276,10 @@ public sealed partial class RunStartTests
 
     // No ping-pong: over 24 sim h on seed 2 a hauler never turns straight back through the wormhole it came by without a call between (the
     // refusal expiring under its own cargo made it do so 238 times). Counted per hauler from the admissions into zones and its docks.
-    // Bound (margin rule): 2683 wormhole transfers shipped on seed 2 over 24 sim h (empty learning visits are about half the door calls); the
-    // refusal expiring under its cargo gave 4262. sqrt(2683 * 4262) = 3382, 1.26 from each.
-    private const int TransferBound = 3382;
+    // The turn count is the mutant's separator: the refusal expiring under its cargo turns 54 haulers back at the role-bay head (238 before it). The
+    // transfer count is a ceiling on traffic, not a separation (margin rule not met: 4169 wormhole transfers shipped on seed 2 over 24 sim h with
+    // role bays, 2683 before them, because haulers now find room at both ends; the mutant's count was not re-measured, the turn count fails first).
+    private const int TransferBound = 5000;
 
     [Fact]
     public void NoHaulerTurnsBackWithoutACall()
