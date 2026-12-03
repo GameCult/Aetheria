@@ -61,7 +61,10 @@ public sealed class FacilityProductionTests : IDisposable
                 new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 5), Shape = Solid(2, 2), Transform = "Fa.4" }
             }
         });
-        cache.Upsert(new CargoBayData { Name = "Crate", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
+        // A station's holds are by role (ruling station-bays-by-category): a Crate takes what the facility draws, a Warehouse what it makes.
+        cache.Upsert(new IngredientBayData { Name = "Crate", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
+        cache.Upsert(new ProductBayData { Name = "Warehouse", Shape = new Shape(), InteriorShape = Solid(12, 12), Price = 20, Durability = 4 });
+        cache.Upsert(new CargoBayData { Name = "Locker", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
         cache.Upsert(new CargoBayData { Name = "Pocket", Shape = new Shape(), InteriorShape = Solid(1, 1), Price = 5, Durability = 4 });
         cache.Upsert(new SimpleCommodityData { Name = "Slag", Shape = new Shape(), Price = 1, MaxStack = 100 });
         cache.Upsert(new GearData { Name = "Lamp", Shape = Solid(1, 1), Price = 1, Durability = 4, Hardpoint = HardpointType.Tool });
@@ -89,8 +92,8 @@ public sealed class FacilityProductionTests : IDisposable
         };
     }
 
-    // A station of Test Yard with the named facility on its row and the named bay, and the shipped silo on its second row when asked.
-    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false)
+    // A station of Test Yard with the named facility on its row and the named bay, and a product bay: the shipped silo on its second row when asked, else a Warehouse.
+    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false, bool products = true)
     {
         var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
@@ -98,6 +101,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 0)));
         Assert.True(station.TryEquip(Mint(items, _cache, bay), new int2(4, 4)));
         if (silo) Assert.True(station.TryEquip(Mint(items, _cache, "Silo"), new int2(2, 0)));
+        else if (products) Assert.True(station.TryEquip(Mint(items, _cache, "Warehouse")));
         if (twin) Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 2)));
         zone.Admit(station, piloted: false);
         return Wrap(items, zone, station);
@@ -158,7 +162,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(0, Held(world, IronFillers[0]));
         Assert.Equal(0, world.Unit.Run.Progress);
         Assert.Equal(Stall.Inputs, world.Facility.Stall);
-        Assert.Equal(1, world.Station.CargoBays[0].Cargo.Count);
+        Assert.Equal(1, world.Station.CargoBays[1].Cargo.Count);
     }
 
     [Fact]
@@ -186,15 +190,22 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(Stall.Inputs, world.Facility.Stall);
     }
 
+    // A product bay with no cell left holds the finished batch: the cycle stays at its end and stalls on Room, then puts when a cell frees.
     [Fact]
-    public void FullHoldHoldsTheBatch()
+    public void FullProductBayHoldsTheBatch()
     {
-        var world = Build(bay: "Pocket");
+        var world = Build(silo: true);
         Stock(world, IronFillers[0], 3);
         Step(world, 1);
         Assert.Equal(0, Held(world, IronFillers[0]));
-        var slag = Goods("Slag", 1);
-        Assert.True(world.Station.CargoBays[0].TryStore(slag));
+        var silo = SiloOf(world);
+        var slag = new List<ItemInstance>();
+        while (true)
+        {
+            var stack = Goods("Slag", 100);
+            if (!silo.TryStore(stack)) break;
+            slag.Add(stack);
+        }
 
         Step(world, StepsOf(IronCycle) + 100);
         Assert.Equal(Stall.Room, world.Facility.Stall);
@@ -202,7 +213,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(0, Held(world, Iron));
         Assert.Equal(0, Held(world, IronFillers[0]));
 
-        world.Station.CargoBays[0].Remove(slag);
+        silo.Remove(slag[0]);
         Step(world, 1);
         Assert.Equal(2, Held(world, Iron));
         Assert.Equal(0, world.Unit.Run.Progress);
@@ -333,7 +344,7 @@ public sealed class FacilityProductionTests : IDisposable
 
     // Cut facility-output-room: a station with a silo keeps what its facilities make there, and each product holds an even share of it.
     private static EquippedCargoBay SiloOf(World world) => world.Station.CargoBays.Single(bay => bay.Data is SiloData);
-    private static EquippedCargoBay StockOf(World world) => world.Station.CargoBays.Single(bay => !(bay.Data is SiloData));
+    private static EquippedCargoBay StockOf(World world) => world.Station.CargoBays.Single(bay => bay.Data.Role == BayRole.Ingredients);
 
     private IReadOnlyList<RecipeData> RefineryRuns => Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Refinery")).Key);
 
@@ -474,13 +485,19 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(Stall.Inputs, Production.Advance(_cache, runs, null, 1, empty.Hold).stall);
     }
 
+    // Outputs land only in product bays (pin OutputsLandOnlyInProductBays): a station with outputs and no product bay has no room for them,
+    // whatever its other bays hold, and starts nothing.
     [Fact]
-    public void ASiloFreeStationKeepsRoomAtThePut()
+    public void AStationWithoutAProductBayStartsNothing()
     {
-        var world = Build();
-        Assert.Null(StationWants.Allocation(world.Station, Iron));
-        Assert.Equal(int.MaxValue, world.Hold.Room(Iron));
-        Assert.Equal(world.Station.CargoBays, StationWants.OutputBays(world.Station, Iron));
+        var world = Build(products: false);
+        Assert.Equal(0, StationWants.Allocation(world.Station, Iron));
+        Assert.Equal(0, world.Hold.Room(Iron));
+        Assert.Empty(StationWants.OutputBays(world.Station, Iron));
+        Stock(world, IronFillers[0], 3);
+        Step(world, 3);
+        Assert.Null(world.Unit.Run);
+        Assert.Equal(Stall.Room, world.Facility.Stall);
     }
 
     [Fact]
@@ -497,7 +514,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Contains("Facility Pill", error.Message);
     }
 
-    // The shipped catalog as it boots, a shipped station hull with no heater, the shipped Refinery on its Facility row: an hour of sim
+    // The shipped catalog as it boots, a shipped station hull with no heater, the shipped Refinery on its Facility row and the shipped Silo on another: an hour of sim
     // time (the station's cells cool toward 0 meanwhile) turns 15 ore into 5 cycles of iron, one cycle fewer than the hour holds.
     [Fact]
     public void TheShippedRefineryRunsAnHourOnAHeaterlessShippedStation()
@@ -509,6 +526,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.True(station.TryEquip(Mint(items, shipped, "Refinery")));
         var bay = shipped.GetAll<CargoBayData>().Where(data => !(data is DockingBayData)).OrderByDescending(data => data.InteriorShape.Coordinates.Length).ThenBy(data => data.Name, StringComparer.Ordinal).First();
         Assert.True(station.TryEquip(Mint(items, shipped, bay.Name)));
+        Assert.True(station.TryEquip(Mint(items, shipped, "Silo")));
         Assert.DoesNotContain(station.Equipment.Select(equipped => equipped.Data), data => data is GearData gear && gear.Behaviors.Any(behavior => behavior is HeatData));
         zone.Admit(station, piloted: false);
         var world = Wrap(items, zone, station);
@@ -544,7 +562,7 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void TheCargoRevisionCountsEveryChangeToWhatTheBaysHold()
     {
-        var world = Build();
+        var world = Build(bay: "Locker");
         var bay = world.Station.CargoBays[0];
         var at = world.Station.CargoRevision;
         Assert.Equal(at, world.Hold.Revision);
@@ -566,10 +584,10 @@ public sealed class FacilityProductionTests : IDisposable
         bay.Remove(unit);
         Moved();
         world.Station.Deactivate();
-        var pocket = world.Station.TryEquip(Mint(world.Items, _cache, "Pocket"), new int2(6, 6));
+        var pocket = world.Station.TryEquip(Mint(world.Items, _cache, "Pocket"));
         Assert.True(pocket);
         Moved();
-        Assert.NotNull(world.Station.TryUnequip(world.Station.CargoBays[1]));
+        Assert.NotNull(world.Station.TryUnequip(world.Station.CargoBays.Last()));
         Moved();
     }
 
@@ -580,14 +598,14 @@ public sealed class FacilityProductionTests : IDisposable
     {
         var world = Build();
         world.Station.Deactivate();
-        Assert.True(world.Station.TryEquip(Mint(world.Items, _cache, "Pocket"), new int2(6, 6)));
+        Assert.True(world.Station.TryEquip(Mint(world.Items, _cache, "Pocket")));
         world.Station.Activate();
         Stock(world, IronFillers[0], 2);
         Step(world, 3);
         Assert.Equal(Stall.Inputs, world.Facility.Stall);
 
         world.Station.Deactivate();
-        Assert.NotNull(world.Station.TryUnequip(world.Station.CargoBays[1]));
+        Assert.NotNull(world.Station.TryUnequip(world.Station.CargoBays.Last()));
         Stock(world, IronFillers[0], 1);
         world.Station.Activate();
         Step(world, 3);

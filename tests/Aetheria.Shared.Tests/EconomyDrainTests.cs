@@ -51,14 +51,14 @@ public sealed class EconomyDrainTests
 
     // The sortie rig after Boot was lifted out of it, on the shipped catalog, read at the commit before the extraction; re-read at the authored starter
     // (131/73/58, 1295, 131 mined at the generated one): Light Lasers on the Energy mounts instead of the seed-1 draw. What the refinery buys of the
-    // 120 mined units is its shares of the stock room the gear stock leaves (cut stationwants-ingredient-share): 10 sold and 110 refused for 851
-    // credits, against 72 sold for 970 with an unbounded intake; the mined units and the sortie's time are the rig's own and did not move.
+    // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays): 23 sold and 97 refused for 895
+    // credits (10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
     [Fact]
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 10, 110), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(851, sample.SellValue);
+        Assert.Equal((120, 23, 97), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(895, sample.SellValue);
         Assert.Equal(150, sample.SimSeconds, 3);
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
@@ -195,7 +195,7 @@ public sealed class EconomyDrainTests
     [Fact]
     public void ASaturatedRefineryIsNamed()
     {
-        var supplied = EconomyDrain.Run(Root, 1, 30, 24, Seed1.Value, supplied: true);
+        var supplied = EconomyDrain.Run(Root, 1, 30, 48, Seed1.Value, supplied: true);
         var refinery = Station(supplied, "processing");
         Assert.NotNull(refinery.FirstSaturated);
         Assert.True(refinery.WantedEnd < refinery.WantedStart);
@@ -265,8 +265,8 @@ public sealed class EconomyDrainTests
     {
         var sample = EconomyDrain.Run(Root, 1, 20, 1, Seed1.Value);
         var zenith = Station(sample, "trade-hub");
-        var silo = zenith.Bays.Single(bay => bay.Silo);
-        var stock = zenith.Bays.Single(bay => !bay.Silo);
+        var silo = zenith.Bays.Single(bay => bay.Role == BayRole.Products);
+        var stock = zenith.Bays.Single(bay => bay.Role == BayRole.Stock);
         Assert.Equal(("Nickel-Iron", 640), silo.Capacity.First(c => c.Ore == "Nickel-Iron"));
         Assert.Equal(("Nickel-Iron", 80), stock.Capacity.First(c => c.Ore == "Nickel-Iron"));
         // Onward-haul ore goes to the silo only (ore-haul-run): the stock bay holds room for it but takes none.

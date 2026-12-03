@@ -26,8 +26,8 @@ public sealed partial class RunStartTests
         var refinery = StationOfKind(arena, "processing");
         var player = staged.Player;
         var silo = zenith.CargoBays.Single(bay => bay.Data is SiloData);
-        var stock = zenith.CargoBays.Single(bay => !(bay.Data is SiloData));
-        var good = StationWants.Of(zenith).OrderBy(key => key.Value, StringComparer.Ordinal).First();
+        var stock = StationWants.RoleBays(zenith, BayRole.Stock).Single();
+        var good = _cache.GetAll<HaulOrderData>().Where(order => order.From.Key.Equals(zenith.OrbitData)).SelectMany(order => order.Goods.Select(held => held.Key)).OrderBy(key => key.Value, StringComparer.Ordinal).First();
         Assert.Equal(new[] { silo }, StationWants.Bays(zenith, good));
         Assert.Empty(StationWants.Bays(zenith, new CultRecordKey("commodity:not-wanted")));
 
@@ -45,7 +45,7 @@ public sealed partial class RunStartTests
         Assert.Equal(0, stock.Count(good));
 
         var drawn = StationWants.Of(refinery).First(key => FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
-        Assert.Equal(refinery.CargoBays.Where(bay => !(bay.Data is SiloData)), StationWants.Bays(refinery, drawn));
+        Assert.Equal(StationWants.RoleBays(refinery, BayRole.Ingredients), StationWants.Bays(refinery, drawn));
         var ore = new SimpleCommodity { Data = new CultRecordRef<ItemData>(drawn), Quantity = 5 };
         Assert.True(hold.TryStore(ore));
         var taken = StationServices.TrySellPart(hold, refinery, ore, ref credits);

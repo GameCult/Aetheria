@@ -45,6 +45,10 @@ public sealed class CompoundStackTests : IDisposable
         var pocket = new Shape(1, 1);
         foreach (var cell in pocket.AllCoordinates) pocket[cell] = true;
         _cache.Upsert(new CargoBayData { Name = "Pocket", Shape = new Shape(), InteriorShape = pocket, Price = 5, Durability = 4 });
+        // A station's holds are by role (ruling station-bays-by-category): a Pantry and a Larder take what its Smelter draws, a Store what it makes.
+        _cache.Upsert(new IngredientBayData { Name = "Pantry", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
+        _cache.Upsert(new IngredientBayData { Name = "Larder", Shape = new Shape(), InteriorShape = pocket, Price = 5, Durability = 4 });
+        _cache.Upsert(new ProductBayData { Name = "Store", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
         _ore = new SimpleCommodityData { Name = "Ore", Shape = new Shape(), Price = 7, MaxStack = 10 };
         _cache.Upsert(_ore);
         _gem = new CompoundCommodityData { Name = "Gem", Shape = new Shape(), Price = 10, Mass = 2f, SpecificHeat = 3f, MaxStack = 4 };
@@ -118,7 +122,8 @@ public sealed class CompoundStackTests : IDisposable
     private OrbitalEntity Station(bool wants = true)
     {
         var station = new OrbitalEntity(_items, _zone, Mint("Hub"), default, new EntitySettings());
-        Assert.True(station.TryEquip(Mint("Crate"), new int2(1, 1)));
+        Assert.True(station.TryEquip(Mint("Pantry"), new int2(1, 1)));
+        Assert.True(station.TryEquip(Mint("Store")));
         if (wants) Assert.True(station.TryEquip(Mint("Smelter"), new int2(0, 0)));
         return station;
     }
@@ -255,12 +260,12 @@ public sealed class CompoundStackTests : IDisposable
         Assert.Empty(from.Cargo);
         Assert.Equal(3, station.CargoBays[0].Count(_cache.RefOf<ItemData>(_gem).Key));
 
-        // Part-full bay: the station's stack of the lot has room for one unit and every other cell holds a gun, so one unit
+        // Part-full bay: the station's stack of the lot has room for one unit and every other cell holds ore, so one unit
         // sells, is paid for alone, and two stay in the seller's hold.
         var second = Gem(_lotA, 3);
         Assert.True(from.TryStore(second));
         var hold = station.CargoBays[0];
-        while (hold.TryStore(Mint("Gun"))) { }
+        while (hold.TryStore(new SimpleCommodity { Data = _cache.RefOf<ItemData>(_ore), Quantity = 10 })) { }
         credits = 0;
         Assert.Equal(1, StationServices.TrySellPart(from, station, second, ref credits).Sold);
         Assert.Equal(Pays(1), credits);
@@ -443,14 +448,14 @@ public sealed class CompoundStackTests : IDisposable
         var key = _cache.RefOf<ItemData>(_gem).Key;
 
         var station = Station();
-        Assert.True(station.TryEquip(Mint("Pocket"), new int2(2, 2)));
+        Assert.True(station.TryEquip(Mint("Larder")));
         var crate = station.CargoBays[0];
-        var pocket = station.CargoBays[1];
+        var pocket = station.CargoBays.Last();
         var inCrate = Gem(_lotA, 2);
         var inPocket = Gem(_lotA, 3);
         Assert.True(crate.TryStore(inCrate));
         Assert.True(pocket.TryStore(inPocket));
-        while (crate.TryStore(Mint("Gun"))) { }
+        while (crate.TryStore(new SimpleCommodity { Data = _cache.RefOf<ItemData>(_ore), Quantity = 10 })) { }
 
         var from = ShipWith("Crate").CargoBays[0];
         var stack = Gem(_lotA, 4);

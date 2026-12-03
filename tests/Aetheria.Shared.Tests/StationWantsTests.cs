@@ -229,7 +229,7 @@ public sealed partial class RunStartTests
         Assert.Empty(_cache.GetAll<HaulOrderData>());
     }
 
-    // Generated gear stock stops at half the stock bay: every demo station keeps at least (1 - StationStockShare) of its cells free.
+    // Generated gear stock stops at half the Stock bays: every demo station keeps at least (1 - StationStockShare) of their cells free.
     [Fact]
     public void GeneratedStockLeavesRoom()
     {
@@ -239,9 +239,9 @@ public sealed partial class RunStartTests
             Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
             foreach (var station in arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.HullData.HullType == HullType.Station))
             {
-                var bay = station.CargoBays.First(candidate => !(candidate.Data is SiloData));
-                var cells = bay.Data.InteriorShape.Coordinates.Length;
-                var free = bay.Data.InteriorShape.Coordinates.Count(cell => bay.Occupancy[cell.x, cell.y] == null);
+                var bays = StationWants.RoleBays(station, BayRole.Stock).ToArray();
+                var cells = bays.Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                var free = bays.Sum(bay => bay.Data.InteriorShape.Coordinates.Count(cell => bay.Occupancy[cell.x, cell.y] == null));
                 var floor = cells - (int) (cells * LoadoutGenerator.StationStockShare);
                 Assert.True(free >= floor, $"seed {seed} {station.Name}: {free} of {cells} cells free, at least {floor} wanted");
             }
@@ -285,23 +285,30 @@ public sealed partial class RunStartTests
         return (fills.Max(slot => slot.Count), fills.Sum(slot => slot.Rate / slot.Goods.Length));
     }
 
-    // What a good holds by the rule, worked out here from the catalog: its floor, and its weight's part of what the floors leave of the target.
+    private int FloorCells(CultRecordKey good, int floor) => Math.Max(1, (int) Math.Ceiling(floor / (double) MaxStack(good)));
+
+    private static int IngredientCells(Entity station) => StationWants.RoleBays(station, BayRole.Ingredients).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+
+    // What a good holds by the rule, worked out here from the catalog: the cells of its floor, and its weight's part of the cells the floors
+    // and the crew's goods leave, times its stack.
     private int Expected(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good)
     {
         var goods = slots.SelectMany(slot => slot.Goods).Distinct().ToArray();
-        var left = StationWants.IngredientShare * StationWants.StockRoom(station) - goods.Sum(other => (double) FloorAndWeight(slots, other).Floor / MaxStack(other));
+        var crewOnly = station.Equipment.SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
+            .SelectMany(data => data.Table.Select(row => row.Commodity.Key)).Distinct().Count(crew => !goods.Contains(crew));
+        var left = IngredientCells(station) - goods.Sum(other => FloorCells(other, FloorAndWeight(slots, other).Floor)) - crewOnly;
         var (floor, weight) = FloorAndWeight(slots, good);
-        return floor + (left > 0 ? Floored(left * MaxStack(good) * weight / slots.Sum(slot => slot.Rate)) : 0);
+        return (FloorCells(good, floor) + (left > 0 ? Floored(left * weight / slots.Sum(slot => slot.Rate)) : 0)) * MaxStack(good);
     }
 
-    // Puts exactly `units` of the good in the station's stock bays, after taking out what is there.
+    // Puts exactly `units` of the good in the station's ingredient bays, after taking out what is there.
     private static void Hold(Entity station, CultRecordKey good, int units)
     {
-        foreach (var bay in station.CargoBays.Where(bay => !(bay.Data is SiloData)))
+        foreach (var bay in StationWants.RoleBays(station, BayRole.Ingredients))
             foreach (var stack in bay.Cargo.Keys.Where(stack => stack is SimpleCommodity held && held.Data.Key.Equals(good)).ToArray())
                 bay.Remove(stack);
         for (var left = units; left > 0; left -= 10)
-            Assert.True(station.CargoBays.Where(bay => !(bay.Data is SiloData)).Any(bay => bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = Math.Min(10, left) })));
+            Assert.True(StationWants.RoleBays(station, BayRole.Ingredients).Any(bay => bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = Math.Min(10, left) })));
         Assert.Equal(units, station.CargoBays.Sum(bay => bay.Count(good)));
     }
 
@@ -348,16 +355,19 @@ public sealed partial class RunStartTests
     [Fact]
     public void TheShareFollowsTheRecipesSlots()
     {
-        var refinery = DemoStation("processing");
+        var shipped = DemoStation("processing");
+        // The shipped refinery's ingredient bays are fitted to its floors (Need), so they leave next to nothing to split: the split is read on a copy
+        // given every ingredient bay its hull has room for.
+        var refinery = (OrbitalEntity) EntitySerializer.Unpack(_items, shipped.Zone, EntitySerializer.Pack(shipped));
+        var bay = _cache.GetAll<FactionProductData>().First(product => _cache.Get(product.Design) is IngredientBayData);
+        while (refinery.TryEquip(_items.CreateInstance(bay) as EquippableItem)) { }
+        Assert.True(IngredientCells(refinery) > IngredientCells(shipped) + 8);
         var slots = SlotsOf(refinery);
-        // The generated gear stock leaves the shipped refinery next to no room over its floors, so the split is read with the gear put away.
-        foreach (var bay in refinery.CargoBays)
-            foreach (var gear in bay.Cargo.Keys.Where(item => !(item is ICommodityStack)).ToList()) bay.Remove(gear);
         var holding = StationWants.Holding(refinery);
         Assert.Equal(slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal), holding.Keys.OrderBy(good => good.Value, StringComparer.Ordinal));
         foreach (var good in holding.Keys) Assert.Equal(Expected(refinery, slots, good), holding[good]);
-        var extra = holding.Keys.ToDictionary(good => good, good => holding[good] - FloorAndWeight(slots, good).Floor);
-        Assert.True(extra.Values.Max() > 2 * Math.Max(1, extra.Values.Where(units => units > 0).Min()), "the split is not even");
+        var extra = holding.Keys.ToDictionary(good => good, good => holding[good] / MaxStack(good) - FloorCells(good, FloorAndWeight(slots, good).Floor));
+        Assert.True(extra.Values.Max() > extra.Values.Min(), "the split is even");
     }
 
     // A role slot is one slot, not one per filler: the fillers of a role that fill nothing else hold the same, each its even part of the slot's rate.
@@ -389,42 +399,42 @@ public sealed partial class RunStartTests
         var holding = StationWants.Holding(refinery);
         foreach (var good in holding.Keys)
             Assert.True(holding[good] >= FloorAndWeight(slots, good).Floor, $"{_cache.Get<ItemData>(good).Name}: {holding[good]} held for a slot of {FloorAndWeight(slots, good).Floor}");
-        Assert.Contains(holding.Keys, good => holding[good] == FloorAndWeight(slots, good).Floor);
+        Assert.All(holding.Keys, good => Assert.Equal(0, holding[good] % MaxStack(good)));
     }
 
-    // The shares together never exceed the target, IngredientShare of the stock room the gear stock leaves: in cells, whatever the room (gear
-    // put away widens it) and the shape of the slots. The first goods to arrive cannot fill a bay the shares overcommit.
+    // Whole cells (pin SharesAreWholeCells): every drawn good holds at least one cell, each share is whole cells of its stack, and the cells of the
+    // shares together are at most the ingredient bays' cells: the first goods to arrive cannot fill a bay the shares overcommit.
     [Fact]
-    public void SharesNeverSumAboveTheTarget()
+    public void SharesAreWholeCells()
     {
         var refinery = DemoStation("processing");
-        double Cells() => StationWants.Holding(refinery).Where(share => SlotsOf(refinery).Any(slot => slot.Goods.Contains(share.Key))).Sum(share => (double) share.Value / MaxStack(share.Key));
-        var room = StationWants.StockRoom(refinery);
-        Assert.True(room > 0);
-        Assert.True(Cells() <= StationWants.IngredientShare * room + 1e-9, $"{Cells()} cells of shares for a target of {StationWants.IngredientShare * room}");
-        Assert.True(Cells() > StationWants.IngredientShare * room - 1.5, "the shares leave most of the target unused");
-        foreach (var bay in refinery.CargoBays)
-            foreach (var gear in bay.Cargo.Keys.Where(item => !(item is ICommodityStack)).ToList()) bay.Remove(gear);
-        var wider = StationWants.StockRoom(refinery);
-        Assert.True(wider > room);
-        Assert.True(Cells() <= StationWants.IngredientShare * wider + 1e-9, $"{Cells()} cells of shares for a target of {StationWants.IngredientShare * wider}");
-        Assert.True(Cells() > StationWants.IngredientShare * wider - 1.5);
+        var holding = StationWants.Holding(refinery);
+        var slots = SlotsOf(refinery);
+        foreach (var share in holding)
+        {
+            Assert.True(share.Value >= MaxStack(share.Key), $"{_cache.Get<ItemData>(share.Key).Name} holds under a cell");
+            Assert.Equal(0, share.Value % MaxStack(share.Key));
+        }
+        var cells = holding.Sum(share => share.Value / MaxStack(share.Key));
+        Assert.True(cells <= IngredientCells(refinery), $"{cells} cells of shares in {IngredientCells(refinery)}");
+        Assert.True(slots.SelectMany(slot => slot.Goods).Distinct().All(good => holding.ContainsKey(good)));
     }
 
-    // A hull whose one-cycle floors exceed its stock room cannot start a cycle of every slot at once: FloorCells reads the excess, and the shares
-    // are the floors. The catalog is edited (a refinery recipe gains an input of 400 units a cycle) to make the shipped hull overflow.
+    // A hull whose one-cycle floors exceed its ingredient cells cannot start a cycle of every slot at once: FloorCells reads the excess, and the
+    // shares are the floors. The catalog is edited (a refinery recipe gains an input of 400 units a cycle) to make the shipped hull overflow.
     [Fact]
     public void FloorsBeyondTheRoomAreAHullFault()
     {
         var refinery = DemoStation("processing");
-        Assert.True(StationWants.FloorCells(refinery) <= StationWants.StockRoom(refinery), $"the shipped refinery's floors take {StationWants.FloorCells(refinery)} of {StationWants.StockRoom(refinery)} cells");
+        Assert.True(StationWants.FloorCells(refinery) <= IngredientCells(refinery), $"the shipped refinery's floors take {StationWants.FloorCells(refinery)} of {IngredientCells(refinery)} cells");
         var design = refinery.Equipment.Select(unit => _items.GetData(unit.EquippableItem)).Single(data => StationKinds.IsRecipeFacility(data));
         var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
         recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 400 });
         _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
-        Assert.True(StationWants.FloorCells(refinery) > StationWants.StockRoom(refinery));
+        Assert.True(StationWants.FloorCells(refinery) > IngredientCells(refinery));
         var slots = SlotsOf(refinery);
-        Assert.All(StationWants.Holding(refinery), share => Assert.Equal(FloorAndWeight(slots, share.Key).Floor, share.Value));
+        Assert.All(StationWants.Holding(refinery).Where(share => slots.Any(slot => slot.Goods.Contains(share.Key))), share =>
+            Assert.Equal(FloorCells(share.Key, FloorAndWeight(slots, share.Key).Floor) * MaxStack(share.Key), share.Value));
     }
 
     // One cap for every buyer: at its share a good is refused by the player's sale, the ore sale, a hauler's delivery and the hauler's door
@@ -543,5 +553,92 @@ public sealed partial class RunStartTests
         var after = StationWants.Holding(copy);
         Assert.All(before.Keys.Where(good => !crew.Contains(good)), good => Assert.False(after.ContainsKey(good)));
         Assert.Equal(before.OrderBy(kv => kv.Key.Value, StringComparer.Ordinal), StationWants.Holding(refinery).OrderBy(kv => kv.Key.Value, StringComparer.Ordinal));
+    }
+
+    // What a bay is for is the design's (cut station-role-bays, ruling station-bays-by-category): read from the type, never stored.
+    [Fact]
+    public void ARoleIsTheDesigns()
+    {
+        Assert.Equal(BayRole.Stock, new CargoBayData().Role);
+        Assert.Equal(BayRole.Stock, new DockingBayData().Role);
+        Assert.Equal(BayRole.Ingredients, new IngredientBayData().Role);
+        Assert.Equal(BayRole.Products, new ProductBayData().Role);
+        Assert.Equal(BayRole.Products, new SiloData().Role);
+    }
+
+    // An ingredient or product bay holds commodity stacks only; a Stock bay takes gear.
+    [Fact]
+    public void RoleBaysHoldBulkOnly()
+    {
+        var refinery = DemoStation("processing");
+        var gear = _cache.GetAll<FactionProductData>().Where(product => _cache.Get(product.Design) is GearData data && data.Shape.Coordinates.Length == 1 && !(data is HullData)).OrderBy(product => product.Name, StringComparer.Ordinal).First();
+        foreach (var role in new[] { BayRole.Ingredients, BayRole.Products })
+            Assert.All(StationWants.RoleBays(refinery, role), bay => Assert.False(bay.TryStore(_items.CreateInstance(gear)), $"a {role} bay took gear"));
+        Assert.Contains(StationWants.RoleBays(refinery, BayRole.Stock), bay => bay.TryStore(_items.CreateInstance(gear)));
+    }
+
+    // A sale of a drawn good lands in the ingredient bays and nowhere else.
+    [Fact]
+    public void ADrawnGoodLandsOnlyInIngredientBays()
+    {
+        var (_, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        var refinery = StationOfKind(arena, "processing");
+        var regolith = GoodNamed("Regolith");
+        Assert.All(StationWants.Bays(refinery, regolith), bay => Assert.Equal(BayRole.Ingredients, bay.Data.Role));
+        Assert.NotEmpty(StationWants.Bays(refinery, regolith));
+        var sold = SoldFrom(staged.Player.CargoBays[0], refinery, regolith, 30);
+        Assert.True(sold > 0);
+        Assert.Equal(sold, StationWants.RoleBays(refinery, BayRole.Ingredients).Sum(bay => bay.Count(regolith)));
+        Assert.Equal(0, refinery.CargoBays.Where(bay => bay.Data.Role != BayRole.Ingredients).Sum(bay => bay.Count(regolith)));
+    }
+
+    // Generation fits the role bays to Need for every demo station of the pinned seeds.
+    [Fact]
+    public void GenerationMeetsNeed()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
+            Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
+            foreach (var station in arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.HullData.HullType == HullType.Station))
+                foreach (var role in new[] { BayRole.Ingredients, BayRole.Products })
+                {
+                    var cells = StationWants.RoleBays(station, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                    Assert.True(cells >= StationWants.Need(station, role), $"seed {seed} {station.Name}: {cells} {role} cells, needs {StationWants.Need(station, role)}");
+                }
+        }
+    }
+
+    // A station whose hull cannot take the bays it needs is a hull fault, named: here the refinery recipe's draw outgrows every hull.
+    [Fact]
+    public void AHullWithoutRoomFailsByName()
+    {
+        var design = _cache.GetAll<GearData>().Single(data => data.Name == "Refinery");
+        var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
+        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 4000 });
+        _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        var error = Assert.Throws<InvalidLoadoutException>(() => Launch(new DemoTerminus(), Inputs(() => 1)));
+        Assert.Contains("Ingredients", error.Message);
+        Assert.Contains("needs", error.Message);
+    }
+
+    // Generated gear lands only in the Stock bays and stops at StationStockShare of their cells.
+    [Fact]
+    public void GearStockOnlyInStockBays()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
+            Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
+            foreach (var station in arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.HullData.HullType == HullType.Station))
+            {
+                Assert.All(station.CargoBays.Where(bay => bay.Data.Role != BayRole.Stock), bay => Assert.Empty(bay.Cargo.Keys.Where(item => !(item is ICommodityStack))));
+                var stock = StationWants.RoleBays(station, BayRole.Stock).ToArray();
+                var gear = stock.Sum(bay => bay.Cargo.Keys.Where(item => !(item is ICommodityStack)).Sum(item => _items.GetData(item).Shape.Coordinates.Length));
+                var cells = stock.Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                Assert.True(gear <= (int) (cells * LoadoutGenerator.StationStockShare) + 1, $"seed {seed} {station.Name}: {gear} of {cells} stock cells hold gear");
+            }
+        }
     }
 }

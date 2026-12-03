@@ -36,6 +36,9 @@ public sealed class StationServicesTests : IDisposable
         var bay = new Shape(4, 4);
         foreach (var cell in bay.AllCoordinates) bay[cell] = true;
         _cache.Upsert(new CargoBayData { Name = "Crate", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
+        // A station's holds are by role (ruling station-bays-by-category): a Pantry takes what its Smelter draws, a Store what it makes.
+        _cache.Upsert(new IngredientBayData { Name = "Pantry", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
+        _cache.Upsert(new ProductBayData { Name = "Store", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
         _cache.Upsert(new DockingBayData { Name = "Berth", Shape = new Shape(), InteriorShape = bay, MaxSize = new int2(2, 2), Price = 60, Durability = 6 });
         var ore = new SimpleCommodityData { Name = "Ore", Shape = new Shape(), Price = 7, MaxStack = 100 };
         _cache.Upsert(ore);
@@ -91,11 +94,15 @@ public sealed class StationServicesTests : IDisposable
         return ship;
     }
 
-    // A station whose one cargo bay can take the goods, or one with no cargo bay at all.
+    // A station whose ingredient bay can take the goods (and whose product bay holds what its Smelter makes), or one with no cargo bay at all.
+    private static EquippedCargoBay Pantry(Entity station) => StationWants.RoleBays(station, BayRole.Ingredients).Single();
+
     private OrbitalEntity Station(bool withBay = true, bool wants = true)
     {
         var station = new OrbitalEntity(_items, _zone, Mint(withBay ? "Hub" : "Bare Hub"), default, new EntitySettings());
-        if (withBay) Assert.True(station.TryEquip(Mint("Crate"), new int2(1, 1)));
+        if (withBay) Assert.True(station.TryEquip(Mint("Pantry"), new int2(1, 1)));
+        if (withBay) Assert.True(station.TryEquip(Mint("Store")));
+        if (withBay) Assert.True(station.TryEquip(Mint("Crate")));
         if (withBay && wants) Assert.True(station.TryEquip(Mint("Smelter"), new int2(0, 0)));
         return station;
     }
@@ -155,7 +162,7 @@ public sealed class StationServicesTests : IDisposable
         Assert.True(StationServices.TrySell(from, station, gun, ref credits));
         Assert.Equal(1000 + StationServices.SellPrice(_items, Mint("Gun", 4)), credits);
         Assert.DoesNotContain(gun, from.Cargo.Keys);
-        Assert.Contains(gun, station.CargoBays.Single().Cargo.Keys);
+        Assert.Contains(gun, StationWants.RoleBays(station, BayRole.Stock).Single().Cargo.Keys);
 
         // A station with nowhere to put it takes nothing and pays nothing.
         var other = Mint("Gun");
@@ -189,7 +196,7 @@ public sealed class StationServicesTests : IDisposable
         Assert.Equal((10, 10, SaleRefusal.None), (sold.Sold, sold.Offered, sold.Refusal));
         Assert.Equal(1035, credits);
         Assert.DoesNotContain(ore, from.Cargo.Keys);
-        Assert.Equal(10, station.CargoBays.Single().Cargo.Keys.OfType<SimpleCommodity>().Sum(c => c.Quantity));
+        Assert.Equal(10, Pantry(station).Cargo.Keys.OfType<SimpleCommodity>().Sum(c => c.Quantity));
 
         var refused = StationServices.TrySellPart(from, station, shells, ref credits);
         Assert.Equal((0, 5, SaleRefusal.NotWanted), (refused.Sold, refused.Offered, refused.Refusal));
@@ -219,15 +226,15 @@ public sealed class StationServicesTests : IDisposable
         Assert.True(from.TryStore(ore));
         var station = Station();
         Assert.True(station.TryEquip(Mint("Crate"), new int2(2, 2)));
-        var full = station.CargoBays[0];
-        var open = station.CargoBays[1];
+        var full = StationWants.RoleBays(station, BayRole.Stock).First();
+        var open = StationWants.RoleBays(station, BayRole.Stock).Last();
         while (full.TryStore(Mint("Gun"))) { }
 
         var credits = 0;
         Assert.True(StationServices.TrySell(from, station, gun, ref credits));
         Assert.Equal(10, StationServices.TrySellPart(from, station, ore, ref credits).Sold);
         Assert.Contains(gun, open.Cargo.Keys);
-        Assert.Contains(ore, open.Cargo.Keys);
+        Assert.Contains(ore, Pantry(station).Cargo.Keys);
     }
 
     // Nothing is absorbed (ruling no-market-absorption): a hold with room for some units takes those and pays for those
@@ -237,11 +244,11 @@ public sealed class StationServicesTests : IDisposable
     {
         var from = Ship().CargoBays.Single();
         var station = Station();
-        var bay = station.CargoBays[0];
-        // The station's one ore stack holds 60 of its 100 and every other cell holds a gun: 40 units fit.
-        var shelf = Ore(60);
-        Assert.True(bay.TryStore(shelf));
-        while (bay.TryStore(Mint("Gun"))) { }
+        var bay = Pantry(station);
+        // The station holds all but 40 units of Ore's share of its ingredient bay: 40 units fit.
+        var share = StationWants.Holding(station)[_cache.RefOf<ItemData>(_cache.GetByName<SimpleCommodityData>("Ore")).Key];
+        var shelf = Ore(100);
+        for (var held = 0; held < share - 40; held += 100) Assert.True(bay.TryStore(shelf = Ore(Math.Min(100, share - 40 - held))));
         var big = Ore(100);
         Assert.True(from.TryStore(big));
         var credits = 0;
@@ -250,9 +257,8 @@ public sealed class StationServicesTests : IDisposable
         Assert.Equal(StationServices.SellPrice(_items, Ore(40)), credits);
         Assert.Contains(big, from.Cargo.Keys);
         Assert.Equal(60, big.Quantity);
-        Assert.Equal(100, shelf.Quantity);
 
-        // Now the stack is full and no cell is free: nothing sells, nothing is paid, the stack stays.
+        // Now the share is full: nothing sells, nothing is paid, the stack stays.
         credits = 0;
         var refused = StationServices.TrySellPart(from, station, big, ref credits);
         Assert.Equal((0, 60, SaleRefusal.NoRoom), (refused.Sold, refused.Offered, refused.Refusal));
@@ -260,8 +266,6 @@ public sealed class StationServicesTests : IDisposable
         Assert.Equal(60, big.Quantity);
     }
 
-    // A commodity the seller does not hold sells for nothing: not one never stored, and not a stale copy of a stack the sale
-    // already took. The held stack is untouched, and no credit is paid.
     [Fact]
     public void TrySell_commodity_not_in_the_hold_pays_nothing()
     {
@@ -273,14 +277,14 @@ public sealed class StationServicesTests : IDisposable
 
         Assert.Equal(0, StationServices.TrySellPart(from, station, Ore(10), ref credits).Sold);
         Assert.Equal(500, credits);
-        Assert.Empty(station.CargoBays.Single().Cargo.Keys.OfType<SimpleCommodity>());
+        Assert.Empty(Pantry(station).Cargo.Keys.OfType<SimpleCommodity>());
         Assert.Equal(10, Assert.Single(from.Cargo.Keys.OfType<SimpleCommodity>()).Quantity);
 
         Assert.Equal(10, StationServices.TrySellPart(from, station, held, ref credits).Sold);
         var paid = credits;
         Assert.Equal(0, StationServices.TrySellPart(from, station, held, ref credits).Sold);
         Assert.Equal(paid, credits);
-        Assert.Equal(10, station.CargoBays.Single().Cargo.Keys.OfType<SimpleCommodity>().Sum(c => c.Quantity));
+        Assert.Equal(10, Pantry(station).Cargo.Keys.OfType<SimpleCommodity>().Sum(c => c.Quantity));
     }
 
     [Fact]
@@ -621,7 +625,8 @@ public sealed class StationServicesTests : IDisposable
         Assert.True(one.CargoBays.Single().TryStore(Ore(30)));
         Assert.True(two.CargoBays.Single().TryStore(Ore(40)));
         var full = Station();
-        while (full.CargoBays.Single().TryStore(Mint("Gun"))) { }
+        var oreKey = _cache.RefOf<ItemData>(_cache.GetByName<SimpleCommodityData>("Ore")).Key;
+        for (var held = 0; held < StationWants.Holding(full)[oreKey]; held += 100) Assert.True(Pantry(full).TryStore(Ore(100)));
         credits = 0;
         var refused = StationServices.TrySellOre(bays, full, ref credits);
         Assert.Equal((0, 70, SaleRefusal.NoRoom), (refused.Sold, refused.Offered, refused.Refusal));

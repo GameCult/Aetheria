@@ -87,8 +87,11 @@ public sealed class ExtractionTests : IDisposable
             }
         });
         _cache.Upsert(new CargoBayData { Name = "Crate", Shape = new Shape(), InteriorShape = Solid(4, 4), Price = 20, Durability = 4 });
-        _cache.Upsert(new CargoBayData { Name = "Vault", Shape = new Shape(), InteriorShape = Solid(12, 12), Price = 20, Durability = 4 });
-        _cache.Upsert(new CargoBayData { Name = "Pocket", Shape = new Shape(), InteriorShape = Solid(1, 1), Price = 5, Durability = 4 });
+        // A rig's ore lands in product bays only (ruling station-bays-by-category): the Vault and the Pocket are product bays, the Stockroom is not.
+        _cache.Upsert(new ProductBayData { Name = "Vault", Shape = new Shape(), InteriorShape = Solid(40, 40), Price = 20, Durability = 4 });
+        _cache.Upsert(new ProductBayData { Name = "Closet", Shape = new Shape(), InteriorShape = Solid(6, 6), Price = 20, Durability = 4 });
+        _cache.Upsert(new CargoBayData { Name = "Stockroom", Shape = new Shape(), InteriorShape = Solid(12, 12), Price = 20, Durability = 4 });
+        _cache.Upsert(new ProductBayData { Name = "Pocket", Shape = new Shape(), InteriorShape = Solid(1, 1), Price = 5, Durability = 4 });
         _cache.Upsert(new SimpleCommodityData { Name = "Slag", Shape = new Shape(), Price = 1, MaxStack = 100 });
     }
 
@@ -350,10 +353,11 @@ public sealed class ExtractionTests : IDisposable
     [Fact]
     public void RigStopsWhenFull()
     {
-        var on = Build("Extraction Rig", new[] { 3 }, bay: "Pocket");
-        var off = Build("Extraction Rig", new[] { 3 }, bay: "Pocket");
+        var on = Build("Extraction Rig", new[] { 3 }, bay: "Closet");
+        var off = Build("Extraction Rig", new[] { 3 }, bay: "Closet");
+        // The product bay is full of slag: no cell is left for ore, though the ores' shares have room.
         foreach (var world in new[] { on, off })
-            Assert.True(world.Station.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(Good("Slag")), Quantity = 1 }));
+            while (world.Station.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(Good("Slag")), Quantity = 100 })) { }
         Step(on, 30);
         Assert.Equal(Stall.Room, on.Facility.Stall);
         Assert.Equal(0, Units(on));
@@ -366,13 +370,13 @@ public sealed class ExtractionTests : IDisposable
         Assert.Equal(2.0, off.Unit.Run.Progress);
     }
 
-    // Where a rig's ore lands is where Advance's put lands it: the silo, up to its share of each good, and never the station's other bays.
+    // Where a rig's ore lands is where Advance's put lands it: the silo, up to its share of each good, and never the station's Stock bays.
     [Fact]
     public void RigLandsInTheSilosShare()
     {
-        var world = Build("Extraction Rig", new[] { 20 }, silo: true);
+        var world = Build("Extraction Rig", new[] { 20 }, bay: "Stockroom", silo: true);
         var silo = world.Station.CargoBays.Single(bay => bay.Data is SiloData);
-        var vault = world.Station.CargoBays.Single(bay => !(bay.Data is SiloData));
+        var vault = world.Station.CargoBays.Single(bay => bay.Data.Role == BayRole.Stock);
         var shareA = StationWants.Allocation(world.Station, _oreA).Value;
         var shareB = StationWants.Allocation(world.Station, _oreB).Value;
         Step(world, 3000);
