@@ -75,11 +75,13 @@ public sealed partial class RunStartTests
     // Crew Quarters (cut habitation-gear): every station hull gains a 2x2 Facility row and seats a Crew Quarters on it beside its facilities,
     // which makes one more lot; Zenith's second row takes interior cells its gear drew from; linux-x64 1d1f9901 -> 012efbf8 (Yggdrasil),
     // windows-x64 5afdd8f9 -> 7ccb5487 (Starfire).
+    // Station role bays (cut station-role-bays): a station's interior cells go to role bays and a stock share, so the zone station Zenith's gear and'
+    // every draw after it move; linux-x64 012efbf8 -> 410bcb86 (Yggdrasil, ygg-verify), windows-x64 7ccb5487 -> 67ba8ecf (Starfire).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "012efbf89540f97540929b22e4857c8cea048bf6fad28851ef59a20631ebe33b",
+        ["linux-x64"] = "410bcb86959be2c612290a2dfb9a538d8f4d4157c2721c3fced6e49a97f703c6",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "7ccb5487c7b2d4ed8827eb85923383296502ecbb0a155e34351d45a2c8bfa790",
+        ["windows-x64"] = "67ba8ecfbb08c2a11872ba9303efa01627f95a0828a19f4961dc39fbbb0dcae8",
     };
     private const float TwoAiSeconds = 60f;
 
