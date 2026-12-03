@@ -83,7 +83,7 @@ public sealed partial class RunStartTests
     {
         ["linux-x64"] = "ea1fe46426cc335a7885dabe042435ebf4b8727e486baf956ab5157dea4795aa",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "24a826be49b57ea17610b701caf5b755ff7bf7e212cebd36f637d044e58fbb3f",
+        ["windows-x64"] = "cd025d04f0805676236b5e8ae1b5cf3948e50a42bf316ce2367ce204dd551d8e",
     };
     private const float TwoAiSeconds = 60f;
 
