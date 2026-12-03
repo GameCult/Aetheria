@@ -60,11 +60,14 @@ public static class RunStart
         }
     }
 
-    // The region's standing haul legs, seeded once a run is generated and never on Continue (orders are run documents and haulers live in
-    // zone packs): the items stream is the legs' own (LegStep), then RegionLegs writes the orders and admits the haulers.
+    // The region's tooling and standing haul legs, seeded once a run is generated and never on Continue (tooling is saved on the units,
+    // orders are run documents and haulers live in zone packs): the items stream is the legs' own (LegStep); Tooling.Deal tools the
+    // processing units where their faction's mines feed them and fits each station's role bays to it, then RegionLegs writes the
+    // orders and admits the haulers, whose legs follow the tooled Makes and Consumed.
     internal static void SeedLegs(ItemManager itemManager, Galaxy galaxy)
     {
         SeedItems(itemManager, galaxy, LegStep);
+        Tooling.Deal(itemManager, galaxy);
         RegionLegs.Seed(itemManager, galaxy);
     }
 
@@ -125,6 +128,9 @@ public static class RunStart
             failures.Add("player: the scenario places no player");
         if (failures.Count > reported) return null;
         stage.Admit();
+        // The scenario's tooling (the entrance refinery's) decides what the entrance stations need: their bays are fitted here, as Tooling.Deal
+        // fits the rest of the region's.
+        Tooling.FitBays(itemManager, arena.Galaxy, arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.Faction != null).ToList());
         return new Staged { Player = stage.PlayerShip, Credits = stage.Credits, Entities = stage.Placed.Select(placed => placed.Entity).ToList() };
     }
 

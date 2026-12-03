@@ -138,7 +138,6 @@ public class LoadoutGenerator
             throw new InvalidLoadoutException("Failed to equip selected heater!");
 
         FillInterior(entity);
-        FitRoleBays(entity);
 
         // The consumable goes in before the gear stock: sixteen gear picks drawn with replacement can fill a real hold,
         // and a roll that hit must leave the entity holding one (the ruled rate is the rule). With no consumable on
@@ -402,12 +401,12 @@ public class LoadoutGenerator
     }
 
     // Fits the ingredient bays then the product bays the station needs (StationWants.Need), one role bay at a time, into the interior
-    // FillInterior left. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
+    // FillInterior left. Called by Tooling.Deal once each station is tooled, because the bays a station needs follow what its units run. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
     // fit is a hull fault, named.
     //
     // CONJURE (ruling economy-is-never-faked): like EquipFacilities, every station is handed bays from a not-offered product no facility
     // makes. Interim scaffolding, deleted with follow-up conjuring-site-deletions once bays come from production.
-    private void FitRoleBays(Entity entity)
+    internal void FitRoleBays(Entity entity)
     {
         var hullName = ItemManager.GetData(entity.Hull).Name;
         foreach (var (role, type) in new[] { (BayRole.Ingredients, typeof(IngredientBayData)), (BayRole.Products, typeof(ProductBayData)) })

@@ -21,7 +21,7 @@ public sealed class RegionFacility
     public SortedDictionary<Stall, int> Stalls = new SortedDictionary<Stall, int>();
     // The recipe outputs of this facility's run list (good names).
     public List<string> Outputs = new List<string>();
-    // Whether every recipe of its run list is raw: a rig or a skimmer, which takes from the ground.
+    // Whether every recipe of its design's book is raw: a rig or a skimmer, which takes from the ground and is never tooled.
     public bool Extractor;
 }
 
@@ -78,6 +78,9 @@ public sealed class RegionSample
     // Facilities whose run list is all raw recipes (extraction rigs and skimmers) and how many of those started a cycle (FacilityRun.Cycles):
     // nothing enters the region from the ground unless some did.
     public int Extractors, ExtractorsRunning;
+    // Recipes of the processing designs the region holds, and how many of them no unit is tooled for: information, not a fault (a
+    // faction's mines feed only some of a book).
+    public int BookRecipes, UntooledRecipes;
     public bool NoExtraction => Extractors > 0 && ExtractorsRunning == 0;
     // Per faction holding a non-entrance station: the kinds it fields (StationKinds.FieldableKindsOf) that no such station of it is.
     public List<(string Faction, string Kind)> MissingLinks = new List<(string, string)>();
@@ -114,14 +117,14 @@ public static class EconomyRegion
                     Depth = DemoPressure.Depth(galaxy, zone)
                 };
                 var facilities = entity.Equipment.SelectMany(unit => unit.Behaviors.OfType<Facility>().Select(facility => (unit, facility))).ToArray();
-                var outputs = facilities.SelectMany(f => Production.RunList(catalog, f.unit.EquippableItem.Data.Key)).Select(recipe => recipe.Output.Key).Distinct().ToArray();
+                var outputs = facilities.SelectMany(f => Tooling.RunList(entity, f.unit.EquippableItem)).Select(recipe => recipe.Output.Key).Distinct().ToArray();
                 foreach (var (unit, _) in facilities)
                 {
-                    var run = Production.RunList(catalog, unit.EquippableItem.Data.Key);
+                    var run = Tooling.RunList(entity, unit.EquippableItem);
                     station.Facilities.Add(new RegionFacility
                     {
                         Name = demo.Items.GetData(unit.EquippableItem).Name, Outputs = run.Select(recipe => Good(recipe.Output.Key)).ToList(),
-                        Extractor = run.Count > 0 && run.All(recipe => Recipes.IsRaw(catalog, recipe))
+                        Extractor = Tooling.IsRawDesign(catalog, unit.EquippableItem.Data.Key)
                     });
                     foreach (var recipe in run)
                     {
@@ -174,6 +177,13 @@ public static class EconomyRegion
         sample.Haulers = carriers.Count;
         foreach (var leg in legs.Where(order => !carriers.Contains((order.From.Key, order.To.Key))))
             foreach (var good in leg.Goods) sample.LostGoods.Add(Good(good.Key));
+        var designs = tracked.SelectMany(entry => entry.facilities).Select(f => f.unit.EquippableItem.Data.Key)
+            .Where(design => !Tooling.IsRawDesign(catalog, design)).Distinct().ToArray();
+        var book = designs.SelectMany(design => Tooling.BookOf(catalog, design)).Select(recipe => recipe.Output.Key).Distinct().ToHashSet();
+        var tooled = tracked.SelectMany(entry => entry.facilities).Where(f => !Tooling.IsRawDesign(catalog, f.unit.EquippableItem.Data.Key))
+            .SelectMany(f => f.unit.EquippableItem.Tooling.IsSet() ? new[] { f.unit.EquippableItem.Tooling.Key } : new CultRecordKey[0]).ToHashSet();
+        sample.BookRecipes = book.Count;
+        sample.UntooledRecipes = book.Count(output => !tooled.Contains(RecipeData.KeyOf(output)));
         for (var s = 0; s < tracked.Count; s++)
         {
             var hold = new EntityHold(tracked[s].entity);
@@ -301,6 +311,7 @@ public static class EconomyRegion
         output.WriteLine(sample.NoExtraction
             ? $"  no extraction runs in the region: every downstream recipe starves ({sample.Extractors} extraction facilities, none running)"
             : $"  extraction runs in {sample.ExtractorsRunning} of {sample.Extractors} extraction facilities");
+        output.WriteLine($"  book recipes no unit is tooled for: {sample.UntooledRecipes} of {sample.BookRecipes} (information, not a fault)");
         output.WriteLine("  stations outside the entrance zone by faction and kind (count | depth toward the gate, min to max)");
         foreach (var kind in sample.Kinds)
             output.WriteLine(string.Format(inv, "    {0} {1}: {2} | {3:0.##} to {4:0.##}", kind.Faction, kind.Kind, kind.Stations, kind.DepthMin, kind.DepthMax));
@@ -313,7 +324,7 @@ public static class EconomyRegion
             foreach (var facility in station.Facilities)
             {
                 var total = facility.Stalls.Values.Sum();
-                output.WriteLine($"    facility {facility.Name}: {(total == 0 ? "no spans" : string.Join(", ", facility.Stalls.Select(kv => string.Format(inv, "{0} {1:0.#}%", kv.Key, 100.0 * kv.Value / total))))}");
+                output.WriteLine($"    facility {facility.Name}{(facility.Extractor ? "" : facility.Outputs.Count == 0 ? " [untooled]" : $" [tooled {string.Join(", ", facility.Outputs)}]")}: {(total == 0 ? "no spans" : string.Join(", ", facility.Stalls.Select(kv => string.Format(inv, "{0} {1:0.#}%", kv.Key, 100.0 * kv.Value / total))))}");
             }
             output.WriteLine("    held at start -> end: " + string.Join("; ", station.Held.Select(kv => $"{kv.Key} {kv.Value.Start} -> {kv.Value.End}")));
             var inputs = station.Inputs.Where(kv => kv.Value.Held > 0).ToArray();

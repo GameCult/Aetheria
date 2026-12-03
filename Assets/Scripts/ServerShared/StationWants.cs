@@ -6,7 +6,8 @@ using MessagePack;
 using Newtonsoft.Json;
 
 // What a station buys (aetheria-living-world:ruling:installed-gear-decides-what-a-station-buys): the goods its installed
-// recipe facilities draw, the goods its installed habitation modules' tables name (the crew eats), and, when it has a product bay, the
+// recipe facilities draw, by what each is tooled for (ruling facilities-tooled-retooling-is-investment: a processing unit stocks the
+// inputs of its one tooled recipe, a mine the ores its ground holds; Tooling.RunList decides the draws), the goods its installed habitation modules' tables name (the crew eats), and, when it has a product bay, the
 // goods of the haul orders that start at its orbit (ruling transit-depots-buy-for-onward-haul). Derived on every call from the station's
 // gear and the catalog, stored nowhere. StationServices.TrySellPart is gated by it and limited by the bays' room.
 //
@@ -95,24 +96,17 @@ public static class StationWants
     // Whether the recipe's product has room for one more cycle's output.
     public static bool CanStart(Entity station, RecipeData recipe) => Room(station, recipe.Output.Key) >= recipe.OutputCount;
 
-    // The run list of each installed recipe facility unit: two units of one design are two lists. A list of raw recipes (a mine's) holds
-    // only the ores the station's ground holds, the ones Production.Advance can start (IProductionHold.Deposit); a station with no zone
-    // (a hull being generated) has no ground to read and lists the design's whole book.
+    // The run list of each installed recipe facility unit: two units of one design are two lists. What a unit runs is Tooling's to say
+    // (a processing unit its tooled recipe, a mine the ores its ground holds); tooling is what decides the draws, so Need, the shares
+    // and the legs follow it.
     private static IEnumerable<IReadOnlyList<RecipeData>> FacilityRuns(Entity station)
     {
         var catalog = station.ItemManager.ItemData;
         (CultRecordKey design, float amount)[] ground = null;
         foreach (var equipped in station.Equipment)
         {
-            var design = station.ItemManager.GetData(equipped.EquippableItem);
-            if (!StationKinds.IsRecipeFacility(design)) continue;
-            var run = Production.RunList(catalog, catalog.RefOf(design).Key);
-            if (station.Zone != null && run.Count > 0 && run.All(recipe => Recipes.IsRaw(catalog, recipe)))
-            {
-                ground ??= Deposits.Of(station.Zone, catalog);
-                run = run.Where(recipe => ground.Any(held => held.design.Equals(recipe.Output.Key) && held.amount > 0f)).ToArray();
-            }
-            yield return run;
+            if (!StationKinds.IsRecipeFacility(station.ItemManager.GetData(equipped.EquippableItem))) continue;
+            yield return Tooling.RunList(station, equipped.EquippableItem, () => ground ??= Deposits.Of(station.Zone, catalog));
         }
     }
 

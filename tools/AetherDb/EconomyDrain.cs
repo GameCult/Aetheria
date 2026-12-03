@@ -393,7 +393,7 @@ public static class EconomyDrain
             {
                 var design = Demo.Items.GetData(unit.EquippableItem);
                 var drain = new FacilityDrain { Name = design.Name };
-                foreach (var recipe in Production.RunList(Demo.Cache, Demo.Cache.RefOf(design).Key))
+                foreach (var recipe in Tooling.RunList(Station, unit.EquippableItem))
                     drain.RunList.Add($"{Demo.Cache.Get(recipe.Output).Name} x{recipe.OutputCount} | cycle {recipe.Cycle:0.##} s | takes {string.Join(", ", Production.Draws(Demo.Cache, recipe).Select(key => Name(Demo.Cache, key.Value)))}");
                 Drain.Facilities.Add(drain);
             }
@@ -447,10 +447,10 @@ public static class EconomyDrain
             var catalog = Demo.Cache;
             var hold = new EntityHold(HorizonCopy);
             var facilities = Facilities(HorizonCopy).Select(f => f.unit).ToArray();
-            var outputs = facilities.SelectMany(unit => Production.RunList(catalog, unit.EquippableItem.Data.Key)).Select(r => r.Output.Key).Distinct().OrderBy(k => k.Value, StringComparer.Ordinal).ToList();
+            var outputs = facilities.SelectMany(unit => Tooling.RunList(HorizonCopy, unit.EquippableItem)).Select(r => r.Output.Key).Distinct().OrderBy(k => k.Value, StringComparer.Ordinal).ToList();
             var oreKeys = Ores.Where(ore => supplied || hold.Held(ore) > 0).ToList();
             Drain.WantedStart = StationWants.Of(HorizonCopy).Count;
-            var recipes = facilities.SelectMany(unit => Production.RunList(catalog, unit.EquippableItem.Data.Key)).GroupBy(r => r.Output.Key).Select(g => g.First()).ToList();
+            var recipes = facilities.SelectMany(unit => Tooling.RunList(HorizonCopy, unit.EquippableItem)).GroupBy(r => r.Output.Key).Select(g => g.First()).ToList();
             List<RecipeData> Full() => recipes.Where(recipe => StationWants.Room(HorizonCopy, recipe.Output.Key) < recipe.OutputCount).ToList();
             foreach (var ore in oreKeys) Drain.Ores.Add(new OreDrain { Ore = Name(catalog, ore.Value) });
             foreach (var metal in outputs) Drain.Outputs.Add(new OutputPile { Metal = Name(catalog, metal.Value) });
@@ -492,7 +492,7 @@ public static class EconomyDrain
             }, Drain.Crew);
             Drain.WantedEnd = StationWants.Of(HorizonCopy).Count;
             var saturated = Full().Select(recipe => Name(catalog, recipe.Output.Key.Value)).ToList();
-            HashSet<CultRecordKey> Draws(EquippedItem unit) => Production.RunList(catalog, unit.EquippableItem.Data.Key).SelectMany(recipe => Production.Draws(catalog, recipe)).ToHashSet();
+            HashSet<CultRecordKey> Draws(EquippedItem unit) => Tooling.RunList(HorizonCopy, unit.EquippableItem).SelectMany(recipe => Production.Draws(catalog, recipe)).ToHashSet();
             for (var i = 0; i < ends.Length; i++)
             {
                 var draws = Draws(facilities[i]);

@@ -104,6 +104,13 @@ public class EquippableItem : CraftedItemInstance
     // The population a habitation unit houses: per-unit installation state like Run, null on everything but a habitation unit that has
     // stepped. Its one writer is Habitation.Execute, storing Upkeep.Advance's result. 13 is CompoundCommodity's and 14 is Run, so 15.
     [JsonProperty("habitants"), Key(15)] public Habitants Habitants;
+
+    // The recipe a processing facility unit is tooled for (ruling facilities-tooled-retooling-is-investment): per-unit installation
+    // state like PowerTier and Run, unset on everything but a processing facility the deal or a retooling has tooled. Unset means untooled:
+    // the unit runs nothing (Stall.Unrunnable). A rig or skimmer is never tooled, it runs what its ground holds. Its one writer is
+    // Tooling.Tool, and Tooling.RunList its one reader. A save from before this key reads unset, so an old run's processing units
+    // run nothing until the run is regenerated. 13 is CompoundCommodity's, 14 is Run and 15 is Habitants, so 16.
+    [JsonProperty("tooling"), Key(16)] public CultRecordRef<RecipeData> Tooling;
 }
 
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]
