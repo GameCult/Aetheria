@@ -11,7 +11,6 @@ using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
 using Random = CultMath.Random;
-using JM.LinqFaster;
 using UniRx;
 using float4 = CultMath.float4;
 

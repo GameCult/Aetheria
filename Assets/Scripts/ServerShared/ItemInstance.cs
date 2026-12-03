@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using GameCult.Caching;
-//using JM.LinqFaster;
 using MessagePack;
 using MessagePack.Formatters;
 using Newtonsoft.Json;
