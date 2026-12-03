@@ -52,14 +52,15 @@ public sealed class EconomyDrainTests
     // The sortie rig after Boot was lifted out of it, on the shipped catalog, read at the commit before the extraction; re-read at the authored starter
     // (131/73/58, 1295, 131 mined at the generated one): Light Lasers on the Energy mounts instead of the seed-1 draw. What the refinery buys of the
     // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays), and only of the ores its one tooled recipe
-    // takes (cut facility-tooling, ruling demo-refinery-entrance-ore): 20 sold and 97 refused for 70 credits (23 and 97 for 895 with the whole
+    // takes (cut facility-tooling, ruling demo-refinery-entrance-ore): 50 sold and 67 refused for 220 credits, the 5 cells of the Iron role's one
+    // pooled share at IngredientCycles 4 (20 and 97 for 70 with a share split over the role's fillers, 23 and 97 for 895 with the whole
     // book drawn, 10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
     [Fact]
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 20, 97), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(70, sample.SellValue);
+        Assert.Equal((120, 50, 67), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(220, sample.SellValue);
         Assert.Equal(150, sample.SimSeconds, 3);
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
@@ -171,7 +172,8 @@ public sealed class EconomyDrainTests
         var refinery = Station(shipped, "processing");
         Assert.True(refinery.Filled);
         Assert.Contains(refinery.Outputs, pile => pile.Hourly.Any(units => units > 0));
-        Assert.Contains(refinery.Ores, ore => ore.EmptyAt.HasValue);
+        // The ore drains: what the fill brought is run down to less than one cycle of the recipe takes (a residue that cannot start one is no Room).
+        Assert.Contains(refinery.Ores, ore => ore.Hourly.Last() < ore.Hourly.First());
         Assert.Null(refinery.FirstRoomStall);
         Assert.Equal(Stall.Inputs, refinery.Facilities.Single().HorizonEnd);
         // The ore the sale brought lands only to its shares, so goods whose partners the sortie did not bring (Isoferroplatinum without Sperrylite,

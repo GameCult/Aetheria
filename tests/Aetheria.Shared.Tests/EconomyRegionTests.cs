@@ -213,13 +213,13 @@ public sealed class EconomyRegionTests
     public void ARigListsOnlyWhatItsGroundHolds()
     {
         var lackedEverywhere = new List<CultRecordKey>();
-        var sample = EconomyRegion.Run(Root, 1, Hours, atEnd: demo =>
+        var sample = EconomyRegion.Run(Root, 1, EconomyRegion.DefaultHours, atEnd: demo =>
         {
             var holds = demo.Galaxy.Zones.SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>()).Select(station => new EntityHold(station)).ToList();
             lackedEverywhere.AddRange(demo.Cache.GetAll<FieldKindData>().SelectMany(kind => kind.Yields).Select(yield => yield.Commodity.Key).Distinct()
                 .Where(ore => holds.All(hold => !(hold.Deposit(ore) > 0f))));
         });
-        // The premise: some ore is held by no ground, and by the horizon the rigs' bays have filled, so the rigs themselves read Room.
+        // The premise: some ore is held by no ground, and by the day's end the rigs' product bays (ProductCycles deep) have filled, so the rigs themselves read Room.
         Assert.NotEmpty(lackedEverywhere);
         Assert.Contains(sample.Recipes, recipe => recipe.Final.ContainsKey(Stall.Room));
         Assert.DoesNotContain(sample.Recipes, recipe => lackedEverywhere.Contains(recipe.OutputKey));
