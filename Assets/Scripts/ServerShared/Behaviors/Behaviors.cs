@@ -109,11 +109,6 @@ public interface IInitializableBehavior
     void Initialize();
 }
 
-public interface IInteractiveBehavior
-{
-    bool Exposed { get; }
-}
-
 public interface IAlwaysUpdatedBehavior
 {
     void Update(float delta);

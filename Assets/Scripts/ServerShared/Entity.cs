@@ -2790,15 +2790,4 @@ public class BehaviorGroup
 
         return null;
     }
-    
-    public T GetExposed<T>() where T : Behavior, IInteractiveBehavior
-    {
-        foreach (var b in Behaviors)
-        {
-            if (!(b is T s) || !((IInteractiveBehavior)b).Exposed) continue;
-            return s;
-        }
-
-        return null;
-    }
 }
