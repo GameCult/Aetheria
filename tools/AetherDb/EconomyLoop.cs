@@ -98,10 +98,10 @@ public static class EconomyLoop
     private static bool Banded(string category) => category.StartsWith("Weapon/", StringComparison.Ordinal) || category.StartsWith("Gear/", StringComparison.Ordinal);
     public static readonly uint[] DefaultSeeds = { 1, 2, 3, 69, 97 };
     // Every belt of every default seed is a sample (11 of them), so the cap is what bounds wall time.
-    public const float DefaultCap = 150f;
+    public const float DefaultCap = Deposits.SortieSeconds;
 
     internal const float Step = .02f;
-    private const float RockSeconds = 60f;
+    private const float RockSeconds = Deposits.SortieRockSeconds;
     private const int AmmoCheckTicks = 10;
 
     // One sortie per belt of the demo run of this seed, each its own sample.

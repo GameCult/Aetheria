@@ -31,6 +31,8 @@ public sealed class DemoTerminus : Scenario
         new EntranceStationOrder(Cast.ProtagonistFaction, "processing")
     };
 
+    public override bool BuysSorties(OrbitalEntity station) => station.Kind.Key.Equals(StationKindData.KeyOf("processing"));
+
     public override string Name => "Terminus (Demo)";
     public override string Id => "demo-terminus";
     public override string Brief => "One gate, one region, one boss. Allied: the Pirates. Opposed: Zhestokost. " +

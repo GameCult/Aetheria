@@ -130,7 +130,7 @@ public static class RunStart
         stage.Admit();
         // The scenario's tooling (the entrance refinery's) decides what the entrance stations need: their bays are fitted here, as Tooling.Deal
         // fits the rest of the region's.
-        Tooling.FitBays(itemManager, arena.Galaxy, arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.Faction != null).ToList());
+        Tooling.FitBays(itemManager, arena.Galaxy, arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.Faction != null).ToList(), scenario.BuysSorties);
         return new Staged { Player = stage.PlayerShip, Credits = stage.Credits, Entities = stage.Placed.Select(placed => placed.Entity).ToList() };
     }
 

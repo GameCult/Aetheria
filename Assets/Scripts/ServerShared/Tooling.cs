@@ -57,16 +57,25 @@ public static class Tooling
         unit.Tooling = new CultRecordRef<RecipeData>(RecipeData.KeyOf(recipe.Output.Key));
     }
 
-    // The one staged exception to Deal (ruling demo-refinery-entrance-ore): tools every untooled processing unit of the station for the
-    // metal of the main ore its ground can feed. Over the ground's goods, the largest deposit first, the first good for which the unit's
+    // The one staged exception to Deal (rulings demo-refinery-entrance-ore, entrance-tooling-by-sortie-yield): tools every untooled processing unit of the station for the
+    // metal of the ore a first sortie mines most. Over the ground's goods, the most a sortie mines first (Deposits.Sortie, the balance harness's own sortie; then the largest deposit), the first good for which the unit's
     // book has a recipe that takes it in a role and whose every input, upkeep and role the ground alone supplies; that recipe, first by key,
     // is the unit's. A good that is only an explicit input (Regolith) is never the pick; a unit no ore qualifies for stays untooled, and
     // Deal deals it. Returns how many units it tooled.
     public static int ToolForGround(Entity station, Zone ground)
     {
         var catalog = station.ItemManager.ItemData;
+        var mined = Deposits.Sortie(ground, catalog, station.ItemManager.GameplaySettings).ToDictionary(entry => entry.design, entry => entry.amount);
         var held = Deposits.Of(ground, catalog).Where(entry => entry.amount > 0f)
-            .OrderByDescending(entry => entry.amount).ThenBy(entry => entry.design.Value, StringComparer.Ordinal).Select(entry => entry.design).ToArray();
+            .OrderByDescending(entry => mined.TryGetValue(entry.design, out var units) ? units : 0f).ThenByDescending(entry => entry.amount)
+            .ThenBy(entry => entry.design.Value, StringComparer.Ordinal).Select(entry => entry.design).ToArray();
+        return ToolForRanked(station, held);
+    }
+
+    // ToolForGround over goods already ranked: the ground supplies exactly these goods.
+    public static int ToolForRanked(Entity station, IReadOnlyList<CultRecordKey> held)
+    {
+        var catalog = station.ItemManager.ItemData;
         var raw = held.ToHashSet();
         var tooled = 0;
         foreach (var equipped in station.Equipment.Where(equipped => StationKinds.IsRecipeFacility(station.ItemManager.GetData(equipped.EquippableItem))))
@@ -193,15 +202,16 @@ public static class Tooling
     // entity (Entity.TryEquip refuses while deployed; docking deactivates a ship and undocking activates it), and every station is admitted
     // by now, so a short one is stood down for the fit and set back up as Zone.Admit set it up. Generation only, before any zone steps:
     // Activate re-initialises the behaviours, which is not a mid-play operation.
-    public static void FitBays(ItemManager items, Galaxy galaxy, IEnumerable<OrbitalEntity> stations)
+    public static void FitBays(ItemManager items, Galaxy galaxy, IEnumerable<OrbitalEntity> stations, Func<OrbitalEntity, bool> buysSorties = null)
     {
         foreach (var station in stations)
         {
-            if (!new[] { BayRole.Ingredients, BayRole.Products }.Any(role => StationWants.RoleBays(station, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < StationWants.Need(station, role))) continue;
+            var sorties = buysSorties != null && buysSorties(station);
+            if (!new[] { BayRole.Ingredients, BayRole.Products }.Any(role => StationWants.RoleBays(station, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < StationWants.Need(station, role, sorties))) continue;
             var generator = new LoadoutGenerator(ref items.Random, items, galaxy, station.Zone.GalaxyZone, station.Faction, 2);
             var live = station.Active;
             if (live) station.Deactivate();
-            generator.FitRoleBays(station);
+            generator.FitRoleBays(station, sorties);
             if (live) station.Activate();
             items.Random = generator.Random;
         }

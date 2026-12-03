@@ -406,13 +406,13 @@ public class LoadoutGenerator
     //
     // CONJURE (ruling economy-is-never-faked): like EquipFacilities, every station is handed bays from a not-offered product no facility
     // makes. Interim scaffolding, deleted with follow-up conjuring-site-deletions once bays come from production.
-    internal void FitRoleBays(Entity entity)
+    internal void FitRoleBays(Entity entity, bool buysSorties = false)
     {
         var hullName = ItemManager.GetData(entity.Hull).Name;
         foreach (var (role, type) in new[] { (BayRole.Ingredients, typeof(IngredientBayData)), (BayRole.Products, typeof(ProductBayData)) })
         {
             var design = ItemManager.ItemData.GetAll<CargoBayData>().Where(bay => bay.GetType() == type).OrderBy(bay => bay.Name, StringComparer.Ordinal).FirstOrDefault();
-            var need = StationWants.Need(entity, role);
+            var need = StationWants.Need(entity, role, buysSorties);
             while (need > 0 && entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < need)
             {
                 var product = design == null ? null : InstalledProduct(design);

@@ -1850,13 +1850,8 @@ public static class FireControl
         if (dice.NextFloat() < owed - units) units++;
         if (units == 0) return;
 
-        var weights = new float[ores.Length];
-        var total = 0f;
-        for (var i = 0; i < ores.Length; i++)
-        {
-            var g = $"{belt.Data.SiteOr(chunk.Field)}:{chunk.Index}:{ores[i].Commodity.Key.Value}".StableHash() / 2147483648.0 - 1.0;
-            total += weights[i] = ores[i].Amount * (float) Math.Exp(settings.ChunkCompositionVariance * g);
-        }
+        var weights = Deposits.RockWeights(zone, chunk.Field, chunk.Index, ores.Select(ore => (ore.Commodity.Key, ore.Amount)).ToArray());
+        var total = weights.Sum();
         var counts = new int[ores.Length];
         for (var unit = 0; unit < units; unit++)
         {

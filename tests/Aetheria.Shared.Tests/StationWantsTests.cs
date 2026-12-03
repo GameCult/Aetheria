@@ -531,7 +531,7 @@ public sealed partial class RunStartTests
         var station = world.Refinery;
         var good = world.Good;
         var share = StationWants.Holding(station)[good];
-        Assert.InRange(share, 1, 70);
+        Assert.InRange(share, 1, 300); // the entrance pool: three sorties of seed 1 (EntranceSorties), 250 units
         var hold = world.Player.CargoBays[0];
         var credits = 0;
         void Carry(EquippedCargoBay bay, int units)
@@ -713,14 +713,13 @@ public sealed partial class RunStartTests
     }
 
     // The entrance refinery is tooled for the metal of an ore its ground feeds (ruling demo-refinery-entrance-ore): its recipe takes an ore in a
-    // role, every slot of it is on the arena's ground, and Regolith (an explicit input, a filler of no role) is never the pick. Seeds 2, 3 and 69
-    // lead with Regolith: seeds 2 and 69 are tooled for Iron (magnetite is their ore), seed 3 for Aluminium (anorthite, its largest ore, fills
-    // the aluminium role; the spec's reading of seed 3 as Iron is not the rule's).
+    // role, every slot of it is on the arena's ground, and Regolith (an explicit input, a filler of no role) is never the pick. Ores are ranked
+    // by what a sortie mines (ruling entrance-tooling-by-sortie-yield), not by rock mass: every seed is tooled for Iron (seed 3's anorthite is
+    // its largest ore by mass, 111 over 84 ilmenite, but a sortie brings back magnetite, which fills the iron role).
     [Fact]
     public void EntranceToolsAGroundFedMetalOre()
     {
         var iron = new CultRecordKey("commodity:iron");
-        var aluminium = new CultRecordKey("commodity:aluminium");
         var regolith = GoodNamed("Regolith");
         foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
         {
@@ -738,9 +737,111 @@ public sealed partial class RunStartTests
                 Assert.All(recipe.Inputs.Concat(recipe.Upkeep), input => Assert.Contains(input.Commodity.Key, ground));
                 Assert.All(roles, role => Assert.Contains(Recipes.Fillers(_cache, role.Name), ground.Contains));
                 Assert.DoesNotContain(recipe.Inputs, input => input.Commodity.Key.Equals(regolith));
-                Assert.Equal(seed == 3 ? aluminium : iron, recipe.Output.Key);
+                Assert.Equal(iron, recipe.Output.Key);
             }
         }
+    }
+
+    // The entrance sells what its first sorties bring back (rulings demo-refinery-entrance-ore, entrance-tooling-by-sortie-yield): flown through
+    // the balance harness's own sortie, the ores of the tooled recipe's roles average at least 1.67 units a sortie on every seed (readings: 4.0
+    // on seed 3 at the shipped pick, 0.7 when it was tooled for the largest ore by mass; the bound is their geometric mean).
+    [Fact]
+    public void EntranceIsToolledForOreASortieMines()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
+            Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
+            var refinery = StationOfKind(arena, "processing");
+            var fillers = refinery.Equipment.Where(unit => StationKinds.IsRecipeFacility(_items.GetData(unit.EquippableItem)))
+                .SelectMany(unit => Tooling.RunList(refinery, unit.EquippableItem)).SelectMany(recipe => Recipes.RoleInputsOf(_cache, recipe))
+                .SelectMany(role => Recipes.Fillers(_cache, role.Name)).ToHashSet();
+            var sorties = EconomyLoop.Sorties(FindRepoRoot(), seed, EconomyLoop.DefaultCap);
+            var mined = sorties.SelectMany(sortie => sortie.Mined).Where(ore => fillers.Contains(ore.Ore)).Sum(ore => ore.Units) / (double) sorties.Count;
+            Assert.True(mined >= 1.67, $"seed {seed}: a sortie brings back {mined:F1} units of the ores the entrance refinery takes");
+        }
+    }
+
+    // The sortie model that tools and sizes the entrance is the harness's sortie, belt by belt: the units it expects a belt to give are within
+    // a factor of 4.6 of what the harness's sortie mined there, on every belt of every seed (shipped readings 0.70 to 1.41 of the harness; a
+    // flat model that wears every rock at full speed reads 1.0 to 14.8, ten times the harness on seed 3's dim Basaltic belt; the bound is the
+    // geometric mean of the shipped and the flat worst). And its constants are the live player's: the info a rock gives at the holding
+    // distance and the targeting computer's resolution.
+    [Fact]
+    public void TheSortieModelIsTheHarnessesSortie()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            using var demo = EconomyLoop.Boot(FindRepoRoot(), seed);
+            var keys = demo.Arena.Planets.Where(body => body.Value is AsteroidBeltData).Select(body => body.Key).ToArray();
+            var samples = EconomyLoop.Sorties(FindRepoRoot(), seed, EconomyLoop.DefaultCap);
+            Assert.Equal(keys.Length, samples.Count);
+            for (var belt = 0; belt < keys.Length; belt++)
+            {
+                var model = Deposits.SortieOf(demo.Arena, keys[belt], demo.Cache, demo.Items.GameplaySettings).Sum(ore => ore.units);
+                var ratio = (model + 1) / (samples[belt].Units + 1);
+                Assert.True(ratio < 4.6 && ratio > 1 / 4.6, $"seed {seed} belt {belt + 1}: the model expects {model:F1} units, the harness mined {samples[belt].Units}");
+            }
+            var player = demo.Player;
+            for (var tick = 0; tick < 50; tick++) demo.Arena.Update(.02f);
+            var rock = new ChunkId(keys[0], 3);
+            var at = demo.Arena.ChunkPose(rock.Field, rock.Index).xy;
+            player.Position = new CultMath.float3(at.x, player.Position.y, at.y - 40f);
+            player.Velocity = CultMath.float2.zero;
+            player.Direction = new CultMath.float2(0, 1);
+            player.Aim = new CultMath.float3(0, 0, 1);
+            demo.Arena.Update(.02f);
+            demo.Arena.Update(.02f);
+            Assert.Equal(Math.Min(1f, demo.Arena.ChunkVisibility(rock) * Deposits.SortieInfoPerVisibility), player.ChunkInfo(rock), .02f);
+            Assert.Equal(Deposits.SortieResolution, FireControl.Resolution(player));
+        }
+    }
+
+    // The entrance is sized to hold a few sorties of what its ground yields (rulings station-intake-few-sorties, entrance-tooling-by-sortie-yield):
+    // flown through the harness, its pool fills in 3 to 6 sorties on seeds 1, 3, 69 and 97 and in 7 on seed 2, whose 8-unit sortie meets the bay
+    // lattice (a 4-cell bay under 3 crew-only cells: pools of 10, 50, 90 units) between 2 and 7.
+    [Fact]
+    public void TheEntranceFillsInAFewSorties()
+    {
+        var bands = new Dictionary<uint, (int Least, int Most)> { [1] = (3, 6), [2] = (7, 7), [3] = (3, 6), [69] = (3, 6), [97] = (3, 6) };
+        foreach (var (seed, band) in bands)
+        {
+            var drain = EconomyDrain.Run(FindRepoRoot(), seed, 600f, 24f, EconomyLoop.Sorties(FindRepoRoot(), seed, EconomyLoop.DefaultCap));
+            var entrance = drain.Stations.Single(station => station.Role == "processing");
+            Assert.True(entrance.Filled, $"seed {seed}: the entrance never fills in the sorties flown");
+            Assert.InRange(entrance.Sorties.Count, band.Least, band.Most);
+        }
+    }
+
+    // A recipe that takes the ore in a role but needs what the ground lacks is passed over for one the ground feeds (the original
+    // Steel/Regolith fault): the ground-fed check is what makes the pick a recipe the ground feeds, not the first recipe that takes the ore.
+    // No shipped role recipe has an explicit input, so the aluminium recipe is given one the ground does not supply.
+    [Fact]
+    public void ToolForRankedSkipsARecipeTheGroundDoesNotFeed()
+    {
+        var refinery = DemoStation("processing");
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        var aluminium = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:aluminium")));
+        aluminium.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 1 });
+        _cache.Upsert(typeof(RecipeData), aluminium, RecipeData.KeyOf(aluminium.Output.Key));
+        unit.Run = null;
+        unit.Tooling = default;
+        Assert.Equal(1, Tooling.ToolForRanked(refinery, new[] { new CultRecordKey("commodity:anorthite"), new CultRecordKey("commodity:magnetite") }));
+        Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:iron")), unit.Tooling.Key);
+    }
+
+    // A good a recipe takes as an input and as upkeep is one slot whose floor is the most one cycle takes, not the last count read.
+    [Fact]
+    public void AMergedSlotFloorIsTheMostOneCycleTakes()
+    {
+        var refinery = DemoStation("processing");
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        var iron = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:iron")));
+        var regolith = GoodNamed("Regolith");
+        iron.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(regolith), Count = 3 });
+        iron.Upkeep.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(regolith), Count = 1 });
+        _cache.Upsert(typeof(RecipeData), iron, RecipeData.KeyOf(iron.Output.Key));
+        Assert.Equal(3, StationWants.Shares(refinery).Single(slot => slot.Goods.Count == 1 && slot.Goods[0].Equals(regolith)).Floor);
     }
 
     // A station whose role cells meet Need is not stood down or refitted: it stays active, its cargo revision does not move and the behaviours

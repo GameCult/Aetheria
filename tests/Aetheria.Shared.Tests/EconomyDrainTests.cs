@@ -59,8 +59,8 @@ public sealed class EconomyDrainTests
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 50, 67), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(220, sample.SellValue);
+        Assert.Equal((120, 117, 0), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(552, sample.SellValue);
         Assert.Equal(150, sample.SimSeconds, 3);
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
@@ -167,8 +167,8 @@ public sealed class EconomyDrainTests
     [Fact]
     public void AFullRefineryIsAStallFault()
     {
-        // The sale fills the stock bay's free cells; the outputs land in the silo, so the ore drains to nothing and the stall is Inputs.
-        var shipped = EconomyDrain.Run(Root, 1, 30, 6, Seed1.Value);
+        // The sale fills the entrance pool (three sorties of ore, drained in 12 sim h); the outputs land in the silo, so the ore drains to nothing and the stall is Inputs.
+        var shipped = EconomyDrain.Run(Root, 1, 30, 24, Seed1.Value);
         var refinery = Station(shipped, "processing");
         Assert.True(refinery.Filled);
         Assert.Contains(refinery.Outputs, pile => pile.Hourly.Any(units => units > 0));

@@ -34,6 +34,10 @@ public abstract class Scenario
     // given orders are exactly its ambient stations, its story stations staying. Empty: its dealt stations (StationDeck).
     public virtual IReadOnlyList<EntranceStationOrder> EntranceStations => EntranceStationOrder.Any;
 
+    // Whether the entrance station buys the player's sorties (ruling entrance-tooling-by-sortie-yield): its ingredient bays are fitted to hold
+    // StationWants.EntranceSorties sorties of the ore its ground yields, not only the cycles its tooling runs.
+    public virtual bool BuysSorties(OrbitalEntity station) => false;
+
     // Which galaxy the run is in: stage.Main() or stage.Cast(cast).
     public abstract Galaxy Generate(GalaxyStage stage);
 

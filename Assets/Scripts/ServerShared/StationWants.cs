@@ -146,23 +146,37 @@ public static class StationWants
     // (one recipe a unit; cut facility-tooling r3): IngredientCycles x ProductCycles over {2, 4, 8, 16} x {2, 4, 8}, economy balance
     // --region --drain --loop on seeds 1 2 3 69 97, 24 sim h. At 4 x 8: H-region-idle 2, refineries at Inputs >= 90 6 of 38, rigs at Room > 50
     // with an in-faction consumer 3 of 98 (at 2 x 2: 3, 11, 5). Product depth 8 is what halves the rigs at Room > 50 (61 -> 38); ingredient
-    // depth 4 is the least that takes the entrance past one 4-cell bay (its Iron recipe takes 3 ore units a cycle: 2 cycles fit 10 units of the
-    // role, 4 fit 50, 16 fit no further bay), so seed 2 fills in 7 sorties, not 2. Entrance sorties to fill stay 1 on seeds 1, 3 and 97 through 16
-    // cycles (at 40: 2, 17, 1, 12, 2): the ruled few-sorties band is not met in this grid.
+    // depth 4 is the least that takes a station past one 4-cell bay (its Iron recipe takes 3 ore units a cycle: 2 cycles fit 10 units of the
+    // role, 4 fit 50, 16 fit no further bay). The cycles do not set how many sorties the entrance takes: EntranceSorties does. To reproduce an
+    // arm, set the constant and run `economy balance --region --drain --loop 1 2 3 69 97`.
     public const int IngredientCycles = 4;
     public const int ProductCycles = 8;
 
+    // How many sorties of the ore its ground yields the entrance's ingredient bays hold, so the entrance takes ore for that many sorties in a
+    // row before it fills (ruling station-intake-few-sorties, read as 3 to 6 sorties; ruling entrance-tooling-by-sortie-yield): a balance knob
+    // (economy-numbers-are-sim-tuned-knobs). Sizing the pool from IngredientCycles could not do it: the cycle depth stops at two 4-cell bays
+    // whatever a sortie brings (cut facility-tooling h2: seeds 1 and 97 filled in one sortie at 4 to 16 cycles), and the sortie is what differs
+    // by seed. A bay is 4 cells, 3 of them held by crew-only goods in the first, so the role pool is 10, 50, 90, 130 ... units: the entrance
+    // fills where a sortie brings home about a third of a pool that size. Entrance sorties to fill on seeds 1 2 3 69 97 (the harness's drain),
+    // 4 sorties: 3 7 4 8 4; 3 sorties (shipped): 3 7 4 4 3; 2 sorties: 2 7 1 4 2. Seed 2 (8 units a sortie) has no pool between 10 (2 sorties)
+    // and 50 (7).
+    public const float EntranceSorties = 3f;
+
     // The cells of a role a station needs, the one measure FitRoleBays fits to. A cell holds one stack of one good, so each slot takes at
-    // least one cell. Ingredients: per slot, the more of its floor and IngredientCycles x the units one combined cycle of the installed
-    // run lists takes of it, in cells of its stack, plus one cell per good only the crew's table names. Products: per made good, the more
+    // least one cell. Ingredients: per slot, the more of its floor, IngredientCycles x the units one combined cycle of the installed
+    // run lists takes of it, and for a station that buysSorties EntranceSorties x the units a sortie to its ground brings of the slot's goods,
+    // in cells of its stack, plus one cell per good only the crew's table names. Products: per made good, the more
     // of one cell and ProductCycles x the units one combined cycle makes, in cells. Stock needs none. Derived on every call.
-    public static int Need(Entity station, BayRole role)
+    public static int Need(Entity station, BayRole role, bool buysSorties = false)
     {
         var catalog = station.ItemManager.ItemData;
         if (role == BayRole.Ingredients)
         {
             var slots = Slots(station);
-            var cells = slots.Sum(slot => Math.Max(slot.FloorCells(catalog), (int) Math.Ceiling(IngredientCycles * slot.Units / slot.Stack(catalog) - 1e-9)));
+            var sortie = buysSorties ? Deposits.Sortie(station.Zone, catalog, station.ItemManager.GameplaySettings).ToDictionary(entry => entry.design, entry => (double) entry.amount) : null;
+            double Brought(Slot slot) => sortie == null ? 0 : slot.Goods.Sum(good => sortie.TryGetValue(good, out var units) ? units : 0);
+            var cells = slots.Sum(slot => Math.Max(slot.FloorCells(catalog), Math.Max((int) Math.Ceiling(IngredientCycles * slot.Units / slot.Stack(catalog) - 1e-9),
+                (int) Math.Ceiling(EntranceSorties * Brought(slot) / slot.Stack(catalog) - 1e-9))));
             return cells + CrewOnly(station, slots).Count();
         }
         if (role != BayRole.Products) return 0;
