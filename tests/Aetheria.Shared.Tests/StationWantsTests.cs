@@ -531,7 +531,7 @@ public sealed partial class RunStartTests
         var station = world.Refinery;
         var good = world.Good;
         var share = StationWants.Holding(station)[good];
-        Assert.InRange(share, 1, 300); // the entrance pool: three sorties of seed 1 (EntranceSorties), 250 units
+        Assert.InRange(share, 177, 353); // the entrance pool: three sorties of seed 1 (EntranceSorties), 250 units; the bounds are the geometric means of 250 with the 125 and 500 of a pool halved or doubled
         var hold = world.Player.CargoBays[0];
         var credits = 0;
         void Carry(EquippedCargoBay bay, int units)
@@ -744,7 +744,8 @@ public sealed partial class RunStartTests
 
     // The entrance sells what its first sorties bring back (rulings demo-refinery-entrance-ore, entrance-tooling-by-sortie-yield): flown through
     // the balance harness's own sortie, the ores of the tooled recipe's roles average at least 1.67 units a sortie on every seed (readings: 4.0
-    // on seed 3 at the shipped pick, 0.7 when it was tooled for the largest ore by mass; the bound is their geometric mean).
+    // on seed 2 at the shipped pick, its 8 units over two belts of which the harness cannot fly the second, 0.7 on seed 3 when it was tooled for the
+    // largest ore by mass; the bound is their geometric mean).
     [Fact]
     public void EntranceIsToolledForOreASortieMines()
     {
@@ -762,11 +763,13 @@ public sealed partial class RunStartTests
         }
     }
 
-    // The sortie model that tools and sizes the entrance is the harness's sortie, belt by belt: the units it expects a belt to give are within
-    // a factor of 4.6 of what the harness's sortie mined there, on every belt of every seed (shipped readings 0.70 to 1.41 of the harness; a
-    // flat model that wears every rock at full speed reads 1.0 to 14.8, ten times the harness on seed 3's dim Basaltic belt; the bound is the
-    // geometric mean of the shipped and the flat worst). And its constants are the live player's: the info a rock gives at the holding
-    // distance and the targeting computer's resolution.
+    // The sortie model that tools and sizes the entrance is the harness's sortie, belt by belt: Deposits.SortieOf over the staged ship's rig is
+    // the one function the generator reads and the harness reports beside the sortie it flies (LoopSample.Modeled), and the units it expects a
+    // belt to give are within a factor of 2.08 of what the harness's sortie mined there, on every belt of every seed (shipped readings 0.70
+    // to 1.41 of the harness; the wear shares scaled by 2.25 either way read down to 0.29 and up to 3.02; the bound is the geometric mean of the
+    // shipped worst and the least of those). The hold it assumes is the cargo cells at the ore's stack, 160 units, above the 132 the harness's
+    // full hold took on seed 3 (a ceiling at most 1.66 times it, the geometric mean of the shipped 1.21 and the 2.27 of a hold of 300).
+    // And the rig is the live player's: the info a rock gives at the holding distance and the targeting computer's resolution.
     [Fact]
     public void TheSortieModelIsTheHarnessesSortie()
     {
@@ -774,32 +777,53 @@ public sealed partial class RunStartTests
         {
             using var demo = EconomyLoop.Boot(FindRepoRoot(), seed);
             var keys = demo.Arena.Planets.Where(body => body.Value is AsteroidBeltData).Select(body => body.Key).ToArray();
+            var rig = Deposits.RigOf(demo.Player);
             var samples = EconomyLoop.Sorties(FindRepoRoot(), seed, EconomyLoop.DefaultCap);
             Assert.Equal(keys.Length, samples.Count);
             for (var belt = 0; belt < keys.Length; belt++)
             {
-                var model = Deposits.SortieOf(demo.Arena, keys[belt], demo.Cache, demo.Items.GameplaySettings).Sum(ore => ore.units);
+                var model = samples[belt].Modeled;
+                Assert.Equal(Deposits.SortieOf(demo.Arena, keys[belt], demo.Cache, demo.Items.GameplaySettings, rig).Sum(ore => ore.units), model);
                 var ratio = (model + 1) / (samples[belt].Units + 1);
-                Assert.True(ratio < 4.6 && ratio > 1 / 4.6, $"seed {seed} belt {belt + 1}: the model expects {model:F1} units, the harness mined {samples[belt].Units}");
+                Assert.True(ratio < 2.08 && ratio > 1 / 2.08, $"seed {seed} belt {belt + 1}: the model expects {model:F1} units, the harness mined {samples[belt].Units}");
+                if (samples[belt].Outcome == LoopOutcome.Full)
+                {
+                    var hold = rig.Cells * 10;
+                    Assert.True(hold >= samples[belt].Units && hold <= samples[belt].Units * 1.66, $"seed {seed} belt {belt + 1}: the rig holds {hold} units, the harness's hold filled at {samples[belt].Units}");
+                }
             }
             var player = demo.Player;
             for (var tick = 0; tick < 50; tick++) demo.Arena.Update(.02f);
             var rock = new ChunkId(keys[0], 3);
             var at = demo.Arena.ChunkPose(rock.Field, rock.Index).xy;
-            player.Position = new CultMath.float3(at.x, player.Position.y, at.y - 40f);
+            player.Position = new CultMath.float3(at.x, player.Position.y, at.y - Deposits.SortieHoldDistance);
             player.Velocity = CultMath.float2.zero;
             player.Direction = new CultMath.float2(0, 1);
             player.Aim = new CultMath.float3(0, 0, 1);
             demo.Arena.Update(.02f);
             demo.Arena.Update(.02f);
             Assert.Equal(Math.Min(1f, demo.Arena.ChunkVisibility(rock) * Deposits.SortieInfoPerVisibility), player.ChunkInfo(rock), .02f);
-            Assert.Equal(Deposits.SortieResolution, FireControl.Resolution(player));
+            Assert.Equal(rig.Resolution, FireControl.Resolution(player));
         }
+    }
+
+    // The hold is the cargo cells at the ore's stack and clamps a sortie: a rig of three cells mines 30 units of seed 1's rich belt, whatever its guns.
+    [Fact]
+    public void TheModelsHoldClampsTheSortie()
+    {
+        using var demo = EconomyLoop.Boot(FindRepoRoot(), 1);
+        var rig = Deposits.RigOf(demo.Player);
+        var key = demo.Arena.Planets.First(body => body.Value is AsteroidBeltData).Key;
+        double Units(Deposits.SortieRig of) => Deposits.SortieOf(demo.Arena, key, demo.Cache, demo.Items.GameplaySettings, of).Sum(ore => ore.units);
+        Assert.Equal(30, Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 3)), 6);
+        Assert.True(Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 16)) > Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 3)));
     }
 
     // The entrance is sized to hold a few sorties of what its ground yields (rulings station-intake-few-sorties, entrance-tooling-by-sortie-yield):
     // flown through the harness, its pool fills in 3 to 6 sorties on seeds 1, 3, 69 and 97 and in 7 on seed 2, whose 8-unit sortie meets the bay
-    // lattice (a 4-cell bay under 3 crew-only cells: pools of 10, 50, 90 units) between 2 and 7.
+    // lattice (a 4-cell bay under 3 crew-only cells: pools of 10, 50, 90 units) between 2 and 7. Seed 2's 7 is a known limit of the lattice, outside
+    // the ruled 3 to 6 (it needs 5 cells and the one ingredient bay design holds 4; no EntranceSorties gives it a pool between 10 and 50), so its band
+    // is pinned at the miss and fails on any improvement: follow-up entrance-bay-lattice-granularity, a smaller ingredient bay design.
     [Fact]
     public void TheEntranceFillsInAFewSorties()
     {

@@ -164,16 +164,16 @@ public static class StationWants
 
     // The cells of a role a station needs, the one measure FitRoleBays fits to. A cell holds one stack of one good, so each slot takes at
     // least one cell. Ingredients: per slot, the more of its floor, IngredientCycles x the units one combined cycle of the installed
-    // run lists takes of it, and for a station that buysSorties EntranceSorties x the units a sortie to its ground brings of the slot's goods,
+    // run lists takes of it, and for a station that buys sorties (a rig) EntranceSorties x the units a sortie to its ground brings of the slot's goods,
     // in cells of its stack, plus one cell per good only the crew's table names. Products: per made good, the more
     // of one cell and ProductCycles x the units one combined cycle makes, in cells. Stock needs none. Derived on every call.
-    public static int Need(Entity station, BayRole role, bool buysSorties = false)
+    public static int Need(Entity station, BayRole role, Deposits.SortieRig? sortieRig = null)
     {
         var catalog = station.ItemManager.ItemData;
         if (role == BayRole.Ingredients)
         {
             var slots = Slots(station);
-            var sortie = buysSorties ? Deposits.Sortie(station.Zone, catalog, station.ItemManager.GameplaySettings).ToDictionary(entry => entry.design, entry => (double) entry.amount) : null;
+            var sortie = sortieRig is Deposits.SortieRig rig ? Deposits.Sortie(station.Zone, catalog, station.ItemManager.GameplaySettings, rig).ToDictionary(entry => entry.design, entry => (double) entry.amount) : null;
             double Brought(Slot slot) => sortie == null ? 0 : slot.Goods.Sum(good => sortie.TryGetValue(good, out var units) ? units : 0);
             var cells = slots.Sum(slot => Math.Max(slot.FloorCells(catalog), Math.Max((int) Math.Ceiling(IngredientCycles * slot.Units / slot.Stack(catalog) - 1e-9),
                 (int) Math.Ceiling(EntranceSorties * Brought(slot) / slot.Stack(catalog) - 1e-9))));

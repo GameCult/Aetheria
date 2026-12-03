@@ -36,6 +36,8 @@ public sealed class LoopSample
     public int Rocks;
     public double SimSeconds;
     public int Units;
+    // The units Deposits.SortieOf expects this belt to give a sortie flown by this ship's rig (the model the entrance is tooled and sized by).
+    public double Modeled;
     // The ore the hold carried when the sortie ended, as mined, in key order: what a station is offered. Not printed.
     public List<(CultRecordKey Ore, int Units)> Mined = new List<(CultRecordKey, int)>();
     // The sim second the first unit floated, i.e. the hold was full; null if it never filled.
@@ -192,6 +194,7 @@ public static class EconomyLoop
         var belt = belts[beltIndex];
         var beltData = (AsteroidBeltData) belt.Value;
         sample.BeltKind = cache.Get(beltData.Kind)?.Name ?? beltData.Kind.Key.Value;
+        sample.Modeled = Deposits.SortieOf(arena, belt.Key, cache, items.GameplaySettings, Deposits.RigOf(player)).Sum(ore => ore.units);
         var ammoBefore = Ammunition(items, player);
         var units = 0;
         arena.CargoGained.Subscribe(gain => units += gain.Stored);
@@ -224,7 +227,7 @@ public static class EconomyLoop
             void Hold()
             {
                 var at = arena.ChunkPose(rock.Field, rock.Index).xy;
-                player.Position = new float3(at.x, player.Position.y, at.y - 40f);
+                player.Position = new float3(at.x, player.Position.y, at.y - Deposits.SortieHoldDistance);
                 player.Velocity = float2.zero;
                 player.Direction = new float2(0, 1);
                 player.Aim = new float3(0, 0, 1);

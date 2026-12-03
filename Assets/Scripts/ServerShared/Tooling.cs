@@ -58,14 +58,14 @@ public static class Tooling
     }
 
     // The one staged exception to Deal (rulings demo-refinery-entrance-ore, entrance-tooling-by-sortie-yield): tools every untooled processing unit of the station for the
-    // metal of the ore a first sortie mines most. Over the ground's goods, the most a sortie mines first (Deposits.Sortie, the balance harness's own sortie; then the largest deposit), the first good for which the unit's
+    // metal of the ore a first sortie mines most. Over the ground's goods, the most a sortie mines first (Deposits.Sortie of the staged ship's rig, the sortie the balance harness flies; then the largest deposit), the first good for which the unit's
     // book has a recipe that takes it in a role and whose every input, upkeep and role the ground alone supplies; that recipe, first by key,
     // is the unit's. A good that is only an explicit input (Regolith) is never the pick; a unit no ore qualifies for stays untooled, and
     // Deal deals it. Returns how many units it tooled.
-    public static int ToolForGround(Entity station, Zone ground)
+    public static int ToolForGround(Entity station, Zone ground, Deposits.SortieRig rig)
     {
         var catalog = station.ItemManager.ItemData;
-        var mined = Deposits.Sortie(ground, catalog, station.ItemManager.GameplaySettings).ToDictionary(entry => entry.design, entry => entry.amount);
+        var mined = Deposits.Sortie(ground, catalog, station.ItemManager.GameplaySettings, rig).ToDictionary(entry => entry.design, entry => entry.amount);
         var held = Deposits.Of(ground, catalog).Where(entry => entry.amount > 0f)
             .OrderByDescending(entry => mined.TryGetValue(entry.design, out var units) ? units : 0f).ThenByDescending(entry => entry.amount)
             .ThenBy(entry => entry.design.Value, StringComparer.Ordinal).Select(entry => entry.design).ToArray();
@@ -202,11 +202,11 @@ public static class Tooling
     // entity (Entity.TryEquip refuses while deployed; docking deactivates a ship and undocking activates it), and every station is admitted
     // by now, so a short one is stood down for the fit and set back up as Zone.Admit set it up. Generation only, before any zone steps:
     // Activate re-initialises the behaviours, which is not a mid-play operation.
-    public static void FitBays(ItemManager items, Galaxy galaxy, IEnumerable<OrbitalEntity> stations, Func<OrbitalEntity, bool> buysSorties = null)
+    public static void FitBays(ItemManager items, Galaxy galaxy, IEnumerable<OrbitalEntity> stations, Func<OrbitalEntity, Deposits.SortieRig?> sortieOf = null)
     {
         foreach (var station in stations)
         {
-            var sorties = buysSorties != null && buysSorties(station);
+            var sorties = sortieOf?.Invoke(station);
             if (!new[] { BayRole.Ingredients, BayRole.Products }.Any(role => StationWants.RoleBays(station, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < StationWants.Need(station, role, sorties))) continue;
             var generator = new LoadoutGenerator(ref items.Random, items, galaxy, station.Zone.GalaxyZone, station.Faction, 2);
             var live = station.Active;

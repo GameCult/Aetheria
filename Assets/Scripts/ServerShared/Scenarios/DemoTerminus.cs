@@ -79,7 +79,8 @@ public sealed class DemoTerminus : Scenario
         galaxy.FactionRelationships[galaxy.ResolveFaction(Cast.BufferFaction)] = FactionRelationship.Neutral;
         foreach (var neutral in Cast.NeutralFactions)
             galaxy.FactionRelationships[galaxy.ResolveFaction(neutral)] = FactionRelationship.Neutral;
-        stage.Player(Starter(stage), float2.zero);
+        var player = stage.Player(Starter(stage), float2.zero);
+        if (player == null) return; // the stage names why
 
         // Zenith's silo buys the ores the refinery's gear draws (ruling demo-zenith-ore-depot), by a standing order to the
         // refinery, and a hauler of Zenith's faction carries it (ore-haul-run).
@@ -90,7 +91,7 @@ public sealed class DemoTerminus : Scenario
         // The refinery starts tooled for the metal of the main ore the entrance's ground can feed (ruling demo-refinery-entrance-ore): the one
         // staged exception to Tooling.Deal, which keeps a unit already tooled, so the first sorties sell where they mine. Tooling picks the ore;
         // the haul order below then carries the ores that recipe takes.
-        Tooling.ToolForGround(refinery, stage.Arena);
+        Tooling.ToolForGround(refinery, stage.Arena, Deposits.RigOf(player));
         var ores = StationWants.Of(refinery).Where(good => FieldKinds.IsOre(items.ItemData, items.ItemData.Get(new CultRecordRef<ItemData>(good))))
             .OrderBy(good => good.Value, System.StringComparer.Ordinal).Select(good => new CultRecordRef<ItemData>(good));
         stage.HaulOrder("demo-terminus-ore", zenith, refinery, ores, "scenario:demo-terminus");

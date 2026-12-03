@@ -178,6 +178,9 @@ public abstract class Weapon : ActivatedBehavior
         Tracking = Evaluate(_data.Tracking);
     }
 
+    // Evaluates the stats now, as a step does first: how a ship not yet ticked reads its guns (Deposits.RigOf).
+    public void Rate() => UpdateStats();
+
     public override bool Execute(float dt)
     {
         UpdateStats();
