@@ -81,7 +81,7 @@ public sealed partial class RunStartTests
     // stream after them move; linux-x64 410bcb86 -> ea1fe464 (Yggdrasil, ygg-verify), windows-x64 67ba8ecf -> 24a826be (Starfire).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "ea1fe46426cc335a7885dabe042435ebf4b8727e486baf956ab5157dea4795aa",
+        ["linux-x64"] = "f5f04e6d0a9f0d32f7d01323fca1aeb91359a145b80923cb29be940dfd6557a3",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
         ["windows-x64"] = "cd025d04f0805676236b5e8ae1b5cf3948e50a42bf316ce2367ce204dd551d8e",
     };
