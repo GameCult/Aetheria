@@ -156,7 +156,7 @@ public class LoadoutGenerator
         {
             var instance = ItemManager.CreateInstance(entry.product);
             var cells = entry.design.Shape.Coordinates.Length;
-            if (cells > StationServices.StockRoom(entity)) continue;
+            if (cells > StationServices.GearCellsLeft(entity)) continue;
             stockBays.Any(bay => bay.TryStore(instance));
         }
 
