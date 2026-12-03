@@ -276,10 +276,9 @@ public sealed partial class RunStartTests
 
     // No ping-pong: over 24 sim h on seed 2 a hauler never turns straight back through the wormhole it came by without a call between (the
     // refusal expiring under its own cargo made it do so 238 times). Counted per hauler from the admissions into zones and its docks.
-    // The turn count is the mutant's separator: the refusal expiring under its cargo turns 54 haulers back at the role-bay head (238 before it). The
-    // transfer count is a ceiling on traffic, not a separation (margin rule not met: 4169 wormhole transfers shipped on seed 2 over 24 sim h with
-    // role bays, 2683 before them, because haulers now find room at both ends; the mutant's count was not re-measured, the turn count fails first).
-    private const int TransferBound = 5000;
+    // The turn count is the mutant's separator: the refusal expiring under its cargo turns 54 haulers back at the role-bay head (238 before it), 0 shipped.
+    // The transfer count has no upper bound: the mutant reads 4313 wormhole transfers on seed 2 over 24 sim h against 4169 shipped (a separation of 1.03,
+    // below the 1.2 the margin rule needs), so no bound claims it (lodur:ruling:deterministic-bound-margin). Traffic at all is the one thing it pins.
 
     [Fact]
     public void NoHaulerTurnsBackWithoutACall()
@@ -304,6 +303,6 @@ public sealed partial class RunStartTests
         }
         AdvanceBy(galaxy, null, 0, 24 * 3600);
         Assert.Equal(0, turns);
-        Assert.InRange(transfers, 1, TransferBound);
+        Assert.True(transfers >= 1, "no hauler crossed a wormhole");
     }
 }

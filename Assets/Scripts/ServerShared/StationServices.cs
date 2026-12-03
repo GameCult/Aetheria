@@ -110,9 +110,19 @@ public static class StationServices
         if (item is ICommodityStack)
             throw new ArgumentException("A commodity stack sells through TrySellPart, which says how many units sold.", nameof(item));
         var price = SellPrice(station.ItemManager, item);
+        if (station.ItemManager.GetData(item).Shape.Coordinates.Length > StockRoom(station)) return false;
         if (!station.CargoBays.Any(bay => from.TryTransferItem(bay, item, 1))) return false;
         credits += price;
         return true;
+    }
+
+    // The cells of gear the Stock bays may still take: StationStockShare of their cells together, less the cells occupied, generated
+    // and pawned gear alike (ruling pawn-stock-in-stock-bay-share). Role bays refuse gear, so the Stock bays are the only bays gear lands in.
+    public static int StockRoom(Entity station)
+    {
+        var bays = StationWants.RoleBays(station, BayRole.Stock).ToArray();
+        var cap = (int) (bays.Sum(bay => bay.Data.InteriorShape.Coordinates.Length) * LoadoutGenerator.StationStockShare);
+        return cap - bays.Sum(bay => bay.Data.InteriorShape.Coordinates.Count(cell => bay.Occupancy[cell.x, cell.y] != null));
     }
 
     // The sale of a commodity stack: TryStorePart, and the station pays SellPrice for the units its bays took, added to

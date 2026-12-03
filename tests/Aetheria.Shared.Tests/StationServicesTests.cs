@@ -178,6 +178,28 @@ public sealed class StationServicesTests : IDisposable
         Assert.Throws<ArgumentException>(() => StationServices.TrySell(from, station, Ore(10), ref credits));
     }
 
+    // Pawned gear sits in the Stock bays within StationStockShare of their cells together with the stock the station was generated with
+    // (ruling pawn-stock-in-stock-bay-share): the fixture station has one 16-cell Crate, so 8 cells; 3 are generated stock, so 5 pawn.
+    [Fact]
+    public void PawnedGearStopsAtTheStockShareWithGeneratedStock()
+    {
+        var station = Station();
+        var stock = StationWants.RoleBays(station, BayRole.Stock).Single();
+        for (var i = 0; i < 3; i++) Assert.True(stock.TryStore(Mint("Gun")));
+        var from = Ship().CargoBays.Single();
+        var held = new List<EquippableItem>();
+        for (var i = 0; i < 16; i++) { var chip = Mint("Gun"); Assert.True(from.TryStore(chip)); held.Add(chip); }
+
+        var credits = 0;
+        var pawned = held.TakeWhile(chip => StationServices.TrySell(from, station, chip, ref credits)).Count();
+
+        Assert.Equal(5, pawned);
+        Assert.Equal(5 * StationServices.SellPrice(_items, Mint("Gun")), credits);
+        Assert.Equal(0, StationServices.StockRoom(station));
+        Assert.Equal(8, stock.Occupancy.Cast<ItemInstance>().Count(held => held != null));
+        Assert.Contains(held[pawned], from.Cargo.Keys);
+    }
+
     // A commodity sells by what the station's installed gear draws: the Smelter's recipe takes Ore, so Ore sells whole into room and
     // Shells, which no facility draws, are NotWanted with nothing moved (ruling installed-gear-decides-what-a-station-buys).
     [Fact]
@@ -226,14 +248,17 @@ public sealed class StationServicesTests : IDisposable
         Assert.True(from.TryStore(ore));
         var station = Station();
         Assert.True(station.TryEquip(Mint("Crate"), new int2(2, 2)));
+        Assert.True(station.TryEquip(Mint("Crate")));
         var full = StationWants.RoleBays(station, BayRole.Stock).First();
-        var open = StationWants.RoleBays(station, BayRole.Stock).Last();
+        var others = StationWants.RoleBays(station, BayRole.Stock).Skip(1).ToArray();
         while (full.TryStore(Mint("Gun"))) { }
+        // Three Crates, 48 cells: the stock share is 24, and the full bay spends 16 of it, so the sale lands in another Crate.
+        Assert.Equal(8, StationServices.StockRoom(station));
 
         var credits = 0;
         Assert.True(StationServices.TrySell(from, station, gun, ref credits));
         Assert.Equal(10, StationServices.TrySellPart(from, station, ore, ref credits).Sold);
-        Assert.Contains(gun, open.Cargo.Keys);
+        Assert.Contains(gun, others.SelectMany(bay => bay.Cargo.Keys));
         Assert.Contains(ore, Pantry(station).Cargo.Keys);
     }
 

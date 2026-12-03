@@ -95,14 +95,24 @@ public static class StationWants
     // Whether the recipe's product has room for one more cycle's output.
     public static bool CanStart(Entity station, RecipeData recipe) => Room(station, recipe.Output.Key) >= recipe.OutputCount;
 
-    // The run list of each installed recipe facility unit: two units of one design are two lists.
+    // The run list of each installed recipe facility unit: two units of one design are two lists. A list of raw recipes (a mine's) holds
+    // only the ores the station's ground holds, the ones Production.Advance can start (IProductionHold.Deposit); a station with no zone
+    // (a hull being generated) has no ground to read and lists the design's whole book.
     private static IEnumerable<IReadOnlyList<RecipeData>> FacilityRuns(Entity station)
     {
         var catalog = station.ItemManager.ItemData;
+        (CultRecordKey design, float amount)[] ground = null;
         foreach (var equipped in station.Equipment)
         {
             var design = station.ItemManager.GetData(equipped.EquippableItem);
-            if (StationKinds.IsRecipeFacility(design)) yield return Production.RunList(catalog, catalog.RefOf(design).Key);
+            if (!StationKinds.IsRecipeFacility(design)) continue;
+            var run = Production.RunList(catalog, catalog.RefOf(design).Key);
+            if (station.Zone != null && run.Count > 0 && run.All(recipe => Recipes.IsRaw(catalog, recipe)))
+            {
+                ground ??= Deposits.Of(station.Zone, catalog);
+                run = run.Where(recipe => ground.Any(held => held.design.Equals(recipe.Output.Key) && held.amount > 0f)).ToArray();
+            }
+            yield return run;
         }
     }
 

@@ -148,9 +148,7 @@ public class LoadoutGenerator
         // The gear stock goes to the Stock bays and stops short of StationStockShare of their cells together, so the rest stays free
         // for pawned gear (ruling pawn-stock-in-stock-bay-share). All sixteen picks are still drawn, so no random stream moves;
         // only storing stops.
-        var stockBays = entity.CargoBays.Where(bay => bay.Data.Role == BayRole.Stock).ToArray();
-        var stockCells = (int) (stockBays.Sum(bay => bay.Data.InteriorShape.Coordinates.Length) * StationStockShare);
-        var stocked = stockBays.Sum(bay => bay.Data.InteriorShape.Coordinates.Count(cell => bay.Occupancy[cell.x, cell.y] != null));
+        var stockBays = StationWants.RoleBays(entity, BayRole.Stock).ToArray();
         var inventory = RandomProducts<EquippableItemData>(16, 1,
             data => !(data is HullData hull && hull.HullType != HullType.Ship) && !(data is CargoBayData))
             .OrderByDescending(entry => entry.design.Shape.Coordinates.Length);
@@ -158,8 +156,8 @@ public class LoadoutGenerator
         {
             var instance = ItemManager.CreateInstance(entry.product);
             var cells = entry.design.Shape.Coordinates.Length;
-            if (stocked + cells > stockCells) continue;
-            if (stockBays.Any(bay => bay.TryStore(instance))) stocked += cells;
+            if (cells > StationServices.StockRoom(entity)) continue;
+            stockBays.Any(bay => bay.TryStore(instance));
         }
 
         entity.CanTow = hullData.CanTow;
