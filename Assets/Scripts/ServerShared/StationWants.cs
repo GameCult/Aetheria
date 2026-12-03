@@ -21,11 +21,14 @@ using Newtonsoft.Json;
 // its ores being bought while the station keeps running its other recipes. Prior art: X4's per-ware storage allocation (a full ware stops
 // that production, the station keeps running the rest) and Factorio's per-product output slot.
 //
-// How much of a drawn good a station holds (ruling stations-buy-ingredients-to-target-share): the other half of the same division. The
-// ingredient bays' cells are shared among the ingredients of the installed recipes in proportion to the rate the facilities consume them
-// (Holding), whole cells per good, so no one ingredient arriving first can fill the bays and starve its partners; each stops being wanted
-// at its share. How many cells of each role a generated station gets is Need, applied by LoadoutGenerator.FitRoleBays. Prior art: X4 allots
-// storage per ware for what a station buys as for what it makes, and an order-up-to level per input is the inventory-control form of a cap.
+// How much of a drawn good a station holds (rulings stations-buy-ingredients-to-target-share, ores-fill-metal-roles): the other half of the
+// same division, per slot. A slot is one Input or Upkeep of an installed recipe (its one good) or one role of it (every good that fills
+// the role): a role is one pooled share, not one per filler, and an explicit input's share counts only its good, so a role's fillers cannot
+// crowd out a partner input. The ingredient bays' cells are divided among the slots in proportion to the rate the facilities consume them
+// (Shares), whole cells, so no one ingredient arriving first can fill the bays and starve its partners; a good is wanted while some slot it
+// fills is below its share. How many cells of each role a generated station gets is Need, applied by LoadoutGenerator.FitRoleBays. Prior art:
+// X4 allots storage per ware for what a station buys as for what it makes, and substitutable stock-keeping units are pooled into one
+// order-up-to level in inventory control (risk pooling).
 public static class StationWants
 {
     public static IReadOnlyCollection<CultRecordKey> Of(Entity station)
@@ -38,19 +41,19 @@ public static class StationWants
     // The bays of a role.
     public static IEnumerable<EquippedCargoBay> RoleBays(Entity station, BayRole role) => station.CargoBays.Where(bay => bay.Data.Role == role);
 
-    // Where a bought or delivered good may land and how much of it: the ingredient bays, up to the good's Holding less what they hold of
-    // it, when the station draws it; the product bays, up to the good's share (Room), when the station wants it through a haul order.
+    // Where a bought or delivered good may land and how much of it: the ingredient bays, up to the most room any slot the good fills has
+    // (its share less what the bays hold of the slot's goods), when the station draws it; the product bays, up to the good's share (Room), when the station wants it through a haul order.
     // The one owner of where a good lands and how much; none when the station does not want it.
     public static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> Landing(Entity station, CultRecordKey good) =>
-        LandingOf(station, Drawn(station), Holding(station), Ordered(station).ToHashSet(), good);
+        LandingOf(station, Drawn(station), Shares(station), Ordered(station).ToHashSet(), good);
 
     private static IEnumerable<(IReadOnlyList<EquippedCargoBay> Bays, int Room)> LandingOf(Entity station, HashSet<CultRecordKey> drawn,
-        IReadOnlyDictionary<CultRecordKey, int> holding, HashSet<CultRecordKey> ordered, CultRecordKey good)
+        IReadOnlyList<Slot> shares, HashSet<CultRecordKey> ordered, CultRecordKey good)
     {
         if (drawn.Contains(good))
         {
             var bays = RoleBays(station, BayRole.Ingredients).ToArray();
-            yield return (bays, Math.Max(0, holding[good] - bays.Sum(bay => bay.Count(good))));
+            yield return (bays, RoomOf(shares, bays, good));
         }
         if (ordered.Contains(good)) yield return (RoleBays(station, BayRole.Products).ToArray(), Room(station, good));
     }
@@ -60,9 +63,9 @@ public static class StationWants
     public static HashSet<CultRecordKey> Takable(Entity station, IEnumerable<CultRecordKey> goods)
     {
         var drawn = Drawn(station);
-        var holding = Holding(station);
+        var shares = Shares(station);
         var ordered = Ordered(station).ToHashSet();
-        return goods.Where(good => LandingOf(station, drawn, holding, ordered, good).Any(landing => landing.Room > 0
+        return goods.Where(good => LandingOf(station, drawn, shares, ordered, good).Any(landing => landing.Room > 0
             && landing.Bays.Any(bay => bay.TryFindSpace(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 })))).ToHashSet();
     }
 
@@ -138,13 +141,19 @@ public static class StationWants
             .SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
             .SelectMany(habitation => habitation.Table.Where(row => row.Commodity.IsSet()).Select(row => row.Commodity.Key));
 
-    // How many stacks of one good's per-cycle draw a generated station's ingredient bays hold, and how many cycles of each product its
-    // product bays hold: balance knobs (ruling economy-numbers-are-sim-tuned-knobs), beside LoadoutGenerator.StationStockShare.
-    public const int IngredientCycles = 2;
-    public const int ProductCycles = 2;
+    // How many cycles of one slot's draw a generated station's ingredient bays hold, and how many cycles of each product its product bays
+    // hold: balance knobs (ruling economy-numbers-are-sim-tuned-knobs), beside LoadoutGenerator.StationStockShare. Tuned on tooled run lists
+    // (one recipe a unit; cut facility-tooling r3): IngredientCycles x ProductCycles over {2, 4, 8, 16} x {2, 4, 8}, economy balance
+    // --region --drain --loop on seeds 1 2 3 69 97, 24 sim h. At 4 x 8: H-region-idle 2, refineries at Inputs >= 90 6 of 38, rigs at Room > 50
+    // with an in-faction consumer 3 of 98 (at 2 x 2: 3, 11, 5). Product depth 8 is what halves the rigs at Room > 50 (61 -> 38); ingredient
+    // depth 4 is the least that takes the entrance past one 4-cell bay (its Iron recipe takes 3 ore units a cycle: 2 cycles fit 10 units of the
+    // role, 4 fit 50, 16 fit no further bay), so seed 2 fills in 7 sorties, not 2. Entrance sorties to fill stay 1 on seeds 1, 3 and 97 through 16
+    // cycles (at 40: 2, 17, 1, 12, 2): the ruled few-sorties band is not met in this grid.
+    public const int IngredientCycles = 4;
+    public const int ProductCycles = 8;
 
-    // The cells of a role a station needs, the one measure FitRoleBays fits to. A cell holds one stack of one good, so each good takes at
-    // least one cell. Ingredients: per drawn good, the more of its floor and IngredientCycles x the units one combined cycle of the installed
+    // The cells of a role a station needs, the one measure FitRoleBays fits to. A cell holds one stack of one good, so each slot takes at
+    // least one cell. Ingredients: per slot, the more of its floor and IngredientCycles x the units one combined cycle of the installed
     // run lists takes of it, in cells of its stack, plus one cell per good only the crew's table names. Products: per made good, the more
     // of one cell and ProductCycles x the units one combined cycle makes, in cells. Stock needs none. Derived on every call.
     public static int Need(Entity station, BayRole role)
@@ -152,9 +161,9 @@ public static class StationWants
         var catalog = station.ItemManager.ItemData;
         if (role == BayRole.Ingredients)
         {
-            var (floors, _, units) = Slots(station);
-            var cells = floors.Sum(floor => Math.Max(FloorCellsOf(catalog, floor.Key, floor.Value), (int) Math.Ceiling(IngredientCycles * units[floor.Key] / Stack(catalog, floor.Key) - 1e-9)));
-            return cells + CrewOnly(station, floors).Count();
+            var slots = Slots(station);
+            var cells = slots.Sum(slot => Math.Max(slot.FloorCells(catalog), (int) Math.Ceiling(IngredientCycles * slot.Units / slot.Stack(catalog) - 1e-9)));
+            return cells + CrewOnly(station, slots).Count();
         }
         if (role != BayRole.Products) return 0;
         var made = new Dictionary<CultRecordKey, double>();
@@ -164,69 +173,51 @@ public static class StationWants
         return made.Sum(good => Math.Max(1, (int) Math.Ceiling(ProductCycles * good.Value / Stack(catalog, good.Key) - 1e-9)));
     }
 
-    private static int FloorCellsOf(CultCache catalog, CultRecordKey good, int floor) => Math.Max(1, (int) Math.Ceiling(floor / (double) Stack(catalog, good) - 1e-9));
-
-    private static IEnumerable<CultRecordKey> CrewOnly(Entity station, IReadOnlyDictionary<CultRecordKey, int> floors) => Crew(station).Where(good => !floors.ContainsKey(good)).Distinct();
-
-    // The units of each drawn good the station will hold, the input side of the division of the hold, in whole cells of ingredient bay.
-    // Every installed recipe facility unit consumes round-robin over its run list, so each slot of each recipe (an Input, an Upkeep, a role)
-    // is taken at count / (sum of the list's cycles). A role slot is one slot: its rate is shared evenly by the goods that can fill it, so
-    // the shares of a good are the part of W (the sum of the slot rates) its slots carry. Every good first holds the cells of one cycle of
-    // the largest slot it fills (the floor, at least one cell); the cells left are divided by those parts, whole cells, so the shares together
-    // never exceed the ingredient bays' cells. A good only the crew's table names holds one cell. When the floors alone exceed the cells the
-    // hull is at fault: the shares are the floors (FloorCells reads the excess). Derived on every call, stored nowhere: a facility removed
-    // takes its shares with it. Stock above a share is kept (Room reads 0), never removed.
-    public static IReadOnlyDictionary<CultRecordKey, int> Holding(Entity station)
-    {
-        var catalog = station.ItemManager.ItemData;
-        var (floors, weights, _) = Slots(station);
-        var total = weights.Values.Sum();
-        var holding = new Dictionary<CultRecordKey, int>();
-        var left = BayCells(station) - FloorCells(station, floors) - CrewOnly(station, floors).Count();
-        foreach (var (good, floor) in floors)
-        {
-            // The share is a ratio of whole numbers: a quotient that is 8 to the last digit must not floor to 7.
-            var extra = left > 0 ? (int) Math.Floor(left * weights[good] / total + 1e-9) : 0;
-            holding[good] = (FloorCellsOf(catalog, good, floor) + extra) * Stack(catalog, good);
-        }
-        foreach (var good in Crew(station))
-            if (!holding.ContainsKey(good)) holding[good] = Stack(catalog, good);
-        return holding;
-    }
+    private static IEnumerable<CultRecordKey> CrewOnly(Entity station, IReadOnlyList<Slot> slots) =>
+        Crew(station).Where(good => !slots.Any(slot => slot.Goods.Contains(good))).Distinct();
 
     private static int BayCells(Entity station) => RoleBays(station, BayRole.Ingredients).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
 
     private static int Stack(CultCache catalog, CultRecordKey good) =>
         catalog.Get<ItemData>(good) is CompoundCommodityData compound ? compound.MaxStack : catalog.Get<SimpleCommodityData>(good)?.MaxStack ?? 1;
 
-    // The cells the floors and the crew's goods take: one cycle of each slot at least one cell per good. A hull whose floors exceed its
-    // ingredient cells cannot start a cycle of every slot at once.
+    // The cells the slots' floors and the crew's goods take: one cycle of each slot, at least one cell per slot. A hull whose floors exceed
+    // its ingredient cells cannot start a cycle of every slot at once.
     public static int FloorCells(Entity station)
     {
-        var floors = Slots(station).Floors;
-        return FloorCells(station, floors) + CrewOnly(station, floors).Count();
+        var slots = Slots(station);
+        return slots.Sum(slot => slot.FloorCells(station.ItemManager.ItemData)) + CrewOnly(station, slots).Count();
     }
 
-    private static int FloorCells(Entity station, IReadOnlyDictionary<CultRecordKey, int> floors) =>
-        floors.Sum(floor => FloorCellsOf(station.ItemManager.ItemData, floor.Key, floor.Value));
+    // A slot of the installed recipe facilities: one Input or Upkeep (its good) or one role (its fillers). Slots of the same goods merge:
+    // Rate is the units a second the facilities take through it, Floor the most one cycle takes, Units what one combined cycle of every run
+    // list takes. Share is set by Shares.
+    public sealed class Slot
+    {
+        public IReadOnlyList<CultRecordKey> Goods;
+        public double Rate;
+        public int Floor;
+        public double Units;
+        // The units the slot may hold: whole cells of its smallest stack.
+        public int Share;
 
-    // Per drawn good of the installed recipe facilities: its floor (the largest count of a slot it fills), its weight (the sum, over the
-    // slots it can fill, of the slot's rate shared by that slot's fillers) and the units one combined cycle of every run list takes of it
-    // (the sum of its slots' counts, shared by their fillers).
-    private static (IReadOnlyDictionary<CultRecordKey, int> Floors, IReadOnlyDictionary<CultRecordKey, double> Weights, IReadOnlyDictionary<CultRecordKey, double> Units) Slots(Entity station)
+        public int Stack(CultCache catalog) => Goods.Min(good => StationWants.Stack(catalog, good));
+        public int FloorCells(CultCache catalog) => Math.Max(1, (int) Math.Ceiling(Floor / (double) Stack(catalog) - 1e-9));
+    }
+
+    // The slots of the installed recipe facilities, in the order their goods first appear.
+    private static IReadOnlyList<Slot> Slots(Entity station)
     {
         var catalog = station.ItemManager.ItemData;
-        var floors = new Dictionary<CultRecordKey, int>();
-        var weights = new Dictionary<CultRecordKey, double>();
-        var units = new Dictionary<CultRecordKey, double>();
-        void Slot(double rate, int count, IReadOnlyCollection<CultRecordKey> goods)
+        var slots = new Dictionary<string, Slot>();
+        void Add(double rate, int count, IReadOnlyCollection<CultRecordKey> goods)
         {
-            foreach (var good in goods)
-            {
-                floors[good] = Math.Max(floors.TryGetValue(good, out var floor) ? floor : 0, count);
-                weights[good] = (weights.TryGetValue(good, out var weight) ? weight : 0) + rate / goods.Count;
-                units[good] = (units.TryGetValue(good, out var taken) ? taken : 0) + (double) count / goods.Count;
-            }
+            var ordered = goods.OrderBy(good => good.Value, StringComparer.Ordinal).ToArray();
+            var id = string.Join("|", ordered.Select(good => good.Value));
+            if (!slots.TryGetValue(id, out var slot)) slots[id] = slot = new Slot { Goods = ordered };
+            slot.Rate += rate;
+            slot.Floor = Math.Max(slot.Floor, count);
+            slot.Units += count;
         }
         foreach (var run in FacilityRuns(station))
         {
@@ -234,11 +225,48 @@ public static class StationWants
             if (cycles <= 0) continue;
             foreach (var recipe in run)
             {
-                foreach (var input in recipe.Inputs.Concat(recipe.Upkeep)) Slot(input.Count / cycles, input.Count, new[] { input.Commodity.Key });
-                foreach (var role in Recipes.RoleInputsOf(catalog, recipe)) Slot(role.Count / cycles, role.Count, Recipes.Fillers(catalog, role.Name));
+                foreach (var input in recipe.Inputs.Concat(recipe.Upkeep)) Add(input.Count / cycles, input.Count, new[] { input.Commodity.Key });
+                foreach (var role in Recipes.RoleInputsOf(catalog, recipe)) Add(role.Count / cycles, role.Count, Recipes.Fillers(catalog, role.Name));
             }
         }
-        return (floors, weights, units);
+        return slots.Values.ToList();
+    }
+
+    // The slots with their shares: every slot first holds the cells of one cycle (its floor, at least one cell); the cells left of the
+    // ingredient bays after the floors and the crew-only goods are divided by slot rate, whole cells, so the shares together never exceed
+    // the ingredient bays' cells. A good only the crew's table names holds one cell, as a slot of its own. When the floors alone exceed the
+    // cells the hull is at fault: the shares are the floors (FloorCells reads the excess). Derived on every call, stored nowhere: a facility
+    // removed takes its shares with it. Stock above a share is kept (Room reads 0), never removed.
+    public static IReadOnlyList<Slot> Shares(Entity station)
+    {
+        var catalog = station.ItemManager.ItemData;
+        var slots = Slots(station);
+        var total = slots.Sum(slot => slot.Rate);
+        var crew = CrewOnly(station, slots).ToArray();
+        var left = BayCells(station) - slots.Sum(slot => slot.FloorCells(catalog)) - crew.Length;
+        foreach (var slot in slots)
+        {
+            // The share is a ratio of whole numbers: a quotient that is 8 to the last digit must not floor to 7.
+            var extra = left > 0 && total > 0 ? (int) Math.Floor(left * slot.Rate / total + 1e-9) : 0;
+            slot.Share = (slot.FloorCells(catalog) + extra) * slot.Stack(catalog);
+        }
+        return slots.Concat(crew.Select(good => new Slot { Goods = new[] { good }, Share = Stack(catalog, good) })).ToList();
+    }
+
+    // The room of a good in the ingredient bays: the most, over the slots it fills, of the slot's share less what the bays hold of every good
+    // that fills it; 0 when no slot has room.
+    private static int RoomOf(IReadOnlyList<Slot> shares, IReadOnlyList<EquippedCargoBay> bays, CultRecordKey good) =>
+        shares.Where(slot => slot.Goods.Contains(good)).Select(slot => slot.Share - slot.Goods.Sum(filler => bays.Sum(bay => bay.Count(filler)))).DefaultIfEmpty(0).Max() is var room && room > 0 ? room : 0;
+
+    // The units of each drawn good the station would hold with its bays empty: the most any slot it fills may hold (the good's cap; its
+    // room is Landing's). Read by the harness; no decision reads it.
+    public static IReadOnlyDictionary<CultRecordKey, int> Holding(Entity station)
+    {
+        var holding = new Dictionary<CultRecordKey, int>();
+        foreach (var slot in Shares(station))
+            foreach (var good in slot.Goods)
+                holding[good] = Math.Max(holding.TryGetValue(good, out var held) ? held : 0, slot.Share);
+        return holding;
     }
 
     private static IEnumerable<CultRecordKey> Ordered(Entity station)

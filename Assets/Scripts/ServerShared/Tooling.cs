@@ -58,17 +58,24 @@ public static class Tooling
     }
 
     // The one staged exception to Deal (ruling demo-refinery-entrance-ore): tools every untooled processing unit of the station for the
-    // first recipe by key of its book that takes the good (an input, or a role the good fills). Returns how many units it tooled.
-    public static int ToolFor(Entity station, CultRecordKey good)
+    // metal of the main ore its ground can feed. Over the ground's goods, the largest deposit first, the first good for which the unit's
+    // book has a recipe that takes it in a role and whose every input, upkeep and role the ground alone supplies; that recipe, first by key,
+    // is the unit's. A good that is only an explicit input (Regolith) is never the pick; a unit no ore qualifies for stays untooled, and
+    // Deal deals it. Returns how many units it tooled.
+    public static int ToolForGround(Entity station, Zone ground)
     {
         var catalog = station.ItemManager.ItemData;
+        var held = Deposits.Of(ground, catalog).Where(entry => entry.amount > 0f)
+            .OrderByDescending(entry => entry.amount).ThenBy(entry => entry.design.Value, StringComparer.Ordinal).Select(entry => entry.design).ToArray();
+        var raw = held.ToHashSet();
         var tooled = 0;
         foreach (var equipped in station.Equipment.Where(equipped => StationKinds.IsRecipeFacility(station.ItemManager.GetData(equipped.EquippableItem))))
         {
             var unit = equipped.EquippableItem;
             var book = Production.RunList(catalog, unit.Data.Key);
             if (IsRawBook(catalog, book) || unit.Tooling.IsSet()) continue;
-            var recipe = book.FirstOrDefault(candidate => Takes(catalog, candidate, good));
+            var recipe = held.Select(good => book.FirstOrDefault(candidate => TakesInRole(catalog, candidate, good) && Fed(catalog, candidate, raw, new HashSet<CultRecordKey>())))
+                .FirstOrDefault(candidate => candidate != null);
             if (recipe == null) continue;
             Tool(catalog, unit, recipe);
             tooled++;
@@ -76,8 +83,7 @@ public static class Tooling
         return tooled;
     }
 
-    private static bool Takes(CultCache catalog, RecipeData recipe, CultRecordKey good) =>
-        recipe.Inputs.Any(input => input.Commodity.Key.Equals(good)) ||
+    private static bool TakesInRole(CultCache catalog, RecipeData recipe, CultRecordKey good) =>
         Recipes.RoleInputsOf(catalog, recipe).Any(role => Recipes.Fillers(catalog, role.Name).Contains(good));
 
     // Deals every untooled processing unit of the region its recipe, before the legs are seeded, and then fits each station's role bays
@@ -183,12 +189,15 @@ public static class Tooling
 
     // Fits each station's role bays to what its units are tooled for (LoadoutGenerator.FitRoleBays, the one fit): a station's bays follow its
     // tooling, so they are fitted once the station is tooled, here for the whole region and by RunStart.Stage for the entrance whose
-    // refinery the scenario tools. A live entity is not refitted (Entity.TryEquip refuses while deployed), and every station is admitted
-    // by now with no zone stepped, so each is stood down for the fit and set back up as Zone.Admit set it up.
+    // refinery the scenario tools. A station none of whose role cells is short of Need is not touched. The codebase refits only an inactive
+    // entity (Entity.TryEquip refuses while deployed; docking deactivates a ship and undocking activates it), and every station is admitted
+    // by now, so a short one is stood down for the fit and set back up as Zone.Admit set it up. Generation only, before any zone steps:
+    // Activate re-initialises the behaviours, which is not a mid-play operation.
     public static void FitBays(ItemManager items, Galaxy galaxy, IEnumerable<OrbitalEntity> stations)
     {
         foreach (var station in stations)
         {
+            if (!new[] { BayRole.Ingredients, BayRole.Products }.Any(role => StationWants.RoleBays(station, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < StationWants.Need(station, role))) continue;
             var generator = new LoadoutGenerator(ref items.Random, items, galaxy, station.Zone.GalaxyZone, station.Faction, 2);
             var live = station.Active;
             if (live) station.Deactivate();

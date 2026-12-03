@@ -85,12 +85,10 @@ public sealed class DemoTerminus : Scenario
         var refinery = stage.Station("processing");
         if (refinery == null) return;
         var items = refinery.ItemManager;
-        // The refinery starts tooled for the metal of the entrance's main ore (ruling demo-refinery-entrance-ore): the one staged
-        // exception to Tooling.Deal, which keeps a unit already tooled, so the first sorties sell where they mine. Its haul order below
-        // then carries the ores that recipe takes.
-        var main = Deposits.Of(stage.Arena, items.ItemData).Where(held => FieldKinds.IsOre(items.ItemData, items.ItemData.Get(new CultRecordRef<ItemData>(held.design))))
-            .OrderByDescending(held => held.amount).ThenBy(held => held.design.Value, System.StringComparer.Ordinal).Select(held => (CultRecordKey?) held.design).FirstOrDefault();
-        if (main != null) Tooling.ToolFor(refinery, main.Value);
+        // The refinery starts tooled for the metal of the main ore the entrance's ground can feed (ruling demo-refinery-entrance-ore): the one
+        // staged exception to Tooling.Deal, which keeps a unit already tooled, so the first sorties sell where they mine. Tooling picks the ore;
+        // the haul order below then carries the ores that recipe takes.
+        Tooling.ToolForGround(refinery, stage.Arena);
         var ores = StationWants.Of(refinery).Where(good => FieldKinds.IsOre(items.ItemData, items.ItemData.Get(new CultRecordRef<ItemData>(good))))
             .OrderBy(good => good.Value, System.StringComparer.Ordinal).Select(good => new CultRecordRef<ItemData>(good));
         stage.HaulOrder("demo-terminus-ore", zenith, refinery, ores, "scenario:demo-terminus");
