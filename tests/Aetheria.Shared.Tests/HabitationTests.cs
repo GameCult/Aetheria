@@ -271,13 +271,13 @@ public sealed class HabitationTests : IDisposable
         Assert.Equal(17, restored.Habitants.Size);
         Assert.Equal(new[] { .25, .5 }, restored.Habitants.Owed);
 
-        // A unit stored before the cut has no key 15: the array ends at 14 and Habitants reads null. The current form's last
-        // element is Habitants, so the older form is the same array without it.
+        // A unit stored before the cut has no key 15: the array ends at 14 and Habitants reads null. The current form ends in Habitants then
+        // Tooling (key 16, unset here), so the older form is the same array without those two elements.
         world.Unit.Habitants = null;
         var current = MessagePackSerializer.Serialize(world.Unit, options);
-        Assert.Equal(new byte[] { 0xdc, 0x00, 0x10 }, current.Take(3));
-        Assert.Equal(0xc0, current[^1]);
-        var precut = new byte[] { 0x9f }.Concat(current.Skip(3).Take(current.Length - 4)).ToArray();
+        Assert.Equal(new byte[] { 0xdc, 0x00, 0x11 }, current.Take(3));
+        Assert.Equal(new byte[] { 0xc0, 0xa0 }, current.TakeLast(2));
+        var precut = new byte[] { 0x9f }.Concat(current.Skip(3).Take(current.Length - 5)).ToArray();
         Assert.Null(MessagePackSerializer.Deserialize<EquippableItem>(precut, options).Habitants);
     }
 }

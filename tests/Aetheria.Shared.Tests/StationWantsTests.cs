@@ -66,17 +66,22 @@ public sealed partial class RunStartTests
         var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         var refinery = StationOfKind(arena, "processing");
-        var design = refinery.Equipment.Select(equipped => _items.GetData(equipped.EquippableItem)).Single(data => StationKinds.IsRecipeFacility(data));
-        var key = _cache.RefOf(design).Key;
-        var run = Production.RunList(_cache, key);
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem)));
+        var key = unit.EquippableItem.Data.Key;
+        var run = Tooling.RunList(refinery, unit.EquippableItem);
+        Assert.Single(run);
         var drawn = new HashSet<CultRecordKey>(run.SelectMany(recipe => Production.Draws(_cache, recipe)));
-        Assert.Equal(drawn.OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(refinery).OrderBy(good => good.Value, StringComparer.Ordinal));
+        // What it wants is what its tooled recipe draws and what its crew eats, and nothing of the rest of the book.
+        var crew = refinery.Equipment.SelectMany(equipped => equipped.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
+            .SelectMany(habitation => habitation.Table.Where(row => row.Commodity.IsSet()).Select(row => row.Commodity.Key));
+        var wantsCrew = crew.ToArray();
+        Assert.Equal(drawn.Union(crew).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(refinery).OrderBy(good => good.Value, StringComparer.Ordinal));
 
         var skipped = Recipes.RunOn(_cache, key).Except(run).ToArray();
         Assert.NotEmpty(skipped);
         var onlySkipped = skipped.SelectMany(recipe => Production.Draws(_cache, recipe)).Where(good => !drawn.Contains(good)).ToArray();
         Assert.NotEmpty(onlySkipped);
-        Assert.Empty(StationWants.Of(refinery).Intersect(onlySkipped));
+        Assert.Empty(StationWants.Of(refinery).Except(wantsCrew).Intersect(onlySkipped));
     }
 
     private OrbitalEntity DemoStation(string kind, uint seed = 1)
@@ -106,8 +111,9 @@ public sealed partial class RunStartTests
         var iron = new CultRecordKey("commodity:iron");
         var before = StationWants.Allocation(refinery, iron);
         OrderFrom(refinery, steel);
-        var slots = Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Refinery")).Key).Select(r => r.Output.Key).Union(new[] { steel }).Count();
-        var share = 64 / slots * _cache.Get<SimpleCommodityData>(steel).MaxStack;
+        var slots = refinery.Equipment.SelectMany(unit => Tooling.RunList(refinery, unit.EquippableItem)).Select(r => r.Output.Key).Union(new[] { steel }).Count();
+        var cells = StationWants.RoleBays(refinery, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+        var share = cells / slots * _cache.Get<SimpleCommodityData>(steel).MaxStack;
         Assert.Equal(share, StationWants.Allocation(refinery, steel));
         Assert.Equal(StationWants.Allocation(refinery, steel), StationWants.Allocation(refinery, iron));
         Assert.True(StationWants.Allocation(refinery, iron) <= before);
@@ -115,7 +121,7 @@ public sealed partial class RunStartTests
         var hold = staged.Player.CargoBays[0];
         var credits = 0;
         var sold = 0;
-        for (var stack = 0; stack < 8; stack++)
+        for (var stack = 0; stack < share / _cache.Get<SimpleCommodityData>(steel).MaxStack + 2; stack++)
         {
             var offered = new SimpleCommodity { Data = new CultRecordRef<ItemData>(steel), Quantity = _cache.Get<SimpleCommodityData>(steel).MaxStack };
             if (!hold.TryStore(offered)) break;
@@ -263,7 +269,7 @@ public sealed partial class RunStartTests
         {
             var design = _items.GetData(unit.EquippableItem);
             if (!StationKinds.IsRecipeFacility(design)) continue;
-            var run = Production.RunList(_cache, _cache.RefOf(design).Key);
+            var run = Tooling.RunList(station, unit.EquippableItem);
             var cycles = run.Sum(recipe => (double) recipe.Cycle);
             foreach (var recipe in run)
             {
@@ -360,13 +366,20 @@ public sealed partial class RunStartTests
         // given every ingredient bay its hull has room for.
         var refinery = (OrbitalEntity) EntitySerializer.Unpack(_items, shipped.Zone, EntitySerializer.Pack(shipped));
         var bay = _cache.GetAll<FactionProductData>().First(product => _cache.Get(product.Design) is IngredientBayData);
+        // The copy is retooled for steel, whose slots (iron, and the ore beside it) are not one role's, so the split is uneven.
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        unit.Run = null;
+        Tooling.Tool(_cache, unit, _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:steel"))));
         while (refinery.TryEquip(_items.CreateInstance(bay) as EquippableItem)) { }
         Assert.True(IngredientCells(refinery) > IngredientCells(shipped) + 8);
         var slots = SlotsOf(refinery);
         var holding = StationWants.Holding(refinery);
-        Assert.Equal(slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal), holding.Keys.OrderBy(good => good.Value, StringComparer.Ordinal));
-        foreach (var good in holding.Keys) Assert.Equal(Expected(refinery, slots, good), holding[good]);
-        var extra = holding.Keys.ToDictionary(good => good, good => holding[good] / MaxStack(good) - FloorCells(good, FloorAndWeight(slots, good).Floor));
+        // The goods only the crew's table names hold one cell each; every other good holds by the slots.
+        var slotGoods = slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal).ToArray();
+        Assert.Equal(slotGoods, holding.Keys.Where(slotGoods.Contains).OrderBy(good => good.Value, StringComparer.Ordinal));
+        Assert.All(holding.Keys.Except(slotGoods), good => Assert.Equal(MaxStack(good), holding[good]));
+        foreach (var good in slotGoods) Assert.Equal(Expected(refinery, slots, good), holding[good]);
+        var extra = slotGoods.ToDictionary(good => good, good => holding[good] / MaxStack(good) - FloorCells(good, FloorAndWeight(slots, good).Floor));
         Assert.True(extra.Values.Max() > extra.Values.Min(), "the split is even");
     }
 
@@ -615,9 +628,12 @@ public sealed partial class RunStartTests
     public void AHullWithoutRoomFailsByName()
     {
         var design = _cache.GetAll<GearData>().Single(data => data.Name == "Refinery");
-        var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
-        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 4000 });
-        _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        // Every recipe of the book, since the demo refinery is tooled for the one that takes the entrance's main ore.
+        foreach (var recipe in Production.RunList(_cache, _cache.RefOf(design).Key))
+        {
+            recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 4000 });
+            _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        }
         var error = Assert.Throws<InvalidLoadoutException>(() => Launch(new DemoTerminus(), Inputs(() => 1)));
         Assert.Contains("Ingredients", error.Message);
         Assert.Contains("needs", error.Message);

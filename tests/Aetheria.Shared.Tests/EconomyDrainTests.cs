@@ -51,14 +51,15 @@ public sealed class EconomyDrainTests
 
     // The sortie rig after Boot was lifted out of it, on the shipped catalog, read at the commit before the extraction; re-read at the authored starter
     // (131/73/58, 1295, 131 mined at the generated one): Light Lasers on the Energy mounts instead of the seed-1 draw. What the refinery buys of the
-    // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays): 23 sold and 97 refused for 895
-    // credits (10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
+    // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays), and only of the ores its one tooled recipe
+    // takes (cut facility-tooling, ruling demo-refinery-entrance-ore): 20 sold and 97 refused for 70 credits (23 and 97 for 895 with the whole
+    // book drawn, 10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
     [Fact]
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 23, 97), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(895, sample.SellValue);
+        Assert.Equal((120, 20, 97), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(70, sample.SellValue);
         Assert.Equal(150, sample.SimSeconds, 3);
         Assert.Equal(120, sample.Mined.Sum(m => m.Units));
     }
@@ -195,13 +196,14 @@ public sealed class EconomyDrainTests
     [Fact]
     public void ASaturatedRefineryIsNamed()
     {
-        var supplied = EconomyDrain.Run(Root, 1, 30, 48, Seed1.Value, supplied: true);
+        var supplied = EconomyDrain.Run(Root, 1, 30, 72, Seed1.Value, supplied: true);
         var refinery = Station(supplied, "processing");
+        // A refinery tooled for one recipe has no other to run beside a full product: its ores stop being bought, and it stalls Room once its
+        // bays' ore is spent with nothing taking the product out (ruling no-market-absorption), which the report names.
         Assert.NotNull(refinery.FirstSaturated);
         Assert.True(refinery.WantedEnd < refinery.WantedStart);
-        Assert.Null(refinery.FirstRoomStall);
-        Assert.NotEqual(Stall.Room, refinery.Facilities.Single().HorizonEnd);
-        Assert.DoesNotContain(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HSaturated);
+        Assert.Equal(Stall.Room, refinery.Facilities.Single().HorizonEnd);
+        Assert.Contains(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HSaturated);
 
         var stalled = new DrainSample { Seed = 1, Supplied = true, HorizonHours = 24, Usable = 1 };
         stalled.Stations.Add(new StationDrain

@@ -262,7 +262,8 @@ public sealed class EconomyLoopTests
         // The station pays for the units its bays took: what it would pay for all of them, less what it refused for want of room.
         Assert.Equal(ore, sample.OfferedValue);
         Assert.True(sample.SellValue <= sample.OfferedValue);
-        Assert.Equal(sample.Units, sample.UnitsSold + sample.UnitsRefused);
+        // Only the ores the refinery's one tooled recipe takes are offered (ruling demo-refinery-entrance-ore); the rest stay aboard unasked.
+        Assert.True(sample.UnitsSold + sample.UnitsRefused > 0 && sample.UnitsSold + sample.UnitsRefused <= sample.Units);
         if (sample.UnitsRefused == 0) Assert.Equal(sample.OfferedValue, sample.SellValue);
         Assert.True(sample.Repair > 0);
         Assert.Equal(repair, sample.Repair);

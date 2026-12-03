@@ -103,7 +103,7 @@ public sealed class StationServicesTests : IDisposable
         if (withBay) Assert.True(station.TryEquip(Mint("Pantry"), new int2(1, 1)));
         if (withBay) Assert.True(station.TryEquip(Mint("Store")));
         if (withBay) Assert.True(station.TryEquip(Mint("Crate")));
-        if (withBay && wants) Assert.True(station.TryEquip(Mint("Smelter"), new int2(0, 0)));
+        if (withBay && wants) Assert.True(station.TryEquip(TestTooling.Tool(_cache, Mint("Smelter")), new int2(0, 0)));
         return station;
     }
 

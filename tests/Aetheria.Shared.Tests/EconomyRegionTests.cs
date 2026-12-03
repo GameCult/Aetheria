@@ -68,12 +68,14 @@ public sealed class EconomyRegionTests
     [Fact]
     public void IdleRecipeIsReported()
     {
-        var baseline = EconomyRegion.Run(Root, 1, Hours);
         // The entrance refinery handed one stack of each ore it wants: the recipes that draw them run, the rest of the region reads Inputs.
         var stored = 0;
+        string tooled = null;
         var fed = EconomyRegion.Run(Root, 1, Hours, beforeRun: demo =>
         {
             var station = demo.Processing;
+            var tool = station.Equipment.Select(unit => unit.EquippableItem.Tooling).First(tooling => tooling.IsSet());
+            tooled = demo.Cache.Get<ItemData>(demo.Cache.Get<RecipeData>(tool.Key).Output.Key).Name;
             foreach (var ore in StationWants.Of(station).Where(key => FieldKinds.IsOre(demo.Cache, demo.Cache.Get<ItemData>(key))))
             {
                 var stack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(ore), Quantity = demo.Cache.Get<SimpleCommodityData>(ore).MaxStack };
@@ -82,7 +84,8 @@ public sealed class EconomyRegionTests
         });
         Assert.True(stored > 0, "the refinery took no ore");
         var ranFed = fed.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output).ToList();
-        Assert.NotEmpty(ranFed.Except(baseline.Recipes.Where(recipe => recipe.Ran).Select(recipe => recipe.Output)));
+        // The refinery runs the one recipe it is tooled for (ruling demo-refinery-entrance-ore), and the stack it was handed feeds it.
+        Assert.Contains(tooled, ranFed);
         var idle = EconomyRegion.Report(new[] { fed }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Record).OrderBy(record => record, StringComparer.Ordinal).ToArray();
         Assert.Equal(fed.Recipes.Where(recipe => !recipe.Ran && !recipe.Final.Keys.All(stall => stall == Stall.Barren)).Select(recipe => $"seed 1 {recipe.Output}").OrderBy(record => record, StringComparer.Ordinal), idle);
         Assert.All(ranFed, output => Assert.DoesNotContain($"seed 1 {output}", idle));
@@ -103,8 +106,8 @@ public sealed class EconomyRegionTests
         Assert.True(sample.ExtractorsRunning > 0, "no rig or skimmer started a cycle");
         Assert.False(sample.NoExtraction);
         var idle = EconomyRegion.Report(new[] { sample }).Where(fault => fault.Invariant == EconomyRegion.HIdle).Select(fault => fault.Message).ToList();
-        Assert.NotEmpty(idle);
-        Assert.Contains(idle, message => message.Contains("a cross-faction leg (region-cross-faction-legs)") || message.Contains("leg's hauler is lost"));
+        // A deal tools only recipes the faction's mines or its own tooled recipes feed, so a seed may have no idle recipe at all; the cross-faction
+        // and lost-hauler causes are pinned on built samples (AMissingInputIsTracedOneHopUpstream and the cross-faction test above it).
         Assert.All(idle, message => Assert.DoesNotContain("no haul leg", message));
         Assert.All(idle, message => Assert.DoesNotContain("no room for its output", message));
         Assert.All(idle, message => Assert.DoesNotContain("no extraction runs", message));
@@ -204,10 +207,10 @@ public sealed class EconomyRegionTests
         Assert.DoesNotContain("lost", flying);
         Assert.DoesNotContain("cross-faction", flying);
     }
-    // A rig stalls as a whole, but a raw recipe the ground under it holds none of is Barren whatever the rig reads (Room once its bays fill):
-    // an ore no belt of the region holds is no fault of the chain.
+    // A rig runs what its ground holds (Tooling.RunList): an ore no belt of the region holds is in no rig's list, so it is no recipe of the
+    // region to be idle, and no fault of the chain.
     [Fact]
-    public void ARigRecipeTheGroundLacksIsBarrenWhateverTheRigReads()
+    public void ARigListsOnlyWhatItsGroundHolds()
     {
         var lackedEverywhere = new List<CultRecordKey>();
         var sample = EconomyRegion.Run(Root, 1, Hours, atEnd: demo =>
@@ -216,13 +219,10 @@ public sealed class EconomyRegionTests
             lackedEverywhere.AddRange(demo.Cache.GetAll<FieldKindData>().SelectMany(kind => kind.Yields).Select(yield => yield.Commodity.Key).Distinct()
                 .Where(ore => holds.All(hold => !(hold.Deposit(ore) > 0f))));
         });
-        var lacking = sample.Recipes.Where(recipe => lackedEverywhere.Contains(recipe.OutputKey)).ToList();
-        Assert.NotEmpty(lacking);
-        // The premise: by the horizon the rigs' bays have filled, so the rigs themselves read Room.
+        // The premise: some ore is held by no ground, and by the horizon the rigs' bays have filled, so the rigs themselves read Room.
+        Assert.NotEmpty(lackedEverywhere);
         Assert.Contains(sample.Recipes, recipe => recipe.Final.ContainsKey(Stall.Room));
-        Assert.All(lacking, recipe => Assert.Equal(new[] { Stall.Barren }, recipe.Final.Keys));
-        var faulted = EconomyRegion.Report(new[] { sample }).Select(fault => fault.Record).ToHashSet();
-        Assert.All(lacking, recipe => Assert.DoesNotContain($"seed 1 {recipe.Output}", faulted));
+        Assert.DoesNotContain(sample.Recipes, recipe => lackedEverywhere.Contains(recipe.OutputKey));
     }
 
     // A recipe on ground that holds none of its good is the placement's to fix (extraction-aware-placement), shown in the table and not
@@ -320,8 +320,10 @@ public sealed class EconomyRegionTests
                 .Where(facility => facility.Name == "Refinery").ToList();
             Assert.NotEmpty(refineries);
             Assert.Contains(refineries, refinery => refinery.Outputs.Any(output => sample.Recipes.Single(recipe => recipe.Output == output).Ran));
-            var rigs = sample.Stations.Where(station => station.Faction == faction && station.Kind == "Mining Station" && served.Contains(station.Zone + "|" + station.Name))
-                .Select(station => station.Facilities.Single(facility => facility.Name == "Extraction Rig")).ToList();
+            // A faction's refineries are tooled for what its own mines and skimmers feed them, so the producers a leg leaves are of either kind.
+            var rigs = sample.Stations.Where(station => station.Faction == faction && (station.Kind == "Mining Station" || station.Kind == "Volatiles Station")
+                    && served.Contains(station.Zone + "|" + station.Name))
+                .SelectMany(station => station.Facilities.Where(facility => facility.Extractor)).ToList();
             Assert.NotEmpty(rigs);
             foreach (var rig in rigs)
             {

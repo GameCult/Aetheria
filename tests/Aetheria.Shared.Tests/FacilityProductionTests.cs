@@ -78,6 +78,7 @@ public sealed class FacilityProductionTests : IDisposable
         public OrbitalEntity Station;
         public Facility Facility;
         public EquippableItem Unit;
+        public EquippableItem Twin;
         public EntityHold Hold;
     }
 
@@ -93,18 +94,30 @@ public sealed class FacilityProductionTests : IDisposable
     }
 
     // A station of Test Yard with the named facility on its row and the named bay, and a product bay: the shipped silo on its second row when asked, else a Warehouse.
-    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false, bool products = true)
+    // A processing unit is tooled for iron unless the test says otherwise (ruling facilities-tooled-retooling-is-investment); a rig is not tooled.
+    private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false, bool products = true, string tooled = "commodity:iron", string twinTooled = null)
     {
         var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, _cache, "Test Yard"), default, new EntitySettings());
-        Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 0)));
+        var unit = Mint(items, _cache, facility);
+        if (tooled != "") TestTooling.Tool(_cache, unit, tooled);
+        Assert.True(station.TryEquip(unit, new int2(0, 0)));
         Assert.True(station.TryEquip(Mint(items, _cache, bay), new int2(4, 4)));
         if (silo) Assert.True(station.TryEquip(Mint(items, _cache, "Silo"), new int2(2, 0)));
         else if (products) Assert.True(station.TryEquip(Mint(items, _cache, "Warehouse")));
-        if (twin) Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 2)));
+        EquippableItem twinUnit = null;
+        if (twin)
+        {
+            var second = Mint(items, _cache, facility);
+            TestTooling.Tool(_cache, second, twinTooled ?? tooled);
+            twinUnit = second;
+            Assert.True(station.TryEquip(second, new int2(0, 2)));
+        }
         zone.Admit(station, piloted: false);
-        return Wrap(items, zone, station);
+        var world = Wrap(items, zone, station);
+        world.Twin = twinUnit;
+        return world;
     }
 
     private static World Wrap(ItemManager items, Zone zone, OrbitalEntity station)
@@ -220,6 +233,53 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(Stall.Inputs, world.Facility.Stall);
     }
 
+    // A unit nobody has tooled runs nothing, and a station of such units wants and makes nothing.
+    [Fact]
+    public void AnUntooledUnitRunsNothing()
+    {
+        var world = Build(tooled: "");
+        Stock(world, IronFillers[0], 6);
+        Step(world, 5);
+        Assert.Empty(Tooling.RunList(world.Station, world.Unit));
+        Assert.Equal(Stall.Unrunnable, world.Facility.Stall);
+        Assert.Null(world.Unit.Run);
+        Assert.Empty(StationWants.Makes(world.Station));
+        Assert.Empty(StationWants.Consumed(world.Station));
+    }
+
+    // A tooled refinery is its one recipe: its list, what the station makes and what it consumes are that recipe and its draws.
+    [Fact]
+    public void ToolingIsTheOneRecipeRun()
+    {
+        var world = Build();
+        var recipe = Assert.Single(Tooling.RunList(world.Station, world.Unit));
+        Assert.Equal(Iron, recipe.Output.Key);
+        Assert.Equal(new[] { Iron }, StationWants.Makes(world.Station));
+        Assert.Equal(Production.Draws(_cache, recipe).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Consumed(world.Station).OrderBy(good => good.Value, StringComparer.Ordinal));
+        Assert.Equal(18, RefineryRuns.Count);
+    }
+
+    // The book is what a design can be tooled for: another design's recipe, a rig, and a unit mid-cycle all refuse.
+    [Fact]
+    public void ToolRefusesOutsideTheBook()
+    {
+        var world = Build();
+        var algae = Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Algae Vats")).Key).First();
+        Assert.Throws<InvalidOperationException>(() => Tooling.Tool(_cache, world.Unit, algae));
+        Assert.Equal(RecipeData.KeyOf(Iron), world.Unit.Tooling.Key);
+
+        var rig = Build("Extraction Rig");
+        Assert.Throws<InvalidOperationException>(() => Tooling.Tool(_cache, rig.Unit, Production.RunList(_cache, rig.Unit.Data.Key).First()));
+        Assert.False(rig.Unit.Tooling.IsSet());
+
+        Stock(world, IronFillers[0], 3);
+        Step(world, 5);
+        Assert.True(world.Unit.Run.Progress > 0);
+        var copper = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey(Copper)));
+        Assert.Throws<InvalidOperationException>(() => Tooling.Tool(_cache, world.Unit, copper));
+        Assert.Equal(RecipeData.KeyOf(Iron), world.Unit.Tooling.Key);
+    }
+
     [Fact]
     public void RoundRobinFromTheCursor()
     {
@@ -279,6 +339,7 @@ public sealed class FacilityProductionTests : IDisposable
             Assert.Equal(Stall.Barren, world.Facility.Stall);
             Assert.Null(world.Unit.Run);
         }
+        Assert.All(new[] { "Extraction Rig", "Volatiles Skimmer" }, name => Assert.Empty(Tooling.RunList(Build(name).Station, Build(name).Unit)));
         var fabrication = Build("Fabrication Line");
         Step(fabrication, 2);
         Assert.Equal(Stall.Unrunnable, fabrication.Facility.Stall);
@@ -349,10 +410,12 @@ public sealed class FacilityProductionTests : IDisposable
     private IReadOnlyList<RecipeData> RefineryRuns => Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Refinery")).Key);
 
     // The share of one product: floor(silo cells / products) x the product's MaxStack, computed here from the catalog.
-    private int ShareOf(CultRecordKey product) =>
-        64 / RefineryRuns.Select(recipe => recipe.Output.Key).Distinct().Count() * _cache.Get<SimpleCommodityData>(product).MaxStack;
+    // The silo's cells are shared by the distinct goods the station's units are tooled to make: one per tooled unit unless a test says more.
+    private int ShareOf(CultRecordKey product, int products = 1) => 64 / products * _cache.Get<SimpleCommodityData>(product).MaxStack;
 
-    private void Fill(World world, CultRecordKey product) => Assert.True(world.Hold.TryPut(product, ShareOf(product)));
+    private void Fill(World world, CultRecordKey product, int products = 1) => Assert.True(world.Hold.TryPut(product, ShareOf(product, products)));
+
+    private const string Copper = "commodity:copper";
 
     private OrbitalEntity Seller(World world, CultRecordKey ore, int units)
     {
@@ -377,18 +440,19 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void EachProductHoldsItsShare()
     {
-        var world = Build(silo: true);
-        Assert.Equal(ShareOf(Iron), StationWants.Allocation(world.Station, Iron));
-        Assert.Equal(ShareOf(Iron), world.Hold.Room(Iron));
-        Fill(world, Iron);
+        // Two units tooled for iron and copper: the silo is shared by the two goods they make.
+        var world = Build(silo: true, twin: true, twinTooled: Copper);
+        Assert.Equal(ShareOf(Iron, 2), StationWants.Allocation(world.Station, Iron));
+        Assert.Equal(ShareOf(Iron, 2), world.Hold.Room(Iron));
+        Fill(world, Iron, 2);
         Assert.Equal(0, world.Hold.Room(Iron));
         var copperOre = Recipes.Fillers(_cache, "copper ore").Except(IronFillers).First();
         Stock(world, copperOre, 8);
         Stock(world, IronFillers[0], 6);
         Step(world, 1);
-        Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:copper")), world.Unit.Run.Recipe.Key);
+        Assert.Equal(RecipeData.KeyOf(new CultRecordKey(Copper)), world.Twin.Run.Recipe.Key);
         Assert.Equal(6, Held(world, IronFillers[0]));
-        Assert.Equal(ShareOf(Iron), SiloOf(world).Count(Iron));
+        Assert.Equal(ShareOf(Iron, 2), SiloOf(world).Count(Iron));
 
         // Empty one cycle's worth of the share and iron may start again.
         Assert.True(world.Hold.TryTake(new[] { (Iron, 2) }));
@@ -438,7 +502,7 @@ public sealed class FacilityProductionTests : IDisposable
     {
         var world = Build(silo: true);
         var ore = IronFillers[0];
-        var fed = RefineryRuns.Where(recipe => Production.Draws(_cache, recipe).Contains(ore)).Select(recipe => recipe.Output.Key).ToArray();
+        var fed = Tooling.RunList(world.Station, world.Unit).Where(recipe => Production.Draws(_cache, recipe).Contains(ore)).Select(recipe => recipe.Output.Key).ToArray();
         Assert.NotEmpty(fed);
         Assert.Contains(ore, StationWants.Of(world.Station));
         foreach (var product in fed) Fill(world, product);
@@ -468,9 +532,9 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void RoomStallOnlyWhenNothingFits()
     {
-        var world = Build(silo: true);
-        Fill(world, Iron);
-        var runs = RefineryRuns;
+        var world = Build(silo: true, twin: true, twinTooled: Copper);
+        Fill(world, Iron, 2);
+        var runs = Tooling.RunList(world.Station, world.Unit).Concat(Tooling.RunList(world.Station, world.Twin)).ToArray();
         Stock(world, IronFillers[0], 3);
         // Iron is the only recipe the hold has inputs for, and it has no room.
         Assert.Equal(Stall.Room, Production.Advance(_cache, runs, null, 1, world.Hold).stall);
@@ -480,8 +544,8 @@ public sealed class FacilityProductionTests : IDisposable
         Stock(world, copperOre, 8);
         Assert.Equal(Stall.None, Production.Advance(_cache, runs, null, 1, world.Hold).stall);
         // A hold with no inputs for any recipe stalls on inputs, whether or not a product is full.
-        var empty = Build(silo: true);
-        Fill(empty, Iron);
+        var empty = Build(silo: true, twin: true, twinTooled: Copper);
+        Fill(empty, Iron, 2);
         Assert.Equal(Stall.Inputs, Production.Advance(_cache, runs, null, 1, empty.Hold).stall);
     }
 
@@ -523,7 +587,7 @@ public sealed class FacilityProductionTests : IDisposable
         var items = new ItemManager(1u, shipped, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, shipped, "Zenith"), default, new EntitySettings());
-        Assert.True(station.TryEquip(Mint(items, shipped, "Refinery")));
+        Assert.True(station.TryEquip(TestTooling.Tool(shipped, Mint(items, shipped, "Refinery"), "commodity:iron")));
         var bay = shipped.GetAll<CargoBayData>().Where(data => !(data is DockingBayData)).OrderByDescending(data => data.InteriorShape.Coordinates.Length).ThenBy(data => data.Name, StringComparer.Ordinal).First();
         Assert.True(station.TryEquip(Mint(items, shipped, bay.Name)));
         Assert.True(station.TryEquip(Mint(items, shipped, "Silo")));
@@ -627,8 +691,8 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.NotNull(world.Unit.Run);
     }
 
-    // A save written mid-cycle, then a catalog that no longer has the recipe: the run is dropped, the inputs it took stay consumed, and
-    // the facility starts its next recipe. Nothing throws on any step.
+    // A save written mid-cycle, then a catalog that no longer has the recipe: the run is dropped, the inputs it took stay consumed, and a
+    // unit tooled for a recipe the catalog no longer holds runs nothing until it is retooled. Nothing throws on any step.
     [Fact]
     public void ASaveNamingADeletedRecipeIsDroppedNotThrown()
     {
@@ -646,13 +710,20 @@ public sealed class FacilityProductionTests : IDisposable
         if (!zone.Entities.Contains(station)) zone.Admit(station, piloted: false);
         var restored = Wrap(world.Items, zone, station);
         Assert.Equal(RecipeData.KeyOf(Iron), restored.Unit.Run.Recipe.Key);
+        Assert.Equal(RecipeData.KeyOf(Iron), restored.Unit.Tooling.Key);
 
+        Step(restored, 2);
+        Assert.Null(restored.Unit.Run);
+        Assert.Equal(Stall.Unrunnable, restored.Facility.Stall);
+        Assert.Equal(0, Held(restored, IronFillers[0]));
+
+        // Retooled for copper, the unit starts it.
+        Tooling.Tool(_cache, restored.Unit, _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey(Copper))));
         Stock(restored, copperOre, 4);
         Step(restored, 2);
-        Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:copper")), restored.Unit.Run.Recipe.Key);
+        Assert.Equal(RecipeData.KeyOf(new CultRecordKey(Copper)), restored.Unit.Run.Recipe.Key);
         Assert.Equal(0, Held(restored, copperOre));
         Assert.Equal(0, Held(restored, Iron));
-        Assert.Equal(0, Held(restored, IronFillers[0]));
     }
 
     private void Edit(CultRecordKey recipe, Action<RecipeData> change)

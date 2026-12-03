@@ -44,7 +44,8 @@ public sealed partial class RunStartTests
         Assert.Equal(before, stock.Cargo.Select(held => (held.Key, held.Value)).ToArray());
         Assert.Equal(0, stock.Count(good));
 
-        var drawn = StationWants.Of(refinery).First(key => FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
+        // An ore other than the order's: the order good is still aboard from the refused sale, and a second stack of it would merge into that one.
+        var drawn = StationWants.Of(refinery).OrderBy(key => key.Value, StringComparer.Ordinal).First(key => !key.Equals(good) && FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
         Assert.Equal(StationWants.RoleBays(refinery, BayRole.Ingredients), StationWants.Bays(refinery, drawn));
         var ore = new SimpleCommodity { Data = new CultRecordRef<ItemData>(drawn), Quantity = 5 };
         Assert.True(hold.TryStore(ore));

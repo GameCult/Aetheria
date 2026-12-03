@@ -77,11 +77,13 @@ public sealed partial class RunStartTests
     // windows-x64 5afdd8f9 -> 7ccb5487 (Starfire).
     // Station role bays (cut station-role-bays): a station's interior cells go to role bays and a stock share, so the zone station Zenith's gear and'
     // every draw after it move; linux-x64 012efbf8 -> 410bcb86 (Yggdrasil, ygg-verify), windows-x64 7ccb5487 -> 67ba8ecf (Starfire).
+    // Facility tooling (cut facility-tooling): Tooling.Deal fits every station's role bays after it tools them, so the bays' lots and the item
+    // stream after them move; windows-x64 67ba8ecf -> 24a826be (Starfire); linux-x64 is not yet re-measured (ygg-verify).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
         ["linux-x64"] = "410bcb86959be2c612290a2dfb9a538d8f4d4157c2721c3fced6e49a97f703c6",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
-        ["windows-x64"] = "67ba8ecfbb08c2a11872ba9303efa01627f95a0828a19f4961dc39fbbb0dcae8",
+        ["windows-x64"] = "24a826be49b57ea17610b701caf5b755ff7bf7e212cebd36f637d044e58fbb3f",
     };
     private const float TwoAiSeconds = 60f;
 
