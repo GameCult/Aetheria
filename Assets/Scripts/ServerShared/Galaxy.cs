@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using DataStructures.ViliWonka.Heap;
-using Ink.Runtime;
 using UniRx;
 using CultMath;
 using static CultMath.math;
@@ -701,21 +700,12 @@ public class GalaxyProvince
     public GalaxyZone[] Zones;
 }
 
-public class GalaxyQuest
-{
-    public Story Story;
-    public Dictionary<string, LocationStory> KnotLocations = new Dictionary<string, LocationStory>();
-}
-
 public class LocationStory
 {
     public GalaxyZone Zone;
-    public string FileName;
     public string Name;
-    public Story Story;
     public Faction Faction;
     public SecurityLevel Security;
     public LocationType Type;
     public int Turrets;
-    public Dictionary<string, List<GalaxyQuest>> KnotQuests = new Dictionary<string, List<GalaxyQuest>>();
 }

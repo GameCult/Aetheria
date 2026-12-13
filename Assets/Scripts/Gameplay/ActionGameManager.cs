@@ -9,8 +9,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Cinemachine;
-using Ink;
-using Ink.Runtime;
 using MessagePack;
 using Newtonsoft.Json;
 using TMPro;
@@ -320,8 +318,6 @@ public class ActionGameManager : MonoBehaviour
             CultCache, PendingScenario != null ? new ProvenanceLedger() : RunSave.Lots(CultCache),
             Settings.GameplaySettings, Debug.Log);
         ZoneRenderer.ItemManager = ItemManager;
-        
-        // TODO: Process Stories
 
         #region Input Handling
 
