@@ -585,11 +585,17 @@ public class HullData : EquippableItemData
     [Inspectable, JsonProperty("kind"), Key(33)]
     public CultRecordRef<StationKindData> Kind;
 
-    // The hull's actuated assemblies (ruling actuated-assemblies-are-their-own-kind): each a region of cells with its
-    // hinge, yaw limits and slew, authored with the hull. A hardpoint's membership is derived (Assemblies.Of), never
-    // stored. Key 35 is the next free key.
-    [Inspectable, JsonProperty("assemblies"), Key(34)]
-    public List<AssemblyData> Assemblies = new List<AssemblyData>();
+    // Key(34) retired 2026-12-13 (subregion-carving assemblies replaced by per-part Parts at Key(35)). Do not reuse.
+
+    // Independently articulated hull parts (ruling cut-t6-posed-3d-parts-per-part-schematics): each part owns its own
+    // local schematic grid, hardpoints, armor, and canonical projection basis in part-local mesh space.
+    [Inspectable, JsonProperty("parts"), Key(35)]
+    public List<HullPartData> Parts = new List<HullPartData>();
+
+    // Optional explicit canonical projection basis for Core (Parts[0]); when null, derived from Shape.CenterOfMass
+    // and GameplaySettings.SchematicCellSize (+X starboard, +Z bow, +Y up). Key 37 is the next free key.
+    [Inspectable, JsonProperty("coreBasis"), Key(36)]
+    public PartSchematicBasis CoreBasis;
 
     // The farthest corner of any occupied hull cell from the centre of mass the schematic frame uses, in world
     // units: a true bound on how far the hull reaches from its position (the half-diagonal of the bounding box is not,
@@ -687,26 +693,35 @@ public class HardpointData
     [Key(8)] [CultElementId] public string Id = "";
 }
 
-// An actuated assembly: a region of the hull's cells that turns about a hinge (ruling actuated-assemblies-are-their-own-kind).
-// It is its own kind, not a field of HardpointData: the members' own mounts, arcs and gimbals are unchanged and compose
-// on top of the assembly's pose. The slew is the hull's (ruling assembly-slew-hull-authored), never a gear stat. Which
-// hardpoints are members is derived from the region (Assemblies.Of); the rig's assembly-root anchor only draws the joint.
+// Canonical schematic projection frame for a hull part (Core or articulated part), defined in part-local Sim mesh
+// space independently of any 3D hinge/joint pivot axes so skewed hinge axes never foreshorten or mis-project hits
+// onto schematic cells (ruling cut-t6-posed-3d-parts-per-part-schematics).
 [Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
-public class AssemblyData
+public class PartSchematicBasis
 {
-    // The label: unique in the hull, and the Id of the assembly-root anchor that draws it.
-    [Inspectable, JsonProperty("id"), Key(0)] public string Id;
-    [Inspectable, JsonProperty("position"), Key(1)] public int2 Position;
-    [Inspectable, JsonProperty("shape"), Key(2)] public Shape Shape = new Shape();
-    // The hinge in cell space. The schematic and the model are separate spaces, so it is authored, never derived from the model.
-    [Inspectable, JsonProperty("pivot"), Key(3)] public float2 Pivot;
-    // Degrees of yaw from the authored layout: Min <= 0 <= Max, and the span is at most a turn.
-    [Inspectable, JsonProperty("min"), Key(4)] public float Min;
-    [Inspectable, JsonProperty("max"), Key(5)] public float Max;
-    // Degrees per second, above 0.
-    [Inspectable, JsonProperty("slew"), Key(6)] public float Slew;
+    [Inspectable, JsonProperty("origin"), Key(0)] public float3 Origin;
+    [Inspectable, JsonProperty("axisU"), Key(1)] public float3 AxisU = float3(1f, 0f, 0f);
+    [Inspectable, JsonProperty("axisV"), Key(2)] public float3 AxisV = float3(0f, 0f, 1f);
+    [Inspectable, JsonProperty("normal"), Key(3)] public float3 Normal = float3(0f, 1f, 0f);
+    [Inspectable, JsonProperty("cellSize"), Key(4)] public float CellSize = 1f;
+}
 
-    // Element identity, derived from the assembly id so it never changes across rewrites.
+// An independently articulated hull part (such as an Orchid petal): owns its own local schematic grid, hardpoints,
+// armor, slew rate, and canonical part-local projection basis, driven by a hull-part anchor on a 3D ShipJoint chain.
+[Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class HullPartData
+{
+    // The label: unique in the hull, and the Id of the hull-part anchor whose mesh and joint drive this part.
+    [Inspectable, JsonProperty("id"), Key(0)] public string Id;
+    [Inspectable, JsonProperty("shape"), Key(1)] public Shape Shape = new Shape();
+    [Inspectable, JsonProperty("hardpoints"), Key(2)] public List<HardpointData> Hardpoints = new List<HardpointData>();
+    [Inspectable, JsonProperty("armor"), Key(3)] public float Armor;
+    // Degrees per second for joint actuation, above 0.
+    [Inspectable, JsonProperty("slew"), Key(4)] public float Slew = 30f;
+    [Inspectable, JsonProperty("schematicBasis"), Key(5)] public PartSchematicBasis SchematicBasis = new PartSchematicBasis();
+    // Optional UI unfolded-layout placement hint in schematic cells.
+    [Inspectable, JsonProperty("uiOffset"), Key(6)] public int2 UiOffset;
+    // Element identity, derived from the part id so it never changes across rewrites.
     [Key(7)] [CultElementId(nameof(Id))] public string ElementId = "";
 }
 

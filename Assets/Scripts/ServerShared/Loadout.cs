@@ -188,7 +188,8 @@ public static class Loadouts
 
         // The cells fit or they do not whatever brand a design-only slot takes: the shape is the design's. Tried on its own
         // item manager, so nothing is minted into the live ledger and nothing is drawn.
-        var scratch = new ItemManager(ScratchSeed, cache, new ProvenanceLedger(), itemManager.GameplaySettings, _ => { });
+        var scratch = new ItemManager(ScratchSeed, cache, new ProvenanceLedger(), itemManager.GameplaySettings, _ => { }, itemManager.ModsRoot);
+        itemManager.CopyRegisteredHitModelsTo(scratch);
         Assemble(scratch, null, hullData, loadout, Unbranded(scratch, hullSettled), slotsSettled.Select(settled => Unbranded(scratch, settled)).ToArray(), failures, out _);
         if (failures.Count > reported) return null;
 
