@@ -1047,7 +1047,9 @@ public static class FireControl
         var hitPointLocal = float3.zero;
         var hasHitPoint3D = false;
         var committedHitShipLocal = float3.zero;
+        var committedRayDirShipLocal = float3.zero;
         CommittedHit3D[] committedHits3D = null;
+        CommittedHit3D[][] committedLanes3D = null;
 
         // A rock hit has no lane and no shield: Cell, Bearing and Lateral stay zero (Apply wears the rock).
         if (hit && shot.Chunk == null)
@@ -1065,6 +1067,44 @@ public static class FireControl
                 if (committedHits3D.Length == 0)
                     throw new InvalidOperationException(
                         $"shot {shot.ShotId}: TraceShot3D found no occupied cell on committed 3D ray (R3).");
+                var shipToWorld = GlbFrame.ShipToWorldMatrix(shot.Target.Position, shot.Target.Direction);
+                if (Matrix4x4.Invert(shipToWorld, out var worldToShip))
+                {
+                    var localDir = GlbFrame.TransformVector(picked.RayDirWorld, worldToShip);
+                    committedRayDirShipLocal = lengthsq(localDir) > 1e-12f ? normalize(localDir) : float3(0f, 0f, 1f);
+                }
+
+                // Freeze DamageSpread lateral lanes at Commit time (R4) so direct hits with DamageSpread > 0
+                // split damage across parallel 3D rays matching 2D Lanes/ApplyPooled semantics.
+                if (shot.Fuse == null)
+                {
+                    var spreadN = (int) floor(shot.DamageSpread + .5f);
+                    if (spreadN > 0)
+                    {
+                        var laneCount = 2 * spreadN + 1;
+                        var cellSize = shot.Target.ItemManager.GameplaySettings.SchematicCellSize;
+                        var shadowExtent = Extent(float2.zero, Lateral(bearing));
+                        var laneSpacing = shadowExtent.Hi - shadowExtent.Lo;
+                        var upAxis = float3(0f, 1f, 0f);
+                        var lateralRight = cross(upAxis, picked.RayDirWorld);
+                        if (lengthsq(lateralRight) <= 1e-8f) lateralRight = float3(1f, 0f, 0f);
+                        else lateralRight = normalize(lateralRight);
+
+                        committedLanes3D = new CommittedHit3D[laneCount][];
+                        for (var li = 0; li < laneCount; li++)
+                        {
+                            var k = li - spreadN;
+                            if (k == 0)
+                            {
+                                committedLanes3D[li] = committedHits3D;
+                                continue;
+                            }
+                            var laneOrigin = picked.RayOriginWorld + lateralRight * (k * laneSpacing * cellSize);
+                            committedLanes3D[li] = TraceShot3D(shot.Target, laneOrigin, picked.RayDirWorld, picked.RayMaxDist,
+                                out _, out _, out _, out _);
+                        }
+                    }
+                }
                 hasHitPoint3D = true;
             }
             else
@@ -1106,7 +1146,9 @@ public static class FireControl
             outcome.HitPointLocal = hitPointLocal;
             outcome.HasHitPoint3D = true;
             outcome.CommittedHitShipLocalPoint = committedHitShipLocal;
+            outcome.CommittedRayDirShipLocal = committedRayDirShipLocal;
             outcome.CommittedHits = committedHits3D;
+            outcome.CommittedLanes = committedLanes3D;
         }
         if (proximity)
         {
@@ -1332,7 +1374,9 @@ public static class FireControl
 
         if (shot.Outcome.HasHitPoint3D && shot.Outcome.CommittedHits != null && shot.Outcome.CommittedHits.Length > 0)
         {
-            var hullDamage3d = ApplyDirectHit3D(target, shot.Outcome.CommittedHits, shot.Damage, shot.Penetration);
+            var hullDamage3d = shot.Outcome.CommittedLanes != null && shot.Outcome.CommittedLanes.Length > 1
+                ? ApplyDirectHit3DLanes(target, shot.Outcome.CommittedLanes, shot.Damage, shot.Penetration)
+                : ApplyDirectHit3D(target, shot.Outcome.CommittedHits, shot.Damage, shot.Penetration);
             Publish(target.Capabilities, AbsorbLayer.Hull, ImpactPoint(target, shot.Outcome),
                 float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
             target.DamageHull(hullDamage3d);
@@ -1418,10 +1462,38 @@ public static class FireControl
         target.IncomingHit.OnNext(shot.Source);
 
         float2 hullPoint;
+        float? worldY = null;
         if (shot.Outcome.HasHitPoint3D)
         {
-            var worldHit = GlbFrame.TransformPoint(shot.Outcome.HitPointLocal, target.PartToWorld(shot.Outcome.HitPartIndex));
+            float3 worldHit;
+            if (shot.Fuse == WeaponFuse.Delayed && shot.Outcome.CommittedHits != null && shot.Outcome.CommittedHits.Length > 0)
+            {
+                var hits = shot.Outcome.CommittedHits;
+                var cellSize = max(1e-4f, target.ItemManager.GameplaySettings.SchematicCellSize);
+                var firstEntry = hits[0].Entry;
+                var penMeters = max(0f, shot.Penetration * cellSize);
+                var reach = 1;
+                while (reach < hits.Length && (hits[reach].Entry - firstEntry) < penMeters) reach++;
+                var maxExit = hits[0].Exit;
+                for (var i = 1; i < reach; i++)
+                    if (hits[i].Exit > maxExit) maxExit = hits[i].Exit;
+                var advanceMeters = min(penMeters, max(0f, maxExit - firstEntry));
+
+                var shipToWorld = GlbFrame.ShipToWorldMatrix(target.Position, target.Direction);
+                var shipDir = shot.Outcome.CommittedRayDirShipLocal;
+                if (lengthsq(shipDir) <= 1e-12f && Matrix4x4.Invert(shipToWorld, out var worldToShip))
+                    shipDir = GlbFrame.TransformVector(float3(shot.TravelDirection.x, 0f, shot.TravelDirection.y), worldToShip);
+                shipDir = lengthsq(shipDir) > 1e-12f ? normalize(shipDir) : float3(0f, 0f, 1f);
+
+                var shipLocalDetonate = shot.Outcome.CommittedHitShipLocalPoint + shipDir * advanceMeters;
+                worldHit = GlbFrame.TransformPoint(shipLocalDetonate, shipToWorld);
+            }
+            else
+            {
+                worldHit = GlbFrame.TransformPoint(shot.Outcome.HitPointLocal, target.PartToWorld(shot.Outcome.HitPartIndex));
+            }
             hullPoint = worldHit.xz;
+            worldY = worldHit.y;
         }
         else
         {
@@ -1447,7 +1519,7 @@ public static class FireControl
             hullPoint = target.ToWorldPoint(schematicPoint);
         }
         var worldPoint = Armed(shot.FireOrigin, shot.TravelDirection, shot.BlastRadius, float3(hullPoint.x, shot.FireOrigin.y, hullPoint.y)).xz;
-        Detonate(target.Zone, worldPoint, shot.BlastRadius, shot.Damage, shot.DamageType, shot);
+        DetonateAt(target.Zone, worldPoint, worldY, shot.BlastRadius, shot.Damage, shot.DamageType, shot);
     }
 
     // Cut 12.4(b) (docs/fire-control-cut.md, "The penetrator", Q12-8): the one penetration-reach owner, moved
@@ -1749,7 +1821,10 @@ public static class FireControl
     // call: doing so would buy no behaviour, per ProbeC in the cut doc). Leftovers -- unoccupied-cell shares,
     // and whatever an item's pool does not absorb -- join one entity-wide hull total, applied through one
     // DamageHull call.
-    public static void Detonate(Zone zone, float2 worldPlanar, float radius, float damage, DamageType damageType, PendingShot? shot = null)
+    public static void Detonate(Zone zone, float2 worldPlanar, float radius, float damage, DamageType damageType, PendingShot? shot = null) =>
+        DetonateAt(zone, worldPlanar, null, radius, damage, damageType, shot);
+
+    private static void DetonateAt(Zone zone, float2 worldPlanar, float? worldY, float radius, float damage, DamageType damageType, PendingShot? shot = null)
     {
         // No distance prefilter: RectDiskOverlap is the one decider of whether the disc touches a hull. A
         // prefilter measured from Position (the centre of mass) with the bounding box's half-diagonal is not a
@@ -1765,6 +1840,9 @@ public static class FireControl
             var hullData = entity.ItemManager.GetData(entity.Hull) as HullData;
             var shape = hullData.Shape;
 
+            var blastY = worldY ?? entity.Position.y;
+            var blastWorld = float3(worldPlanar.x, blastY, worldPlanar.y);
+
             var centre = entity.ToSchematicPoint(worldPlanar);
             var rCells = radius / cellSize;
             var normaliser = PI * rCells * rCells;
@@ -1772,30 +1850,41 @@ public static class FireControl
             // Shares, computed once, across Core (part 0) and any articulated parts (parts 1..K).
             List<(int PartIndex, int2 Cell, float Share)> covered = null;
             var totalShare = 0f;
-            var coords = shape.Coordinates;
-            for (var i = 0; i < coords.Length; i++)
+            var coreDN = MathF.Abs(blastY - entity.Position.y);
+            if (radius > 0f && coreDN < radius)
             {
-                var overlap = CircleSquareOverlap(centre, rCells, coords[i]);
-                if (overlap <= 0f) continue;
-                var share = damage * overlap / normaliser;
-                (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((0, coords[i], share));
-                totalShare += share;
+                var coreEffRadius = coreDN > 0f ? MathF.Sqrt(radius * radius - coreDN * coreDN) : radius;
+                var coreEffRCells = coreEffRadius / cellSize;
+                var coords = shape.Coordinates;
+                for (var i = 0; i < coords.Length; i++)
+                {
+                    var overlap = CircleSquareOverlap(centre, coreEffRCells, coords[i]);
+                    if (overlap <= 0f) continue;
+                    var share = damage * overlap / normaliser;
+                    (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((0, coords[i], share));
+                    totalShare += share;
+                }
             }
-            if (entity.Parts != null && entity.Parts.Length > 1 && entity.HitModel != null)
+            if (radius > 0f && entity.Parts != null && entity.Parts.Length > 1 && entity.HitModel != null)
             {
-                var blastWorld = float3(worldPlanar.x, entity.Position.y, worldPlanar.y);
                 for (var p = 1; p < entity.Parts.Length && p < entity.HitModel.Parts.Length; p++)
                 {
                     var part = entity.Parts[p];
                     var frame = entity.HitModel.Parts[p].Frame;
                     var pLocal = GlbFrame.TransformPoint(blastWorld, entity.WorldToPart(p));
+                    // 3D normal distance from blast centre to this part's schematic plane: parts outside the
+                    // blast sphere take zero damage, and off-plane parts intersect at the reduced sphere slice radius.
+                    var dN = MathF.Abs(dot(pLocal - frame.Origin, frame.Normal));
+                    if (dN >= radius) continue;
+                    var effRadius = MathF.Sqrt(radius * radius - dN * dN);
                     var pCentre = frame.LocalPointToUV(pLocal);
                     var pRCells = radius / frame.CellSize;
+                    var pEffRCells = effRadius / frame.CellSize;
                     var pNorm = PI * pRCells * pRCells;
                     var pCoords = part.Shape.Coordinates;
                     for (var i = 0; i < pCoords.Length; i++)
                     {
-                        var overlap = CircleSquareOverlap(pCentre, pRCells, pCoords[i]);
+                        var overlap = CircleSquareOverlap(pCentre, pEffRCells, pCoords[i]);
                         if (overlap <= 0f) continue;
                         var share = damage * overlap / pNorm;
                         (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((p, pCoords[i], share));
@@ -2223,8 +2312,10 @@ public static class FireControl
         var maxV = float.NegativeInfinity;
         var minZ = float.PositiveInfinity;
         var maxZ = float.NegativeInfinity;
+        var coreMinV = float.PositiveInfinity;
+        var coreMaxV = float.NegativeInfinity;
 
-        void ExpandBox(float3 bMin, float3 bMax, in Matrix4x4 toWorld)
+        void ExpandBox(float3 bMin, float3 bMax, in Matrix4x4 toWorld, bool isCore)
         {
             for (var cx = 0; cx < 2; cx++)
             for (var cy = 0; cy < 2; cy++)
@@ -2241,22 +2332,33 @@ public static class FireControl
                 if (v > maxV) maxV = v;
                 if (z < minZ) minZ = z;
                 if (z > maxZ) maxZ = z;
+                if (isCore)
+                {
+                    if (v < coreMinV) coreMinV = v;
+                    if (v > coreMaxV) coreMaxV = v;
+                }
             }
         }
 
         for (var p = 0; p < partCount; p++)
             if (hitModel.Parts[p].Bvh.TriangleCount > 0)
-                ExpandBox(hitModel.Parts[p].Bvh.BoundsMin, hitModel.Parts[p].Bvh.BoundsMax, partToWorld[p]);
+                ExpandBox(hitModel.Parts[p].Bvh.BoundsMin, hitModel.Parts[p].Bvh.BoundsMax, partToWorld[p], p == 0);
         for (var m = 0; m < hitModel.Mounts.Length; m++)
         {
             var mv = hitModel.Mounts[m];
             if (mv.Bvh.TriangleCount > 0)
-                ExpandBox(mv.Bvh.BoundsMin, mv.Bvh.BoundsMax, mv.RestMountToPartSim * partToWorld[mv.PartIndex]);
+                ExpandBox(mv.Bvh.BoundsMin, mv.Bvh.BoundsMax, mv.RestMountToPartSim * partToWorld[mv.PartIndex], false);
         }
 
         var sigma = Sigma(precision);
         if (minU >= maxU || minV > maxV)
             return new Silhouette { Sigma = sigma, Span = 0f, POnHull = 0f };
+
+        if (coreMinV > coreMaxV)
+        {
+            coreMinV = minV;
+            coreMaxV = maxV;
+        }
 
         var sigmaMeters = max(1e-4f, sigma * cellSize);
         var rayStartZ = minZ - 1f;
@@ -2266,21 +2368,72 @@ public static class FireControl
         Span<float> uMids = stackalloc float[35];
         var nu = BuildAxisBins(minU, maxU, sigmaMeters, 16, uEdges, uMids);
 
-        Span<float> vEdges = stackalloc float[20];
-        Span<float> vMids = stackalloc float[19];
-        var nv = (maxV - minV) > 1e-4f ? BuildAxisBins(minV, maxV, sigmaMeters, 8, vEdges, vMids) : 1;
-        if (nv == 1)
+        // Build vertical bins cleanly around the Core reference band [coreMinV, coreMaxV] so swinging an
+        // articulated appendage far vertically never coarsens Core sampling or dilutes Core vertical weights.
+        Span<float> vLo = stackalloc float[24];
+        Span<float> vHi = stackalloc float[24];
+        Span<float> vMids = stackalloc float[24];
+        Span<bool> vIsFlatCore = stackalloc bool[24];
+        var nv = 0;
+
+        if (minV < coreMinV - 1e-4f)
         {
-            vEdges[0] = minV;
-            vEdges[1] = maxV;
-            vMids[0] = (minV + maxV) * 0.5f;
+            const int belowN = 4;
+            var step = (coreMinV - minV) / belowN;
+            for (var i = 0; i < belowN; i++)
+            {
+                vLo[nv] = minV + i * step;
+                vHi[nv] = minV + (i + 1) * step;
+                vMids[nv] = (vLo[nv] + vHi[nv]) * 0.5f;
+                vIsFlatCore[nv] = false;
+                nv++;
+            }
         }
 
-        // Vertical normalization: if aimWorld lies inside [minV, maxV], full vertical fill at u integrates to wu
-        // (matching 1D Silhouette parity); gaps/cutouts in the 3D silhouette reduce POnHull proportionally.
-        var vSpanMass = nv > 1 ? Phi(maxV / sigmaMeters) - Phi(minV / sigmaMeters) : 1f;
-        var aimInV = 0f >= minV && 0f <= maxV;
-        var vNorm = nv > 1 && aimInV && vSpanMass > 1e-6f ? vSpanMass : 1f;
+        var coreFlat = (coreMaxV - coreMinV) <= 1e-4f;
+        if (coreFlat)
+        {
+            vLo[nv] = coreMinV;
+            vHi[nv] = coreMaxV;
+            vMids[nv] = (coreMinV + coreMaxV) * 0.5f;
+            vIsFlatCore[nv] = true;
+            nv++;
+        }
+        else
+        {
+            Span<float> coreEdges = stackalloc float[12];
+            Span<float> coreMids = stackalloc float[11];
+            var nCore = BuildAxisBins(coreMinV, coreMaxV, sigmaMeters, 4, coreEdges, coreMids);
+            for (var i = 0; i < nCore; i++)
+            {
+                vLo[nv] = coreEdges[i];
+                vHi[nv] = coreEdges[i + 1];
+                vMids[nv] = coreMids[i];
+                vIsFlatCore[nv] = false;
+                nv++;
+            }
+        }
+
+        if (maxV > coreMaxV + 1e-4f)
+        {
+            const int aboveN = 4;
+            var step = (maxV - coreMaxV) / aboveN;
+            for (var i = 0; i < aboveN; i++)
+            {
+                vLo[nv] = coreMaxV + i * step;
+                vHi[nv] = coreMaxV + (i + 1) * step;
+                vMids[nv] = (vLo[nv] + vHi[nv]) * 0.5f;
+                vIsFlatCore[nv] = false;
+                nv++;
+            }
+        }
+
+        // Reference vertical normalization uses ONLY the Core vertical band [coreMinV, coreMaxV], never articulated
+        // overhangs, so lifting an unoccluding petal cannot dilute Core POnHull. Each column's vertical hit sum is
+        // capped at 1.0 (with bin weights rescaled to preserve sum(hitBins.Weight) == pOnHull).
+        var coreSpanMass = !coreFlat ? Phi(coreMaxV / sigmaMeters) - Phi(coreMinV / sigmaMeters) : 1f;
+        var aimInCoreV = 0f >= coreMinV && 0f <= coreMaxV;
+        var vRefNorm = !coreFlat && aimInCoreV && coreSpanMass > 1e-6f ? coreSpanMass : 1f;
 
         var pOnHull = 0f;
         for (var iu = 0; iu < nu; iu++)
@@ -2288,18 +2441,36 @@ public static class FireControl
             var wu = Phi(uEdges[iu + 1] / sigmaMeters) - Phi(uEdges[iu] / sigmaMeters);
             if (wu <= 0f) continue;
 
+            var colSumV = 0f;
+            var binStart = hitBins?.Count ?? 0;
             for (var iv = 0; iv < nv; iv++)
             {
-                var wv = nv == 1 ? 1f : (Phi(vEdges[iv + 1] / sigmaMeters) - Phi(vEdges[iv] / sigmaMeters)) / vNorm;
-                var w = wu * wv;
-                if (w <= 0f) continue;
+                var wv = vIsFlatCore[iv]
+                    ? 1f
+                    : (Phi(vHi[iv] / sigmaMeters) - Phi(vLo[iv] / sigmaMeters)) / vRefNorm;
+                if (wv <= 0f) continue;
 
                 var origin = aimWorld + right * uMids[iu] + up * vMids[iv] + rayDir * rayStartZ;
                 if (TraceAnyHit3D(hitModel, partToWorld, worldToPart, origin, rayDir, 0f, rayMaxDist))
                 {
-                    pOnHull += w;
-                    hitBins?.Add(new PresentedHitBin3D(w, origin, rayDir, rayMaxDist));
+                    colSumV += wv;
+                    hitBins?.Add(new PresentedHitBin3D(wu * wv, origin, rayDir, rayMaxDist));
                 }
+            }
+
+            if (colSumV > 0f)
+            {
+                var colEffV = min(1f, colSumV);
+                if (hitBins != null && colSumV > 1f)
+                {
+                    var scale = colEffV / colSumV;
+                    for (var k = binStart; k < hitBins.Count; k++)
+                    {
+                        var b = hitBins[k];
+                        hitBins[k] = new PresentedHitBin3D(b.Weight * scale, b.RayOriginWorld, b.RayDirWorld, b.RayMaxDist);
+                    }
+                }
+                pOnHull += wu * colEffV;
             }
         }
 
@@ -2613,6 +2784,165 @@ public static class FireControl
         }
 
         return rem;
+    }
+
+    // Multi-lane 3D direct-hit walk for DamageSpread > 0, matching ApplyPooled semantics across parallel 3D lanes:
+    // damage splits evenly across metal-hitting lanes, armor absorbs per cell, multi-cell items pool across lanes
+    // and resolve once, and any lane whose remaining damage hits 0 stops before deeper behind-petal cells.
+    private static float ApplyDirectHit3DLanes(Entity target, CommittedHit3D[][] lanes, float damage, float penetration)
+    {
+        if (lanes == null || lanes.Length == 0 || damage <= 0f) return 0f;
+        var laneCount = lanes.Length;
+        var cellSize = max(1e-4f, target.ItemManager.GameplaySettings.SchematicCellSize);
+
+        var walked = new int[laneCount];
+        var metalLanes = 0;
+        for (var li = 0; li < laneCount; li++)
+        {
+            var hits = lanes[li];
+            if (hits == null || hits.Length == 0) continue;
+            var firstEntry = hits[0].Entry;
+            var reach = 1;
+            while (reach < hits.Length && (hits[reach].Entry - firstEntry) / cellSize < penetration) reach++;
+            walked[li] = reach;
+            metalLanes++;
+        }
+        if (metalLanes == 0) return 0f;
+
+        var damagePerLane = damage / metalLanes;
+        var pointer = new int[laneCount];
+        var rem = new float[laneCount];
+        var blocked = new bool[laneCount];
+        var finished = new bool[laneCount];
+        for (var li = 0; li < laneCount; li++)
+        {
+            rem[li] = walked[li] > 0 ? damagePerLane : 0f;
+            finished[li] = walked[li] == 0;
+        }
+
+        Dictionary<EquippedItem, List<(int lane, float amount)>> pools = null;
+        var hullDamage = 0f;
+
+        EquippedItem ItemAt(in CommittedHit3D h) => h.DirectItem ?? target.Parts[h.PartIndex].GearOccupancy[h.Cell.x, h.Cell.y];
+
+        void FinishLane(int li)
+        {
+            finished[li] = true;
+            hullDamage += rem[li];
+        }
+
+        bool StillReachableByAnotherLane(EquippedItem item, List<(int lane, float amount)> contributors)
+        {
+            for (var li2 = 0; li2 < laneCount; li2++)
+            {
+                if (finished[li2]) continue;
+                var alreadyContributed = false;
+                for (var k = 0; k < contributors.Count; k++)
+                    if (contributors[k].lane == li2) { alreadyContributed = true; break; }
+                if (alreadyContributed) continue;
+                var hits2 = lanes[li2];
+                for (var i = pointer[li2]; i < walked[li2]; i++)
+                    if (ItemAt(hits2[i]) == item) return true;
+            }
+            return false;
+        }
+
+        void Resolve(EquippedItem item)
+        {
+            var contributors = pools[item];
+            pools.Remove(item);
+            var amounts = ArrayPool<float>.Shared.Rent(contributors.Count);
+            try
+            {
+                for (var k = 0; k < contributors.Count; k++) amounts[k] = contributors[k].amount;
+                target.ItemAbsorb(item, new Span<float>(amounts, 0, contributors.Count));
+                for (var k = 0; k < contributors.Count; k++)
+                {
+                    var lane = contributors[k].lane;
+                    rem[lane] = amounts[k];
+                    blocked[lane] = false;
+                    pointer[lane]++;
+                    if (rem[lane] <= 0f)
+                    {
+                        rem[lane] = 0f;
+                        FinishLane(lane);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(amounts);
+            }
+        }
+
+        void Deposit(int li, EquippedItem item)
+        {
+            pools ??= new Dictionary<EquippedItem, List<(int, float)>>();
+            if (!pools.TryGetValue(item, out var list)) pools[item] = list = new List<(int, float)>();
+            list.Add((li, rem[li]));
+            blocked[li] = true;
+            if (!StillReachableByAnotherLane(item, list)) Resolve(item);
+        }
+
+        bool AdvanceLane(int li)
+        {
+            var moved = false;
+            while (!finished[li] && !blocked[li])
+            {
+                if (pointer[li] >= walked[li] || rem[li] <= 0f)
+                {
+                    FinishLane(li);
+                    moved = true;
+                    break;
+                }
+                var h = lanes[li][pointer[li]];
+                rem[li] = target.ArmorAbsorb(h.PartIndex, h.Cell, rem[li]);
+                moved = true;
+                if (rem[li] <= 0f)
+                {
+                    rem[li] = 0f;
+                    FinishLane(li);
+                    break;
+                }
+                var item = ItemAt(h);
+                if (item != null) Deposit(li, item);
+                else pointer[li]++;
+            }
+            return moved;
+        }
+
+        bool AllFinished()
+        {
+            for (var li = 0; li < laneCount; li++) if (!finished[li]) return false;
+            return true;
+        }
+
+        while (!AllFinished())
+        {
+            var progress = false;
+            for (var li = 0; li < laneCount; li++)
+                if (AdvanceLane(li)) progress = true;
+            if (progress) continue;
+
+            // Deadlock break: resolve the pool whose earliest contributing lane has the smallest index.
+            EquippedItem first = null;
+            var bestLane = int.MaxValue;
+            foreach (var kvp in pools)
+            {
+                var earliest = int.MaxValue;
+                foreach (var entry in kvp.Value)
+                    if (entry.lane < earliest) earliest = entry.lane;
+                if (earliest < bestLane)
+                {
+                    bestLane = earliest;
+                    first = kvp.Key;
+                }
+            }
+            if (first == null) break;
+            Resolve(first);
+        }
+
+        return hullDamage;
     }
 
     // The one Gaussian integrator: the mass a normal of `sigma` about `aim` puts inside the merged, disjoint
@@ -3086,7 +3416,9 @@ public sealed class ShotOutcome
     public float3 HitPointLocal;
     public bool HasHitPoint3D;
     internal float3 CommittedHitShipLocalPoint;
+    internal float3 CommittedRayDirShipLocal;
     internal CommittedHit3D[] CommittedHits;
+    internal CommittedHit3D[][] CommittedLanes;
 }
 
 internal readonly struct CommittedHit3D

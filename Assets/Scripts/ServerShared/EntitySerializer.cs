@@ -43,9 +43,16 @@ public static class EntitySerializer
         pack.Hull = entity.Hull;
         pack.Name = entity.Name;
         pack.Faction = entity.Faction == null ? default : entity.ItemManager.ItemData.RefOf(entity.Faction);
-        pack.Equipment = entity.Equipment.Where(e => e.PartIndex == 0).Select(e => (e.Position, e.EquippableItem)).ToArray();
+        var packedEquipmentOrder = new List<EquippedItem>(entity.Equipment.Count);
+        foreach (var e in entity.Equipment)
+            if (e.PartIndex == 0) packedEquipmentOrder.Add(e);
+        pack.Equipment = packedEquipmentOrder.Select(e => (e.Position, e.EquippableItem)).ToArray();
         pack.CargoBays = entity.CargoBays.Select(e => (e.Position, e.EquippableItem)).ToArray();
         pack.DockingBays = entity.DockingBays.Select(e => (e.Position, e.EquippableItem)).ToArray();
+        if (entity.Parts != null && entity.CargoBays.Any(b => b.PartIndex > 0))
+            pack.CargoBayParts = entity.CargoBays.Select(b => b.PartIndex > 0 && b.PartIndex < entity.Parts.Length ? entity.Parts[b.PartIndex].Id : null).ToArray();
+        if (entity.Parts != null && entity.DockingBays.Any(b => b.PartIndex > 0))
+            pack.DockingBayParts = entity.DockingBays.Select(b => b.PartIndex > 0 && b.PartIndex < entity.Parts.Length ? entity.Parts[b.PartIndex].Id : null).ToArray();
         pack.DockingBayAssignments = entity.DockingBays.Select(x => entity.Children.IndexOf(x.DockedShip)).ToArray();
         pack.CargoContents = entity.CargoBays.Select(b => b.Cargo.Select(i => (i.Value, i.Key)).ToArray()).ToArray();
         pack.DockingBayContents = entity.DockingBays.Select(b => b.Cargo.Select(i => (i.Value, i.Key)).ToArray()).ToArray();
@@ -64,18 +71,22 @@ public static class EntitySerializer
             for (var p = 1; p < entity.Parts.Length; p++)
             {
                 var part = entity.Parts[p];
+                var partEquip = entity.Equipment.Where(e => e.PartIndex == p).ToList();
+                packedEquipmentOrder.AddRange(partEquip);
                 pack.PartStates.Add(new HullPartPack
                 {
                     Id = part.Id,
                     Armor = part.Armor,
                     Temperature = part.Temperature,
                     Conductivity = part.HullConductivity,
-                    Equipment = entity.Equipment.Where(e => e.PartIndex == p).Select(e => (e.Position, e.EquippableItem)).ToArray()
+                    Equipment = partEquip.Select(e => (e.Position, e.EquippableItem)).ToArray()
                 });
             }
         }
         pack.Children = entity.Children.Select(Pack).ToArray();
-        pack.WeaponGroups = entity.WeaponGroups.Select(wg => wg.items.Select(item => entity.Equipment.IndexOf(item)).ToArray()).ToArray();
+        pack.WeaponGroups = entity.WeaponGroups
+            .Select(wg => wg.items.Select(item => packedEquipmentOrder.IndexOf(item)).Where(idx => idx >= 0).ToArray())
+            .ToArray();
         return pack;
     }
 
@@ -185,8 +196,28 @@ public static class EntitySerializer
                         entity.TryEquip(item, partIndex, position);
             }
         }
-        foreach (var (position, item) in pack.CargoBays) entity.TryEquip(item, position);
-        foreach (var (position, item) in pack.DockingBays) entity.TryEquip(item, position);
+        int ResolvePartIndex(string partId)
+        {
+            if (string.IsNullOrEmpty(partId) || entity.Parts == null) return 0;
+            for (var p = 1; p < entity.Parts.Length; p++)
+                if (string.Equals(entity.Parts[p].Id, partId, StringComparison.Ordinal)) return p;
+            return -1;
+        }
+
+        for (var i = 0; i < pack.CargoBays.Length; i++)
+        {
+            var (position, item) = pack.CargoBays[i];
+            var partId = pack.CargoBayParts != null && i < pack.CargoBayParts.Length ? pack.CargoBayParts[i] : null;
+            var partIndex = ResolvePartIndex(partId);
+            if (partIndex >= 0) entity.TryEquip(item, partIndex, position);
+        }
+        for (var i = 0; i < pack.DockingBays.Length; i++)
+        {
+            var (position, item) = pack.DockingBays[i];
+            var partId = pack.DockingBayParts != null && i < pack.DockingBayParts.Length ? pack.DockingBayParts[i] : null;
+            var partIndex = ResolvePartIndex(partId);
+            if (partIndex >= 0) entity.TryEquip(item, partIndex, position);
+        }
 
         for (var i = 0; i < pack.DockingBayAssignments.Length; i++)
         {
@@ -254,8 +285,8 @@ public static class EntitySerializer
 
         entity.WeaponGroups = pack.WeaponGroups.Select(itemIndices =>
         {
-            var items = itemIndices.Select(i => entity.Equipment[i]);
-            return (items.Select(i => i.GetBehavior<Weapon>()).ToList(), items.ToList());
+            var items = itemIndices.Where(i => i >= 0 && i < entity.Equipment.Count).Select(i => entity.Equipment[i]).ToList();
+            return (items.Select(i => i.GetBehavior<Weapon>()).Where(w => w != null).ToList(), items);
         }).ToArray();
     }
 
@@ -337,6 +368,8 @@ public abstract class EntityPack
     [Key(25)] public HaulSeen HaulSeen;
     [Key(26)] public Dictionary<string, float[]> JointPoses;
     [Key(27)] public List<HullPartPack> PartStates;
+    [Key(28)] public string[] CargoBayParts;
+    [Key(29)] public string[] DockingBayParts;
 
     private int _price;
 

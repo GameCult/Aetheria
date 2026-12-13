@@ -1631,12 +1631,16 @@ public abstract class Entity
         }
     }
 
-    public void AddHeat(int2 position, float heat, bool ignoreThermalMass = false)
+    public void AddHeat(int2 position, float heat, bool ignoreThermalMass = false) =>
+        AddHeat(0, position, heat, ignoreThermalMass);
+
+    public void AddHeat(int partIndex, int2 position, float heat, bool ignoreThermalMass = false)
     {
+        var part = Parts[partIndex];
         if (ignoreThermalMass)
-            Temperature[position.x, position.y] += heat;
+            part.Temperature[position.x, position.y] += heat;
         else
-            Temperature[position.x, position.y] += heat / ThermalMass[position.x, position.y];
+            part.Temperature[position.x, position.y] += heat / part.ThermalMass[position.x, position.y];
     }
 
     public int CountItemsInCargo(CultRecordKey itemDataID) => CargoBays.Sum(bay => bay.Count(itemDataID));
@@ -1675,7 +1679,23 @@ public abstract class Entity
             return null;
         }
 
-        if (item is EquippedCargoBay cargoBay)
+        if (item is EquippedDockingBay dockingBay)
+        {
+            if (dockingBay.DockedShip != null)
+            {
+                ItemManager.Log("Attempted to remove docking bay that has a docked ship!");
+                return null;
+            }
+            if (dockingBay.Cargo.Count > 0)
+            {
+                ItemManager.Log("Attempted to remove cargo bay that is not empty! Please check first before doing this!");
+                return null;
+            }
+
+            DockingBays.Remove(dockingBay);
+            CargoChanged();
+        }
+        else if (item is EquippedCargoBay cargoBay)
         {
             if(cargoBay.Cargo.Count > 0)
             {
@@ -1871,12 +1891,12 @@ public abstract class Entity
         {
             if (itemData is DockingBayData)
             {
-                equippedItem = new EquippedDockingBay(ItemManager, item, hullCoord, this, $"{Name} Docking Bay {DockingBays.Count + 1}");
+                equippedItem = new EquippedDockingBay(ItemManager, item, hullCoord, this, $"{Name} Docking Bay {DockingBays.Count + 1}", partIndex);
                 DockingBays.Add((EquippedDockingBay) equippedItem);
             }
             else
             {
-                equippedItem = new EquippedCargoBay(ItemManager, item, hullCoord, this, $"{Name} Cargo Bay {CargoBays.Count + 1}", hardpoint);
+                equippedItem = new EquippedCargoBay(ItemManager, item, hullCoord, this, $"{Name} Cargo Bay {CargoBays.Count + 1}", hardpoint, partIndex);
                 CargoBays.Add((EquippedCargoBay) equippedItem);
                 CargoChanged();
             }
@@ -2388,20 +2408,24 @@ public class EquippedItem : IStatContext
     // per-cell map for armour and display, never an item lookup.
     public HardpointData Hardpoint { get; }
 
-    // The one owner of an item's facing in the sim: a vector in the body frame, expressed in the item's frame.
-    // For items mounted on an articulated hull part (PartIndex > 0), composes the part's posed planar orientation
-    // on top of the item's authored rotation.
+    // The one owner of an item's facing in the sim: a vector in the body frame (or world-heading frame),
+    // expressed in the item's posed frame. For items mounted on an articulated hull part (PartIndex > 0),
+    // computes the item's posed ship-local forward direction through PartToShip and applies that planar rotation
+    // to bodyVector so both ship-local callers (Thruster) and world-heading callers (FireControl.MountDirection)
+    // rotate consistently with ship facing.
     public float2 Orient(float2 bodyVector)
     {
-        var oriented = bodyVector.Rotate(EquippableItem.Rotation);
         if (PartIndex <= 0 || Entity.HitModel == null || PartIndex >= Entity.HitModel.Parts.Length)
-            return oriented;
-        var partToShip = Entity.PartToShip(PartIndex);
+            return bodyVector.Rotate(EquippableItem.Rotation);
+
+        var itemLocalFwd = float2(0f, 1f).Rotate(EquippableItem.Rotation);
         var frame = Entity.HitModel.Parts[PartIndex].Frame;
-        var localVec = frame.AxisU * oriented.x + frame.AxisV * oriented.y;
-        var shipVec = GlbFrame.TransformVector(localVec, partToShip);
-        var planar = float2(shipVec.x, shipVec.z);
-        return lengthsq(planar) > 1e-12f ? normalize(planar) * length(oriented) : oriented;
+        var localVec = frame.AxisU * itemLocalFwd.x + frame.AxisV * itemLocalFwd.y;
+        var shipVec = GlbFrame.TransformVector(localVec, Entity.PartToShip(PartIndex));
+        var shipFwdPlanar = float2(shipVec.x, shipVec.z);
+        var f = lengthsq(shipFwdPlanar) > 1e-12f ? normalize(shipFwdPlanar) : itemLocalFwd;
+        // 2D rotation mapping (0, 1) -> f and (1, 0) -> (f.y, -f.x), matching GlbFrame.ShipToWorldMatrix.
+        return float2(bodyVector.x * f.y + bodyVector.y * f.x, -bodyVector.x * f.x + bodyVector.y * f.y);
     }
 
     // Posed 3D centroid of this equipped item in world space (for 3D aim point resolution).
@@ -2616,7 +2640,7 @@ public class EquippedItem : IStatContext
     public void AddHeat(float heat, bool ignoreThermalMass = false)
     {
         foreach(var hullCoord in InsetShape.Coordinates)
-            Entity.AddHeat(hullCoord, heat / InsetShape.Coordinates.Length, ignoreThermalMass);
+            Entity.AddHeat(PartIndex, hullCoord, heat / InsetShape.Coordinates.Length, ignoreThermalMass);
     }
 
     public void UpdatePerformance()
@@ -2690,7 +2714,7 @@ public class EquippedCargoBay : EquippedItem
         }
     }
 
-    public EquippedCargoBay(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, string name, HardpointData hardpoint = null) : base(itemManager, item, position, entity, hardpoint)
+    public EquippedCargoBay(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, string name, HardpointData hardpoint = null, int partIndex = 0) : base(itemManager, item, position, entity, hardpoint, partIndex)
     {
         Data = ItemManager.GetData(EquippableItem) as CargoBayData;
         Name = name;
@@ -3007,7 +3031,7 @@ public class EquippedDockingBay : EquippedCargoBay
     public Ship DockedShip;
     public int2 MaxSize => _data.MaxSize;
     private DockingBayData _data;
-    public EquippedDockingBay(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, string name) : base(itemManager, item, position, entity, name)
+    public EquippedDockingBay(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, string name, int partIndex = 0) : base(itemManager, item, position, entity, name, null, partIndex)
     {
         _data = ItemManager.GetData(EquippableItem) as DockingBayData;
     }

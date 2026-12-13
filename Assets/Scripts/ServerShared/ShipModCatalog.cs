@@ -325,13 +325,32 @@ public static class ShipModCatalog
         }
     }
 
-    // Verifies every HullPartData mesh projects with non-zero area onto both AxisU and AxisV of its PartSchematicBasis
-    // (failing Bind loudly on edge-on or degenerate projections).
+    // Verifies HullData.CoreBasis (when authored) and every HullPartData mesh project with non-zero area onto
+    // both AxisU and AxisV of their PartSchematicBasis (failing Bind loudly on edge-on or degenerate projections).
     private static void BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, string modelPath)
     {
         var parts = hull.Parts;
-        if (parts == null || parts.Count == 0) return;
+        var hasParts = parts != null && parts.Count > 0;
+        var hasCoreBasis = hull.CoreBasis != null;
+        if (!hasParts && !hasCoreBasis) return;
+
         var model = GlbGeometry.Read(modelPath);
+        if (hasCoreBasis)
+        {
+            var coreFrame = PartSchematicFrame.FromBasis(hull.CoreBasis);
+            var coreAnchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-collider");
+            if (coreAnchor != null)
+            {
+                var coreNode = (int)nodes[coreAnchor.ModelNodeId].Index;
+                var coreTriangles = model.LocalTrianglesSim(coreNode);
+                var coreBvh = MeshBvh.FromTriangles(coreTriangles);
+                coreBvh.ComputeBasisExtent(coreFrame, out var coreSpanU, out var coreSpanV);
+                if (!(coreSpanU > 1e-4f) || !(coreSpanV > 1e-4f))
+                    throw new InvalidOperationException($"{ship.Id}: hull Core mesh projects with zero extent onto HullData.CoreBasis (spanU={coreSpanU:F4}, spanV={coreSpanV:F4}).");
+            }
+        }
+
+        if (!hasParts) return;
         foreach (var part in parts)
         {
             var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);

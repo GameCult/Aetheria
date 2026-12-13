@@ -680,4 +680,879 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         }
         Assert.Equal(core.Coordinates.Length + p1.Coordinates.Length + p2.Coordinates.Length, seen.Count);
     }
+
+    // ---- cut-t6a.h2 regression harnesses (findings 1-9 of verdict cut-t6a.s1) ----
+
+    private static (ItemManager Items, Zone Zone) MakeTestWorld(CultCache cache, GameplaySettings settings = null, string modsRoot = null)
+    {
+        settings ??= TestSettings(commitHorizon: 0.5f, cellSize: 1f, unaidedPrecision: 100f, unaidedAccuracy: 1f, unaidedTracking: 100000f);
+        var ledger = new ProvenanceLedger();
+        for (var i = 1; i <= 50; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
+        var items = new ItemManager(12345u, cache, ledger, settings, _ => { }, modsRoot);
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "T6aRegTest", Owner = null }, null);
+        return (items, zone);
+    }
+
+    private static EquippableItem MakeUnit(ItemManager items, ItemData data, float durability, ref int lot) =>
+        new EquippableItem { Data = items.ItemData.RefOf<ItemData>(data), Durability = durability, Lot = lot++ };
+
+    [Fact]
+    public void DetonateFiltersArticulatedPartsBy3DNormalDistance()
+    {
+        var s = BuildPetalScenario(petalArmor: 100f);
+        s.Target.Position = float3.zero;
+        s.Target.Direction = float2(0f, 1f);
+        s.Target.SetJointPose("hinge.starboard", 0f); // petal plane sits at X=+2.5m along its Normal
+
+        float TotalArmor(HullPartState part)
+        {
+            var sum = 0f;
+            foreach (var c in part.Shape.Coordinates) sum += part.Armor[c.x, c.y];
+            return sum;
+        }
+
+        var coreBefore = TotalArmor(s.Target.Parts[0]);
+        var petalBefore = TotalArmor(s.Target.Parts[1]);
+
+        // Small 0.3m blast at Core origin (0,0): must damage Core only and deal 0 damage to petal 2.5m away.
+        FireControl.Detonate(s.Zone, float2.zero, 0.3f, 50f, DamageType.Kinetic);
+
+        var coreDmg = coreBefore - TotalArmor(s.Target.Parts[0]);
+        var petalDmg = petalBefore - TotalArmor(s.Target.Parts[1]);
+        Assert.True(coreDmg > 0f, $"Expected Core to take blast damage, got {coreDmg}");
+        Assert.Equal(0f, petalDmg, 3);
+    }
+
+    [Fact]
+    public void ApplyBlastHit3DRespectsDelayedFusePenetration()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-delayed-{Guid.NewGuid():N}");
+        const string shipId = "mod.delayed3d";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        var glb = new GlbBuilder();
+        var coreBox = glb.AddSimBox(float3(-2.5f, -0.5f, -2.5f), float3(2.5f, 0.5f, 2.5f));
+        var petalBox = glb.AddSimBox(float3(-0.15f, -1.0f, -1.0f), float3(0.15f, 1.0f, 1.0f));
+        var quad = glb.AddExhaustQuad();
+
+        glb.AddNode("map", "map", coreBox);
+        glb.AddNode("collider", "collider", coreBox);
+        glb.AddNode("shield", "shield", -1, -1, default, float3(3f, 3f, 3f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+        var hingeIdx = glb.AddNode("hinge.starboard", "hinge.starboard", -1, -1, float3(3.0f, 1.0f, 0f));
+        glb.AddNode("petal-mesh", "petal-mesh", petalBox, hingeIdx, float3(0f, -1.0f, 0f));
+
+        var modelPath = Path.Combine(pkgDir, "delayed.glb");
+        File.WriteAllBytes(modelPath, glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "Delayed 3D Hull",
+            Shape = SolidShape(5, 5),
+            Armor = 100f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 1000,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "petal.starboard",
+                    Shape = SolidShape(2, 2),
+                    Armor = 100f,
+                    Slew = 90f,
+                    SchematicBasis = new PartSchematicBasis
+                    {
+                        Origin = float3(0f, -0.5f, -0.5f),
+                        AxisU = float3(0f, 0f, 1f),
+                        AxisV = float3(0f, 1f, 0f),
+                        Normal = float3(1f, 0f, 0f),
+                        CellSize = 1f
+                    },
+                    UiOffset = new int2(6, 0)
+                }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "delayed.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
+                new ShipAnchor { Id = "petal.starboard", Role = "hull-part", ModelNodeId = "petal-mesh", Joint = "hinge.starboard" }
+            },
+            Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "hinge.starboard", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -90f }, Max = new[] { 90f } }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+        var pkg = ShipModCatalog.ReadPackage(packagePath);
+
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.UpsertAsync(typeof(ShipAuthoring), pkg.Visual, ShipModCatalog.AuthoringKey(shipId)).GetAwaiter().GetResult();
+        cache.UpsertAsync(typeof(HullData), pkg.Hull, ShipModCatalog.HullKey(shipId)).GetAwaiter().GetResult();
+
+        var shooterHull = new HullData
+        {
+            Name = "Shooter",
+            Shape = SolidShape(3, 3),
+            Armor = 10f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 360f }
+            }
+        };
+        var apWeapon = new WeaponItemData
+        {
+            Name = "Delayed AP",
+            Hardpoint = HardpointType.Energy,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Fuse = WeaponFuse.Delayed,
+            BlastRadius = 0.6f,
+            Behaviors = new List<BehaviorData>
+            {
+                WeaponBehavior(40f, 100f, null, velocity: 0f, penetration: 2.0f, false, true, spread: 0f, damageSpread: 0f)
+            }
+        };
+        cache.Upsert(shooterHull);
+        cache.Upsert(apWeapon);
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache, modsRoot: modsRoot);
+        var lot = 1;
+        var targetHullRef = new CultRecordRef<ItemData>(ShipModCatalog.HullKey(shipId));
+        var target = new Ship(items, zone, new EquippableItem { Data = targetHullRef, Durability = 10000f, Lot = lot++ }, new EntitySettings());
+        target.SetJointPose("hinge.starboard", 90f); // swing petal up to Y=+1.0m out of core blast plane
+
+        var shooter = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Shooter"), 10000f, ref lot), new EntitySettings());
+        Assert.True(shooter.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Delayed AP"), 100f, ref lot), new int2(0, 0)));
+
+        zone.Admit(target, piloted: false);
+        zone.Admit(shooter, piloted: false);
+        target.Position = float3.zero;
+        target.Direction = float2(0f, 1f);
+        shooter.Position = float3(20f, 0f, 0f);
+        shooter.Direction = float2(-1f, 0f);
+        shooter.SetTarget(target);
+        shooter.EntityInfoGathered[target] = 1f;
+        shooter.SetIff(target, true);
+        zone.Update(0.05f);
+
+        var gun = (InstantWeapon)shooter.Weapons.Single();
+        ShotOutcome resolved = null;
+        using var sub = zone.ShotResolved.Subscribe(o => resolved = o);
+        shooter.Aim = target.Position;
+        FireControl.Fire(gun, gun.Item, shooter);
+        zone.Update(0.05f);
+
+        Assert.NotNull(resolved);
+        Assert.True(resolved.Hit);
+        // Surface cells (x=4) must be untouched because the delayed fuse penetrated 2.0m inward to x=2..3.
+        Assert.Equal(100f, target.Parts[0].Armor[4, 2], 2);
+        var interiorDmg = (100f - target.Parts[0].Armor[2, 2]) + (100f - target.Parts[0].Armor[3, 2]);
+        Assert.True(interiorDmg > 0f, $"Expected Delayed fuse blast to damage interior cells (2,2)/(3,2), got {interiorDmg}");
+        // Lifted petal at Y=+1.0m is outside 0.6m blast radius and must take 0 damage.
+        foreach (var c in target.Parts[1].Shape.Coordinates)
+            Assert.Equal(100f, target.Parts[1].Armor[c.x, c.y], 2);
+    }
+
+    [Fact]
+    public void PresentedSilhouette3DVNormDoesNotDiluteCorePOnHullWhenPetalLifts()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-vnorm-{Guid.NewGuid():N}");
+        const string shipId = "mod.vnorm";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        var glb = new GlbBuilder();
+        var coreBox = glb.AddSimBox(float3(-2f, -0.5f, -2f), float3(2f, 0.5f, 2f));
+        var petalBox = glb.AddSimBox(float3(-0.25f, -0.25f, -0.5f), float3(0.25f, 0.25f, 0.5f));
+        var quad = glb.AddExhaustQuad();
+
+        glb.AddNode("map", "map", coreBox);
+        glb.AddNode("collider", "collider", coreBox);
+        glb.AddNode("shield", "shield", -1, -1, default, float3(3f, 3f, 3f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+        // Hinge at (+2.5, 0, 0) with petal extending out to (+6, 0, 0) flat, or swinging up to (+2.5, +6, 0) at 90 deg.
+        var hingeIdx = glb.AddNode("hinge.arm", "hinge.arm", -1, -1, float3(2.5f, 0f, 0f));
+        glb.AddNode("petal-mesh", "petal-mesh", petalBox, hingeIdx, float3(6f, 0f, 0f));
+
+        var modelPath = Path.Combine(pkgDir, "vnorm.glb");
+        File.WriteAllBytes(modelPath, glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "VNorm Test",
+            Shape = SolidShape(4, 4),
+            Armor = 20f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 1000,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "petal.arm",
+                    Shape = SolidShape(1, 1),
+                    Armor = 20f,
+                    Slew = 90f,
+                    SchematicBasis = new PartSchematicBasis
+                    {
+                        Origin = float3(0f, 0f, 0f),
+                        AxisU = float3(1f, 0f, 0f),
+                        AxisV = float3(0f, 0f, 1f),
+                        Normal = float3(0f, 1f, 0f),
+                        CellSize = 1f
+                    },
+                    UiOffset = new int2(5, 0)
+                }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "vnorm.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
+                new ShipAnchor { Id = "petal.arm", Role = "hull-part", ModelNodeId = "petal-mesh", Joint = "hinge.arm" }
+            },
+            Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "hinge.arm", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -90f }, Max = new[] { 90f } }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+        var pkg = ShipModCatalog.ReadPackage(packagePath);
+
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.UpsertAsync(typeof(ShipAuthoring), pkg.Visual, ShipModCatalog.AuthoringKey(shipId)).GetAwaiter().GetResult();
+        cache.UpsertAsync(typeof(HullData), pkg.Hull, ShipModCatalog.HullKey(shipId)).GetAwaiter().GetResult();
+
+        var shooterHull = new HullData
+        {
+            Name = "Shooter",
+            Shape = SolidShape(3, 3),
+            Armor = 10f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 360f }
+            }
+        };
+        var gunData = new WeaponItemData
+        {
+            Name = "Probe Gun",
+            Hardpoint = HardpointType.Energy,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = new List<BehaviorData>
+            {
+                WeaponBehavior(10f, 100f, null, 0f, 1f, false, true, spread: 0f, damageSpread: 0f)
+            }
+        };
+        var hiOpticsData = new GearData
+        {
+            Name = "High Optics",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 1f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = new List<BehaviorData>
+            {
+                new TargetingSystemData { Accuracy = Constant(1f), Precision = Constant(100f), Tracking = Constant(100000f), Resolution = Constant(100f) }
+            }
+        };
+        cache.Upsert(shooterHull);
+        cache.Upsert(gunData);
+        cache.Upsert(hiOpticsData);
+        cache.FlushAsync().Wait();
+
+        var lowSettings = TestSettings(commitHorizon: 0.5f, cellSize: 1f, unaidedPrecision: 1f, unaidedAccuracy: 1f, unaidedTracking: 100000f);
+        var (items, zone) = MakeTestWorld(cache, lowSettings, modsRoot);
+        var lot = 1;
+        var targetHullRef = new CultRecordRef<ItemData>(ShipModCatalog.HullKey(shipId));
+        var target = new Ship(items, zone, new EquippableItem { Data = targetHullRef, Durability = 10000f, Lot = lot++ }, new EntitySettings());
+
+        var shooter = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Shooter"), 10000f, ref lot), new EntitySettings());
+        Assert.True(shooter.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Probe Gun"), 100f, ref lot), new int2(0, 0)));
+
+        var shooterHi = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Shooter"), 10000f, ref lot), new EntitySettings());
+        Assert.True(shooterHi.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Probe Gun"), 100f, ref lot), new int2(0, 0)));
+        Assert.True(shooterHi.TryEquip(MakeUnit(items, items.ItemData.GetByName<GearData>("High Optics"), 100f, ref lot), new int2(1, 1)));
+
+        zone.Admit(target, piloted: false);
+        zone.Admit(shooter, piloted: false);
+        zone.Admit(shooterHi, piloted: false);
+        target.Position = float3.zero;
+        target.Direction = float2(0f, 1f);
+        shooter.Position = float3(0f, 0f, 20f); // firing from bow (-Z) so arm at +X is unoccluding laterally
+        shooter.Direction = float2(0f, -1f);
+        shooterHi.Position = float3(0f, 0f, 20f);
+        shooterHi.Direction = float2(0f, -1f);
+        zone.Update(0.05f);
+
+        var lowGun = (InstantWeapon)shooter.Weapons.Single();
+        var hiGun = (InstantWeapon)shooterHi.Weapons.Single();
+
+        // Pose 1: petal flat at Y=0.
+        target.SetJointPose("hinge.arm", 0f);
+        var flatLowP = FireControl.Inspect(lowGun, shooter, target).POnHull;
+
+        // Pose 2: petal lifted +6m vertically (+90 deg). Core POnHull must NOT drop!
+        target.SetJointPose("hinge.arm", 90f);
+        var liftedLowP = FireControl.Inspect(lowGun, shooter, target).POnHull;
+        var liftedHiP = FireControl.Inspect(hiGun, shooterHi, target).POnHull;
+
+        Assert.True(liftedLowP >= flatLowP - 0.02f,
+            $"Lifting an unoccluding petal to +6m diluted POnHull from {flatLowP:F4} to {liftedLowP:F4}");
+        Assert.True(liftedHiP >= 0.98f,
+            $"High-precision aimed shot at solid Core with lifted petal had POnHull={liftedHiP:F4}, expected >= 0.98");
+    }
+
+    [Fact]
+    public void EntitySerializerPreservesWeaponGroupsAcrossInterleavedPartAndCoreEquipment()
+    {
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var hull = new HullData
+        {
+            Name = "WG MultiPart Hull",
+            Shape = SolidShape(3, 3),
+            Armor = 20f,
+            Durability = 1000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun.core", FiringArc = 360f }
+            },
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "petal.1",
+                    Shape = SolidShape(3, 3),
+                    Armor = 20f,
+                    SchematicBasis = new PartSchematicBasis { Origin = float3.zero, AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 1f }
+                }
+            }
+        };
+        var toolData = new GearData
+        {
+            Name = "Probe Tool",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        var gunData = new WeaponItemData
+        {
+            Name = "Probe Gun",
+            Hardpoint = HardpointType.Energy,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = new List<BehaviorData>
+            {
+                WeaponBehavior(10f, 50f, null, 0f, 1f, false, true, spread: 0f, damageSpread: 0f)
+            }
+        };
+        cache.Upsert(hull);
+        cache.Upsert(toolData);
+        cache.Upsert(gunData);
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache);
+        var lot = 1;
+        var ship = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("WG MultiPart Hull"), 1000f, ref lot), new EntitySettings());
+
+        // Equip Part 1 tool FIRST at interior (1,1), then Core weapon SECOND (interleaved indices 0=Part1, 1=Core).
+        Assert.True(ship.TryEquip(MakeUnit(items, items.ItemData.GetByName<GearData>("Probe Tool"), 100f, ref lot), 1, new int2(1, 1)));
+        Assert.True(ship.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Probe Gun"), 100f, ref lot), 0, new int2(0, 0)));
+        var equippedGun = ship.Equipment.Single(e => e.Data.Name == "Probe Gun");
+        ship.WeaponGroups[0].items.Add(equippedGun);
+        ship.WeaponGroups[0].weapons.Add(equippedGun.GetBehavior<Weapon>());
+
+        var packed = EntitySerializer.Copy(EntitySerializer.Pack(ship));
+        var unpacked = EntitySerializer.Unpack(items, zone, packed);
+
+        Assert.Single(unpacked.WeaponGroups[0].items);
+        Assert.Equal("Probe Gun", unpacked.WeaponGroups[0].items[0].Data.Name);
+        Assert.Single(unpacked.WeaponGroups[0].weapons);
+        Assert.NotNull(unpacked.WeaponGroups[0].weapons[0]);
+    }
+
+    [Fact]
+    public void EquippedItemAddHeatRoutesToOwningPartInsteadOfCore()
+    {
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var hull = new HullData
+        {
+            Name = "Small Core Big Part",
+            Shape = SolidShape(2, 2),
+            Armor = 20f,
+            Durability = 1000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "wing.big",
+                    Shape = SolidShape(5, 5),
+                    Armor = 20f,
+                    SchematicBasis = new PartSchematicBasis { Origin = float3.zero, AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 1f }
+                }
+            }
+        };
+        var heaterData = new GearData
+        {
+            Name = "Part Heater",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        cache.Upsert(hull);
+        cache.Upsert(heaterData);
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache);
+        var lot = 1;
+        var ship = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Small Core Big Part"), 1000f, ref lot), new EntitySettings());
+
+        // Equip on Part 1 at interior (3,3) -- strictly outside Core's 2x2 bounds!
+        Assert.True(ship.TryEquip(MakeUnit(items, items.ItemData.GetByName<GearData>("Part Heater"), 100f, ref lot), 1, new int2(3, 3)));
+        var equipped = ship.Equipment.Single(e => e.Data.Name == "Part Heater");
+        var coreTempBefore = ship.Parts[0].Temperature[0, 0];
+        var partTempBefore = ship.Parts[1].Temperature[3, 3];
+
+        equipped.AddHeat(10f);
+
+        Assert.Equal(coreTempBefore, ship.Parts[0].Temperature[0, 0], 4);
+        Assert.True(ship.Parts[1].Temperature[3, 3] > partTempBefore, "Part 1 cell (3,3) must absorb heat from its equipped item");
+    }
+
+    [Fact]
+    public void PartMountedCargoBayAndDockingBayPreservePartIndexOnUnequipAndSave()
+    {
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var hull = new HullData
+        {
+            Name = "Part Bay Hull",
+            Shape = SolidShape(1, 1), // Core too small for 2x2 bays; bays only fit on Part 1
+            Armor = 20f,
+            Durability = 1000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "pod.cargo",
+                    Shape = SolidShape(6, 4),
+                    Armor = 20f,
+                    SchematicBasis = new PartSchematicBasis { Origin = float3.zero, AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 1f }
+                }
+            }
+        };
+        var cargoData = new CargoBayData
+        {
+            Name = "Part Cargo Bay",
+            Shape = SolidShape(2, 2),
+            InteriorShape = SolidShape(2, 2),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        var dockData = new DockingBayData
+        {
+            Name = "Part Docking Bay",
+            Shape = SolidShape(2, 2),
+            InteriorShape = SolidShape(2, 2),
+            MaxSize = new int2(4, 4),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        cache.Upsert(hull);
+        cache.Upsert(cargoData);
+        cache.Upsert(dockData);
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache);
+        var lot = 1;
+        var ship = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Part Bay Hull"), 1000f, ref lot), new EntitySettings());
+
+        Assert.True(ship.TryEquip(MakeUnit(items, items.ItemData.GetByName<CargoBayData>("Part Cargo Bay"), 100f, ref lot), 1, new int2(1, 1)));
+        Assert.True(ship.TryEquip(MakeUnit(items, items.ItemData.GetByName<DockingBayData>("Part Docking Bay"), 100f, ref lot), 1, new int2(3, 1)));
+        Assert.Single(ship.CargoBays);
+        Assert.Single(ship.DockingBays);
+        Assert.Equal(1, ship.CargoBays[0].PartIndex);
+        Assert.Equal(1, ship.DockingBays[0].PartIndex);
+        Assert.Same(ship.CargoBays[0], ship.Parts[1].GearOccupancy[1, 1]);
+        Assert.Same(ship.DockingBays[0], ship.Parts[1].GearOccupancy[3, 1]);
+
+        // Pack -> Unpack must preserve both bays on Part 1.
+        var packed = EntitySerializer.Copy(EntitySerializer.Pack(ship));
+        var unpacked = EntitySerializer.Unpack(items, zone, packed);
+        Assert.Single(unpacked.CargoBays);
+        Assert.Single(unpacked.DockingBays);
+        Assert.Equal(1, unpacked.CargoBays[0].PartIndex);
+        Assert.Equal(1, unpacked.DockingBays[0].PartIndex);
+        Assert.Same(unpacked.CargoBays[0], unpacked.Parts[1].GearOccupancy[1, 1]);
+        Assert.Same(unpacked.DockingBays[0], unpacked.Parts[1].GearOccupancy[3, 1]);
+
+        // TryUnequip must clear Part 1 GearOccupancy for both bays.
+        Assert.NotNull(unpacked.TryUnequip(unpacked.CargoBays[0]));
+        Assert.NotNull(unpacked.TryUnequip(unpacked.DockingBays[0]));
+        Assert.Empty(unpacked.CargoBays);
+        Assert.Empty(unpacked.DockingBays);
+        Assert.Null(unpacked.Parts[1].GearOccupancy[1, 1]);
+        Assert.Null(unpacked.Parts[1].GearOccupancy[3, 1]);
+    }
+
+    [Fact]
+    public void EquippedItemOrientOnPartRotatesWithShipFacing()
+    {
+        var s = BuildPetalScenario(petalArmor: 100f);
+        var toolData = new GearData
+        {
+            Name = "Part Mount",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        s.Items.ItemData.Upsert(toolData);
+        s.Items.ItemData.FlushAsync().Wait();
+        var toolRef = s.Items.ItemData.RefOf<ItemData>(s.Items.ItemData.GetByName<GearData>("Part Mount"));
+        // Petal 1 uses a vertical schematic basis: AxisU=(0,0,1), AxisV=(0,1,0), Normal=(1,0,0).
+        // Construct EquippedItem on Part 1 rotated 90 deg so its local forward maps along AxisU=(0,0,1) (ship bow).
+        var itemInst = new EquippableItem { Data = toolRef, Durability = 100f, Lot = 40, Rotation = ItemRotation.Clockwise };
+        var equipped = new EquippedItem(s.Items, itemInst, new int2(0, 0), s.Target, null, partIndex: 1);
+
+        s.Target.Direction = float2(0f, 1f); // Ship faces North
+        var dirNorth = FireControl.MountDirection(equipped);
+
+        s.Target.Direction = float2(1f, 0f); // Ship faces East
+        var dirEast = FireControl.MountDirection(equipped);
+
+        Assert.True(length(dirNorth - dirEast) > 1.0f,
+            $"Part mount direction must rotate with ship facing (North={dirNorth}, East={dirEast})");
+        // Rotating ship 90 deg clockwise (North -> East) must rotate MountDirection 90 deg clockwise too.
+        Assert.True(abs(dot(dirNorth.xz, dirEast.xz)) < 0.05f,
+            $"Expected orthogonal mount directions for North vs East ship facing (North={dirNorth}, East={dirEast})");
+    }
+
+    [Fact]
+    public void ApplyDirectHit3DAppliesDamageSpreadAcrossAdjacentLanes()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-spread-{Guid.NewGuid():N}");
+        const string shipId = "mod.spread3d";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        var glb = new GlbBuilder();
+        var coreBox = glb.AddSimBox(float3(-2.5f, -0.5f, -2.5f), float3(2.5f, 0.5f, 2.5f));
+        var quad = glb.AddExhaustQuad();
+
+        glb.AddNode("map", "map", coreBox);
+        glb.AddNode("collider", "collider", coreBox);
+        glb.AddNode("shield", "shield", -1, -1, default, float3(3f, 3f, 3f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+
+        var modelPath = Path.Combine(pkgDir, "spread.glb");
+        File.WriteAllBytes(modelPath, glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "Spread 3D Hull",
+            Shape = SolidShape(5, 5),
+            Armor = 0f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 1000,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "spread.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+        var pkg = ShipModCatalog.ReadPackage(packagePath);
+
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.UpsertAsync(typeof(ShipAuthoring), pkg.Visual, ShipModCatalog.AuthoringKey(shipId)).GetAwaiter().GetResult();
+        cache.UpsertAsync(typeof(HullData), pkg.Hull, ShipModCatalog.HullKey(shipId)).GetAwaiter().GetResult();
+
+        var barData = new GearData
+        {
+            Name = "Adjacent Bar",
+            Hardpoint = HardpointType.Tool,
+            Shape = SolidShape(2, 1),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
+        };
+        var shooterHull = new HullData
+        {
+            Name = "Shooter",
+            Shape = SolidShape(3, 3),
+            Armor = 10f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 360f }
+            }
+        };
+        var spreadGunData = new WeaponItemData
+        {
+            Name = "Spread Beam",
+            Hardpoint = HardpointType.Energy,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = new List<BehaviorData>
+            {
+                WeaponBehavior(50f, 100f, null, velocity: 0f, penetration: 5f, false, true, spread: 0f, damageSpread: 2f)
+            }
+        };
+        cache.Upsert(barData);
+        cache.Upsert(shooterHull);
+        cache.Upsert(spreadGunData);
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache, modsRoot: modsRoot);
+        var lot = 1;
+        var targetHullRef = new CultRecordRef<ItemData>(ShipModCatalog.HullKey(shipId));
+        var target = new Ship(items, zone, new EquippableItem { Data = targetHullRef, Durability = 10000f, Lot = lot++ }, new EntitySettings());
+        // Place 2x1 Bar on row y=3 (adjacent to center row y=2 which the aimed ray hits).
+        Assert.True(target.TryEquip(MakeUnit(items, items.ItemData.GetByName<GearData>("Adjacent Bar"), 100f, ref lot), 0, new int2(1, 3)));
+        var bar = target.Equipment.Single(e => e.Data.Name == "Adjacent Bar");
+
+        var shooter = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Shooter"), 10000f, ref lot), new EntitySettings());
+        Assert.True(shooter.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Spread Beam"), 100f, ref lot), new int2(0, 0)));
+
+        zone.Admit(target, piloted: false);
+        zone.Admit(shooter, piloted: false);
+        target.Position = float3.zero;
+        target.Direction = float2(0f, 1f);
+        shooter.Position = float3(20f, 0f, 0f);
+        shooter.Direction = float2(-1f, 0f);
+        shooter.SetTarget(target);
+        shooter.EntityInfoGathered[target] = 1f;
+        shooter.SetIff(target, true);
+        zone.Update(0.05f);
+
+        var gun = (InstantWeapon)shooter.Weapons.Single();
+        ShotOutcome resolved = null;
+        using var sub = zone.ShotResolved.Subscribe(o => resolved = o);
+        shooter.Aim = target.Position;
+        FireControl.Fire(gun, gun.Item, shooter);
+        zone.Update(0.05f);
+
+        Assert.NotNull(resolved);
+        Assert.True(resolved.Hit);
+        Assert.True(bar.EquippableItem.Durability < 100f,
+            $"Expected DamageSpread=2 to hit adjacent Bar on row y=3, but durability remained {bar.EquippableItem.Durability}");
+    }
+
+    [Fact]
+    public void BindRejectsEdgeOnCoreBasisEvenWithoutParts()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-corebasis-{Guid.NewGuid():N}");
+        const string shipId = "mod.edgecore";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        // Flat XZ collider (Y=0 everywhere) so a vertical CoreBasis with AxisV=(0,1,0) projects with spanV=0.
+        var glb = new GlbBuilder();
+        var flatCore = glb.AddSimBox(float3(-1f, 0f, -1f), float3(1f, 0f, 1f));
+        var quad = glb.AddExhaustQuad();
+        glb.AddNode("map", "map", flatCore);
+        glb.AddNode("collider", "collider", flatCore);
+        glb.AddNode("shield", "shield", -1, -1, default, float3(2f, 2f, 2f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+        File.WriteAllBytes(Path.Combine(pkgDir, "edgecore.glb"), glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "Edge Core",
+            Shape = SolidShape(2, 2),
+            Armor = 10f,
+            Durability = 100f,
+            Mass = 10f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 100,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            CoreBasis = new PartSchematicBasis
+            {
+                Origin = float3.zero,
+                AxisU = float3(1f, 0f, 0f),
+                AxisV = float3(0f, 1f, 0f),
+                Normal = float3(0f, 0f, 1f),
+                CellSize = 1f
+            },
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "edgecore.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(packagePath));
+        Assert.Contains("CoreBasis", ex.Message);
+    }
 }
