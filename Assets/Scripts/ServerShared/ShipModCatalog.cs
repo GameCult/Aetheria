@@ -279,7 +279,7 @@ public static class ShipModCatalog
         // so a package Compose includes is one the importer's assembler can build; the exhaust emission surface and the
         // glowing radiator are meshes by that same ruling. A weapon mount and a tractor may be empties.
         foreach (var anchor in ship.Anchors)
-            if ((anchor.Role == "thruster-emitter" || anchor.Role == "radiator-mesh" || anchor.Role == "map-icon" || anchor.Role == "hull-collider") &&
+            if ((anchor.Role == "thruster-emitter" || anchor.Role == "radiator-mesh" || anchor.Role == "map-icon" || anchor.Role == "hull-collider" || anchor.Role == "hull-part") &&
                 !modelNodes[anchor.ModelNodeId].HasMesh)
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} needs a mesh, but model node {anchor.ModelNodeId} has none the importer can build.");
         foreach (var anchor in ship.Anchors)
@@ -287,6 +287,7 @@ public static class ShipModCatalog
                 throw new InvalidOperationException($"{ship.Id}: shield anchor {anchor.Id} needs three positive scale radii on model node {anchor.ModelNodeId}, with no matrix.");
         BindExhaust(hull, ship, modelNodes, modelPath);
         BindRig(ship, modelNodes);
+        BindParts(hull, ship, modelNodes, modelPath);
         CultRecordRefs.Validate(hull);
         return new Package
         {
@@ -307,7 +308,9 @@ public static class ShipModCatalog
         var model = GlbGeometry.Read(modelPath);
         foreach (var anchor in emitters)
         {
-            var hardpoint = hull.Hardpoints.FirstOrDefault(candidate => candidate.Type == HardpointType.Thruster && candidate.Transform == anchor.Id);
+            var hardpoint = (hull.Hardpoints ?? new List<HardpointData>())
+                .Concat((hull.Parts ?? new List<HullPartData>()).SelectMany(p => p.Hardpoints ?? new List<HardpointData>()))
+                .FirstOrDefault(candidate => candidate.Type == HardpointType.Thruster && candidate.Transform == anchor.Id);
             // An emitter anchor with no thruster hardpoint is already a package fault: ShipAuthoringStore.Validate (run by Read and
             // PackageOf before Bind) refuses a mount-role anchor that is not the mount of a hardpoint of its type.
             if (hardpoint == null) continue;
@@ -322,10 +325,170 @@ public static class ShipModCatalog
         }
     }
 
-    // The triangles of a GLB as the node tree places them, read for the one question the emitter rule asks: which way each
-    // face points. Float positions and normals, indices of 1, 2 or 4 bytes or none, no sparse, no compression: a model the
+    // Verifies HullData.CoreBasis (when authored) and every HullPartData mesh project with non-zero area onto
+    // both AxisU and AxisV of their PartSchematicBasis (failing Bind loudly on edge-on or degenerate projections).
+    private static void BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, string modelPath)
+    {
+        var parts = hull.Parts;
+        var hasParts = parts != null && parts.Count > 0;
+        var hasCoreBasis = hull.CoreBasis != null;
+        if (!hasParts && !hasCoreBasis) return;
+
+        var model = GlbGeometry.Read(modelPath);
+        if (hasCoreBasis)
+        {
+            var coreFrame = PartSchematicFrame.FromBasis(hull.CoreBasis);
+            var coreAnchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-collider");
+            if (coreAnchor != null)
+            {
+                var coreNode = (int)nodes[coreAnchor.ModelNodeId].Index;
+                var coreTriangles = model.LocalTrianglesSim(coreNode);
+                var coreBvh = MeshBvh.FromTriangles(coreTriangles);
+                coreBvh.ComputeBasisExtent(coreFrame, out var coreSpanU, out var coreSpanV);
+                if (!(coreSpanU > 1e-4f) || !(coreSpanV > 1e-4f))
+                    throw new InvalidOperationException($"{ship.Id}: hull Core mesh projects with zero extent onto HullData.CoreBasis (spanU={coreSpanU:F4}, spanV={coreSpanV:F4}).");
+            }
+        }
+
+        if (!hasParts) return;
+        foreach (var part in parts)
+        {
+            var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);
+            var nodeIndex = (int)nodes[anchor.ModelNodeId].Index;
+            var triangles = model.LocalTrianglesSim(nodeIndex);
+            var bvh = MeshBvh.FromTriangles(triangles);
+            var frame = PartSchematicFrame.FromBasis(part.SchematicBasis);
+            bvh.ComputeBasisExtent(frame, out var spanU, out var spanV);
+            if (!(spanU > 1e-4f) || !(spanV > 1e-4f))
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} mesh projects with zero extent onto its PartSchematicBasis (spanU={spanU:F4}, spanV={spanV:F4}).");
+        }
+    }
+
+    // Builds the immutable cached HullHitModel (static per-part local BVHs, visible mount sub-BVHs, and root-first
+    // 3D joint hierarchy) once from a validated mod package GLB.
+    public static HullHitModel BuildHitModel(HullData hull, ShipAuthoring ship, string modelPath,
+        Dictionary<string, uint> nodeIndices, float defaultCellSize = 1f)
+    {
+        var model = GlbGeometry.Read(modelPath);
+        var partList = hull.Parts ?? new List<HullPartData>();
+
+        // Order joints root-first so forward kinematics is a single linear pass.
+        var rawJoints = ship.Joints ?? new List<ShipJoint>();
+        var orderedJoints = new List<ShipJoint>(rawJoints.Count);
+        var addedJoints = new HashSet<string>(StringComparer.Ordinal);
+        while (orderedJoints.Count < rawJoints.Count)
+        {
+            var progress = false;
+            foreach (var j in rawJoints)
+            {
+                if (addedJoints.Contains(j.Id)) continue;
+                if (!string.IsNullOrEmpty(j.Parent) && !addedJoints.Contains(j.Parent)) continue;
+                orderedJoints.Add(j);
+                addedJoints.Add(j.Id);
+                progress = true;
+            }
+            if (!progress) break;
+        }
+
+        var jointIndexById = new Dictionary<string, int>(orderedJoints.Count, StringComparer.Ordinal);
+        var jointNodes = new HullHitModel.JointNode[orderedJoints.Count];
+        for (var i = 0; i < orderedJoints.Count; i++)
+        {
+            var j = orderedJoints[i];
+            jointIndexById[j.Id] = i;
+            var parentIndex = !string.IsNullOrEmpty(j.Parent) && jointIndexById.TryGetValue(j.Parent, out var pIdx) ? pIdx : -1;
+            var jWorld = model.WorldTransformGlb((int)nodeIndices[j.Id]);
+            Matrix4x4 restLocal;
+            if (parentIndex >= 0)
+            {
+                var pWorld = model.WorldTransformGlb((int)nodeIndices[orderedJoints[parentIndex].Id]);
+                restLocal = Matrix4x4.Invert(pWorld, out var pInv) ? jWorld * pInv : jWorld;
+            }
+            else
+            {
+                restLocal = jWorld;
+            }
+            jointNodes[i] = new HullHitModel.JointNode(j.Id, parentIndex, restLocal, j);
+        }
+
+        var partVolumes = new HullHitModel.PartVolume[1 + partList.Count];
+        var partNodeIdx = new int[1 + partList.Count];
+
+        // Core (PartIndex 0) from hull-collider anchor.
+        var coreAnchor = ship.Anchors.Single(a => a.Role == "hull-collider");
+        var coreNode = (int)nodeIndices[coreAnchor.ModelNodeId];
+        partNodeIdx[0] = coreNode;
+        var coreTris = model.LocalTrianglesSim(coreNode);
+        var coreFrame = hull.CoreBasis != null
+            ? PartSchematicFrame.FromBasis(hull.CoreBasis)
+            : PartSchematicFrame.DefaultCore(hull.Shape, defaultCellSize);
+        var coreWorldGlb = model.WorldTransformGlb(coreNode);
+        partVolumes[0] = new HullHitModel.PartVolume(
+            0, "core", MeshBvh.FromTriangles(coreTris), coreFrame, hull.Shape,
+            null, -1, Matrix4x4.Identity, GlbFrame.ToSimMatrix(coreWorldGlb));
+
+        var hardpointOwnerPart = new Dictionary<string, (int PartIndex, HardpointData Hardpoint)>(StringComparer.Ordinal);
+        foreach (var hp in hull.Hardpoints ?? new List<HardpointData>())
+            hardpointOwnerPart[hp.Transform] = (0, hp);
+
+        for (var i = 0; i < partList.Count; i++)
+        {
+            var part = partList[i];
+            var pIndex = i + 1;
+            var anchor = ship.Anchors.Single(a => a.Role == "hull-part" && a.Id == part.Id);
+            var node = (int)nodeIndices[anchor.ModelNodeId];
+            partNodeIdx[pIndex] = node;
+            var tris = model.LocalTrianglesSim(node);
+            var frame = PartSchematicFrame.FromBasis(part.SchematicBasis);
+            var nodeWorldGlb = model.WorldTransformGlb(node);
+            var jIdx = !string.IsNullOrEmpty(anchor.Joint) && jointIndexById.TryGetValue(anchor.Joint, out var ji) ? ji : -1;
+            Matrix4x4 restToJointGlb;
+            if (jIdx >= 0)
+            {
+                var jWorld = model.WorldTransformGlb((int)nodeIndices[anchor.Joint]);
+                restToJointGlb = Matrix4x4.Invert(jWorld, out var jInv) ? nodeWorldGlb * jInv : nodeWorldGlb;
+            }
+            else
+            {
+                restToJointGlb = nodeWorldGlb;
+            }
+            partVolumes[pIndex] = new HullHitModel.PartVolume(
+                pIndex, part.Id, MeshBvh.FromTriangles(tris), frame, part.Shape,
+                anchor.Joint, jIdx, restToJointGlb, GlbFrame.ToSimMatrix(nodeWorldGlb));
+
+            foreach (var hp in part.Hardpoints ?? new List<HardpointData>())
+                hardpointOwnerPart[hp.Transform] = (pIndex, hp);
+        }
+
+        // Visible mounted sub-BVHs (radiator-mesh, weapon-mount with mesh, thruster-emitter).
+        var mounts = new List<HullHitModel.MountVolume>();
+        foreach (var anchor in ship.Anchors)
+        {
+            if (anchor.Role != "radiator-mesh" && anchor.Role != "weapon-mount" && anchor.Role != "thruster-emitter")
+                continue;
+            if (!hardpointOwnerPart.TryGetValue(anchor.Id, out var owner)) continue;
+            var mNode = (int)nodeIndices[anchor.ModelNodeId];
+            var mTris = model.LocalTrianglesSim(mNode);
+            if (mTris.Length == 0) continue;
+
+            var mWorldGlb = model.WorldTransformGlb(mNode);
+            var pWorldGlb = model.WorldTransformGlb(partNodeIdx[owner.PartIndex]);
+            var relGlb = Matrix4x4.Invert(pWorldGlb, out var pInv) ? mWorldGlb * pInv : mWorldGlb;
+            var hpCells = owner.Hardpoint.Shape.Coordinates
+                .Select(c => owner.Hardpoint.Position + c)
+                .ToArray();
+            mounts.Add(new HullHitModel.MountVolume(
+                anchor.Id, anchor.Role, owner.PartIndex, owner.Hardpoint.Transform, hpCells,
+                MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb)));
+        }
+
+        return new HullHitModel(true, partVolumes, mounts.ToArray(), jointNodes);
+    }
+
+    // The triangles of a GLB as the node tree places them, read for emitter orientation and local-space hit BVHs.
+    // Float positions and normals, indices of 1, 2 or 4 bytes or none, no sparse, no compression: a model the
     // exporter writes. Anything else is refused as unreadable rather than guessed at.
-    private sealed class GlbGeometry
+    internal sealed class GlbGeometry
     {
         private readonly JObject _json;
         private readonly byte[] _bin;
@@ -371,6 +534,32 @@ public static class ShipModCatalog
                         if (normal.LengthSquared() > 1e-12f) yield return Vector3.Normalize(Vector3.TransformNormal(normal, normalMatrix));
             }
         }
+
+        // Local-space triangles of a GLB node converted to Sim space (X-mirrored via GlbFrame).
+        public MeshBvh.Triangle[] LocalTrianglesSim(int node)
+        {
+            var meshIndex = (int?)_json["nodes"][node]["mesh"];
+            if (meshIndex == null) return Array.Empty<MeshBvh.Triangle>();
+            var list = new List<MeshBvh.Triangle>();
+            foreach (var primitive in (JArray)_json["meshes"][meshIndex.Value]["primitives"])
+            {
+                var attributes = (JObject)primitive["attributes"];
+                if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
+                    throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
+                var positions = Vectors((int)attributes["POSITION"]);
+                var indices = primitive["indices"] == null ? Enumerable.Range(0, positions.Length).ToArray() : Indices((int)primitive["indices"]);
+                for (var i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    var v0 = GlbFrame.ToSimPoint(positions[indices[i]]);
+                    var v1 = GlbFrame.ToSimPoint(positions[indices[i + 1]]);
+                    var v2 = GlbFrame.ToSimPoint(positions[indices[i + 2]]);
+                    list.Add(new MeshBvh.Triangle(v0, v1, v2));
+                }
+            }
+            return list.ToArray();
+        }
+
+        public Matrix4x4 WorldTransformGlb(int node) => World(node);
 
         // Row-vector matrices, so a child's world is its local times its parent's world.
         private Matrix4x4 World(int node)
@@ -485,7 +674,7 @@ public static class ShipModCatalog
             if (string.Equals(above ?? "", anchor.Joint ?? "", StringComparison.Ordinal)) continue;
             throw new InvalidOperationException(anchor.Role == "radiator-mesh"
                 ? $"{ship.Id}: {anchor.Role} anchor {anchor.Id} sits under a joint in the model."
-                : $"{ship.Id}: {(anchor.Role == "weapon-mount" ? "weapon mount" : anchor.Role == "assembly-root" ? "assembly root" : "thruster emitter")} {anchor.Id} must name the nearest joint above its model node as its Joint.");
+                : $"{ship.Id}: {(anchor.Role == "weapon-mount" ? "weapon mount" : anchor.Role == "hull-part" ? "hull part" : "thruster emitter")} {anchor.Id} must name the nearest joint above its model node as its Joint.");
         }
     }
 

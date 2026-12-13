@@ -49,7 +49,29 @@ public class Thruster : Behavior, IPowerConsumer
     // Thrust at a full grant, the same stat read without the power-supply term: what a column promises. Live, like Thrust.
     public float NominalThrust => EvaluateNominalPower(_data.Thrust);
     // GameplaySettings.ThrustScale scales the push alone: it tunes how hard ships fight gravity, and turning does not.
-    public float Torque => Item == null ? 0f : -dot(normalize(_hullCenter - _itemCenter), Item.Orient(float2(1, 0)));
+    public float Torque
+    {
+        get
+        {
+            if (Item == null) return 0f;
+            float2 lever;
+            if (Item.PartIndex > 0 && Entity.HitModel != null && Item.PartIndex < Entity.HitModel.Parts.Length &&
+                Item.InsetShape != null && Item.InsetShape.Coordinates.Length > 0)
+            {
+                var frame = Entity.HitModel.Parts[Item.PartIndex].Frame;
+                var coords = Item.InsetShape.Coordinates;
+                var localSum = float3(0f, 0f, 0f);
+                for (var i = 0; i < coords.Length; i++) localSum += frame.CellCenterLocal(coords[i]);
+                var shipPos = GlbFrame.TransformPoint(localSum / coords.Length, Entity.PartToShip(Item.PartIndex));
+                lever = -float2(shipPos.x, shipPos.z);
+            }
+            else
+            {
+                lever = _hullCenter - _itemCenter;
+            }
+            return lengthsq(lever) > 1e-12f ? -dot(normalize(lever), Item.Orient(float2(1, 0))) : 0f;
+        }
+    }
 
     // Placement, fixed at construction: the hull's centre of mass and the item's own centre, both in cell space. The
     // lever (the direction from one to the other) and the facing it is dotted with are derived on every Torque read,
@@ -88,8 +110,9 @@ public class Thruster : Behavior, IPowerConsumer
         _data = data;
         var hullData = ItemManager.GetData(Entity.Hull) as HullData;
         _hullCenter = hullData.Shape.CenterOfMass;
-        var itemData = ItemManager.GetData(item.EquippableItem);
-        _itemCenter = hullData.Shape.Inset(itemData.Shape, item.Position, item.EquippableItem.Rotation).CenterOfMass;
+        _itemCenter = item.InsetShape != null && item.InsetShape.Coordinates.Length > 0
+            ? item.InsetShape.CenterOfMass
+            : (float2)item.Position;
     }
 
     public Thruster(ThrusterData data, ConsumableItemEffect item) : base(data, item)

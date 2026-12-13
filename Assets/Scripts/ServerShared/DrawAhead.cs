@@ -166,7 +166,9 @@ public static class DrawAhead
         if (known == null || known.Result == ShotResult.Miss) return drawn;
         var end = known.HasBurstPoint
             ? float3(known.BurstPoint.x, shot.FireOrigin.y, known.BurstPoint.y)
-            : Impact(known.Target, known.Cell, (float) (drawnTime - known.Target.Zone.ExactTime));
+            : known.HasHitPoint3D
+                ? Impact3D(known.Target, known.HitPartIndex, known.HitPointLocal, (float) (drawnTime - known.Target.Zone.ExactTime))
+                : Impact(known.Target, known.Cell, (float) (drawnTime - known.Target.Zone.ExactTime));
         var commit = shot.ArrivalTime - known.ArrivalIn;
         var steer = shot.ArrivalTime > commit ? saturate((time - commit) / (shot.ArrivalTime - commit)) : 1f;
         return drawn + (end - drawn) * steer;
@@ -177,6 +179,13 @@ public static class DrawAhead
     {
         var world = target.ToWorldPoint((float2) cell);
         return Carried(target, float3(world.x, target.Position.y, world.y), lead);
+    }
+
+    // The exact posed 3D hit point on the target's drawn pose.
+    public static float3 Impact3D(Entity target, int partIndex, float3 localPoint, float lead)
+    {
+        var world = GlbFrame.TransformPoint(localPoint, target.PartToWorld(partIndex));
+        return Carried(target, world, lead);
     }
 
     // A world point on the target's sim pose, moved and turned with the target for lead seconds exactly as Position and

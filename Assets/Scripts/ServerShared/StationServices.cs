@@ -60,16 +60,25 @@ public static class StationServices
     private static double RepairFraction(ItemManager items) =>
         Math.Max(items.GameplaySettings.RepairFraction, items.GameplaySettings.SellFraction);
 
-    // The worn share of the entity's armour, 0 when it is whole or has none.
+    // The worn share of the entity's armour across Core and all articulated hull parts, 0 when whole or none.
     private static double ArmourWear(Entity entity)
     {
         double max = 0, worn = 0;
-        for (var x = 0; x < entity.MaxArmor.GetLength(0); x++)
-            for (var y = 0; y < entity.MaxArmor.GetLength(1); y++)
+        var parts = entity.Parts;
+        if (parts != null)
+        {
+            for (var p = 0; p < parts.Length; p++)
             {
-                max += entity.MaxArmor[x, y];
-                worn += Math.Max(0, entity.MaxArmor[x, y] - entity.Armor[x, y]);
+                var maxArmor = parts[p].MaxArmor;
+                var armor = parts[p].Armor;
+                for (var x = 0; x < maxArmor.GetLength(0); x++)
+                    for (var y = 0; y < maxArmor.GetLength(1); y++)
+                    {
+                        max += maxArmor[x, y];
+                        worn += Math.Max(0, maxArmor[x, y] - armor[x, y]);
+                    }
             }
+        }
         return max > 0 ? worn / max : 0;
     }
 
@@ -249,7 +258,9 @@ public static class StationServices
         foreach (var gear in Gear(entity))
             if (items.GetData(gear) is EquippableItemData design && design.Durability > 0)
                 gear.Durability = design.Durability;
-        Array.Copy(entity.MaxArmor, entity.Armor, entity.MaxArmor.Length);
+        if (entity.Parts != null)
+            for (var p = 0; p < entity.Parts.Length; p++)
+                Array.Copy(entity.Parts[p].MaxArmor, entity.Parts[p].Armor, entity.Parts[p].MaxArmor.Length);
         credits -= cost;
         return true;
     }
