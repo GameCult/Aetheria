@@ -266,8 +266,6 @@ public class ActionGameManager : MonoBehaviour
     public DragObject DragObject { get; private set; }
     private Func<DragObject, bool> _endDragCallback;
 
-    private List<Story> _stories = new List<Story>();
-
     private void OnApplicationQuit()
     {
         SaveRun();
