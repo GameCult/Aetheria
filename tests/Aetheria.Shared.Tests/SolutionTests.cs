@@ -10,7 +10,7 @@ using float3 = CultMath.float3;
 
 // Controls 2 (rulings fire-on-solutions, controls-solution-subject, controls-solution-trigger): FireControl.Solution is
 // each gun's one solution against the designated target, and ArcPermitsFire is the one trigger gate over it. The
-// fixture is FireControlCut124Tests': a forward mount at the origin facing +z, the designated target 100 ahead.
+// fixture is CombatFixture's: a forward mount at the origin facing +z, the designated target 100 ahead.
 public sealed class SolutionTests : CombatFixture
 {
     private const float SolutionArc = 120f;

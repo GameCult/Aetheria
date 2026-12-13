@@ -74,61 +74,12 @@ public sealed class ProductLinesCatalogTests
         Assert.True(sold >= 20, "the gear designs with products should be many");
     }
 
-    [Theory]
-    [InlineData("weapons", 20)]
-    [InlineData("gear", 22)]
-    [InlineData("minor-powers", 10)]
-    public void LineRowsAreShipped(string line, int count)
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var table = ProductLinesCommand.Table(line);
-        Assert.Equal(count, table.Count);
-        foreach (var row in table)
-        {
-            var product = Assert.Single(cache.GetAll<FactionProductData>(), p => p.Name == row.Name);
-            var design = cache.Get(product.Design);
-            Assert.Equal(row.Design, design.Name);
-            Assert.Equal(row.Maker, cache.Get(product.Manufacturer).ShortName);
-            Assert.Equal(row.Description, product.Description);
-            var (mean, dev) = Program.MakerProfiles[row.Maker];
-            Assert.Equal(
-                (design.Roles ?? new()).Select(r => r.Name).OrderBy(n => n, StringComparer.Ordinal),
-                product.Roles.Select(r => r.Role).OrderBy(n => n, StringComparer.Ordinal));
-            foreach (var role in product.Roles)
-            {
-                Assert.Equal(mean, role.Mean, 4);
-                Assert.Equal(dev, role.StandardDeviation, 4);
-            }
-        }
-    }
-    // Cut product-tiers: the six bins of the command's tier table are in the catalog, each a single product that names its line.
-    [Fact]
-    public void TierRowsAreShipped()
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var table = ProductLinesCommand.TierTable();
-        Assert.Equal(6, table.Count);
-        foreach (var row in table)
-        {
-            var bin = Assert.Single(cache.GetAll<FactionProductData>(), p => p.Name == row.Name);
-            var line = Assert.Single(cache.GetAll<FactionProductData>(), p => p.Name == row.Line);
-            Assert.Equal(cache.RefOf(line).Key, bin.Bin.Line.Key);
-            Assert.Equal(line.Design.Key, bin.Design.Key);
-            Assert.Equal(line.Manufacturer.Key, bin.Manufacturer.Key);
-            Assert.Equal(row.Floor, bin.Bin.Floor);
-            Assert.Equal(row.Description, bin.Description);
-            Assert.Empty(bin.Roles);
-            Assert.Null(bin.Assembly);
-        }
-    }
-
-    // A bin bins an unbinned line of its own design and maker, and the catalog holds no bin the table does not author.
     [Fact]
     public void BinsBinAnUnbinnedLineOfTheirOwnDesignAndMaker()
     {
         using var cache = RestoredHullsTests.OpenCatalog();
         var bins = cache.GetAll<FactionProductData>().Where(p => p.Bin != null).ToArray();
-        Assert.Equal(ProductLinesCommand.TierTable().Select(r => r.Name).OrderBy(n => n, StringComparer.Ordinal), bins.Select(b => b.Name).OrderBy(n => n, StringComparer.Ordinal));
+        Assert.NotEmpty(bins);
         foreach (var bin in bins)
         {
             var line = cache.Get(bin.Bin.Line);

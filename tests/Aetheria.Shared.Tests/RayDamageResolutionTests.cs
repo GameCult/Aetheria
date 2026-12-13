@@ -74,7 +74,7 @@ public sealed class RayDamageResolutionTests : CombatFixture
     // ArmourFacesTheShot: only the bow half (y >= height/2) of a 1x9 hull carries a plate, penetration 0 so only
     // the impact cell can ever record a hit. For each of three facings, including one where |fx| > |fy|, the
     // shooter is repositioned so the shot's own TravelDirection is EXACTLY that facing -- the same relationship
-    // FireControlCut12Tests.TurningArmourIntoTheShotTakesItOnTheArmour uses (Direction = travelDirection exposes
+    // FireSilhouetteTests.TurningArmourIntoTheShotTakesItOnTheArmour uses (Direction = travelDirection exposes
     // the stern; Direction = -travelDirection exposes the bow), just repeated at three different WORLD
     // directions instead of one, so the bearing this produces is exactly (0,1) or (0,-1) in schematic space
     // every time (R7: the schematic frame is planar for any world facing, not only the default one) -- with no
@@ -507,7 +507,7 @@ public sealed class RayDamageResolutionTests : CombatFixture
     }
 
     // F6/12.4(b): "armour absorbs first" on one cell shared by armour and an occupying item is now pinned on
-    // the public owner, Detonate, by ABlastIsAbsorbedThroughArmourFirstPerCell in FireControlCut124Tests.cs --
+    // the public owner, Detonate, by ABlastIsAbsorbedThroughArmourFirstPerCell in BlastAndFuseTests.cs --
     // this superseded AbsorbSpendsArmourBeforeTheItemOnTheSameCell, which called the now-deleted Entity.Absorb
     // directly (docs/fire-control-cut.md, "Absorption order").
 

@@ -23,7 +23,27 @@ public sealed partial class RunStartTests : IDisposable
 {
     private const uint GalaxySeed = 1;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-runstart-" + Guid.NewGuid().ToString("N"));
+    private sealed class Baseline
+    {
+        public readonly byte[] CatalogBytes;
+        public readonly AuthoredSettings Authored;
+        public readonly string StartingHull;
+
+        public Baseline()
+        {
+            var repo = TestCatalog.FindRepoRoot();
+            CatalogBytes = File.ReadAllBytes(TestCatalog.Repo);
+            Authored = AuthoredSettings.Load(repo);
+            StartingHull = File.ReadLines(Path.Combine(repo, "Assets", "Resources", "Settings.asset"))
+                .Select(line => Regex.Match(line, @"^  StartingHullName: (.+)$"))
+                .First(match => match.Success).Groups[1].Value.Trim();
+        }
+    }
+
+    private static readonly Lazy<Baseline> SharedBaseline = new Lazy<Baseline>(() => new Baseline());
+
+    private readonly TempDirectory _temp = new TempDirectory();
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly Galaxy _galaxy;
@@ -34,45 +54,31 @@ public sealed partial class RunStartTests : IDisposable
 
     public RunStartTests()
     {
-        var repo = FindRepoRoot();
-        Directory.CreateDirectory(_root);
+        var baseline = SharedBaseline.Value;
         var catalog = Path.Combine(_root, "Aetheria.cc");
-        File.Copy(TestCatalog.Repo, catalog);
+        File.WriteAllBytes(catalog, baseline.CatalogBytes);
 
-        // A registry scoped to the shipped assembly's own [CultDocument] types, as RestoredHullsTests composes it, so
-        // this test assembly's own documents never reach the real catalog's validation.
         _cache = new CultCache(TestCatalog.Registry());
         _cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
         _cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(_root, "run.cc")), AetheriaStores.RunTypes);
 
-        var authored = AuthoredSettings.Load(repo);
-        _zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
-        _planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
+        _zoneSettings = baseline.Authored.Read<ZoneGenerationSettings>("ZoneSettings");
+        _planetSettings = baseline.Authored.Read<PlanetSettings>("PlanetSettings");
         var tutorial = TestCasts.Wide;
-        _galaxy = new Galaxy(tutorial, authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+        _galaxy = new Galaxy(tutorial, baseline.Authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
             _cache, _ => { }, null, GalaxySeed);
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RestoredHullsTests.PinnedFlight(authored.Read<GameplaySettings>("GameplaySettings")), _ => { });
+        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RestoredHullsTests.PinnedFlight(baseline.Authored.Read<GameplaySettings>("GameplaySettings")), _ => { });
         _protagonist = _galaxy.ResolveFaction(tutorial.ProtagonistFaction);
-
-        // GameSettings.StartingHullName is a plain field of the Unity settings object, not a ServerShared subtree
-        _startingHull = File.ReadLines(Path.Combine(repo, "Assets", "Resources", "Settings.asset"))
-            .Select(line => Regex.Match(line, @"^  StartingHullName: (.+)$"))
-            .First(match => match.Success).Groups[1].Value.Trim();
+        _startingHull = baseline.StartingHull;
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
-    internal static string FindRepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj")))
-                return dir.FullName;
-        throw new DirectoryNotFoundException("Run from inside the Aetheria repository.");
-    }
+    internal static string FindRepoRoot() => TestCatalog.FindRepoRoot();
 
     // The fixture galaxy's arena, with or without its generated ships and turrets.
     private Zone Arena(bool ambient) =>

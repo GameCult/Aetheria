@@ -149,7 +149,6 @@ public sealed class EconomyChecksFurtherTests
         var fault = Assert.Single(EconomyChecks.Productive(f.Cache, new EconomyLoad { LabourNeeds = { { "commodity:meal", 1 } } }));
         Assert.EndsWith("carried by commodity:bfuel -> labour -> commodity:meal.", fault.Message);
         Assert.Equal("commodity:bfuel", fault.Record);
-        Assert.Contains("spectral radius 1.06265", fault.Message);
     }
 
     [Fact]

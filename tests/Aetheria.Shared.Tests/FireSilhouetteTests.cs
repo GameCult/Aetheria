@@ -134,7 +134,7 @@ public sealed class FireSilhouetteTests : CombatFixture
     // Stryker survivors: CommitProbability's own product (PFire * pDeviation * PSpread * pOnHull) was only
     // ever exercised with pDeviation exactly 1 (a stationary target relative to its fire-time projection),
     // which makes "* pDeviation" and "/ pDeviation" (and boundary flips around 0) indistinguishable. A
-    // synthetic PendingShot (bypassing Fire, the same convention FireControlCut9Tests.FireSynthetic uses)
+    // synthetic PendingShot (bypassing Fire, the same convention FireControlTargetingTests.FireSynthetic uses)
     // pins every factor to a distinct, non-1 value and checks the exact product against an independent
     // recomputation.
     [Fact]

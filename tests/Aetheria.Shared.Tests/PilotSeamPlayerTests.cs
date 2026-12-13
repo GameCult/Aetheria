@@ -279,7 +279,7 @@ public sealed partial class RunStartTests
 
     // The player's switches are presses on its command too: each flips at the next step, two in a step cancel, and none is
     // replayed. (The Longinus has no shield: the shield switch is pinned on a shielded
-    // target in FireControlCut124Tests below, and here its press is a no-op.)
+    // target in WeaponAndPilotControlTests, and here its press is a no-op.)
     [Fact]
     public void PlayerSwitchesArePressesAtTheStep()
     {

@@ -528,7 +528,7 @@ public sealed class BlastAndFuseTests : CombatFixture
     }
 
     // ABlastDamagesTheCellsNearestIt. This succeeds SplashDamagesTheSideTheBlastCameFrom
-    // (FireControlCut11Tests.cs) and SplashIsDirectional (FireControlCut4Tests.cs). Kills: a flip of
+    // Kills: a flip of
     // ToSchematicPoint's right axis, an x/y swap, and a missing `/ SchematicCellSize`.
     [Theory]
     [InlineData(0f, 1f)]

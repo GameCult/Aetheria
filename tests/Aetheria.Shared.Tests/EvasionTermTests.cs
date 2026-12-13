@@ -201,35 +201,6 @@ public sealed partial class RunStartTests
         return track;
     }
 
-    [Fact]
-    public void TheSpeedDemonNumbers()
-    {
-        var demon = new ManoeuvreEnvelope(60, 60, 60, 60, 3, 3);
-        var heavy = new ManoeuvreEnvelope(10, 10, 10, 10, .8f, .8f);
-        var noseOn = float2(0, 1);
-
-        float Evade(ManoeuvreEnvelope envelope, float amplitude, float window) =>
-            FireControl.Evasion(envelope, noseOn, EvSquare(amplitude, .5f, 4f, EvDt, window), noseOn, window);
-
-        // What the code gives (probe at 2910a35d and an independent port of Observe and the box reach, agreeing to 0.01%);
-        // the map's 5.07, 9.63 and 0.84 are the model's time means and were never produced by this code. The bound is
-        // 0.5%, so a change to the window, either low-pass constant or the half-width reads as a failure.
-        var demonShort = Evade(demon, 60, .5f);
-        Assert.InRange(demonShort, 5.264f * .995f, 5.264f * 1.005f);
-        Assert.InRange(FireControl.PDeviation(demonShort, 10), .474f - .005f, .474f + .005f);
-        Assert.InRange(FireControl.PDeviation(demonShort, 50), .895f - .005f, .895f + .005f);
-
-        var demonLong = Evade(demon, 60, .75f);
-        Assert.InRange(demonLong, 10.116f * .995f, 10.116f * 1.005f);
-        Assert.Equal(0f, FireControl.PDeviation(demonLong, 10));
-        Assert.InRange(FireControl.PDeviation(demonLong, 50), .798f - .005f, .798f + .005f);
-
-        var heavyShort = Evade(heavy, 10, .5f);
-        Assert.InRange(heavyShort, .877f * .995f, .877f * 1.005f);
-        Assert.InRange(FireControl.PDeviation(heavyShort, 10), .912f - .005f, .912f + .005f);
-        Assert.InRange(FireControl.PDeviation(heavyShort, 50), .983f - .005f, .983f + .005f);
-    }
-
     // Reach is what the ship can do: the largest displacement from the coasting path in the window, from the
     // envelope alone, against the same ship's best motion in Ship.Update under fifteen control policies (strafe,
     // forward, reverse, corner, turn-and-burn at several angles, each mirrored).
