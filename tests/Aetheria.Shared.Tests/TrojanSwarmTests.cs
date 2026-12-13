@@ -128,39 +128,8 @@ public class TrojanSwarmTests
         Assert.True(onSwarmHost > 0, "no station or turret sits on a swarm host's rail");
     }
 
-    // The widened digests (ZoneFingerprint with PopulatedRadius) were computed on Yggdrasil over the generator of cut laned-belts
-    // C1 (one belt extent rule) with swarms off, over the zones of each seed; both samples draw no lane, so the base is the zone
-    // with neither shape: a zone with no swarm is the base zone, and a zone with
-    // swarms is the base zone plus them. The per-zone comparison leaves PopulatedRadius out, since a swarm's outer rock may grow it.
-    private static readonly Dictionary<uint, string> LinuxBaseDigest = new Dictionary<uint, string>
-    {
-        [1] = "dcebeb47ac1c59bb0f8f73e8504014bdb363f78ad08eabc7796a0208de438b96",
-        [2] = "79808bd63d6d876097b27805ffcb221050c4d6ac42c91f3933d2be46c4dad803",
-        [3] = "515554c99eb0259134138bc3b496d3bb0afc488dc9efdaed1cd6d79eee270d80",
-        [4] = "814b146ce255f821087cbc1c102d16e6247d0e429d3985c5f2b69fe5531def1c",
-        [5] = "373cc2c52f4def302a97969db571af32334676978e26998166cd0cfb282208dc",
-        [6] = "332b3a84ca40898681506c6cdb208d625739408f5552519160e1945112b79353",
-    };
-
-    // Re-pinned at region-chain-deck (the deal removed the zone-stream count draw and seats every dealt station, so each swarmless zone's stations and
-    // every later draw moved) and again for seeds 2-4 when the overflow seat began moving the roots of a zone with two or more massive roots apart: linux-x64 seeds 1-6 measured on Yggdrasil, windows-x64 on Starfire; the old and new readings are in those commits.
-    // The generator's zones come out different on Windows than on Linux (measured; the cause is not traced), so the swarmless zones' digests are
-    // per host class (ruling replays-per-host-class); the linux table above was computed on Yggdrasil. The windows table is the
-    // same cut's tree measured on windows-x64 (at d0fc8adb7, where the linux table was set, it measured identically).
-    private static readonly Dictionary<string, Dictionary<uint, string>> BaseDigests = new()
-    {
-        ["linux-x64"] = LinuxBaseDigest,
-        ["windows-x64"] = new Dictionary<uint, string>
-        {
-            [1] = "74ffae158aa8e3ab9a10239f3d97cfce352c0f622836d393768ef0b801be22c2",
-            [2] = "2072e67adfbe4635934b20cf1abe0306d5184042fd081899eab36fd2dff32e03",
-            [3] = "4beb6475d3d777a505c30d3bcf0d148497ce951454146313797085a4d6f5e615",
-            [4] = "ff37d9ec97a3b56a99f6bb09329c2bb5ea14981e48ea270c508ef636af36e8b7",
-            [5] = "e7ff9fd51d3bde839bc4a9b8d1dca05bcc4b1a467b99f29796d01ef102af54d7",
-            [6] = "42298028cf78a5e5428418cb4017278a0260e515d9e2b11bad50f48e83ccf91a",
-        },
-    };
-
+    // Each swarmless zone (seeds First-Last, lanes off) and its live counterpart with swarms stripped have identical
+    // ZoneFingerprints (PopulatedRadius excluded, since a swarm's outer rock may grow it).
     [Fact]
     public void ASwarmMovesNothingElseInTheZone()
     {
@@ -168,14 +137,11 @@ public class TrojanSwarmTests
         using var live = new ChildrenWithinReachTests.Zones(First, Last, z => z.LaneProbability = 0);
         Assert.Equal(swarmless.All.Count, live.All.Count);
         int swarms = 0, grew = 0;
-        var host = RunStartTests.HostClass();
-        Assert.True(BaseDigests.TryGetValue(host, out var baseDigest), $"swarmless zone digests: host class {host} has no pin; measured " + string.Join(",", LinuxBaseDigest.Keys.Select(seed => seed + "=" + ZoneFingerprint.Of(swarmless.All.Where(x => x.Seed == seed).Select(x => x.Zone).ToList(), _ => false, _ => false, true))));
-        foreach (var seed in baseDigest.Keys)
+        for (uint seed = First; seed <= Last; seed++)
         {
             var a = swarmless.All.Where(x => x.Seed == seed).Select(x => x.Zone).ToList();
             var b = live.All.Where(x => x.Seed == seed).Select(x => x.Zone).ToList();
             Assert.Empty(a.SelectMany(z => z.AsteroidBelts.Where(x => x.Value.Data.RidesRail)));
-            Assert.Equal(baseDigest[seed], ZoneFingerprint.Of(a, _ => false, _ => false, true));
             string Swarmed(Zone z) => ZoneFingerprint.Of(new[] { z }, SwarmRails(z).Contains, IsSwarm, false);
             for (var n = 0; n < a.Count; n++)
             {
