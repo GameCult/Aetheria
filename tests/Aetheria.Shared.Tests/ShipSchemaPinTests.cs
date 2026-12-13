@@ -34,18 +34,31 @@ public sealed class ShipSchemaPinTests
         Assert.Equal(taken.Length, taken.Distinct().Count());
     }
 
-    // HullData.Assemblies and AssemblyData's members are wire contract: a file written with them must decode on every later build.
+    // Key 34 was retired when subregion-carving Assemblies were replaced by per-part HullData.Parts (Key 35) and CoreBasis (Key 36).
     [Fact]
-    public void AssembliesAreHullKey34AndAssemblyDataKeysZeroToSeven()
+    public void HullPartsAreKey35CoreBasisIsKey36AndRetiredKey34IsNotReused()
     {
-        Assert.Equal(34, KeyOf(typeof(HullData), nameof(HullData.Assemblies)));
-        var keys = new[]
+        Assert.DoesNotContain(typeof(HullData).GetMembers(BindingFlags.Public | BindingFlags.Instance),
+            member => member.GetCustomAttribute<KeyAttribute>()?.IntKey == 34);
+        Assert.Equal(35, KeyOf(typeof(HullData), nameof(HullData.Parts)));
+        Assert.Equal(36, KeyOf(typeof(HullData), nameof(HullData.CoreBasis)));
+
+        var partKeys = new[]
         {
-            nameof(AssemblyData.Id), nameof(AssemblyData.Position), nameof(AssemblyData.Shape), nameof(AssemblyData.Pivot),
-            nameof(AssemblyData.Min), nameof(AssemblyData.Max), nameof(AssemblyData.Slew), nameof(AssemblyData.ElementId)
+            nameof(HullPartData.Id), nameof(HullPartData.Shape), nameof(HullPartData.Hardpoints), nameof(HullPartData.Armor),
+            nameof(HullPartData.Slew), nameof(HullPartData.SchematicBasis), nameof(HullPartData.UiOffset), nameof(HullPartData.ElementId)
         };
-        Assert.Equal(Enumerable.Range(0, keys.Length), keys.Select(member => KeyOf(typeof(AssemblyData), member)));
-        Assert.Equal(keys.Length, typeof(AssemblyData).GetMembers(BindingFlags.Public | BindingFlags.Instance)
+        Assert.Equal(Enumerable.Range(0, partKeys.Length), partKeys.Select(member => KeyOf(typeof(HullPartData), member)));
+        Assert.Equal(partKeys.Length, typeof(HullPartData).GetMembers(BindingFlags.Public | BindingFlags.Instance)
+            .Count(member => member.GetCustomAttribute<KeyAttribute>() != null));
+
+        var basisKeys = new[]
+        {
+            nameof(PartSchematicBasis.Origin), nameof(PartSchematicBasis.AxisU), nameof(PartSchematicBasis.AxisV),
+            nameof(PartSchematicBasis.Normal), nameof(PartSchematicBasis.CellSize)
+        };
+        Assert.Equal(Enumerable.Range(0, basisKeys.Length), basisKeys.Select(member => KeyOf(typeof(PartSchematicBasis), member)));
+        Assert.Equal(basisKeys.Length, typeof(PartSchematicBasis).GetMembers(BindingFlags.Public | BindingFlags.Instance)
             .Count(member => member.GetCustomAttribute<KeyAttribute>() != null));
     }
 

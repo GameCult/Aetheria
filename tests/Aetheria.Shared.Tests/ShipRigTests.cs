@@ -175,7 +175,7 @@ public sealed class ShipRigTests : IDisposable
         ship = Armed("j");
         ship.Visual.Joints.Add(Joint("j", null, (Up, -180f, 180f)));
         ship.Visual.Anchors.Single(anchor => anchor.Id == "g0.muzzle").Joint = "j";
-        Assert.Contains("only a weapon mount, a thruster emitter or an assembly root rides one", Refusal(ship));
+        Assert.Contains("only a weapon mount, a thruster emitter or a hull part rides one", Refusal(ship));
 
         var thruster = Thrusting((null, 90f, "ghost"));
         Assert.Contains("thruster-emitter anchor t0 names an unknown joint", Refusal(thruster));
@@ -247,29 +247,46 @@ public sealed class ShipRigTests : IDisposable
     private static Node[] Reparent(string name, string parent) =>
         RigNodes.Select(node => node.Name == name ? node with { Parent = parent } : node).ToArray();
 
-    // The assembly "A": the gun's cell is its region, its root anchor "aroot" names joint arm, which sweeps the assembly's whole arc.
-    private static void WithAssembly(ShipParts ship)
+    // The hull part "A": carries the gun hardpoint on its own local 1x1 schematic; its hull-part anchor "aroot" names joint arm.
+    private static void WithHullPart(ShipParts ship)
     {
         var arm = ship.Visual.Joints.Single(joint => joint.Id == "arm");
         (arm.Min[0], arm.Max[0]) = (-90f, 90f);
         var gun = ship.Hull.Hardpoints.Single(hardpoint => hardpoint.Transform == "gun");
-        var region = new Shape(1, 1);
-        region.Cells[0, 0] = true;
-        ship.Hull.Assemblies.Add(new AssemblyData { Id = "A", Position = gun.Position, Shape = region, Min = -60f, Max = 60f, Slew = 30f });
-        ship.Visual.Anchors.Add(new ShipAnchor { Id = "A", Role = "assembly-root", ModelNodeId = "aroot", Joint = "arm" });
+        ship.Hull.Hardpoints.Remove(gun);
+        gun.Position = new int2(0, 0);
+        var partShape = new Shape(1, 1);
+        partShape.Cells[0, 0] = true;
+        ship.Hull.Parts.Add(new HullPartData
+        {
+            Id = "A",
+            Shape = partShape,
+            Hardpoints = new List<HardpointData> { gun },
+            Armor = 20f,
+            Slew = 30f,
+            SchematicBasis = new PartSchematicBasis
+            {
+                Origin = new float3(0f, 0f, 0f),
+                AxisU = new float3(1f, 0f, 0f),
+                AxisV = new float3(0f, 0f, 1f),
+                Normal = new float3(0f, 1f, 0f),
+                CellSize = 1f
+            }
+        });
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "A", Role = "hull-part", ModelNodeId = "aroot", Joint = "arm" });
     }
 
-    private static readonly Node[] AssemblyNodes = RigNodes.Append(new Node("aroot", "aroot", "arm")).ToArray();
+    private static readonly Node[] HullPartNodes = RigNodes.Append(new Node("aroot", "aroot", "arm", Mesh: true)).ToArray();
 
-    // Bind's nearest-joint rule applies to an assembly's root as it does to a mount (Soul s1 B1-B4).
+    // Bind's nearest-joint rule applies to a hull part anchor as it does to a mount.
     [Fact]
-    public void BindHoldsAnAssemblyRootToTheNearestJointAboveItsNode()
+    public void BindHoldsAHullPartToTheNearestJointAboveItsNode()
     {
-        ShipModCatalog.ReadPackage(Package(WithAssembly, AssemblyNodes));
-        const string rule = "assembly root A must name the nearest joint above its model node as its Joint";
-        Assert.Contains(rule, BindRefusal(Package(WithAssembly, AssemblyNodes.Select(node => node.Name == "aroot" ? node with { Parent = null } : node).ToArray())));
-        Assert.Contains(rule, BindRefusal(Package(WithAssembly, AssemblyNodes.Select(node => node.Name == "aroot" ? node with { Parent = "elbow" } : node).ToArray())));
-        Assert.Contains(rule, BindRefusal(Package(ship => { WithAssembly(ship); ship.Visual.Anchors.Single(anchor => anchor.Id == "A").Joint = "elbow"; }, AssemblyNodes)));
+        ShipModCatalog.ReadPackage(Package(WithHullPart, HullPartNodes));
+        const string rule = "hull part A must name the nearest joint above its model node as its Joint";
+        Assert.Contains(rule, BindRefusal(Package(WithHullPart, HullPartNodes.Select(node => node.Name == "aroot" ? node with { Parent = null } : node).ToArray())));
+        Assert.Contains(rule, BindRefusal(Package(WithHullPart, HullPartNodes.Select(node => node.Name == "aroot" ? node with { Parent = "elbow" } : node).ToArray())));
+        Assert.Contains(rule, BindRefusal(Package(ship => { WithHullPart(ship); ship.Visual.Anchors.Single(anchor => anchor.Id == "A").Joint = "elbow"; }, HullPartNodes)));
     }
 
     [Fact]
