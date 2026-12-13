@@ -225,7 +225,6 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 14255052}
-  - component: {fileID: 14255053}
   m_Layer: 5
   m_Name: Local Screen
   m_TagString: Untagged
@@ -254,23 +253,6 @@ RectTransform:
   m_AnchoredPosition: {x: 0, y: -34}
   m_SizeDelta: {x: -64, y: -132}
   m_Pivot: {x: 0.5, y: 0.5}
---- !u!114 &14255053
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 14255051}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 94223b4e7b954df47a5400f0e7be80c1, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  ContinueTrigger: {fileID: 708838807}
-  Output: {fileID: 2118604532}
-  ChoiceParent: {fileID: 1225245880}
-  ChoicePrefab: {fileID: 3888200829196937933, guid: 18da8be52a78cd34e964e16bf36a5aab,
-    type: 3}
 --- !u!1 &19222411
 GameObject:
   m_ObjectHideFlags: 0

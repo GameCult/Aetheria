@@ -9,8 +9,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Cinemachine;
-using Ink;
-using Ink.Runtime;
 using MessagePack;
 using Newtonsoft.Json;
 using TMPro;
@@ -268,8 +266,6 @@ public class ActionGameManager : MonoBehaviour
     public DragObject DragObject { get; private set; }
     private Func<DragObject, bool> _endDragCallback;
 
-    private List<Story> _stories = new List<Story>();
-
     private void OnApplicationQuit()
     {
         SaveRun();
@@ -320,8 +316,6 @@ public class ActionGameManager : MonoBehaviour
             CultCache, PendingScenario != null ? new ProvenanceLedger() : RunSave.Lots(CultCache),
             Settings.GameplaySettings, Debug.Log);
         ZoneRenderer.ItemManager = ItemManager;
-        
-        // TODO: Process Stories
 
         #region Input Handling
 
