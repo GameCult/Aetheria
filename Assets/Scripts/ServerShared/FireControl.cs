@@ -6,6 +6,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using CultMath;
 using GameCult.Caching;
 using static CultMath.math;
@@ -358,6 +359,13 @@ public static class FireControl
     {
         var travel = TravelDirection(weapon, source, target);
         var evasion = Evasion(target, travel);
+        var settings = source.ItemManager.GameplaySettings;
+        if (target.HitModel is { Is3DPosed: true })
+        {
+            var sil3d = PresentedSilhouette3D(target, targetHull, aim.Item, aim.Mount, travel, precision, null);
+            var pSpread3d = PSpread(weapon.Spread, sil3d.Span, range, settings.SchematicCellSize);
+            return (sil3d, pSpread3d, evasion);
+        }
         var bearing = Bearing(target, travel);
         var buffer = ArrayPool<Interval>.Shared.Rent(targetHull.Shape.Coordinates.Length);
         float pSpread;
@@ -365,7 +373,6 @@ public static class FireControl
         try
         {
             sil = Silhouette(target, targetHull, aim.Item, bearing, precision, buffer, aim.Mount);
-            var settings = source.ItemManager.GameplaySettings;
             pSpread = PSpread(weapon.Spread, sil.Span, range, settings.SchematicCellSize);
         }
         finally
@@ -987,8 +994,11 @@ public static class FireControl
     public static float CommitProbability(PendingShot shot, float now, out Silhouette sil) =>
         CommitProbability(shot.Source?.Zone, shot, now, out sil);
 
+    private static float CommitProbability(Zone zone, PendingShot shot, float now, out Silhouette sil) =>
+        CommitProbability(zone, shot, now, out sil, null);
+
     // Mining Cut 4b: a rock's price is PFire x PDeviation x PSpread(span 2R) x the disc's mass; it reads no hull.
-    private static float CommitProbability(Zone zone, PendingShot shot, float now, out Silhouette sil)
+    private static float CommitProbability(Zone zone, PendingShot shot, float now, out Silhouette sil, List<PresentedHitBin3D> hitBins3d)
     {
         sil = default;
         if (shot.Target == null && shot.Chunk == null) return 0f;
@@ -1003,10 +1013,16 @@ public static class FireControl
             return p * PSpread(shot.Spread, span, shot.FireRange, zone.SchematicCellSize) * mass;
         }
 
-        var bearing = Bearing(shot.Target, shot.TravelDirection);
         var hullData = shot.Target.ItemManager.GetData(shot.Target.Hull) as HullData;
-        sil = Silhouette(shot.Target, hullData, shot.Aimed, bearing, shot.Precision, null, shot.AimedMount);
         var settings = shot.Target.ItemManager.GameplaySettings;
+        if (shot.Target.HitModel is { Is3DPosed: true })
+        {
+            sil = PresentedSilhouette3D(shot.Target, hullData, shot.Aimed, shot.AimedMount, shot.TravelDirection, shot.Precision, hitBins3d);
+            return p * PSpread(shot.Spread, sil.Span, shot.FireRange, settings.SchematicCellSize) * sil.POnHull;
+        }
+
+        var bearing = Bearing(shot.Target, shot.TravelDirection);
+        sil = Silhouette(shot.Target, hullData, shot.Aimed, bearing, shot.Precision, null, shot.AimedMount);
         return p * PSpread(shot.Spread, sil.Span, shot.FireRange, settings.SchematicCellSize) * sil.POnHull;
     }
 
@@ -1016,24 +1032,10 @@ public static class FireControl
         // poses of this tick (R4); Apply performs it.
         if (shot.DeliveredAtCommit) return CommitBurst(zone, ref shot, now);
 
-        // Cut 6b, 6.1 (Soul finding 6): a shot's dice belong to the shot, not to whatever else happened to
-        // draw from the engine-wide shared generator first. A pure function of (zone identity, shot id) --
-        // the `| 1u` guards
-        // the degenerate zero seed -- so two runs of the same fight from the same galaxy seed roll identically
-        // no matter what the UI drew from the shared stream in between. This generator is local and dies with
-        // the call: nothing outside Commit may seed or advance a combat draw, and Commit may not read or write
-        // a shared stream.
-        // 9.1 (docs/fire-control-cut.md): the per-shot seed is unchanged -- a pure function of
-        // (zone identity, shot id), Cut 6b's own rule -- but CultMath.Random draws only one xorshift
-        // round for NextFloat's first call, and one round does not diffuse a seed that differs from its
-        // neighbours only in ShotId's low bits. Unmixed, every zone's first draw was a near-constant
-        // function of ShotId (measured span ~0.125), making a shot a step function of p fixed at zone
-        // creation, not a roll (Soul C1). SimulationDice.Mix is a standard fmix32 finalizer (MurmurHash3): this is
-        // a caller's obligation, not a CultMath defect -- seeding xorshift with a structured value and
-        // drawing once is the documented way to get a correlated first output, and a follow-up to give
-        // CultMath.Random a mixed-seed entry point of its own is recorded for a separate CultLib cut.
         var random = new Random(SimulationDice.Mix((zone.CombatSeed * 2654435761u) ^ (uint) shot.ShotId | 1u));
-        var p = CommitProbability(zone, shot, now, out var sil);
+        var is3DTarget = shot.Chunk == null && shot.Target?.HitModel is { Is3DPosed: true };
+        var hitBins3d = is3DTarget ? new List<PresentedHitBin3D>(64) : null;
+        var p = CommitProbability(zone, shot, now, out var sil, hitBins3d);
 
         var hit = p > 0f && random.NextFloat() < p;
         var cell = int2.zero;
@@ -1041,44 +1043,51 @@ public static class FireControl
         var lateral = 0f;
         var shielded = false;
         var shieldBroken = false;
+        var hitPartIndex = 0;
+        var hitPointLocal = float3.zero;
+        var hasHitPoint3D = false;
+        var committedHitShipLocal = float3.zero;
+        CommittedHit3D[] committedHits3D = null;
 
         // A rock hit has no lane and no shield: Cell, Bearing and Lateral stay zero (Apply wears the rock).
         if (hit && shot.Chunk == null)
         {
-            // Cut 12.2: the same silhouette pOnHull drew its mass from -- same bearing (live, at this commit
-            // tick), same sigma (the frozen Precision). A shot that passed the roll always lands on metal (R3:
-            // one roll decides damage; the off-hull share was already priced into that roll, not resolved here
-            // as a second stage). The lateral draw picks where along the shadow the shot lands; Lane converts
-            // that (bearing, lateral) pair into the actual cell -- only the first element (the impact cell,
-            // nearest the shooter's side) is used here; the rest of the lane is 12.3's armour march.
             bearing = Bearing(shot.Target, shot.TravelDirection);
-            lateral = LateralDraw(sil, random.NextFloat());
-
-            var hullData = shot.Target.ItemManager.GetData(shot.Target.Hull) as HullData;
-            var buffer = ArrayPool<LaneCell>.Shared.Rent(hullData.Shape.Coordinates.Length);
-            try
+            if (is3DTarget)
             {
-                var count = Lane(hullData, bearing, lateral, buffer);
-                // R3: a hit that passed its roll always lands on metal. With LateralDraw's half-open clamp,
-                // the drawn `lateral` always falls strictly inside the interval sil.POnHull priced, so Lane
-                // must find at least one occupied cell -- an empty lane here is not a miss to fall back on
-                // silently (that would put a hit marker on (0,0), which may not even be occupied); it is proof
-                // the draw and the lane have drifted apart.
-                if (count == 0)
+                if (hitBins3d == null || hitBins3d.Count == 0)
                     throw new InvalidOperationException(
-                        $"shot {shot.ShotId}: Lane found no occupied cell at bearing {bearing} lateral {lateral} " +
-                        "after a hit passed its roll -- LateralDraw and Lane have drifted apart (R3).");
-                cell = buffer[0].Cell;
+                        $"shot {shot.ShotId}: PresentedSilhouette3D found no hit bin after a hit passed its roll (R3).");
+
+                var picked = DrawHitBin3D(hitBins3d, sil.POnHull, random.NextFloat());
+                committedHits3D = TraceShot3D(shot.Target, picked.RayOriginWorld, picked.RayDirWorld, picked.RayMaxDist,
+                    out hitPartIndex, out cell, out hitPointLocal, out committedHitShipLocal);
+                if (committedHits3D.Length == 0)
+                    throw new InvalidOperationException(
+                        $"shot {shot.ShotId}: TraceShot3D found no occupied cell on committed 3D ray (R3).");
+                hasHitPoint3D = true;
             }
-            finally
+            else
             {
-                ArrayPool<LaneCell>.Shared.Return(buffer);
+                lateral = LateralDraw(sil, random.NextFloat());
+
+                var hullData = shot.Target.ItemManager.GetData(shot.Target.Hull) as HullData;
+                var buffer = ArrayPool<LaneCell>.Shared.Rent(hullData.Shape.Coordinates.Length);
+                try
+                {
+                    var count = Lane(hullData, bearing, lateral, buffer);
+                    if (count == 0)
+                        throw new InvalidOperationException(
+                            $"shot {shot.ShotId}: Lane found no occupied cell at bearing {bearing} lateral {lateral} " +
+                            "after a hit passed its roll -- LateralDraw and Lane have drifted apart (R3).");
+                    cell = buffer[0].Cell;
+                }
+                finally
+                {
+                    ArrayPool<LaneCell>.Shared.Return(buffer);
+                }
             }
 
-            // Q12-9 = A (docs/fire-control-cut.md): Commit decides no shield for a shot that carries a fuse --
-            // Detonate decides every blast's shields live, at detonation, the host included, charged the
-            // entity's own covered share. A direct hit (Fuse == null) is unchanged: Commit still decides it here,
-            // on the whole frozen Damage.
             if (shot.Fuse == null)
             {
                 var shield = shot.Target.Shield;
@@ -1088,12 +1097,17 @@ public static class FireControl
             }
         }
 
-        // A proximity round detonates at its burst point whether or not the roll hit, so a roll that missed is a
-        // Burst, not a Miss: the outcome types what happened, and the HUD must not call a real explosion a miss. A
-        // contact or delayed round detonates only on a hit, so its miss stays a Miss.
         var proximity = shot.Fuse == WeaponFuse.Proximity;
         var outcome = MakeOutcome(shot, hit ? ShotResult.Hit : proximity ? ShotResult.Burst : ShotResult.Miss,
             shielded, shieldBroken, cell, bearing, lateral, now);
+        if (hasHitPoint3D)
+        {
+            outcome.HitPartIndex = hitPartIndex;
+            outcome.HitPointLocal = hitPointLocal;
+            outcome.HasHitPoint3D = true;
+            outcome.CommittedHitShipLocalPoint = committedHitShipLocal;
+            outcome.CommittedHits = committedHits3D;
+        }
         if (proximity)
         {
             outcome.BurstPoint = shot.BurstPosition.xz;
@@ -1147,6 +1161,14 @@ public static class FireControl
     // wholly behind the origin are skipped. Only a no-lock round asks.
     private static float HullEntry(Entity entity, float2 origin, float2 direction)
     {
+        if (entity.HitModel is { Is3DPosed: true } hitModel)
+        {
+            var rayOrigin = float3(origin.x, entity.Position.y, origin.y);
+            var rayDir = float3(direction.x, 0f, direction.y);
+            if (TraceFirstHit3D(entity, hitModel, rayOrigin, rayDir, 0f, float.PositiveInfinity, out var bestT, out _, out _, out _))
+                return bestT;
+            return float.PositiveInfinity;
+        }
         var hullData = entity.ItemManager.GetData(entity.Hull) as HullData;
         var cellSize = entity.ItemManager.GameplaySettings.SchematicCellSize;
         var start = entity.ToSchematicPoint(origin);
@@ -1299,17 +1321,23 @@ public static class FireControl
 
         if (shot.Outcome.Shielded)
         {
-            Publish(shot.Target.Capabilities, AbsorbLayer.Shield, ImpactPoint(shot.Target, shot.Outcome.Cell),
+            Publish(shot.Target.Capabilities, AbsorbLayer.Shield, ImpactPoint(shot.Target, shot.Outcome),
                 float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
             shot.Target.Shield.TakeHit(shot.DamageType, shot.Damage);
             return;
         }
 
         var target = shot.Target;
-        // Cut 12.3: moved here from Entity.ApplyHit's own first line -- the shield branches above still return
-        // before this runs, unchanged from 12.2. Cut 12.4(b): fires only for a direct hit; a proximity burst
-        // and every bystander in any blast never fire it (AContactBlastReportsTheHit covers the blast half).
         target.IncomingHit.OnNext(shot.Source);
+
+        if (shot.Outcome.HasHitPoint3D && shot.Outcome.CommittedHits != null && shot.Outcome.CommittedHits.Length > 0)
+        {
+            var hullDamage3d = ApplyDirectHit3D(target, shot.Outcome.CommittedHits, shot.Damage, shot.Penetration);
+            Publish(target.Capabilities, AbsorbLayer.Hull, ImpactPoint(target, shot.Outcome),
+                float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
+            target.DamageHull(hullDamage3d);
+            return;
+        }
 
         // Cut 12.2 (R4): the committed geometry, frozen. Apply reads no position or facing of its own --
         // shot.Outcome.Bearing is already the schematic-frame bearing Commit computed at the commit tick, so
@@ -1349,6 +1377,14 @@ public static class FireControl
         target.DamageHull(hullDamage);
     }
 
+    // Where a landed direct hit meets the receiver: exact posed 3D hit point when available, else impact cell centre.
+    private static float3 ImpactPoint(Entity target, ShotOutcome outcome)
+    {
+        if (outcome != null && outcome.HasHitPoint3D)
+            return GlbFrame.TransformPoint(outcome.HitPointLocal, target.PartToWorld(outcome.HitPartIndex));
+        return ImpactPoint(target, outcome?.Cell ?? int2.zero);
+    }
+
     // Where a landed direct hit meets the receiver: the impact cell's world point on its sim pose, at its height.
     private static float3 ImpactPoint(Entity target, int2 cell)
     {
@@ -1381,39 +1417,35 @@ public static class FireControl
         var target = shot.Target;
         target.IncomingHit.OnNext(shot.Source);
 
-        // "Where P is": the lane's own parametrisation gives the point directly, point(t) = t*b + s*ell, on the
-        // committed lane (the committed Bearing and Lateral, which Commit's own guard already proved non-empty,
-        // R3). Contact: t is the impact cell's own entry, lane[0].Entry. Delayed: t_fuse is where the frozen
-        // Penetration runs out or the metal does, whichever comes first -- Reach (the same owner the direct-hit
-        // walk reads) decides how deep the lane reaches, and t_fuse clamps to the last reached cell's exit so
-        // the disc is always centred on metal.
-        var hullData = target.ItemManager.GetData(target.Hull) as HullData;
-        var bearing = shot.Outcome.Bearing;
-        var buffer = ArrayPool<LaneCell>.Shared.Rent(hullData.Shape.Coordinates.Length);
-        float2 schematicPoint;
-        try
+        float2 hullPoint;
+        if (shot.Outcome.HasHitPoint3D)
         {
-            var walked = Lane(hullData, bearing, shot.Outcome.Lateral, buffer);
-            var t = buffer[0].Entry;
-            if (shot.Fuse == WeaponFuse.Delayed)
+            var worldHit = GlbFrame.TransformPoint(shot.Outcome.HitPointLocal, target.PartToWorld(shot.Outcome.HitPartIndex));
+            hullPoint = worldHit.xz;
+        }
+        else
+        {
+            var hullData = target.ItemManager.GetData(target.Hull) as HullData;
+            var bearing = shot.Outcome.Bearing;
+            var buffer = ArrayPool<LaneCell>.Shared.Rent(hullData.Shape.Coordinates.Length);
+            float2 schematicPoint;
+            try
             {
-                var reach = Reach(buffer, walked, shot.Penetration);
-                t = min(buffer[0].Entry + shot.Penetration, buffer[reach - 1].Exit);
+                var walked = Lane(hullData, bearing, shot.Outcome.Lateral, buffer);
+                var t = buffer[0].Entry;
+                if (shot.Fuse == WeaponFuse.Delayed)
+                {
+                    var reach = Reach(buffer, walked, shot.Penetration);
+                    t = min(buffer[0].Entry + shot.Penetration, buffer[reach - 1].Exit);
+                }
+                schematicPoint = t * bearing + shot.Outcome.Lateral * Lateral(bearing);
             }
-            schematicPoint = t * bearing + shot.Outcome.Lateral * Lateral(bearing);
+            finally
+            {
+                ArrayPool<LaneCell>.Shared.Return(buffer);
+            }
+            hullPoint = target.ToWorldPoint(schematicPoint);
         }
-        finally
-        {
-            ArrayPool<LaneCell>.Shared.Return(buffer);
-        }
-
-        // "Conversion to the world": the round trip through the host's own ToWorldPoint/ToSchematicPoint
-        // cancels the host's pose, so the host's own damage is fixed by the commit (R4 holds for it), while
-        // every bystander is judged against where it actually is at arrival -- the same live rule a proximity
-        // burst already applies to everyone.
-        // The arming rule applies to this point as it does to every other burst (Solve's Armed): a hull met nearer
-        // the muzzle than the blast radius is detonated on at the radius, along the round's own flight line.
-        var hullPoint = target.ToWorldPoint(schematicPoint);
         var worldPoint = Armed(shot.FireOrigin, shot.TravelDirection, shot.BlastRadius, float3(hullPoint.x, shot.FireOrigin.y, hullPoint.y)).xz;
         Detonate(target.Zone, worldPoint, shot.BlastRadius, shot.Damage, shot.DamageType, shot);
     }
@@ -1737,18 +1769,39 @@ public static class FireControl
             var rCells = radius / cellSize;
             var normaliser = PI * rCells * rCells;
 
-            // Shares, computed once, in hull Coordinates order -- the same order armour absorbs in below and
-            // an item's pool deposits in.
-            var coords = shape.Coordinates;
-            List<(int2 Cell, float Share)> covered = null;
+            // Shares, computed once, across Core (part 0) and any articulated parts (parts 1..K).
+            List<(int PartIndex, int2 Cell, float Share)> covered = null;
             var totalShare = 0f;
+            var coords = shape.Coordinates;
             for (var i = 0; i < coords.Length; i++)
             {
                 var overlap = CircleSquareOverlap(centre, rCells, coords[i]);
                 if (overlap <= 0f) continue;
                 var share = damage * overlap / normaliser;
-                (covered ??= new List<(int2 Cell, float Share)>()).Add((coords[i], share));
+                (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((0, coords[i], share));
                 totalShare += share;
+            }
+            if (entity.Parts != null && entity.Parts.Length > 1 && entity.HitModel != null)
+            {
+                var blastWorld = float3(worldPlanar.x, entity.Position.y, worldPlanar.y);
+                for (var p = 1; p < entity.Parts.Length && p < entity.HitModel.Parts.Length; p++)
+                {
+                    var part = entity.Parts[p];
+                    var frame = entity.HitModel.Parts[p].Frame;
+                    var pLocal = GlbFrame.TransformPoint(blastWorld, entity.WorldToPart(p));
+                    var pCentre = frame.LocalPointToUV(pLocal);
+                    var pRCells = radius / frame.CellSize;
+                    var pNorm = PI * pRCells * pRCells;
+                    var pCoords = part.Shape.Coordinates;
+                    for (var i = 0; i < pCoords.Length; i++)
+                    {
+                        var overlap = CircleSquareOverlap(pCentre, pRCells, pCoords[i]);
+                        if (overlap <= 0f) continue;
+                        var share = damage * overlap / pNorm;
+                        (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((p, pCoords[i], share));
+                        totalShare += share;
+                    }
+                }
             }
             // An entity the disc does not touch has nothing to decide: no shield is consulted, nothing is dealt.
             if (covered == null) continue;
@@ -1766,15 +1819,12 @@ public static class FireControl
                 shield.Break();
             }
 
-            // Armour first, per cell; an item's covered cells pool their post-armour deposits and resolve once,
-            // from the pooled sum -- ItemAbsorb's own degenerate case for a pool of one covers a single-cell
-            // item, exactly as it does in ApplyPooled.
             Dictionary<EquippedItem, List<float>> itemPools = null;
             var hullTotal = 0f;
-            foreach (var (cell, share) in covered)
+            foreach (var (partIndex, cell, share) in covered)
             {
-                var postArmor = entity.ArmorAbsorb(cell, share);
-                var item = entity.GearOccupancy[cell.x, cell.y];
+                var postArmor = entity.ArmorAbsorb(partIndex, cell, share);
+                var item = entity.Parts[partIndex].GearOccupancy[cell.x, cell.y];
                 if (item == null) { hullTotal += postArmor; continue; }
                 itemPools ??= new Dictionary<EquippedItem, List<float>>();
                 if (!itemPools.TryGetValue(item, out var pool)) itemPools[item] = pool = new List<float>();
@@ -2092,6 +2142,477 @@ public static class FireControl
             Span = span,
             POnHull = saturate(pOnHull)
         };
+    }
+
+    private readonly struct PresentedHitBin3D
+    {
+        public readonly float Weight;
+        public readonly float3 RayOriginWorld;
+        public readonly float3 RayDirWorld;
+        public readonly float RayMaxDist;
+
+        public PresentedHitBin3D(float weight, float3 rayOriginWorld, float3 rayDirWorld, float rayMaxDist)
+        {
+            Weight = weight;
+            RayOriginWorld = rayOriginWorld;
+            RayDirWorld = rayDirWorld;
+            RayMaxDist = rayMaxDist;
+        }
+    }
+
+    // Posed 3D aim point in world space (mount BVH center -> equipped item posed centroid -> Core position).
+    private static float3 ResolveAimPoint3D(Entity target, HullData hull, EquippedItem aimed, HardpointData mount)
+    {
+        var hitModel = target.HitModel;
+        var targetTransform = aimed?.Hardpoint?.Transform ?? mount?.Transform;
+        if (hitModel != null && !string.IsNullOrEmpty(targetTransform))
+        {
+            for (var i = 0; i < hitModel.Mounts.Length; i++)
+            {
+                var mv = hitModel.Mounts[i];
+                if (!string.Equals(mv.HardpointTransform, targetTransform, StringComparison.Ordinal)) continue;
+                var localCenter = (mv.Bvh.BoundsMin + mv.Bvh.BoundsMax) * 0.5f;
+                return GlbFrame.TransformPoint(localCenter, mv.RestMountToPartSim * target.PartToWorld(mv.PartIndex));
+            }
+        }
+        if (aimed != null) return aimed.CentroidWorld();
+        if (mount != null && hitModel != null)
+        {
+            for (var p = 0; p < target.Parts.Length && p < hitModel.Parts.Length; p++)
+            {
+                if (!target.Parts[p].HardpointList.Contains(mount)) continue;
+                var frame = hitModel.Parts[p].Frame;
+                var coords = mount.Shape.Coordinates;
+                var sum = float3.zero;
+                for (var i = 0; i < coords.Length; i++) sum += frame.CellCenterLocal(mount.Position + coords[i]);
+                var localCenter = coords.Length > 0 ? sum / coords.Length : frame.CellCenterLocal(mount.Position);
+                return GlbFrame.TransformPoint(localCenter, target.PartToWorld(p));
+            }
+        }
+        return target.Position;
+    }
+
+    // Single-authority 3D presented silhouette over posed per-part and mount BVHs, read by Forecast, Inspect,
+    // CommitProbability, and Commit so HitProbability and Commit never diverge (R3).
+    private static Silhouette PresentedSilhouette3D(Entity target, HullData hull, EquippedItem aimed, HardpointData mount,
+        float2 travelDir, float precision, List<PresentedHitBin3D> hitBins)
+    {
+        var hitModel = target.HitModel;
+        var cellSize = target.ItemManager.GameplaySettings.SchematicCellSize;
+        var rayDir = lengthsq(travelDir) > 1e-12f ? normalize(float3(travelDir.x, 0f, travelDir.y)) : float3(0f, 0f, 1f);
+        var right = cross(float3(0f, 1f, 0f), rayDir);
+        right = lengthsq(right) > 1e-12f ? normalize(right) : float3(1f, 0f, 0f);
+        var up = cross(rayDir, right);
+
+        var aimWorld = ResolveAimPoint3D(target, hull, aimed, mount);
+
+        var partCount = hitModel.Parts.Length;
+        var partToWorld = new Matrix4x4[partCount];
+        var worldToPart = new Matrix4x4[partCount];
+        var shipToWorld = GlbFrame.ShipToWorldMatrix(target.Position, target.Direction);
+        for (var p = 0; p < partCount; p++)
+        {
+            partToWorld[p] = target.PartToShip(p) * shipToWorld;
+            if (!Matrix4x4.Invert(partToWorld[p], out worldToPart[p]))
+                worldToPart[p] = Matrix4x4.Identity;
+        }
+
+        var minU = float.PositiveInfinity;
+        var maxU = float.NegativeInfinity;
+        var minV = float.PositiveInfinity;
+        var maxV = float.NegativeInfinity;
+        var minZ = float.PositiveInfinity;
+        var maxZ = float.NegativeInfinity;
+
+        void ExpandBox(float3 bMin, float3 bMax, in Matrix4x4 toWorld)
+        {
+            for (var cx = 0; cx < 2; cx++)
+            for (var cy = 0; cy < 2; cy++)
+            for (var cz = 0; cz < 2; cz++)
+            {
+                var corner = float3(cx == 0 ? bMin.x : bMax.x, cy == 0 ? bMin.y : bMax.y, cz == 0 ? bMin.z : bMax.z);
+                var w = GlbFrame.TransformPoint(corner, toWorld) - aimWorld;
+                var u = dot(w, right);
+                var v = dot(w, up);
+                var z = dot(w, rayDir);
+                if (u < minU) minU = u;
+                if (u > maxU) maxU = u;
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+                if (z < minZ) minZ = z;
+                if (z > maxZ) maxZ = z;
+            }
+        }
+
+        for (var p = 0; p < partCount; p++)
+            if (hitModel.Parts[p].Bvh.TriangleCount > 0)
+                ExpandBox(hitModel.Parts[p].Bvh.BoundsMin, hitModel.Parts[p].Bvh.BoundsMax, partToWorld[p]);
+        for (var m = 0; m < hitModel.Mounts.Length; m++)
+        {
+            var mv = hitModel.Mounts[m];
+            if (mv.Bvh.TriangleCount > 0)
+                ExpandBox(mv.Bvh.BoundsMin, mv.Bvh.BoundsMax, mv.RestMountToPartSim * partToWorld[mv.PartIndex]);
+        }
+
+        var sigma = Sigma(precision);
+        if (minU >= maxU || minV > maxV)
+            return new Silhouette { Sigma = sigma, Span = 0f, POnHull = 0f };
+
+        var sigmaMeters = max(1e-4f, sigma * cellSize);
+        var rayStartZ = minZ - 1f;
+        var rayMaxDist = (maxZ - minZ) + 2f;
+
+        Span<float> uEdges = stackalloc float[36];
+        Span<float> uMids = stackalloc float[35];
+        var nu = BuildAxisBins(minU, maxU, sigmaMeters, 16, uEdges, uMids);
+
+        Span<float> vEdges = stackalloc float[20];
+        Span<float> vMids = stackalloc float[19];
+        var nv = (maxV - minV) > 1e-4f ? BuildAxisBins(minV, maxV, sigmaMeters, 8, vEdges, vMids) : 1;
+        if (nv == 1)
+        {
+            vEdges[0] = minV;
+            vEdges[1] = maxV;
+            vMids[0] = (minV + maxV) * 0.5f;
+        }
+
+        // Vertical normalization: if aimWorld lies inside [minV, maxV], full vertical fill at u integrates to wu
+        // (matching 1D Silhouette parity); gaps/cutouts in the 3D silhouette reduce POnHull proportionally.
+        var vSpanMass = nv > 1 ? Phi(maxV / sigmaMeters) - Phi(minV / sigmaMeters) : 1f;
+        var aimInV = 0f >= minV && 0f <= maxV;
+        var vNorm = nv > 1 && aimInV && vSpanMass > 1e-6f ? vSpanMass : 1f;
+
+        var pOnHull = 0f;
+        for (var iu = 0; iu < nu; iu++)
+        {
+            var wu = Phi(uEdges[iu + 1] / sigmaMeters) - Phi(uEdges[iu] / sigmaMeters);
+            if (wu <= 0f) continue;
+
+            for (var iv = 0; iv < nv; iv++)
+            {
+                var wv = nv == 1 ? 1f : (Phi(vEdges[iv + 1] / sigmaMeters) - Phi(vEdges[iv] / sigmaMeters)) / vNorm;
+                var w = wu * wv;
+                if (w <= 0f) continue;
+
+                var origin = aimWorld + right * uMids[iu] + up * vMids[iv] + rayDir * rayStartZ;
+                if (TraceAnyHit3D(hitModel, partToWorld, worldToPart, origin, rayDir, 0f, rayMaxDist))
+                {
+                    pOnHull += w;
+                    hitBins?.Add(new PresentedHitBin3D(w, origin, rayDir, rayMaxDist));
+                }
+            }
+        }
+
+        return new Silhouette
+        {
+            Sigma = sigma,
+            Span = (maxU - minU) / cellSize,
+            POnHull = saturate(pOnHull)
+        };
+    }
+
+    // Builds bins over [lo, hi] with an explicit bin centered on 0 whenever 0 in [lo, hi], so high-precision aimed
+    // shots always sample the exact aim ray without discretization offset.
+    private static int BuildAxisBins(float lo, float hi, float sigmaMeters, int halfCount, Span<float> edges, Span<float> mids)
+    {
+        var count = 0;
+        if (0f > lo && 0f < hi)
+        {
+            var halfCore = min((hi - lo) / (halfCount * 2f), max(1e-3f, sigmaMeters * 0.5f));
+            var cLo = max(lo, -halfCore);
+            var cHi = min(hi, halfCore);
+
+            var leftN = Math.Max(1, halfCount);
+            if (cLo > lo + 1e-6f)
+            {
+                var step = (cLo - lo) / leftN;
+                for (var i = 0; i < leftN; i++)
+                {
+                    edges[count] = lo + i * step;
+                    mids[count] = lo + (i + 0.5f) * step;
+                    count++;
+                }
+            }
+
+            edges[count] = cLo;
+            mids[count] = 0f;
+            count++;
+
+            var rightN = Math.Max(1, halfCount);
+            if (hi > cHi + 1e-6f)
+            {
+                var step = (hi - cHi) / rightN;
+                for (var i = 0; i < rightN; i++)
+                {
+                    edges[count] = cHi + i * step;
+                    mids[count] = cHi + (i + 0.5f) * step;
+                    count++;
+                }
+            }
+            edges[count] = hi;
+            return count;
+        }
+
+        var totalN = Math.Max(1, halfCount);
+        var fullStep = (hi - lo) / totalN;
+        for (var i = 0; i < totalN; i++)
+        {
+            edges[count] = lo + i * fullStep;
+            mids[count] = lo + (i + 0.5f) * fullStep;
+            count++;
+        }
+        edges[count] = hi;
+        return count;
+    }
+
+    private static PresentedHitBin3D DrawHitBin3D(List<PresentedHitBin3D> bins, float totalWeight, float u)
+    {
+        var target = u * totalWeight;
+        var cumulative = 0f;
+        for (var i = 0; i < bins.Count; i++)
+        {
+            cumulative += bins[i].Weight;
+            if (target <= cumulative || i == bins.Count - 1)
+                return bins[i];
+        }
+        return bins[bins.Count - 1];
+    }
+
+    private static bool TraceAnyHit3D(HullHitModel hitModel, Matrix4x4[] partToWorld, Matrix4x4[] worldToPart,
+        float3 rayOriginWorld, float3 rayDirWorld, float tMin, float tMax)
+    {
+        for (var p = 0; p < hitModel.Parts.Length; p++)
+        {
+            var bvh = hitModel.Parts[p].Bvh;
+            if (bvh.TriangleCount == 0) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToPart[p]);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToPart[p]);
+            if (bvh.Raycast(localOrigin, localDir, tMin, tMax, out _)) return true;
+        }
+        for (var m = 0; m < hitModel.Mounts.Length; m++)
+        {
+            var mv = hitModel.Mounts[m];
+            if (mv.Bvh.TriangleCount == 0) continue;
+            var mountToWorld = mv.RestMountToPartSim * partToWorld[mv.PartIndex];
+            if (!Matrix4x4.Invert(mountToWorld, out var worldToMount)) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToMount);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToMount);
+            if (mv.Bvh.Raycast(localOrigin, localDir, tMin, tMax, out _)) return true;
+        }
+        return false;
+    }
+
+    private static bool TraceFirstHit3D(Entity target, HullHitModel hitModel, float3 rayOriginWorld, float3 rayDirWorld,
+        float tMin, float tMax, out float bestT, out int bestPartIndex, out float3 bestLocalPoint, out HullHitModel.MountVolume bestMount)
+    {
+        bestT = tMax;
+        bestPartIndex = 0;
+        bestLocalPoint = float3.zero;
+        bestMount = null;
+        var hitAny = false;
+
+        var shipToWorld = GlbFrame.ShipToWorldMatrix(target.Position, target.Direction);
+        for (var p = 0; p < hitModel.Parts.Length; p++)
+        {
+            var bvh = hitModel.Parts[p].Bvh;
+            if (bvh.TriangleCount == 0) continue;
+            var partToWorld = target.PartToShip(p) * shipToWorld;
+            if (!Matrix4x4.Invert(partToWorld, out var worldToPart)) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToPart);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToPart);
+            if (bvh.Raycast(localOrigin, localDir, tMin, bestT, out var hit))
+            {
+                bestT = hit.T;
+                bestPartIndex = p;
+                bestLocalPoint = hit.LocalPoint;
+                bestMount = null;
+                hitAny = true;
+            }
+        }
+        for (var m = 0; m < hitModel.Mounts.Length; m++)
+        {
+            var mv = hitModel.Mounts[m];
+            if (mv.Bvh.TriangleCount == 0) continue;
+            var partToWorld = target.PartToShip(mv.PartIndex) * shipToWorld;
+            var mountToWorld = mv.RestMountToPartSim * partToWorld;
+            if (!Matrix4x4.Invert(mountToWorld, out var worldToMount)) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToMount);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToMount);
+            if (mv.Bvh.Raycast(localOrigin, localDir, tMin, bestT, out var hit))
+            {
+                bestT = hit.T;
+                bestPartIndex = mv.PartIndex;
+                bestLocalPoint = GlbFrame.TransformPoint(hit.LocalPoint, mv.RestMountToPartSim);
+                bestMount = mv;
+                hitAny = true;
+            }
+        }
+        return hitAny;
+    }
+
+    // Traces a committed 3D ray through all posed parts and visible mounts, producing near-to-far ordered
+    // (PartIndex, Cell, Entry, Exit, DirectItem) entries frozen at Commit time (R4).
+    private static CommittedHit3D[] TraceShot3D(Entity target, float3 rayOriginWorld, float3 rayDirWorld, float rayMaxDist,
+        out int firstPartIndex, out int2 firstCell, out float3 firstLocalPoint, out float3 firstShipLocalPoint)
+    {
+        var hitModel = target.HitModel;
+        var shipToWorld = GlbFrame.ShipToWorldMatrix(target.Position, target.Direction);
+        Matrix4x4.Invert(shipToWorld, out var worldToShip);
+
+        var rawEntries = new List<CommittedHit3D>(16);
+        var rayHits = new List<MeshBvh.RayHit>(16);
+        var segCells = new List<(int2 Cell, float TEntry, float TExit)>(16);
+
+        var bestT = float.PositiveInfinity;
+        firstPartIndex = 0;
+        firstCell = int2.zero;
+        firstLocalPoint = float3.zero;
+        firstShipLocalPoint = float3.zero;
+
+        // 1. All articulated + core parts
+        for (var p = 0; p < hitModel.Parts.Length && p < target.Parts.Length; p++)
+        {
+            var pv = hitModel.Parts[p];
+            if (pv.Bvh.TriangleCount == 0) continue;
+            var partToWorld = target.PartToShip(p) * shipToWorld;
+            if (!Matrix4x4.Invert(partToWorld, out var worldToPart)) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToPart);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToPart);
+
+            rayHits.Clear();
+            if (pv.Bvh.RaycastAll(localOrigin, localDir, 0f, rayMaxDist, rayHits) == 0) continue;
+
+            var entryHit = rayHits[0];
+            var exitHit = rayHits[rayHits.Count - 1];
+            segCells.Clear();
+            pv.Frame.WalkSegmentCells(entryHit.LocalPoint, exitHit.LocalPoint, target.Parts[p].Shape, segCells);
+
+            var spanT = max(0f, exitHit.T - entryHit.T);
+            for (var i = 0; i < segCells.Count; i++)
+            {
+                var sc = segCells[i];
+                var tEnter = entryHit.T + sc.TEntry * spanT;
+                var tExit = entryHit.T + sc.TExit * spanT;
+                rawEntries.Add(new CommittedHit3D(p, sc.Cell, tEnter, tExit, null));
+            }
+
+            if (entryHit.T < bestT && segCells.Count > 0)
+            {
+                bestT = entryHit.T;
+                firstPartIndex = p;
+                firstCell = segCells[0].Cell;
+                firstLocalPoint = entryHit.LocalPoint;
+                firstShipLocalPoint = GlbFrame.TransformPoint(rayOriginWorld + rayDirWorld * entryHit.T, worldToShip);
+            }
+        }
+
+        // 2. Visible mounted sub-BVHs (radiator-mesh, weapon-mount, thruster-emitter)
+        for (var m = 0; m < hitModel.Mounts.Length; m++)
+        {
+            var mv = hitModel.Mounts[m];
+            if (mv.Bvh.TriangleCount == 0 || mv.PartIndex < 0 || mv.PartIndex >= target.Parts.Length) continue;
+            var partToWorld = target.PartToShip(mv.PartIndex) * shipToWorld;
+            var mountToWorld = mv.RestMountToPartSim * partToWorld;
+            if (!Matrix4x4.Invert(mountToWorld, out var worldToMount)) continue;
+            var localOrigin = GlbFrame.TransformPoint(rayOriginWorld, worldToMount);
+            var localDir = GlbFrame.TransformVector(rayDirWorld, worldToMount);
+
+            rayHits.Clear();
+            if (mv.Bvh.RaycastAll(localOrigin, localDir, 0f, rayMaxDist, rayHits) == 0) continue;
+
+            var entryHit = rayHits[0];
+            var exitHit = rayHits[rayHits.Count - 1];
+            var partState = target.Parts[mv.PartIndex];
+            EquippedItem mountedItem = null;
+            var hitCell = mv.HardpointCells.Length > 0 ? mv.HardpointCells[0] : int2.zero;
+            for (var c = 0; c < mv.HardpointCells.Length; c++)
+            {
+                var cell = mv.HardpointCells[c];
+                var occ = partState.GearOccupancy[cell.x, cell.y];
+                if (occ != null && occ.Hardpoint != null && string.Equals(occ.Hardpoint.Transform, mv.HardpointTransform, StringComparison.Ordinal))
+                {
+                    mountedItem = occ;
+                    hitCell = cell;
+                    break;
+                }
+            }
+            rawEntries.Add(new CommittedHit3D(mv.PartIndex, hitCell, entryHit.T, exitHit.T, mountedItem));
+
+            if (entryHit.T < bestT)
+            {
+                bestT = entryHit.T;
+                firstPartIndex = mv.PartIndex;
+                firstCell = hitCell;
+                firstLocalPoint = GlbFrame.TransformPoint(entryHit.LocalPoint, mv.RestMountToPartSim);
+                firstShipLocalPoint = GlbFrame.TransformPoint(rayOriginWorld + rayDirWorld * entryHit.T, worldToShip);
+            }
+        }
+
+        if (rawEntries.Count == 0) return Array.Empty<CommittedHit3D>();
+
+        rawEntries.Sort((a, b) =>
+        {
+            var cmp = a.Entry.CompareTo(b.Entry);
+            if (cmp != 0) return cmp;
+            cmp = a.PartIndex.CompareTo(b.PartIndex);
+            if (cmp != 0) return cmp;
+            cmp = a.Cell.x.CompareTo(b.Cell.x);
+            return cmp != 0 ? cmp : a.Cell.y.CompareTo(b.Cell.y);
+        });
+
+        // Deduplicate (PartIndex, Cell) keeping the earliest Entry and preferring non-null DirectItem.
+        var dedup = new List<CommittedHit3D>(rawEntries.Count);
+        var seen = new Dictionary<(int PartIndex, int2 Cell), int>(rawEntries.Count);
+        for (var i = 0; i < rawEntries.Count; i++)
+        {
+            var e = rawEntries[i];
+            var key = (e.PartIndex, e.Cell);
+            if (seen.TryGetValue(key, out var existingIdx))
+            {
+                if (dedup[existingIdx].DirectItem == null && e.DirectItem != null)
+                {
+                    var prev = dedup[existingIdx];
+                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem);
+                }
+                continue;
+            }
+            seen[key] = dedup.Count;
+            dedup.Add(e);
+        }
+
+        return dedup.ToArray();
+    }
+
+    // Walks committed near-to-far 3D hits across posed parts/mounts with early termination when armor or gear
+    // absorbs all remaining damage (rem <= 0), preventing behind-petal radiator damage on blocked hits.
+    private static float ApplyDirectHit3D(Entity target, CommittedHit3D[] hits, float damage, float penetration)
+    {
+        if (hits == null || hits.Length == 0 || damage <= 0f) return 0f;
+        var cellSize = max(1e-4f, target.ItemManager.GameplaySettings.SchematicCellSize);
+        var firstEntry = hits[0].Entry;
+        var rem = damage;
+        Span<float> singleDeposit = stackalloc float[1];
+
+        for (var i = 0; i < hits.Length && rem > 0f; i++)
+        {
+            var h = hits[i];
+            // Penetration check: first hit is always reached; subsequent hits must lie within penetration depth.
+            if (i > 0 && (h.Entry - firstEntry) / cellSize >= penetration)
+                break;
+
+            rem = target.ArmorAbsorb(h.PartIndex, h.Cell, rem);
+            if (rem <= 0f) break;
+
+            var item = h.DirectItem ?? target.Parts[h.PartIndex].GearOccupancy[h.Cell.x, h.Cell.y];
+            if (item != null)
+            {
+                singleDeposit[0] = rem;
+                target.ItemAbsorb(item, singleDeposit);
+                rem = singleDeposit[0];
+            }
+        }
+
+        return rem;
     }
 
     // The one Gaussian integrator: the mass a normal of `sigma` about `aim` puts inside the merged, disjoint
@@ -2561,6 +3082,29 @@ public sealed class ShotOutcome
     public float Lateral;
     public float ArrivalIn;
     public DamageType DamageType;
+    public int HitPartIndex;
+    public float3 HitPointLocal;
+    public bool HasHitPoint3D;
+    internal float3 CommittedHitShipLocalPoint;
+    internal CommittedHit3D[] CommittedHits;
+}
+
+internal readonly struct CommittedHit3D
+{
+    public readonly int PartIndex;
+    public readonly int2 Cell;
+    public readonly float Entry;
+    public readonly float Exit;
+    public readonly EquippedItem DirectItem;
+
+    public CommittedHit3D(int partIndex, int2 cell, float entry, float exit, EquippedItem directItem)
+    {
+        PartIndex = partIndex;
+        Cell = cell;
+        Entry = entry;
+        Exit = exit;
+        DirectItem = directItem;
+    }
 }
 
 // What a committed shot came to. A Burst is a detonation that is not a hit on a target: a fused round that had no

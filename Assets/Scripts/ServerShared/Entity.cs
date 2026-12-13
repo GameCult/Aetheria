@@ -7,10 +7,13 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Numerics;
 using MessagePack;
 using UniRx;
 using CultMath;
 using static CultMath.math;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
 public abstract class Entity
@@ -50,10 +53,11 @@ public abstract class Entity
     // the one writer, Entity.Update zeroes it, and it is never saved.
     public float2 LimitClamp;
 
-    public float[,] Temperature;
-    public float[,] NewTemperature;
-    public bool2[,] HullConductivity;
-    public float[,] ThermalMass;
+    // Core (Parts[0]) aliased accessors — single backing arrays, zero duplication.
+    public float[,] Temperature { get => Parts?[0].Temperature; set => Parts[0].Temperature = value; }
+    public float[,] NewTemperature { get => Parts?[0].NewTemperature; set => Parts[0].NewTemperature = value; }
+    public bool2[,] HullConductivity { get => Parts?[0].HullConductivity; set => Parts[0].HullConductivity = value; }
+    public float[,] ThermalMass { get => Parts?[0].ThermalMass; set => Parts[0].ThermalMass = value; }
 
     public readonly ReactiveCollection<EquippedItem> Equipment = new ReactiveCollection<EquippedItem>();
     public readonly ReactiveCollection<EquippedCargoBay> CargoBays = new ReactiveCollection<EquippedCargoBay>();
@@ -164,10 +168,139 @@ public abstract class Entity
     // reasoning as Resolver above (§1.2).
     public readonly PowerBus PowerBus;
 
-    public EquippedItem[,] GearOccupancy;
-    public HardpointData[,] Hardpoints;
-    public float[,] Armor;
-    public float[,] MaxArmor;
+    // Per-part local schematic state (index 0 = Core, 1..K = HullData.Parts).
+    public HullPartState[] Parts { get; private set; }
+
+    public EquippedItem[,] GearOccupancy { get => Parts?[0].GearOccupancy; set => Parts[0].GearOccupancy = value; }
+    public HardpointData[,] Hardpoints { get => Parts?[0].Hardpoints; set => Parts[0].Hardpoints = value; }
+    public float[,] Armor { get => Parts?[0].Armor; set => Parts[0].Armor = value; }
+    public float[,] MaxArmor { get => Parts?[0].MaxArmor; set => Parts[0].MaxArmor = value; }
+
+    // Cached immutable 3D hit model and authoritative 3D joint pose state (ruling cut-t6-posed-3d-parts-per-part-schematics).
+    public HullHitModel HitModel { get; private set; }
+    private readonly Dictionary<string, float[]> _jointPoses = new Dictionary<string, float[]>(StringComparer.Ordinal);
+    private readonly Dictionary<string, float[]> _jointTargets = new Dictionary<string, float[]>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, float[]> JointPoses => _jointPoses;
+    private Matrix4x4[] _partToShip = Array.Empty<Matrix4x4>();
+    private Matrix4x4[] _shipToPart = Array.Empty<Matrix4x4>();
+    private bool _poseDirty = true;
+
+    public void SetJointPose(string jointId, params float[] angles)
+    {
+        if (string.IsNullOrEmpty(jointId) || angles == null) return;
+        var clamped = ClampJointAngles(jointId, angles);
+        _jointPoses[jointId] = clamped;
+        _jointTargets[jointId] = (float[])clamped.Clone();
+        _poseDirty = true;
+    }
+
+    public void SetJointTarget(string jointId, params float[] angles)
+    {
+        if (string.IsNullOrEmpty(jointId) || angles == null) return;
+        _jointTargets[jointId] = ClampJointAngles(jointId, angles);
+    }
+
+    public float[] GetJointPose(string jointId)
+    {
+        if (string.IsNullOrEmpty(jointId)) return Array.Empty<float>();
+        if (_jointPoses.TryGetValue(jointId, out var current)) return (float[])current.Clone();
+        if (HitModel != null && HitModel.JointIndexById.TryGetValue(jointId, out var idx))
+            return new float[HitModel.Joints[idx].Joint.Min?.Length ?? 0];
+        return Array.Empty<float>();
+    }
+
+    private float[] ClampJointAngles(string jointId, float[] angles)
+    {
+        if (HitModel != null && HitModel.JointIndexById.TryGetValue(jointId, out var idx))
+        {
+            var joint = HitModel.Joints[idx].Joint;
+            var dofs = joint.Min?.Length ?? 0;
+            var clamped = new float[dofs];
+            for (var d = 0; d < dofs; d++)
+            {
+                var v = d < angles.Length && float.IsFinite(angles[d]) ? angles[d] : 0f;
+                clamped[d] = Math.Clamp(v, joint.Min[d], joint.Max[d]);
+            }
+            return clamped;
+        }
+        var copy = new float[angles.Length];
+        for (var i = 0; i < angles.Length; i++) copy[i] = float.IsFinite(angles[i]) ? angles[i] : 0f;
+        return copy;
+    }
+
+    public void StepJoints(float delta)
+    {
+        if (delta <= 0f || _jointTargets.Count == 0) return;
+        foreach (var kvp in _jointTargets)
+        {
+            var id = kvp.Key;
+            var target = kvp.Value;
+            if (!_jointPoses.TryGetValue(id, out var cur) || cur.Length != target.Length)
+            {
+                cur = new float[target.Length];
+                _jointPoses[id] = cur;
+            }
+            var slew = SlewRateForJoint(id);
+            var maxStep = slew * delta;
+            for (var d = 0; d < target.Length; d++)
+            {
+                var diff = target[d] - cur[d];
+                if (MathF.Abs(diff) <= 1e-6f) continue;
+                cur[d] = MathF.Abs(diff) <= maxStep ? target[d] : cur[d] + MathF.Sign(diff) * maxStep;
+                _poseDirty = true;
+            }
+        }
+    }
+
+    private float SlewRateForJoint(string jointId)
+    {
+        if (HitModel != null && Parts != null)
+        {
+            for (var p = 1; p < HitModel.Parts.Length && p < Parts.Length; p++)
+            {
+                if (string.Equals(HitModel.Parts[p].JointId, jointId, StringComparison.Ordinal) && Parts[p].PartData != null)
+                    return Parts[p].PartData.Slew > 0f ? Parts[p].PartData.Slew : 30f;
+            }
+        }
+        return 30f;
+    }
+
+    private void EnsurePartTransforms()
+    {
+        if (!_poseDirty || HitModel == null) return;
+        if (_partToShip.Length != HitModel.Parts.Length)
+        {
+            _partToShip = new Matrix4x4[HitModel.Parts.Length];
+            _shipToPart = new Matrix4x4[HitModel.Parts.Length];
+        }
+        HitModel.ComputePartTransforms(_jointPoses, _partToShip, _shipToPart);
+        _poseDirty = false;
+    }
+
+    public Matrix4x4 PartToShip(int partIndex)
+    {
+        EnsurePartTransforms();
+        return partIndex >= 0 && partIndex < _partToShip.Length ? _partToShip[partIndex] : Matrix4x4.Identity;
+    }
+
+    public Matrix4x4 ShipToPart(int partIndex)
+    {
+        EnsurePartTransforms();
+        return partIndex >= 0 && partIndex < _shipToPart.Length ? _shipToPart[partIndex] : Matrix4x4.Identity;
+    }
+
+    public Matrix4x4 PartToWorld(int partIndex) => PartToShip(partIndex) * GlbFrame.ShipToWorldMatrix(Position, Direction);
+
+    public Matrix4x4 WorldToPart(int partIndex) =>
+        Matrix4x4.Invert(PartToWorld(partIndex), out var inv) ? inv : Matrix4x4.Identity;
+
+    internal Matrix4x4[] SnapshotPartToShip()
+    {
+        EnsurePartTransforms();
+        var copy = new Matrix4x4[_partToShip.Length];
+        Array.Copy(_partToShip, copy, _partToShip.Length);
+        return copy;
+    }
     
     private EquippedItem[] _orderedEquipment;
     private List<Weapon> _weapons = new List<Weapon>();
@@ -234,6 +367,7 @@ public abstract class Entity
     // One per entity, created with it, never replaced: FireControl publishes each landed impact on it (Absorb).
     public readonly CapabilityEvents Capabilities = new CapabilityEvents();
     public Subject<(int2 pos, float damage)> ArmorDamage = new Subject<(int2, float)>();
+    public Subject<(int partIndex, int2 pos, float damage)> PartArmorDamage = new Subject<(int, int2, float)>();
     public Subject<(EquippedItem item, float damage)> ItemDamage = new Subject<(EquippedItem, float)>();
     // public Subject<EquippedItem> ItemOffline = new Subject<EquippedItem>();
     // public Subject<EquippedItem> ItemOnline = new Subject<EquippedItem>();
@@ -818,15 +952,19 @@ public abstract class Entity
     // ItemAbsorb's own pool for EVERY occupied cell, not only ones shared with another lane: a lane that turns
     // out to be an item's only contributor still pools through a list of one (ItemAbsorb's own degenerate
     // case), never a separate solo path. ArmorDamage fires only for incoming > 0.
-    public float ArmorAbsorb(int2 cell, float damage)
+    public float ArmorAbsorb(int2 cell, float damage) => ArmorAbsorb(0, cell, damage);
+
+    public float ArmorAbsorb(int partIndex, int2 cell, float damage)
     {
         var d = damage;
 
         if (d > 0f)
         {
-            var prevArmor = Armor[cell.x, cell.y];
-            Armor[cell.x, cell.y] = max(prevArmor - d, 0);
-            ArmorDamage.OnNext((cell, d));
+            var part = Parts[partIndex];
+            var prevArmor = part.Armor[cell.x, cell.y];
+            part.Armor[cell.x, cell.y] = max(prevArmor - d, 0);
+            PartArmorDamage.OnNext((partIndex, cell, d));
+            if (partIndex == 0) ArmorDamage.OnNext((cell, d));
             d = max(d - prevArmor, 0);
         }
 
@@ -1400,42 +1538,85 @@ public abstract class Entity
     private void MapEntity()
     {
         var hullData = ItemManager.GetData(Hull) as HullData;
+        var partDataList = hullData.Parts ?? new List<HullPartData>();
+        Parts = new HullPartState[1 + partDataList.Count];
+
+        // Core (PartIndex 0)
+        var core = new HullPartState(0, "core", null, hullData.Shape, hullData.InteriorCells, hullData.Hardpoints ?? new List<HardpointData>());
+        Parts[0] = core;
+        InitPartState(core, hullData.Armor, hullData.Mass * hullData.SpecificHeat / max(1, hullData.Shape.Coordinates.Length));
+
+        for (var i = 0; i < partDataList.Count; i++)
+        {
+            var pd = partDataList[i];
+            var pShape = pd.Shape ?? new Shape();
+            var pState = new HullPartState(i + 1, pd.Id, pd, pShape, pShape.Shrink(), pd.Hardpoints ?? new List<HardpointData>());
+            Parts[i + 1] = pState;
+            var perCellMass = max(1e-3f, hullData.Mass * hullData.SpecificHeat / max(1, hullData.Shape.Coordinates.Length));
+            InitPartState(pState, pd.Armor, perCellMass);
+        }
+
+        HitModel = ItemManager.GetHitModel(hullData);
+        _partToShip = new Matrix4x4[Parts.Length];
+        _shipToPart = new Matrix4x4[Parts.Length];
+        for (var i = 0; i < Parts.Length; i++)
+        {
+            _partToShip[i] = Matrix4x4.Identity;
+            _shipToPart[i] = Matrix4x4.Identity;
+        }
+        if (HitModel != null)
+        {
+            foreach (var j in HitModel.Joints)
+            {
+                var dofs = j.Joint.Min?.Length ?? 0;
+                _jointPoses[j.Id] = new float[dofs];
+                _jointTargets[j.Id] = new float[dofs];
+            }
+        }
+        _poseDirty = true;
+
         EquippedHull = new EquippedItem(ItemManager, Hull, int2.zero, this, null);
         Equipment.Add(EquippedHull);
         // A bare hull, one TryEquip never ran on, still updates: its ordered equipment is the hull alone.
         _orderedEquipment = Equipment.ToArray();
         Mass = hullData.Mass;
-        Temperature = new float[hullData.Shape.Width, hullData.Shape.Height];
-        NewTemperature = new float[hullData.Shape.Width, hullData.Shape.Height];
-        HullConductivity = new bool2[hullData.Shape.Width,hullData.Shape.Height];
-        ThermalMass = new float[hullData.Shape.Width, hullData.Shape.Height];
-        Armor = new float[hullData.Shape.Width, hullData.Shape.Height];
-        MaxArmor = new float[hullData.Shape.Width, hullData.Shape.Height];
-        Hardpoints = new HardpointData[hullData.Shape.Width, hullData.Shape.Height];
-        foreach (var hardpoint in hullData.Hardpoints)
+    }
+
+    private static void InitPartState(HullPartState part, float baseArmor, float cellThermalMass)
+    {
+        var w = part.Shape.Width;
+        var h = part.Shape.Height;
+        part.Temperature = new float[w, h];
+        part.NewTemperature = new float[w, h];
+        part.HullConductivity = new bool2[w, h];
+        part.ThermalMass = new float[w, h];
+        part.Armor = new float[w, h];
+        part.MaxArmor = new float[w, h];
+        part.Hardpoints = new HardpointData[w, h];
+        foreach (var hardpoint in part.HardpointList)
         {
             foreach (var hardpointCoord in hardpoint.Shape.Coordinates)
             {
-                var hullCoord = hardpoint.Position + hardpointCoord;
-                Hardpoints[hullCoord.x, hullCoord.y] = hardpoint;
+                var coord = hardpoint.Position + hardpointCoord;
+                if (coord.x >= 0 && coord.y >= 0 && coord.x < w && coord.y < h)
+                    part.Hardpoints[coord.x, coord.y] = hardpoint;
             }
         }
-        var cellCount = hullData.Shape.Coordinates.Length;
         // A hull conducts heat on every edge from construction; the player insulates an edge, a saved ship's edges overwrite this.
-        foreach (var v in hullData.Shape.Coordinates) HullConductivity[v.x, v.y] = true;
-        foreach (var v in hullData.Shape.Coordinates)
+        foreach (var v in part.Shape.Coordinates) part.HullConductivity[v.x, v.y] = true;
+        foreach (var v in part.Shape.Coordinates)
         {
-            Armor[v.x, v.y] = hullData.Armor;
-            MaxArmor[v.x, v.y] = hullData.Armor;
-            if (Hardpoints[v.x, v.y] != null)
+            part.Armor[v.x, v.y] = baseArmor;
+            part.MaxArmor[v.x, v.y] = baseArmor;
+            if (part.Hardpoints[v.x, v.y] != null)
             {
-                Armor[v.x, v.y] += Hardpoints[v.x, v.y].Armor;
-                MaxArmor[v.x, v.y] += Hardpoints[v.x, v.y].Armor;
+                part.Armor[v.x, v.y] += part.Hardpoints[v.x, v.y].Armor;
+                part.MaxArmor[v.x, v.y] += part.Hardpoints[v.x, v.y].Armor;
             }
-            Temperature[v.x, v.y] = StartingCellTemperature;
-            ThermalMass[v.x, v.y] = hullData.Mass * hullData.SpecificHeat / cellCount;
+            part.Temperature[v.x, v.y] = StartingCellTemperature;
+            part.ThermalMass[v.x, v.y] = cellThermalMass;
         }
-        GearOccupancy = new EquippedItem[hullData.Shape.Width, hullData.Shape.Height];
+        part.GearOccupancy = new EquippedItem[w, h];
     }
 
     public void GenerateWeaponGroups()
@@ -1509,13 +1690,13 @@ public abstract class Entity
         Equipment.Remove(item);
         _orderedEquipment = Equipment.ToArray();
         
-        var hullData = ItemManager.GetData(Hull) as HullData;
+        var part = Parts[item.PartIndex];
         var itemData = ItemManager.GetData(item.EquippableItem);
-        foreach (var i in hullData.Shape.Coordinates)
-            if (GearOccupancy[i.x, i.y] == item)
+        foreach (var i in part.Shape.Coordinates)
+            if (part.GearOccupancy[i.x, i.y] == item)
             {
-                ThermalMass[i.x, i.y] -= ItemManager.GetThermalMass(item.EquippableItem) / itemData.Shape.Coordinates.Length;
-                GearOccupancy[i.x, i.y] = null;
+                part.ThermalMass[i.x, i.y] -= ItemManager.GetThermalMass(item.EquippableItem) / itemData.Shape.Coordinates.Length;
+                part.GearOccupancy[i.x, i.y] = null;
             }
         Mass -= itemData.Mass;
         foreach (var b in item.Behaviors)
@@ -1543,9 +1724,8 @@ public abstract class Entity
         return item.EquippableItem;
     }
 
-    // Check whether the given item will fit when its origin is placed at the given coordinate. For hardpoint gear,
-    // hardpoint is the one hardpoint the item would occupy there (HardpointAt); Tool gear occupies none.
-    private bool ItemFits(EquippableItemData itemData, HullData hullData, EquippableItem item, int2 hullCoord, out HardpointData hardpoint,
+    // Check whether the given item will fit when its origin is placed at the given coordinate on the given part.
+    private bool ItemFits(EquippableItemData itemData, HullPartState part, EquippableItem item, int2 hullCoord, out HardpointData hardpoint,
         EquippedItem moving = null)
     {
         hardpoint = null;
@@ -1555,107 +1735,89 @@ public abstract class Entity
             // Check every cell of the item's shape
             foreach (var i in itemData.Shape.Coordinates)
             {
-                // An interior cell is usable when no gear occupies it. An empty hardpoint cell counts as usable:
-                // general gear may take it until hardpoint gear claims it, which is the same rule
-                // UnoccupiedSpace reports, so what generation is offered and what equipping accepts agree.
                 var itemCoord = hullCoord + itemData.Shape.Rotate(i, item.Rotation);
-                if (!hullData.InteriorCells[itemCoord] || !IsFree(itemCoord.x, itemCoord.y, moving) || OnFacilityRow(itemCoord.x, itemCoord.y))
+                if (!part.InteriorCells[itemCoord] || !IsFree(part, itemCoord.x, itemCoord.y, moving) || OnFacilityRow(part, itemCoord.x, itemCoord.y))
                     return false;
             }
         }
         else
         {
-            hardpoint = HardpointAt(itemData, hullData, hullCoord, item.Rotation, moving);
+            hardpoint = HardpointAt(itemData, part, hullCoord, item.Rotation, moving);
             if (hardpoint == null) return false;
         }
 
         return true;
     }
 
-    private bool OnFacilityRow(int x, int y) => Hardpoints[x, y]?.Type == HardpointType.Facility;
+    private bool OnFacilityRow(int x, int y) => OnFacilityRow(Parts[0], x, y);
+
+    private static bool OnFacilityRow(HullPartState part, int x, int y) => part.Hardpoints[x, y]?.Type == HardpointType.Facility;
 
     // A cell is free when no gear occupies it, or when the only occupant is the item being moved: a re-place of
     // equipped gear is judged against the hull minus that item's own cells (the caller unequips, then equips).
-    private bool IsFree(int x, int y, EquippedItem moving) => GearOccupancy[x, y] == null || GearOccupancy[x, y] == moving;
+    private static bool IsFree(HullPartState part, int x, int y, EquippedItem moving) => part.GearOccupancy[x, y] == null || part.GearOccupancy[x, y] == moving;
 
-    // The one placement rule for hardpoint gear. At this origin the item lies within a hardpoint of its type, turned to
-    // that hardpoint's rotation (HardpointData.TakesAt, the fit rule); its own cells are free, since a hardpoint's
-    // leftover cells may hold general gear (operator, 2026-09-30: "saving slots in a hardpoint can be a valid tradeoff
-    // for crowded ships"); and that hardpoint holds no other hardpoint item, since it holds one at most. Where several hardpoints accept the origin, the
-    // one whose rotation equals the item's own (saved) rotation is preferred, so reload seats gear where it was; an item whose
-    // rotation names none of them takes the first (stable order).
-    private HardpointData HardpointAt(EquippableItemData itemData, HullData hullData, int2 hullCoord, ItemRotation seated, EquippedItem moving)
+    private static HardpointData HardpointAt(EquippableItemData itemData, HullPartState part, int2 hullCoord, ItemRotation seated, EquippedItem moving)
     {
-        foreach (var hardpoint in hullData.Hardpoints.OrderBy(h => h.Rotation == seated ? 0 : 1))
+        foreach (var hardpoint in part.HardpointList.OrderBy(h => h.Rotation == seated ? 0 : 1))
         {
             if (!hardpoint.TakesAt(itemData, hullCoord - hardpoint.Position)) continue;
             var ownCellsFree = itemData.Shape.Coordinates
                 .Select(v => hullCoord + itemData.Shape.Rotate(v, hardpoint.Rotation))
-                .All(c => IsFree(c.x, c.y, moving));
+                .All(c => IsFree(part, c.x, c.y, moving));
             var holdsAnother = hardpoint.Shape.Coordinates
-                .Select(v => GearOccupancy[hardpoint.Position.x + v.x, hardpoint.Position.y + v.y])
+                .Select(v => part.GearOccupancy[hardpoint.Position.x + v.x, hardpoint.Position.y + v.y])
                 .Any(occupant => occupant != null && occupant != moving && occupant.Data.HardpointType != HardpointType.Tool);
             if (ownCellsFree && !holdsAnother) return hardpoint;
         }
         return null;
     }
 
-    // Check whether the given item will fit when its origin is placed at the given coordinate on the hull. An item that
-    // is already equipped here is judged without its own cells, so a gun can be moved within its own hardpoint;
-    // TryEquip stays strict (it never sees an item as its own occupant), so equipping an equipped item twice is refused.
-    public bool ItemFits(EquippableItem item, int2 hullCoord) => ItemFits(item, hullCoord, out _);
+    // Check whether the given item will fit when its origin is placed at the given coordinate on the hull.
+    public bool ItemFits(EquippableItem item, int2 hullCoord) => ItemFits(item, 0, hullCoord, out _);
 
-    // As above, and reports the rotation TryEquip would seat the item at: its hardpoint's for hardpoint gear, otherwise
-    // its own. A probe never writes item.Rotation; TryEquip is the only seat.
-    public bool ItemFits(EquippableItem item, int2 hullCoord, out ItemRotation seated)
+    public bool ItemFits(EquippableItem item, int2 hullCoord, out ItemRotation seated) => ItemFits(item, 0, hullCoord, out seated);
+
+    public bool ItemFits(EquippableItem item, int partIndex, int2 hullCoord, out ItemRotation seated)
     {
         seated = item.Rotation;
-        // Don't allow equipping while deployed
-        if (_active) return false;
+        if (_active || partIndex < 0 || partIndex >= Parts.Length) return false;
 
         var itemData = ItemManager.GetData(item);
-        var hullData = ItemManager.GetData(Hull) as HullData;
-        if (!ItemFits(itemData, hullData, item, hullCoord, out var hardpoint, Equipment.FirstOrDefault(e => e.EquippableItem == item)))
+        if (!ItemFits(itemData, Parts[partIndex], item, hullCoord, out var hardpoint, Equipment.FirstOrDefault(e => e.EquippableItem == item)))
             return false;
         seated = hardpoint?.Rotation ?? item.Rotation;
         return true;
     }
 
-    public bool TryFindSpace(EquippableItem item, out int2 hullCoord)
+    public bool TryFindSpace(EquippableItem item, out int2 hullCoord) => TryFindSpace(item, 0, out hullCoord);
+
+    public bool TryFindSpace(EquippableItem item, int partIndex, out int2 hullCoord)
     {
-        // Don't allow equipping while deployed
-        if (_active)
+        if (_active || partIndex < 0 || partIndex >= Parts.Length)
         {
             hullCoord = int2.zero;
             return false;
         }
         var itemData = ItemManager.GetData(item);
-        var hullData = ItemManager.GetData(Hull) as HullData;
-        
-        // Tools and thermal equipment can be installed anywhere on the ship
-        // Search the whole ship for somewhere the item will fit
+        var part = Parts[partIndex];
+
         if (itemData.HardpointType == HardpointType.Tool)
         {
-            foreach (var hullCoord2 in hullData.InteriorCells.Coordinates)
+            foreach (var hullCoord2 in part.InteriorCells.Coordinates)
             {
-                if (ItemFits(itemData, hullData, item, hullCoord2, out _))
+                if (ItemFits(itemData, part, item, hullCoord2, out _))
                 {
                     hullCoord = hullCoord2;
                     return true;
                 }
             }
         }
-        
-        // Everything else has to be equipped onto a hardpoint of the same type
-        // Search the ship for an empty hardpoint that matches the type and shape of the item
         else
         {
-            // Every origin the fit rule (HardpointData.TakesAt) can accept: the item, turned to the hardpoint's rotation,
-            // may sit as far up and left as its own extent allows, so a design whose shape lacks its origin cell is
-            // found wherever it fits, not only where its origin lies inside the hardpoint.
-            foreach (var hardpoint in hullData.Hardpoints)
+            foreach (var hardpoint in part.HardpointList)
             {
-                if(hardpoint.Type == itemData.HardpointType)
+                if (hardpoint.Type == itemData.HardpointType)
                 {
                     var turned = hardpoint.Rotation == ItemRotation.Clockwise || hardpoint.Rotation == ItemRotation.CounterClockwise
                         ? int2(itemData.Shape.Height, itemData.Shape.Width)
@@ -1664,7 +1826,7 @@ public abstract class Entity
                     for (var y = 1 - turned.y; y < hardpoint.Shape.Height; y++)
                     {
                         var hullCoord2 = hardpoint.Position + int2(x, y);
-                        if (ItemFits(itemData, hullData, item, hullCoord2, out _))
+                        if (ItemFits(itemData, part, item, hullCoord2, out _))
                         {
                             hullCoord = hullCoord2;
                             return true;
@@ -1673,24 +1835,32 @@ public abstract class Entity
                 }
             }
         }
-        
+
         hullCoord = int2.zero;
         return false;
     }
 
-    // Try to equip the given item anywhere it will fit, returns true when the item was successfully equipped
-    public bool TryEquip(EquippableItem item) => TryFindSpace(item, out var hullCoord) && TryEquip(item, hullCoord);
-
-    // Try to equip the given item to the given location
-    public bool TryEquip(EquippableItem item, int2 hullCoord)
+    // Try to equip the given item anywhere it will fit (Core first, then articulated parts).
+    public bool TryEquip(EquippableItem item)
     {
-        // Don't allow equipping while deployed
-        if (_active) return false;
-        
-        var itemData = ItemManager.GetData(item);
-        var hullData = ItemManager.GetData(Hull) as HullData;
+        for (var p = 0; p < Parts.Length; p++)
+            if (TryFindSpace(item, p, out var hullCoord) && TryEquip(item, p, hullCoord))
+                return true;
+        return false;
+    }
 
-        if (!ItemFits(itemData, hullData, item, hullCoord, out var hardpoint)) return false;
+    // Try to equip the given item to the given location on Core (partIndex = 0).
+    public bool TryEquip(EquippableItem item, int2 hullCoord) => TryEquip(item, 0, hullCoord);
+
+    // Try to equip the given item to the given location on the specified hull part.
+    public bool TryEquip(EquippableItem item, int partIndex, int2 hullCoord)
+    {
+        if (_active || partIndex < 0 || partIndex >= Parts.Length) return false;
+
+        var itemData = ItemManager.GetData(item);
+        var part = Parts[partIndex];
+
+        if (!ItemFits(itemData, part, item, hullCoord, out var hardpoint)) return false;
         // The one seat of hardpoint gear's rotation, before EquippedItem's ctor reads it.
         if (hardpoint != null) item.Rotation = hardpoint.Rotation;
 
@@ -1713,20 +1883,20 @@ public abstract class Entity
         }
         else if (itemData.HardpointType == HardpointType.Tool)
         {
-            equippedItem = new EquippedItem(ItemManager, item, hullCoord, this, null);
+            equippedItem = new EquippedItem(ItemManager, item, hullCoord, this, null, partIndex);
             Equipment.Add(equippedItem);
         }
         else
         {
-            equippedItem = new EquippedItem(ItemManager, item, hullCoord, this, hardpoint);
+            equippedItem = new EquippedItem(ItemManager, item, hullCoord, this, hardpoint, partIndex);
             Equipment.Add(equippedItem);
         }
-        
+
         foreach (var b in equippedItem.Behaviors)
         {
             if (b is Weapon weapon)
                 _weapons.Add(weapon);
-            if(b is Radiator heatsink)
+            if (b is Radiator heatsink)
                 _heatsinks.Add(heatsink);
             if (b is Shield shield)
                 Shield = shield;
@@ -1736,17 +1906,13 @@ public abstract class Entity
                 Sensor = sensor;
         }
 
-        // equippedItem.OnOnline += () => ItemOnline.OnNext(equippedItem);
-        // equippedItem.OnOffline += () => ItemOffline.OnNext(equippedItem);
-            
         foreach (var i in itemData.Shape.Coordinates)
         {
             var occupiedCoord = hullCoord + itemData.Shape.Rotate(i, item.Rotation);
-            // TODO: Track thermal mass of cargo bay contents as reactive property
-            ThermalMass[occupiedCoord.x, occupiedCoord.y] += ItemManager.GetThermalMass(item) / itemData.Shape.Coordinates.Length;
-            GearOccupancy[occupiedCoord.x, occupiedCoord.y] = equippedItem;
+            part.ThermalMass[occupiedCoord.x, occupiedCoord.y] += ItemManager.GetThermalMass(item) / itemData.Shape.Coordinates.Length;
+            part.GearOccupancy[occupiedCoord.x, occupiedCoord.y] = equippedItem;
         }
-                
+
         Mass += itemData.Mass;
         _orderedEquipment = Equipment.ToArray();
         return true;
@@ -1890,6 +2056,7 @@ public abstract class Entity
             if (_visibilitySources[v].Strength < 0.1f) _visibilitySources.Remove(v);
         }
 
+        StepJoints(delta);
         UpdateTemperature(delta);
 
         foreach (var item in _orderedEquipment) item.UpdatePerformance();
@@ -2003,93 +2170,132 @@ public abstract class Entity
     private void UpdateTemperature(float delta)
     {
         var hullData = ItemManager.GetData(Hull) as HullData;
-        
+
         MaxTemp = Single.MinValue;
         MinTemp = Single.MaxValue;
-        
-        //float[,] newTemp = new float[hullData.Shape.Width,hullData.Shape.Height];
+
         var radiation = 0f;
-        foreach (var v in hullData.Shape.Coordinates)
+        for (var p = 0; p < Parts.Length; p++)
         {
-            var temp = Temperature[v.x, v.y];
-            var totalTemp = temp / ItemManager.GameplaySettings.HeatConductionMultiplier;
-            var totalConductivity = 1f / ItemManager.GameplaySettings.HeatConductionMultiplier;
-            
-            if (hullData.Shape[int2(v.x - 1, v.y)])
+            var part = Parts[p];
+            var shape = part.Shape;
+            var interior = part.InteriorCells;
+            var tempGrid = part.Temperature;
+            var newTempGrid = part.NewTemperature;
+            var occ = part.GearOccupancy;
+            var cond = part.HullConductivity;
+            var tMass = part.ThermalMass;
+
+            foreach (var v in shape.Coordinates)
             {
-                var conductivity = (GearOccupancy[v.x, v.y]?.Conductivity ?? 1) *
-                                   (GearOccupancy[v.x - 1, v.y]?.Conductivity ?? 1) *
-                                   (HullConductivity[v.x - 1, v.y].x ? hullData.Conductivity : 1 / hullData.Conductivity) *
-                                   (ThermalMass[v.x - 1, v.y] / ThermalMass[v.x, v.y]);
-                totalConductivity += conductivity;
-                totalTemp += Temperature[v.x - 1, v.y] * conductivity;
+                var temp = tempGrid[v.x, v.y];
+                var totalTemp = temp / ItemManager.GameplaySettings.HeatConductionMultiplier;
+                var totalConductivity = 1f / ItemManager.GameplaySettings.HeatConductionMultiplier;
+
+                if (shape[int2(v.x - 1, v.y)])
+                {
+                    var conductivity = (occ[v.x, v.y]?.Conductivity ?? 1) *
+                                       (occ[v.x - 1, v.y]?.Conductivity ?? 1) *
+                                       (cond[v.x - 1, v.y].x ? hullData.Conductivity : 1 / hullData.Conductivity) *
+                                       (tMass[v.x - 1, v.y] / tMass[v.x, v.y]);
+                    totalConductivity += conductivity;
+                    totalTemp += tempGrid[v.x - 1, v.y] * conductivity;
+                }
+
+                if (shape[int2(v.x + 1, v.y)])
+                {
+                    var conductivity = (occ[v.x, v.y]?.Conductivity ?? 1) *
+                                       (occ[v.x + 1, v.y]?.Conductivity ?? 1) *
+                                       (cond[v.x, v.y].x ? hullData.Conductivity : 1 / hullData.Conductivity) *
+                                       (tMass[v.x + 1, v.y] / tMass[v.x, v.y]);
+                    totalConductivity += conductivity;
+                    totalTemp += tempGrid[v.x + 1, v.y] * conductivity;
+                }
+
+                if (shape[int2(v.x, v.y - 1)])
+                {
+                    var conductivity = (occ[v.x, v.y]?.Conductivity ?? 1) *
+                                       (occ[v.x, v.y - 1]?.Conductivity ?? 1) *
+                                       (cond[v.x, v.y - 1].y ? hullData.Conductivity : 1 / hullData.Conductivity) *
+                                       (tMass[v.x, v.y - 1] / tMass[v.x, v.y]);
+                    totalConductivity += conductivity;
+                    totalTemp += tempGrid[v.x, v.y - 1] * conductivity;
+                }
+
+                if (shape[int2(v.x, v.y + 1)])
+                {
+                    var conductivity = (occ[v.x, v.y]?.Conductivity ?? 1) *
+                                       (occ[v.x, v.y + 1]?.Conductivity ?? 1) *
+                                       (cond[v.x, v.y].y ? hullData.Conductivity : 1 / hullData.Conductivity) *
+                                       (tMass[v.x, v.y + 1] / tMass[v.x, v.y]);
+                    totalConductivity += conductivity;
+                    totalTemp += tempGrid[v.x, v.y + 1] * conductivity;
+                }
+
+                newTempGrid[v.x, v.y] = totalTemp / totalConductivity;
+
+                var r = 0f;
+                if (Parent == null && !interior[v])
+                {
+                    var rad = pow(newTempGrid[v.x, v.y], ItemManager.GameplaySettings.HeatRadiationExponent) *
+                              ItemManager.GameplaySettings.HeatRadiationMultiplier;
+                    newTempGrid[v.x, v.y] -= rad * delta;
+                    r += rad;
+                }
+
+                radiation += r;
+
+                if (float.IsNaN(newTempGrid[v.x, v.y]) || newTempGrid[v.x, v.y] < 0)
+                    ItemManager.Log("HOUSTON, WE HAVE A PROBLEM!");
+
+                if (newTempGrid[v.x, v.y] < MinTemp)
+                    MinTemp = newTempGrid[v.x, v.y];
+
+                if (newTempGrid[v.x, v.y] > MaxTemp)
+                    MaxTemp = newTempGrid[v.x, v.y];
             }
 
-            if (hullData.Shape[int2(v.x + 1, v.y)])
-            {
-                var conductivity = (GearOccupancy[v.x, v.y]?.Conductivity ?? 1) *
-                                   (GearOccupancy[v.x + 1, v.y]?.Conductivity ?? 1) *
-                                   (HullConductivity[v.x, v.y].x ? hullData.Conductivity : 1 / hullData.Conductivity) *
-                                   (ThermalMass[v.x + 1, v.y] / ThermalMass[v.x, v.y]);
-                totalConductivity += conductivity;
-                totalTemp += Temperature[v.x + 1, v.y] * conductivity;
-            }
-
-
-            if (hullData.Shape[int2(v.x, v.y - 1)])
-            {
-                var conductivity = (GearOccupancy[v.x, v.y]?.Conductivity ?? 1) *
-                                   (GearOccupancy[v.x, v.y - 1]?.Conductivity ?? 1) * 
-                                   (HullConductivity[v.x, v.y - 1].y ? hullData.Conductivity : 1 / hullData.Conductivity) *
-                                   (ThermalMass[v.x, v.y - 1] / ThermalMass[v.x, v.y]);
-                totalConductivity += conductivity;
-                totalTemp += Temperature[v.x, v.y - 1] * conductivity;
-            }
-
-
-            if (hullData.Shape[int2(v.x, v.y + 1)])
-            {
-                var conductivity = (GearOccupancy[v.x, v.y]?.Conductivity ?? 1) *
-                                   (GearOccupancy[v.x, v.y + 1]?.Conductivity ?? 1) * 
-                                   (HullConductivity[v.x, v.y].y ? hullData.Conductivity : 1 / hullData.Conductivity) *
-                                   (ThermalMass[v.x, v.y + 1] / ThermalMass[v.x, v.y]);
-                totalConductivity += conductivity;
-                totalTemp += Temperature[v.x, v.y + 1] * conductivity;
-            }
-            
-            NewTemperature[v.x, v.y] = totalTemp / totalConductivity;
-
-            var r = 0f;
-            // For all cells on the border of the entity, radiate some heat into space, increasing the visibility of the ship
-            if (Parent==null && !hullData.InteriorCells[v])
-            {
-                var rad = pow(NewTemperature[v.x, v.y], ItemManager.GameplaySettings.HeatRadiationExponent) *
-                          ItemManager.GameplaySettings.HeatRadiationMultiplier;
-                NewTemperature[v.x, v.y] -= rad * delta;
-                r += rad;
-            }
-
-            radiation += r;
-            
-            if(float.IsNaN(NewTemperature[v.x, v.y]) || NewTemperature[v.x, v.y] < 0)
-                ItemManager.Log("HOUSTON, WE HAVE A PROBLEM!");
-
-            if (NewTemperature[v.x, v.y] < MinTemp)
-                MinTemp = NewTemperature[v.x, v.y];
-            
-            if (NewTemperature[v.x, v.y] > MaxTemp)
-                MaxTemp = NewTemperature[v.x, v.y];
+            part.Temperature = newTempGrid;
+            part.NewTemperature = tempGrid;
         }
 
         SetSignature(this, SignatureChannel.Thermal, radiation, null);
-        var swap = Temperature;
-        Temperature = NewTemperature;
-        NewTemperature = swap;
     }
 
     public void SetMessage(string message)
     {
         Messages[message] = ItemManager.GameplaySettings.MessageDuration;
+    }
+}
+
+// Per-part local schematic, armor, equipment occupancy, and thermal grid state.
+// Core is Parts[0]; articulated HullData.Parts are Parts[1..K].
+public sealed class HullPartState
+{
+    public readonly int Index;
+    public readonly string Id;
+    public readonly HullPartData PartData;
+    public readonly Shape Shape;
+    public readonly Shape InteriorCells;
+    public readonly List<HardpointData> HardpointList;
+
+    public EquippedItem[,] GearOccupancy;
+    public HardpointData[,] Hardpoints;
+    public float[,] Armor;
+    public float[,] MaxArmor;
+    public float[,] Temperature;
+    public float[,] NewTemperature;
+    public bool2[,] HullConductivity;
+    public float[,] ThermalMass;
+
+    public HullPartState(int index, string id, HullPartData partData, Shape shape, Shape interiorCells, List<HardpointData> hardpointList)
+    {
+        Index = index;
+        Id = id;
+        PartData = partData;
+        Shape = shape;
+        InteriorCells = interiorCells;
+        HardpointList = hardpointList;
     }
 }
 
@@ -2162,6 +2368,7 @@ public class EquippedItem : IStatContext
     // replaces it, and IOrderedBehavior/Reactor.Order go with it (§7 O3).
     public EquippableItem EquippableItem;
     public int2 Position;
+    public int PartIndex { get; }
 
     private bool _thermalOnline;
     private bool _durabilityOnline;
@@ -2182,11 +2389,37 @@ public class EquippedItem : IStatContext
     public HardpointData Hardpoint { get; }
 
     // The one owner of an item's facing in the sim: a vector in the body frame, expressed in the item's frame.
-    // Today that is the item's authored rotation; an actuated assembly's pose composes here and nowhere else
-    // (ruling aetheria-release:ruling:actuated-assemblies-are-their-own-kind). A member's own mount motion (a gun's
-    // traverse, a thruster's gimbal) is composed after Orient, by that member's owner, not here. Behavior.Direction,
-    // FireControl.MountDirection and Thruster's column and torque all derive facing through this.
-    public float2 Orient(float2 bodyVector) => bodyVector.Rotate(EquippableItem.Rotation);
+    // For items mounted on an articulated hull part (PartIndex > 0), composes the part's posed planar orientation
+    // on top of the item's authored rotation.
+    public float2 Orient(float2 bodyVector)
+    {
+        var oriented = bodyVector.Rotate(EquippableItem.Rotation);
+        if (PartIndex <= 0 || Entity.HitModel == null || PartIndex >= Entity.HitModel.Parts.Length)
+            return oriented;
+        var partToShip = Entity.PartToShip(PartIndex);
+        var frame = Entity.HitModel.Parts[PartIndex].Frame;
+        var localVec = frame.AxisU * oriented.x + frame.AxisV * oriented.y;
+        var shipVec = GlbFrame.TransformVector(localVec, partToShip);
+        var planar = float2(shipVec.x, shipVec.z);
+        return lengthsq(planar) > 1e-12f ? normalize(planar) * length(oriented) : oriented;
+    }
+
+    // Posed 3D centroid of this equipped item in world space (for 3D aim point resolution).
+    public float3 CentroidWorld()
+    {
+        if (Entity.HitModel != null && PartIndex >= 0 && PartIndex < Entity.HitModel.Parts.Length && InsetShape != null && InsetShape.Coordinates.Length > 0)
+        {
+            var frame = Entity.HitModel.Parts[PartIndex].Frame;
+            var sum = float3.zero;
+            var coords = InsetShape.Coordinates;
+            for (var i = 0; i < coords.Length; i++) sum += frame.CellCenterLocal(coords[i]);
+            var localCenter = sum / coords.Length;
+            return GlbFrame.TransformPoint(localCenter, Entity.PartToWorld(PartIndex));
+        }
+        var c2 = InsetShape != null && InsetShape.Coordinates.Length > 0 ? InsetShape.CenterOfMass : (float2)Position;
+        var w2 = Entity.ToWorldPoint(c2);
+        return float3(w2.x, Entity.Position.y, w2.y);
+    }
 
     public EquippableItemData Data { get; }
     public Lot Lot { get; }
@@ -2203,18 +2436,20 @@ public class EquippedItem : IStatContext
     {
         get
         {
+            var grid = Entity.Parts[PartIndex].Temperature;
             float sum = 0;
-            foreach (var x in InsetShape.Coordinates) sum += Entity.Temperature[x.x, x.y];
-            return sum/InsetShape.Coordinates.Length;
+            foreach (var x in InsetShape.Coordinates) sum += grid[x.x, x.y];
+            return sum / InsetShape.Coordinates.Length;
         }
     }
 
-    public EquippedItem(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, HardpointData hardpoint)
+    public EquippedItem(ItemManager itemManager, EquippableItem item, int2 position, Entity entity, HardpointData hardpoint, int partIndex = 0)
     {
         ItemManager = itemManager;
         Data = ItemManager.GetData(item);
         Entity = entity;
         Hardpoint = hardpoint;
+        PartIndex = partIndex;
         EquippableItem = item;
         Lot = ItemManager.GetLot(item);
         var quality = Lot.EffectiveQuality();
@@ -2228,9 +2463,11 @@ public class EquippedItem : IStatContext
             ItemManager.GameplaySettings.DurabilityQualityMin,
             ItemManager.GameplaySettings.DurabilityQualityMax,
             pow(quality, ItemManager.GameplaySettings.DurabilityQualityExponent));
-        var hullData = itemManager.GetData(entity.Hull);
-        InsetShape = hullData.Shape.Inset(Data.Shape, position, item.Rotation);
-        if (Entity.Temperature != null) oldTemperature = Temperature;
+        var partShape = entity.Parts != null && partIndex >= 0 && partIndex < entity.Parts.Length
+            ? entity.Parts[partIndex].Shape
+            : itemManager.GetData(entity.Hull).Shape;
+        InsetShape = partShape.Inset(Data.Shape, position, item.Rotation);
+        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null) oldTemperature = Temperature;
 
         Online = new ReadOnlyReactiveProperty<bool>(ThermalOnline
             .CombineLatest(DurabilityOnline, (thermal, durability) => thermal && durability).DistinctUntilChanged());
