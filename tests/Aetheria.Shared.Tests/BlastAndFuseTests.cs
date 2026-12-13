@@ -2317,4 +2317,147 @@ public sealed class BlastAndFuseTests : CombatFixture
             }
         }
     }
+
+    // ---- Consolidated blast, fuse, and shield-drain behavioral checks ----
+
+    [Fact]
+    public void ABlastHitsEveryEntityItCovers()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5));
+        var near = AddShip(e, float3(10, 0, 0), 1000f, 300);
+        var far = AddShip(e, float3(20, 0, 0), 1000f, 302);
+        var outOfRange = AddShip(e, float3(1000, 0, 0), 1000f, 304);
+
+        var nearBefore = near.Hull.Durability;
+        var farBefore = far.Hull.Durability;
+        var outBefore = outOfRange.Hull.Durability;
+
+        FireControl.Detonate(e.Zone, float2.zero, radius: 30, damage: 50, damageType: DamageType.Kinetic);
+
+        Assert.True(near.Hull.Durability < nearBefore);
+        Assert.True(far.Hull.Durability < farBefore);
+        Assert.Equal(outBefore, outOfRange.Hull.Durability);
+    }
+
+    [Fact]
+    public void UnabsorbableHitBreaksShield()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 50, velocity: 0, equipShield: true, shieldCapacity: 5, chargeShield: true);
+        Assert.False(e.Target.Shield.Broken);
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 50));
+
+        var beforeHull = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.1f);
+
+        Assert.True(e.Target.Shield.Broken);
+        Assert.True(e.Target.Hull.Durability < beforeHull);
+    }
+
+    [Fact]
+    public void ABlastBreaksUnabsorbedShield()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), equipShield: true, shieldCapacity: 5, chargeShield: true);
+        Assert.False(e.Target.Shield.Broken);
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 500));
+
+        FireControl.Detonate(e.Zone, e.Target.Position.xz, radius: 1, damage: 500, damageType: DamageType.Kinetic);
+        Assert.True(e.Target.Shield.Broken);
+    }
+
+    [Fact]
+    public void ProximityDetonatesEvenOnAGuaranteedMiss()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 0, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        Assert.True(e.Target.Hull.Durability < before);
+    }
+
+    [Fact]
+    public void AirburstAndDiscreteNeverDoubleUp()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 1, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        var actualDelta = before - e.Target.Hull.Durability;
+
+        var e2 = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 1, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before2 = e2.Target.Hull.Durability;
+        FireControl.Detonate(e2.Zone, e2.Target.Position.xz, 100, 500, DamageType.Kinetic);
+        var expectedDelta = before2 - e2.Target.Hull.Durability;
+
+        Assert.True(expectedDelta > 0);
+        Assert.Equal(expectedDelta, actualDelta, 3);
+    }
+
+    [Fact]
+    public void NoFuseNeverDetonates()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 1000, velocity: 0, accuracy: 0, targetRange: 50);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        Assert.Equal(before, e.Target.Hull.Durability);
+    }
+
+    [Fact]
+    public void FireFreezesFuseOnlyWhenBlastRadiusIsPositive()
+    {
+        var withRadius = Build(TestSettings(), SolidShape(5, 5), fuse: WeaponFuse.Delayed, blastRadius: 40);
+        FireControl.Fire(withRadius.Weapon, withRadius.WeaponItem, withRadius.Shooter);
+        var shotWith = withRadius.Zone.PendingShots[0];
+        Assert.Equal(WeaponFuse.Delayed, shotWith.Fuse);
+        Assert.Equal(40f, shotWith.BlastRadius);
+
+        var withoutRadius = Build(TestSettings(), SolidShape(5, 5), fuse: WeaponFuse.Delayed, blastRadius: 0);
+        FireControl.Fire(withoutRadius.Weapon, withoutRadius.WeaponItem, withoutRadius.Shooter);
+        var shotWithout = withoutRadius.Zone.PendingShots[0];
+        Assert.Null(shotWithout.Fuse);
+        Assert.Equal(0f, shotWithout.BlastRadius);
+    }
+
+    [Fact]
+    public void DiscreteShieldAbsorptionDrainsTheReserve()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 3), damage: 5, equipShield: true, shieldCapacity: 30, chargeShield: true);
+        Assert.True(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        var hull = e.Target.Hull.Durability;
+
+        var shots = 0;
+        while (e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5) && shots < 200)
+        {
+            FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+            e.Zone.Update(0f);
+            shots++;
+        }
+
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        Assert.False(e.Target.Shield.Broken);
+        Assert.Equal(hull, e.Target.Hull.Durability);
+    }
+
+    [Fact]
+    public void ABlastShieldAbsorptionDrainsTheReserve()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 3), equipShield: true, shieldCapacity: 30, chargeShield: true);
+        Assert.True(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        var hull = e.Target.Hull.Durability;
+
+        var blasts = 0;
+        while (e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5) && blasts < 200)
+        {
+            FireControl.Detonate(e.Zone, e.Target.Position.xz, radius: 1, damage: 5, damageType: DamageType.Kinetic);
+            blasts++;
+        }
+
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        Assert.False(e.Target.Shield.Broken);
+        Assert.Equal(hull, e.Target.Hull.Durability);
+    }
 }

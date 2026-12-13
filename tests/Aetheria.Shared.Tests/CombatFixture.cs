@@ -21,9 +21,12 @@ public abstract class CombatFixture : IDisposable
     protected string Catalog => Path.Combine(Temp.Path, "Aetheria.cc");
     private readonly List<CultCache> _openCaches = new List<CultCache>();
 
-    protected CultCache OpenTempCatalog(string suffix = null)
+    protected CultCache OpenTempCatalog(string suffix = null, bool withRunStore = false)
     {
-        var cache = AetheriaStores.Open(Catalog + (suffix ?? Guid.NewGuid().ToString("N")), catalogWritable: true);
+        var path = Catalog + (suffix ?? Guid.NewGuid().ToString("N"));
+        var cache = withRunStore
+            ? AetheriaStores.Open(path, path + ".run.cc", catalogWritable: true)
+            : AetheriaStores.Open(path, catalogWritable: true);
         _openCaches.Add(cache);
         return cache;
     }
@@ -175,13 +178,14 @@ public abstract class CombatFixture : IDisposable
         float accuracy = 1f, int2? gunCell = null, float weaponRange = 100000f,
         float hardpointArc = 0f, StatSource? rangeTerm = null, bool lockWeapon = false, bool lockAcquires = true,
         float effectiveRange = float.PositiveInfinity, float damageAtMaxRange = 0f,
-        float precision = 1000f, float tracking = 1000000f, float spread = 0f, float damageSpread = 0f,
-        float hullArmor = 0f, float hullDurability = 1000000f, bool chargeShield = false,
+        float precision = 1000f, float tracking = 1000000f, float resolution = 1000f, float spread = 0f, float damageSpread = 0f,
+        float hullArmor = 0f, float hullDurability = 1000000f, bool chargeShield = false, bool equipTargeting = true,
         string zoneName = "Combat", float3? shooterPosition = null,
         (int2 Cell, float Durability)[] markers = null,
         (int2 Cell, float Durability)[] bars = null,
         (int2 Cell, float Durability)[] lBars = null,
-        bool equipBigMarker = false, bool equipLMarker = false)
+        bool equipBigMarker = false, bool equipLMarker = false,
+        Action<ItemManager, Ship, Ship> beforeActivate = null)
     {
         var hullData = new HullData
         {
@@ -209,7 +213,7 @@ public abstract class CombatFixture : IDisposable
         {
             Name = "Targeting", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
             MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new TargetingSystemData { Accuracy = Constant(accuracy), Resolution = Constant(1000f), Precision = Constant(precision), Tracking = Constant(tracking) } }
+            Behaviors = { new TargetingSystemData { Accuracy = Constant(accuracy), Resolution = Constant(resolution), Precision = Constant(precision), Tracking = Constant(tracking) } }
         });
         cache.Upsert(new GearData
         {
@@ -280,11 +284,14 @@ public abstract class CombatFixture : IDisposable
         Assert.True(shooter.TryEquip(gun, new int2(0, 0)));
         var weaponItem = shooter.Equipment.Single(x => x.EquippableItem == gun);
         var weapon = (InstantWeapon) weaponItem.Behaviors.Single(b => b is Weapon);
-        var targeting = Make("Targeting", lot++, 1);
-        Assert.True(shooter.TryFindSpace(targeting, out var tpos));
-        Assert.True(shooter.TryEquip(targeting, tpos));
+        if (equipTargeting)
+        {
+            var targeting = Make("Targeting", lot++, 1);
+            Assert.True(shooter.TryFindSpace(targeting, out var tpos));
+            Assert.True(shooter.TryEquip(targeting, tpos));
+        }
 
-        var target = new Ship(items, zone, new EquippableItem { Data = hullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
+        var target = new Ship(items, zone, new EquippableItem { Data = hullRef, Durability = hullDurability, Lot = lot++ }, new EntitySettings());
         var targetGun = MakeWeapon(lot++);
         Assert.True(target.TryEquip(targetGun, gunCell ?? new int2(0, 0)));
 
@@ -359,6 +366,8 @@ public abstract class CombatFixture : IDisposable
             Assert.True(target.TryEquip(shield, spos));
         }
 
+        beforeActivate?.Invoke(items, shooter, target);
+
         zone.Admit(shooter, piloted: false);
         zone.Admit(target, piloted: false);
 
@@ -427,5 +436,235 @@ public abstract class CombatFixture : IDisposable
             e.Zone.Update(.01f);
         }
         return outcome;
+    }
+
+    protected sealed class Gun
+    {
+        public EquippedItem Item;
+        public Weapon Weapon;
+    }
+
+    protected sealed class Rig
+    {
+        public ItemManager Items;
+        public Zone Zone;
+        public Ship Shooter;
+        public Entity Target;
+        public List<Gun> Guns = new List<Gun>();
+        public Gun Gun => Guns[0];
+        public Gun Decoy;
+    }
+
+    protected Rig BuildRig(
+        (ItemRotation Rotation, float Arc)[] mounts = null, bool beam = false, WeaponFuse? fuse = null, float blast = 0f,
+        float range = 100f, float targetRange = 60f, float accuracy = 1f, float minHit = .2f, bool lockWeapon = false,
+        bool turret = false, float energy = 0f, float heat = 0f, float visibility = 0f, int magazine = 0, bool singleAmmoBurst = false,
+        bool decoy = false, bool charged = false, bool auto = false, float damage = 100f,
+        float effective = float.PositiveInfinity, float damageAtMax = 0f, float velocity = 0f, float targetLayerHeight = 0f,
+        int? crates = null, float reload = 1f, float firingArc = 170f, float beamResolveInterval = .1f,
+        bool equipTargeting = true, bool twoTargetGuns = false, bool well = false, float shipLayerHeight = 0f)
+    {
+        mounts ??= new[] { (ItemRotation.None, 0f) };
+        var hullData = new HullData
+        {
+            Name = "Hull", HullType = HullType.Ship, Shape = SolidShape(5, 4), Durability = 1000000, Mass = 1000, Armor = 0,
+            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() } }
+        };
+        if (twoTargetGuns)
+            hullData.Hardpoints.Add(new HardpointData { Type = HardpointType.Sensors, Position = new int2(1, 0), Shape = new Shape() });
+        var shooterHullData = new HullData
+        {
+            Name = "ShooterHull", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 1000000, Mass = 1000
+        };
+        for (var i = 0; i < mounts.Length; i++)
+            shooterHullData.Hardpoints.Add(new HardpointData
+            {
+                Type = HardpointType.Sensors, Position = new int2(i, 0), Shape = new Shape(),
+                Rotation = mounts[i].Rotation, FiringArc = mounts[i].Arc
+            });
+        if (decoy)
+            shooterHullData.Hardpoints.Add(new HardpointData
+            {
+                Type = HardpointType.Sensors, Position = new int2(mounts.Length, 0), Shape = new Shape(),
+                Rotation = ItemRotation.None, FiringArc = 0f
+            });
+
+        WeaponData behavior;
+        if (beam)
+            behavior = new ConstantWeaponData();
+        else if (lockWeapon)
+            behavior = new LockWeaponData
+            {
+                LockSpeed = Constant(1000), SensorImpact = Constant(1), LockAngle = Constant(0), DirectionImpact = Constant(1), Decay = Constant(1),
+                Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1)
+            };
+        else if (charged)
+            behavior = new ChargedWeaponData
+            {
+                Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst,
+                ChargeTime = Constant(1), ChargeEnergy = Constant(0), ChargeHeat = Constant(5000), CanFireEarly = true
+            };
+        else if (auto)
+            behavior = new AutoWeaponData { Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst };
+        else
+            behavior = new InstantWeaponData { Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst };
+        behavior.Damage = Constant(damage);
+        behavior.Range = Constant(range);
+        behavior.MinRange = Constant(0);
+        behavior.EffectiveRange = Constant(effective);
+        behavior.DamageAtMaxRange = damageAtMax;
+        behavior.Velocity = Constant(velocity);
+        behavior.Spread = Constant(0);
+        behavior.DamageSpread = Constant(0);
+        behavior.Penetration = Constant(0);
+        behavior.Energy = Constant(energy);
+        behavior.Heat = Constant(heat);
+        behavior.Visibility = Constant(visibility);
+        behavior.MagazineSize = magazine;
+        behavior.ReloadTime = reload;
+
+        var cache = OpenTempCatalog(withRunStore: well);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        if (crates.HasValue)
+        {
+            cache.Upsert(new CargoBayData { Name = "Bay", Shape = new Shape(), InteriorShape = SolidShape(4, 4), Price = 20, Durability = 4 });
+            cache.Upsert(new SimpleCommodityData { Name = "Missiles", Shape = new Shape(), Price = 1, MaxStack = 100 });
+            behavior.AmmoType = new CultRecordRef<SimpleCommodityData>(cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Missiles")).Key);
+        }
+        cache.Upsert(hullData);
+        cache.Upsert(shooterHullData);
+        cache.Upsert(new WeaponItemData
+        {
+            Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Fuse = fuse, BlastRadius = blast, Behaviors = { behavior }
+        });
+        cache.Upsert(new WeaponItemData
+        {
+            Name = "WeakGun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = { new InstantWeaponData { Damage = Constant(1), Count = Constant(1), Cooldown = Constant(1), Range = Constant(1000), MinRange = Constant(0) } }
+        });
+        cache.Upsert(new WeaponItemData
+        {
+            Name = "Decoy", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors =
+            {
+                new InstantWeaponData
+                {
+                    Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), Damage = Constant(50), Range = Constant(100),
+                    MinRange = Constant(0), Velocity = Constant(0), Spread = Constant(0), DamageSpread = Constant(0), Penetration = Constant(0),
+                    Energy = Constant(0), Heat = Constant(0), Visibility = Constant(0)
+                }
+            }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "Targeting", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = { new TargetingSystemData { Accuracy = Constant(accuracy), Resolution = Constant(1000f), Precision = Constant(1000f), Tracking = Constant(1000000f) } }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "Reactor", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 10,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = { new ReactorData { Charge = Constant(1000), Efficiency = Constant(1), OverloadEfficiency = Constant(1), ThrottlingFactor = Constant(2) } }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "Turret", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = { new TurretControllerData() }
+        });
+        cache.FlushAsync().Wait();
+
+        var settings = TestSettings(firingArc: firingArc, beamResolveInterval: beamResolveInterval, agentMinHitProbability: minHit);
+        settings.OrbitalLayerHeight = targetLayerHeight;
+        settings.ShipLayerHeight = shipLayerHeight;
+        var ledger = new ProvenanceLedger();
+        for (var i = 1; i <= 100; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
+        var items = new ItemManager(1u, cache, ledger, settings, _ => { });
+        var planets = new PlanetSettings();
+        var zonePack = new ZonePack();
+        if (well) WellFixture.Dig(cache, zonePack, planets, 300f, 100f);
+        var zone = new Zone(items, planets, zonePack, new GalaxyZone { Name = "PerWeapon", Owner = null }, null);
+
+        EquippableItem Make(string name, int lot, float dur) => new EquippableItem
+        {
+            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<ItemData>(name)), Durability = dur, Lot = lot
+        };
+
+        var lot = 1;
+        var shooterHullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("ShooterHull"));
+        var hullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("Hull"));
+        var shooter = new Ship(items, zone, new EquippableItem { Data = shooterHullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
+        var rig = new Rig { Items = items };
+        for (var i = 0; i < mounts.Length; i++)
+        {
+            var gun = Make("Gun", lot++, 1);
+            Assert.True(shooter.TryEquip(gun, new int2(i, 0)));
+            var item = shooter.Equipment.Single(x => x.EquippableItem == gun);
+            rig.Guns.Add(new Gun { Item = item, Weapon = (Weapon) item.Behaviors.Single(b => b is Weapon) });
+        }
+        if (decoy)
+        {
+            var d = Make("Decoy", lot++, 1);
+            Assert.True(shooter.TryEquip(d, new int2(mounts.Length, 0)));
+            var item = shooter.Equipment.Single(x => x.EquippableItem == d);
+            rig.Decoy = new Gun { Item = item, Weapon = (Weapon) item.Behaviors.Single(b => b is Weapon) };
+        }
+        if (crates.HasValue)
+        {
+            var bay = new EquippedCargoBay(items, Make("Bay", lot++, 4), new int2(1, 1), shooter, "bay");
+            shooter.CargoBays.Add(bay);
+            if (crates.Value > 0)
+                Assert.True(bay.TryStore(new SimpleCommodity { Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<SimpleCommodityData>("Missiles")), Quantity = crates.Value }));
+        }
+        if (equipTargeting)
+        {
+            var targeting = Make("Targeting", lot++, 1);
+            Assert.True(shooter.TryFindSpace(targeting, out var tpos));
+            Assert.True(shooter.TryEquip(targeting, tpos));
+        }
+        var reactor = Make("Reactor", lot++, 10);
+        Assert.True(shooter.TryFindSpace(reactor, out var rpos));
+        Assert.True(shooter.TryEquip(reactor, rpos));
+        if (turret)
+        {
+            var t = Make("Turret", lot++, 1);
+            Assert.True(shooter.TryFindSpace(t, out var upos));
+            Assert.True(shooter.TryEquip(t, upos));
+        }
+
+        var targetItem = new EquippableItem { Data = hullRef, Durability = 1000000, Lot = lot++ };
+        Entity target = targetLayerHeight != 0f
+            ? new OrbitalEntity(items, zone, targetItem, default, new EntitySettings())
+            : new Ship(items, zone, targetItem, new EntitySettings());
+        Assert.True(target.TryEquip(Make("Gun", lot++, 1), new int2(0, 0)));
+        if (twoTargetGuns) Assert.True(target.TryEquip(Make("WeakGun", lot++, 1), new int2(1, 0)));
+
+        zone.Admit(shooter, piloted: false);
+        zone.Admit(target, piloted: false);
+
+        shooter.Position = well ? float3.zero : float3(-53, 0, -101);
+        target.Position = shooter.Position + float3(0, 0, targetRange);
+        shooter.SetTarget(target);
+        shooter.EntityInfoGathered[target] = 1f;
+        shooter.SetIff(target, true);
+
+        zone.Update(1f);
+
+        rig.Zone = zone;
+        rig.Shooter = shooter;
+        rig.Target = target;
+        return rig;
+    }
+
+    protected static void Aim(Rig r, float2 direction) => r.Shooter.Aim = float3(direction.x, 0, direction.y);
+
+    protected static void Run(Rig r, float seconds)
+    {
+        for (var t = 0f; t < seconds; t += .25f) { r.Gun.Weapon.Activate(); r.Zone.Update(.25f); }
     }
 }
