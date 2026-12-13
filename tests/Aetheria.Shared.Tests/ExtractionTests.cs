@@ -255,7 +255,7 @@ public sealed class ExtractionTests : IDisposable
             var belt = new AsteroidBeltData
             {
                 Orbit = new CultRecordRef<OrbitData>(orbit), Kind = _cache.RefOf((fields ?? new[] { _field })[at % (fields ?? new[] { _field }).Length]),
-                Asteroids = Enumerable.Range(0, beltRocks[at]).Select(i => MiningCut3Tests.Rock(100f + 3f * i, (i * .6180339887f) % 1f, .5f)).ToArray()
+                Asteroids = Enumerable.Range(0, beltRocks[at]).Select(i => MiningFixture.Rock(100f + 3f * i, (i * .6180339887f) % 1f, .5f)).ToArray()
             };
             var key = _cache.Upsert(belt).Key;
             pack.Orbits.Add(new CultRecordRef<OrbitData>(orbit));
@@ -268,7 +268,7 @@ public sealed class ExtractionTests : IDisposable
             pack.Orbits.Add(new CultRecordRef<OrbitData>(orbit));
             pack.Planets.Add(new CultRecordRef<BodyData>(_cache.Upsert(new GasGiantData { Orbit = new CultRecordRef<OrbitData>(orbit), Mass = 1f }).Key));
         }
-        var settings = MiningCut3Tests.PlanetSettings();
+        var settings = MiningFixture.PlanetSettings();
         settings.ChunkCompositionVariance = 0f;
         var zone = new Zone(items, settings, pack, new GalaxyZone { Name = "Extraction", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, "Test Yard"), default, new EntitySettings());
