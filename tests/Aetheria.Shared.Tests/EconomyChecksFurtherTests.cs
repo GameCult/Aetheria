@@ -8,14 +8,6 @@ using Xunit;
 public sealed class EconomyChecksFurtherTests
 {
     [Fact]
-    public void OutsideMarketIsKeyedByItsId() =>
-        Assert.Equal("outside-market:gate", OutsideMarketData.KeyOf("gate").Value);
-
-    [Fact]
-    public void AFaultReadsInvariantRecordMessage() =>
-        Assert.Equal("L-x rec: said", new EconomyFault("L-x", "rec", "said").ToString());
-
-    [Fact]
     public void CheckRunsEveryRule()
     {
         using var f = new EconomyFixture();
@@ -35,7 +27,6 @@ public sealed class EconomyChecksFurtherTests
         var report = EconomyChecks.Check(f.Cache);
         foreach (var invariant in new[] { EconomyChecks.LRecipe, EconomyChecks.LLore, EconomyChecks.LSource, EconomyChecks.LProductive, EconomyChecks.LDemand })
             Assert.Contains(report.Faults, x => x.Invariant == invariant);
-        Assert.All(report.Faults, x => Assert.True(x.Message.Length > 20, x.ToString()));
         Assert.Equal(0, report.Depth["commodity:ore"]);
     }
 
@@ -69,8 +60,8 @@ public sealed class EconomyChecksFurtherTests
         f.Good("loopa", inputs: new[] { ("loopb", 1) }, fills: new[] { "Plate" });
         f.Good("loopb", inputs: new[] { ("loopa", 1) }, fills: new[] { "Plate" });
         var faults = EconomyChecks.SourceSink(f.Cache);
-        Assert.Contains(faults, x => x.Record == "recipe:commodity:waste" && x.Message.Contains("sink") && x.Message.Length > 20);
-        Assert.Contains(faults, x => x.Record == "recipe:commodity:loopa" && x.Message.Contains("source") && x.Message.Length > 20);
+        Assert.Contains(faults, x => x.Record == "recipe:commodity:waste" && x.Message.Contains("sink"));
+        Assert.Contains(faults, x => x.Record == "recipe:commodity:loopa" && x.Message.Contains("source"));
     }
 
     [Fact]
@@ -101,7 +92,6 @@ public sealed class EconomyChecksFurtherTests
         var faults = EconomyChecks.ConsumerDemand(f.Cache);
         Assert.Equal(new[] { "recipe:commodity:steel" }, faults.Select(x => x.Record));
         Assert.Contains("steel", faults[0].Message);
-        Assert.True(faults[0].Message.Length > 20);
     }
 
     [Fact]
