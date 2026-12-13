@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using DataStructures.ViliWonka.Heap;
-using DataStructures.ViliWonka.KDTree;
 using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
@@ -114,11 +113,8 @@ public static class WeightedSampleElimination
 		Func<float2, float> density
 		)
 	{
-		// Build a k-d tree for samples
-		var kdtree = new KDTree(inputPoints);
-		var query = new KDQuery();
+		var grid = new Grid2D(inputPoints, d_max);
 
-		var dmax2 = d_max * d_max;
 		// Assign weights to each sample
 		float[] weights = new float[inputPoints.Length];
 		float[] densities = new float[inputPoints.Length];
@@ -126,7 +122,7 @@ public static class WeightedSampleElimination
 		{
 			var point = inputPoints[i];
 			densities[i] += density(point);
-			foreach (var (qi, d2) in query.Radius(kdtree, inputPoints[i], d_max))
+			foreach (var (qi, d2) in grid.Radius(inputPoints[i]))
 			{
 				var otherPoint = inputPoints[qi];
 				weights[i] += weightFunction(point, otherPoint, d2, d_max, densities[i]);
@@ -146,7 +142,7 @@ public static class WeightedSampleElimination
 			var elim = heap.PopObj();
 			var pElim = inputPoints[elim];
 			// For each sample around it, remove its weight contribution and update the heap
-			foreach (var (qi, d2) in query.Radius(kdtree, pElim, d_max))
+			foreach (var (qi, d2) in grid.Radius(pElim))
 			{
 				var point = inputPoints[qi];
 				weights[qi] -= weightFunction(point, pElim, d2, d_max, densities[qi]);
@@ -159,6 +155,53 @@ public static class WeightedSampleElimination
 		foreach (var i in heap.FlushResult())
 		{
 			outputPoints[outputIndex++] = inputPoints[i];
+		}
+	}
+
+	private sealed class Grid2D
+	{
+		private readonly float2[] _points;
+		private readonly double _dMax;
+		private readonly float _dmax2;
+		private readonly Dictionary<long, int> _heads;
+		private readonly int[] _next;
+
+		public Grid2D(float2[] points, float dMax)
+		{
+			_points = points;
+			_dMax = dMax;
+			_dmax2 = dMax * dMax;
+			_heads = new Dictionary<long, int>(points.Length);
+			_next = new int[points.Length];
+			for (int i = 0; i < points.Length; i++)
+			{
+				long key = CellKey(Cell(points[i].x), Cell(points[i].y));
+				_next[i] = _heads.TryGetValue(key, out int head) ? head : -1;
+				_heads[key] = i;
+			}
+		}
+
+		private int Cell(float coord) => _dMax > 0.0 ? (int)Math.Floor(coord / _dMax) : 0;
+
+		private static long CellKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
+
+		public IEnumerable<(int index, float sqrDistance)> Radius(float2 p)
+		{
+			int cx = Cell(p.x);
+			int cy = Cell(p.y);
+			for (int dy = -1; dy <= 1; dy++)
+			{
+				for (int dx = -1; dx <= 1; dx++)
+				{
+					if (!_heads.TryGetValue(CellKey(cx + dx, cy + dy), out int i)) continue;
+					while (i >= 0)
+					{
+						float d2 = lengthsq(_points[i] - p);
+						if (d2 <= _dmax2) yield return (i, d2);
+						i = _next[i];
+					}
+				}
+			}
 		}
 	}
 
