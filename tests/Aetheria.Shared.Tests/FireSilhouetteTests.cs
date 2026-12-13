@@ -4,10 +4,8 @@
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using CultMath;
-using GameCult.Caching;
 using UniRx;
 using Xunit;
 using static CultMath.math;
@@ -15,297 +13,22 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
-// Cut 12.2 (docs/fire-control-cut.md, "Where a hit lands"): a hit's placement is priced and drawn from one
-// silhouette, read at the bearing the target's facing implies AT COMMIT, not at fire. Builds its own
-// fixtures, the convention every cut's test file follows. Fixtures follow 11.3: the shooter sits off the
-// origin, fire times are nonzero, facings include ones where |fx| > |fy|, and weapon spread is nonzero
-// wherever PSpread is asserted.
-public sealed class FireControlCut12Tests : IDisposable
+public sealed class FireSilhouetteTests : CombatFixture
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-firecontrolcut12-" + Guid.NewGuid().ToString("N"));
-    private string Catalog => Path.Combine(_root, "Aetheria.cc");
+    private static GameplaySettings TestSettings() => CombatFixture.TestSettings(cellSize: 1f, unaidedPrecision: .3f);
 
-    public FireControlCut12Tests() => Directory.CreateDirectory(_root);
-
-    private readonly List<CultCache> _openCaches = new List<CultCache>();
-
-    public void Dispose()
-    {
-        foreach (var c in _openCaches) c.Dispose();
-        Directory.Delete(_root, true);
-    }
-
-    private static GameplaySettings TestSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .1f,
-        TargetGearInfoThreshold = .8f,
-        FiringArc = 170,
-        CommitHorizon = .5f,
-        SchematicCellSize = 1f,
-        UnaidedAccuracy = .05f,
-        UnaidedTracking = 10f,
-        UnaidedPrecision = .3f,
-        AgentMinHitProbability = 0f,
-        BeamResolveInterval = .1f
-    };
-
-    private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
-
-    private static Shape SolidShape(int w, int h)
-    {
-        var shape = new Shape(w, h);
-        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
-        return shape;
-    }
-
-    // S1 fix batch: a non-convex hull for the empty-lane sweep -- a solid square with its centre cell punched
-    // out, the same "holed7" shape Soul's own EdgeSweep probe used.
-    private static Shape HoledShape(int w, int h)
-    {
-        var shape = SolidShape(w, h);
-        shape[new int2(w / 2, h / 2)] = false;
-        return shape;
-    }
-
-    // A unit direction at `d` degrees, matching Soul's own probe convention (SoulProbe122b.Deg) -- used here to
-    // name an exact facing/bearing for a crash repro.
-    private static float2 Deg(double d) => float2((float) Math.Sin(d * Math.PI / 180), (float) Math.Cos(d * Math.PI / 180));
-
-    private sealed class Engagement
-    {
-        public ItemManager Items;
-        public Zone Zone;
-        public Ship Shooter;
-        public Ship Target;
-        public EquippedItem WeaponItem;
-        public InstantWeapon Weapon;
-        public HullData HullData;
-        public EquippedItem[] Markers;
-        public EquippedItem BigMarker;
-        public int2[] BigMarkerCells;
-        public EquippedItem LMarker;
-        public int2[] LMarkerCells;
-    }
-
-    // A shooter off the origin (Cut 11.3), a target over a caller-supplied hull shape, a full-strength
-    // targeting system (Accuracy 1, Resolution huge, Tracking huge) so only the geometry under test moves the
-    // number, and an optional shield. markerCells equips the catalog's bare "Marker" Tool stub at each given
-    // interior cell -- returned in the same order -- for tests that need to name a specific cell (bow, stern).
     private Engagement Build(
         GameplaySettings settings, Shape hullShape, float precision,
         float velocity = 0, float spread = 0, float2? targetFacing = null,
         bool equipShield = false, float shieldCapacity = 30,
         int2[] markerCells = null, float accuracy = 1f, float penetration = 0, bool equipBigMarker = false,
-        // S1 fix batch (Hands, 2026-09-25): a caller-chosen zone name -- Cut 6.1's own convention is one fixed
-        // name so a fixture is replayable byte-for-byte, but Soul's own crash repros (Zone.CombatSeed is
-        // StableHash(name)) each need their OWN exact name to reproduce a specific die roll.
-        string zoneName = "Cut12",
-        // S7 fix batch (Hands, 2026-09-25): Tracking authored through Build, like Precision and Accuracy already
-        // are, instead of a caller patching PendingShot.Tracking after Fire (TheHudEstimateIsTheCommitPrice's own
-        // former shape) -- one authoring path for every frozen shooter stat.
-        float tracking = 100000f,
-        // S8 fix batch (Hands, 2026-09-25): an L-shaped (3-cell, not 2x2) Tool item -- its true centroid differs
-        // from both any single cell and the bounding-box centre a mutant could substitute (N11), which a
-        // rectangular BigMarker cannot distinguish.
-        bool equipLMarker = false)
-    {
-        var hullData = new HullData
-        {
-            Name = "Hull", HullType = HullType.Ship, Shape = hullShape, Durability = 100000, Mass = 1000, Armor = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() } }
-        };
-        // The shooter's own hull is a fixed, always-roomy shape -- distinct from the target's caller-supplied
-        // hullShape, which some tests (BroadsideIsEasierThanHeadOn's 2-wide hull, TheSigmaFloorHoldsAtHalfACell's
-        // 1-wide lane) deliberately make too narrow to have any interior at all, so a Tool item (the shooter's
-        // own Targeting system) could never fit on it.
-        var shooterHullData = new HullData
-        {
-            Name = "ShooterHull", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100000, Mass = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() } }
-        };
-
-        var cache = AetheriaStores.Open(Catalog + Guid.NewGuid().ToString("N"), catalogWritable: true);
-        _openCaches.Add(cache);
-        cache.Upsert(new VerseGrammar { Revision = 1 });
-        cache.Upsert(hullData);
-        cache.Upsert(shooterHullData);
-        cache.Upsert(new GearData
-        {
-            Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new InstantWeaponData
-            {
-                Damage = Constant(5), Range = Constant(1000), MinRange = Constant(0),
-                Velocity = Constant(velocity), Spread = Constant(spread), DamageSpread = Constant(0),
-                Penetration = Constant(penetration), Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1000),
-            } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Targeting", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new TargetingSystemData
-            {
-                Accuracy = Constant(accuracy), Resolution = Constant(1000f), Precision = Constant(precision), Tracking = Constant(tracking)
-            } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Reactor", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 10,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new ReactorData { Charge = Constant(1000), Efficiency = Constant(1), OverloadEfficiency = Constant(1), ThrottlingFactor = Constant(2) } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Shield", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 10,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new ShieldData { Efficiency = Constant(1), EnergyUsage = Constant(1), Capacity = Constant(shieldCapacity), RefillDuration = Constant(.01f), RestoreDuration = Constant(.01f) } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Marker", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        // F7 (Soul's fix batch, 2026-09-24): a 2x2 Tool item -- every "Marker" fixture elsewhere is the
-        // catalog's 1x1 stub, where ResolveAimPoint's average (sum of cells / cell count) can't be
-        // distinguished from summing then multiplying, or from just reading the first cell.
-        var bigMarkerShape = new Shape(2, 2);
-        foreach (var c in bigMarkerShape.AllCoordinates) bigMarkerShape[c] = true;
-        cache.Upsert(new GearData
-        {
-            Name = "BigMarker", Hardpoint = HardpointType.Tool, Shape = bigMarkerShape, Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        // S8 fix batch: an L-tromino (3 of a 2x2's 4 cells) -- its centroid ((0,0)+(1,0)+(0,1))/3 = (1/3,1/3) is
-        // neither any one of its own cells nor the bounding box's centre (.5,.5), so a fixture built from it can
-        // tell a true centroid apart from both.
-        var lMarkerShape = new Shape(2, 2) { [new int2(0, 0)] = true, [new int2(1, 0)] = true, [new int2(0, 1)] = true };
-        cache.Upsert(new GearData
-        {
-            Name = "LMarker", Hardpoint = HardpointType.Tool, Shape = lMarkerShape, Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        cache.FlushAsync().Wait();
-
-        var ledger = new ProvenanceLedger();
-        for (var i = 1; i <= 24; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
-        var items = new ItemManager(1u, cache, ledger, settings, _ => { });
-        // Cut 6.1's own convention (FireControlCut6Tests.cs:62-63): every engagement shares one fixed
-        // GalaxyZone name, so every Zone this fixture builds shares one CombatSeed and every statistical test
-        // is replayable byte-for-byte across runs. A GUID-suffixed name here (this file's own earlier defect)
-        // reseeded the die on every run, which is exactly what made TurningArmourIntoTheShotTakesItOnTheArmour
-        // flaky (F2, Soul's fix batch, 2026-09-24).
-        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = zoneName, Owner = null }, null);
-
-        EquippableItem Make(string name, int lot, float durability) => new EquippableItem
-        {
-            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<GearData>(name)), Durability = durability, Lot = lot
-        };
-
-        var lot = 1;
-        var hullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("Hull"));
-        var shooterHullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("ShooterHull"));
-        var shooter = new Ship(items, zone, new EquippableItem { Data = shooterHullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-        var gun = Make("Gun", lot++, 1);
-        Assert.True(shooter.TryEquip(gun, new int2(0, 0)));
-        var weaponItem = shooter.Equipment.Single(x => x.EquippableItem == gun);
-        var weapon = (InstantWeapon) weaponItem.Behaviors.Single(b => b is Weapon);
-        var targeting = Make("Targeting", lot++, 1);
-        Assert.True(shooter.TryFindSpace(targeting, out var tpos));
-        Assert.True(shooter.TryEquip(targeting, tpos));
-
-        var target = new Ship(items, zone, new EquippableItem { Data = hullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-
-        // A bystander item on the Hardpoint slot every hull shape has (position (0,0) needs no Shrink-interior,
-        // unlike a Tool) -- Entity.Update's `foreach (var item in _orderedEquipment)` NREs if an entity was
-        // never equipped with anything at all (_orderedEquipment stays null until TryEquip first assigns it),
-        // the same reason FireControlCut9Tests.BuildLockScenario equips its own bystander with a token gun.
-        var targetGun = Make("Gun", lot++, 1);
-        Assert.True(target.TryEquip(targetGun, new int2(0, 0)));
-
-        var markers = markerCells?.Select(cell =>
-        {
-            var m = Make("Marker", lot++, 1000000);
-            Assert.True(target.TryEquip(m, cell), $"marker must fit at {cell}");
-            return target.Equipment.Single(x => x.EquippableItem == m);
-        }).ToArray();
-
-        EquippedItem bigMarker = null;
-        int2[] bigMarkerCells = null;
-        if (equipBigMarker)
-        {
-            var bm = Make("BigMarker", lot++, 1000000);
-            Assert.True(target.TryFindSpace(bm, out var bmPos));
-            Assert.True(target.TryEquip(bm, bmPos));
-            bigMarker = target.Equipment.Single(x => x.EquippableItem == bm);
-            bigMarkerCells = hullShape.Coordinates.Where(v => target.GearOccupancy[v.x, v.y] == bigMarker).ToArray();
-            Assert.Equal(4, bigMarkerCells.Length); // fixture precondition: the full 2x2 footprint landed
-        }
-
-        EquippedItem lMarker = null;
-        int2[] lMarkerCells = null;
-        if (equipLMarker)
-        {
-            var lm = Make("LMarker", lot++, 1000000);
-            Assert.True(target.TryFindSpace(lm, out var lmPos));
-            Assert.True(target.TryEquip(lm, lmPos));
-            lMarker = target.Equipment.Single(x => x.EquippableItem == lm);
-            lMarkerCells = hullShape.Coordinates.Where(v => target.GearOccupancy[v.x, v.y] == lMarker).ToArray();
-            Assert.Equal(3, lMarkerCells.Length); // fixture precondition: the full 3-cell L footprint landed
-        }
-
-        if (equipShield)
-        {
-            var reactor = Make("Reactor", lot++, 10);
-            Assert.True(target.TryFindSpace(reactor, out var rpos));
-            Assert.True(target.TryEquip(reactor, rpos));
-            var shield = Make("Shield", lot++, 10);
-            Assert.True(target.TryFindSpace(shield, out var spos));
-            Assert.True(target.TryEquip(shield, spos));
-        }
-
-        zone.Admit(shooter, piloted: false);
-        zone.Admit(target, piloted: false);
-
-        // Cut 11.3: the shooter sits off the origin -- a shooter at float3.zero makes `target - source` and
-        // `target + source` the same vector, hiding a whole class of sign mutants.
-        shooter.Position = float3(37, 0, -11);
-        target.Position = float3(37, 0, 89); // 100 units straight ahead of the shooter
-        if (targetFacing != null) target.Direction = targetFacing.Value;
-        shooter.SetTarget(target);
-        shooter.EntityInfoGathered[target] = 1f;
-        shooter.SetIff(target, true);
-        if (equipShield)
-        {
-            target.Shield.Item.Enabled.Value = true;
-            for (var i = 0; i < 20; i++) zone.Update(.1f); // charge from empty (Cut 11's own Charge() convention)
-        }
-
-        // Cut 11.3: fire times are nonzero -- warm up past a bare zone.Update(0f) so FireTime is never 0.
-        zone.Update(1f);
-
-        return new Engagement
-        {
-            Items = items, Zone = zone, Shooter = shooter, Target = target, WeaponItem = weaponItem, Weapon = weapon,
-            HullData = hullData, Markers = markers, BigMarker = bigMarker, BigMarkerCells = bigMarkerCells,
-            LMarker = lMarker, LMarkerCells = lMarkerCells
-        };
-    }
-
-    private static List<ShotOutcome> FireMany(Engagement e, int count)
-    {
-        var outcomes = new List<ShotOutcome>();
-        e.Zone.ShotResolved.Subscribe(o => outcomes.Add(o));
-        for (var i = 0; i < count; i++)
-        {
-            FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
-            e.Zone.Update(.01f);
-        }
-        return outcomes;
-    }
+        string zoneName = "Cut12", float tracking = 100000f, bool equipLMarker = false) =>
+        base.Build(settings, hullShape, targetFacing: targetFacing, velocity: velocity, penetration: penetration,
+            damage: 5f, weaponRange: 1000f, spread: spread, accuracy: accuracy, precision: precision, tracking: tracking,
+            equipShield: equipShield, shieldCapacity: shieldCapacity, chargeShield: true, hullArmor: 1000f,
+            hullDurability: 100000f, zoneName: zoneName, shooterPosition: float3(37, 0, -11),
+            markers: markerCells?.Select(c => (c, 1000000f)).ToArray(),
+            equipBigMarker: equipBigMarker, equipLMarker: equipLMarker);
 
     // Independent reimplementation of FireControl.Lane's slab test, from the spec's own formulas, over the
     // hull's public Shape.Coordinates -- used to check production's placement against an outcome's own frozen

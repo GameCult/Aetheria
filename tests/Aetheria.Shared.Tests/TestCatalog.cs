@@ -7,22 +7,53 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using GameCult.Caching;
+using GameCult.Caching.MessagePack;
 
 // The catalog the game boots, for tests: ShipModCatalog.ResolveCatalog over GameData/Mods, the call ActionGameManager
 // makes. The game skips a broken package so a player still boots; a test never does, so an exclusion throws here and
 // a broken first-party package fails the suite instead of vanishing from it.
 internal static class TestCatalog
 {
-    private static readonly Lazy<string> Shared = new Lazy<string>(() => ForRepo(RunStartTests.FindRepoRoot()));
+    private static readonly Lazy<string> Shared = new Lazy<string>(() => ForRepo(FindRepoRoot()));
 
     // The repo's catalog with its first-party packages composed in, resolved once per test process.
     public static string Repo => Shared.Value;
 
-    private static readonly Lazy<string> SharedWithFixtures = new Lazy<string>(() => ForRepoWithFixtures(RunStartTests.FindRepoRoot()));
+    private static readonly Lazy<string> SharedWithFixtures = new Lazy<string>(() => ForRepoWithFixtures(FindRepoRoot()));
 
     // The repo's catalog with its first-party packages and the test fixture packages (tests/fixtures/mods) composed in. For a
     // test whose subject is a fixture package; Repo is the catalog the game ships.
     public static string RepoWithFixtures => SharedWithFixtures.Value;
+
+    public static string FindRepoRoot()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj")))
+                return dir.FullName;
+        throw new DirectoryNotFoundException("Run from inside the Aetheria repository.");
+    }
+
+    public static CultCache OpenReadOnly(string catalogPath = null) => OpenReadOnly(catalogPath ?? Repo, out _);
+
+    public static CultCache OpenReadOnly(string catalogPath, out SingleFileMessagePackBackingStore store)
+    {
+        var cache = new CultCache(Registry());
+        store = new SingleFileMessagePackBackingStore(catalogPath, true);
+        cache.AddBackingStore(store, AetheriaStores.CatalogTypes);
+        return cache;
+    }
+
+    public static CultCache OpenCopy(string dir, bool withRunStore = true)
+    {
+        Directory.CreateDirectory(dir);
+        var catalog = Path.Combine(dir, "Aetheria.cc");
+        File.Copy(Repo, catalog, true);
+        var cache = new CultCache(Registry());
+        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
+        if (withRunStore)
+            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
+        return cache;
+    }
 
     // The shipped assembly's own [CultDocument] types and nothing the test assembly registers (CultDocumentRegistry.ForTypes
     // does not re-scan the AppDomain), so this assembly's fixture documents never become catalog globals the real catalog

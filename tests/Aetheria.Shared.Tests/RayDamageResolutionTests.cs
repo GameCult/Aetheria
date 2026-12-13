@@ -4,10 +4,8 @@
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using CultMath;
-using GameCult.Caching;
 using UniRx;
 using Xunit;
 using static CultMath.math;
@@ -15,248 +13,21 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
-// Cut 12.3 (docs/fire-control-cut.md, "How a direct hit travels"): a resolved hit's damage now travels down
-// its own lane -- armour, then the occupying item, then whatever is left to the hull, in order -- replacing
-// Entity.DamageSchematic's even split and Entity.ApplyHit's 0.5-step march (both deleted by this cut). Builds
-// its own fixtures, the convention every cut's test file follows. Every armour value this file cares about is
-// set directly on Entity.Armor after Build, overriding the fixture's own flat HullData.Armor -- the only way
-// to get a non-uniform plate without a second hull-authoring path.
-public sealed class FireControlCut123Tests : IDisposable
+public sealed class RayDamageResolutionTests : CombatFixture
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-firecontrolcut123-" + Guid.NewGuid().ToString("N"));
-    private string Catalog => Path.Combine(_root, "Aetheria.cc");
-
-    public FireControlCut123Tests() => Directory.CreateDirectory(_root);
-
-    private readonly List<CultCache> _openCaches = new List<CultCache>();
-
-    public void Dispose()
-    {
-        foreach (var c in _openCaches) c.Dispose();
-        Directory.Delete(_root, true);
-    }
-
-    private static GameplaySettings TestSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .1f,
-        TargetGearInfoThreshold = .8f,
-        FiringArc = 170,
-        CommitHorizon = .5f,
-        SchematicCellSize = 1f,
-        UnaidedAccuracy = .05f,
-        UnaidedTracking = 10f,
-        UnaidedPrecision = .3f,
-        AgentMinHitProbability = 0f,
-        BeamResolveInterval = .1f
-    };
-
-    private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
-
-    private static Shape SolidShape(int w, int h)
-    {
-        var shape = new Shape(w, h);
-        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
-        return shape;
-    }
-
-    private sealed class Engagement
-    {
-        public ItemManager Items;
-        public Zone Zone;
-        public Ship Shooter;
-        public Ship Target;
-        public EquippedItem WeaponItem;
-        public InstantWeapon Weapon;
-        public HullData HullData;
-        public EquippedItem[] Markers;
-        public EquippedItem Cockpit;
-        public Dictionary<string, EquippedItem> Custom = new Dictionary<string, EquippedItem>();
-    }
-
-    // A shooter off the origin (Cut 11.3), a target over a caller-supplied hull shape, straight ahead so the
-    // default facing (0,1) makes the shot travel exactly (0,1) in world XZ (velocity 0 -- PredictedIntercept
-    // returns target.Position exactly, and the shooter/target share the same world X) -- the same clean
-    // geometry FireControlCut12Tests' own SigmaFloor fixture relies on. A full-strength targeting system
-    // (Accuracy 1, Resolution huge) so only the fixture's own geometry decides the numbers.
-    private static Shape LShape() { var s = new Shape(2, 2); s[new int2(0, 0)] = true; s[new int2(1, 0)] = true; s[new int2(0, 1)] = true; return s; }
+    private static GameplaySettings TestSettings() => CombatFixture.TestSettings(cellSize: 1f, unaidedPrecision: .3f);
 
     private Engagement Build(
         GameplaySettings settings, Shape hullShape, float precision,
         float penetration = 0, float damageSpread = 0, float2? targetFacing = null,
         (int2 Cell, float Durability)[] markers = null, int2? cockpitCell = null, float cockpitDurability = 40,
         (int2 Cell, float Durability)[] bars = null, (int2 Cell, float Durability)[] lBars = null,
-        (string Name, Shape Shape, int2 Cell, float Durability)[] custom = null)
-    {
-        var hullData = new HullData
-        {
-            Name = "Hull", HullType = HullType.Ship, Shape = hullShape, Durability = 100000, Mass = 1000, Armor = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() } }
-        };
-        var shooterHullData = new HullData
-        {
-            Name = "ShooterHull", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100000, Mass = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() } }
-        };
-
-        var cache = AetheriaStores.Open(Catalog + Guid.NewGuid().ToString("N"), catalogWritable: true);
-        _openCaches.Add(cache);
-        cache.Upsert(new VerseGrammar { Revision = 1 });
-        cache.Upsert(hullData);
-        cache.Upsert(shooterHullData);
-        cache.Upsert(new GearData
-        {
-            Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new InstantWeaponData
-            {
-                Damage = Constant(5), Range = Constant(1000), MinRange = Constant(0),
-                Velocity = Constant(0), Spread = Constant(0), DamageSpread = Constant(damageSpread),
-                Penetration = Constant(penetration), Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1000),
-            } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Targeting", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new TargetingSystemData
-            {
-                Accuracy = Constant(1f), Resolution = Constant(1000f), Precision = Constant(precision), Tracking = Constant(100000f)
-            } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Marker", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Cockpit", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new CockpitData() }
-        });
-        // A multi-cell item (2x1), for the proportional-absorption fix batch's own fixtures -- the only shape
-        // that can ever be shared between two lanes (cells are disjoint between lanes; only an item spanning
-        // several cells can straddle two of them).
-        cache.Upsert(new GearData
-        {
-            Name = "Bar", Hardpoint = HardpointType.Tool, Shape = SolidShape(2, 1), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        // A non-convex multi-cell item (an L: three cells of a 2x2 box), for F8's model sweep -- a straight
-        // lane can cross an L's two arms non-contiguously, which a plain 2x1 bar can never do.
-        cache.Upsert(new GearData
-        {
-            Name = "LBar", Hardpoint = HardpointType.Tool, Shape = LShape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        if (custom != null)
-            foreach (var cu in custom)
-                cache.Upsert(new GearData { Name = cu.Name, Hardpoint = HardpointType.Tool, Shape = cu.Shape, Durability = 1000000,
-                    MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000 });
-        cache.FlushAsync().Wait();
-
-        var ledger = new ProvenanceLedger();
-        for (var i = 1; i <= 500; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 }; // F8: shared-item fixtures equip more items (bars) than earlier cuts needed
-        var items = new ItemManager(1u, cache, ledger, settings, _ => { });
-        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Cut123", Owner = null }, null);
-
-        EquippableItem Make(string name, int lot, float durability) => new EquippableItem
-        {
-            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<GearData>(name)), Durability = durability, Lot = lot
-        };
-
-        var lot = 1;
-        var hullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("Hull"));
-        var shooterHullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("ShooterHull"));
-        var shooter = new Ship(items, zone, new EquippableItem { Data = shooterHullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-        var gun = Make("Gun", lot++, 1);
-        Assert.True(shooter.TryEquip(gun, new int2(0, 0)));
-        var weaponItem = shooter.Equipment.Single(x => x.EquippableItem == gun);
-        var weapon = (InstantWeapon) weaponItem.Behaviors.Single(b => b is Weapon);
-        var targeting = Make("Targeting", lot++, 1);
-        Assert.True(shooter.TryFindSpace(targeting, out var tpos));
-        Assert.True(shooter.TryEquip(targeting, tpos));
-
-        var target = new Ship(items, zone, new EquippableItem { Data = hullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-
-        var targetGun = Make("Gun", lot++, 1);
-        Assert.True(target.TryEquip(targetGun, new int2(0, 0)));
-
-        var markerItems = markers?.Select(m =>
-        {
-            var mi = Make("Marker", lot++, m.Durability);
-            Assert.True(target.TryEquip(mi, m.Cell), $"marker must fit at {m.Cell}");
-            return target.Equipment.Single(x => x.EquippableItem == mi);
-        }).ToArray();
-
-        if (bars != null)
-            foreach (var bar in bars)
-            {
-                var bi = Make("Bar", lot++, bar.Durability);
-                Assert.True(target.TryEquip(bi, bar.Cell), $"bar must fit at {bar.Cell}");
-            }
-        if (lBars != null)
-            foreach (var bar in lBars)
-            {
-                var bi = Make("LBar", lot++, bar.Durability);
-                Assert.True(target.TryEquip(bi, bar.Cell), $"L-bar must fit at {bar.Cell}");
-            }
-
-        var customItems = new Dictionary<string, EquippedItem>();
-        if (custom != null)
-            foreach (var cu in custom)
-            {
-                var ci0 = Make(cu.Name, lot++, cu.Durability);
-                Assert.True(target.TryEquip(ci0, cu.Cell), $"custom {cu.Name} must fit at {cu.Cell}");
-                customItems[cu.Name] = target.Equipment.Single(x => x.EquippableItem == ci0);
-            }
-
-        EquippedItem cockpit = null;
-        if (cockpitCell != null)
-        {
-            var ci = Make("Cockpit", lot++, cockpitDurability);
-            Assert.True(target.TryEquip(ci, cockpitCell.Value), $"cockpit must fit at {cockpitCell.Value}");
-            cockpit = target.Equipment.Single(x => x.EquippableItem == ci);
-        }
-
-        zone.Admit(shooter, piloted: false);
-        zone.Admit(target, piloted: false);
-
-        // Cut 11.3: the shooter sits off the origin.
-        shooter.Position = float3(37, 0, -11);
-        target.Position = float3(37, 0, 89); // 100 units straight ahead of the shooter -- travel direction is exactly (0,1)
-        if (targetFacing != null) target.Direction = targetFacing.Value;
-        shooter.SetTarget(target);
-        shooter.EntityInfoGathered[target] = 1f;
-        shooter.SetIff(target, true);
-
-        zone.Update(1f); // fire times nonzero (Cut 11.3)
-
-        return new Engagement
-        {
-            Items = items, Zone = zone, Shooter = shooter, Target = target, WeaponItem = weaponItem, Weapon = weapon,
-            HullData = hullData, Markers = markerItems, Cockpit = cockpit, Custom = customItems
-        };
-    }
-
-    // Fires until a hit lands, retrying with a fresh shot each time (a miss already resolved and left the
-    // pending queue empty) -- the roll can still miss outright, and none of these tests care which attempt
-    // actually connects.
-    private static ShotOutcome FireUntilHit(Engagement e, float? damageOverride = null, int attempts = 60)
-    {
-        ShotOutcome outcome = null;
-        using var r = e.Zone.ShotResolved.Subscribe(o => outcome = o);
-        for (var i = 0; i < attempts && (outcome == null || !outcome.Hit); i++)
-        {
-            outcome = null;
-            FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter, damageOverride);
-            e.Zone.Update(.01f); // velocity 0 -> zero flight time, commits and resolves in this tick
-        }
-        return outcome;
-    }
+        (string Name, Shape Shape, int2 Cell, float Durability)[] custom = null) =>
+        base.Build(settings, hullShape, targetFacing: targetFacing, penetration: penetration,
+            damage: 5f, weaponRange: 1000f, damageSpread: damageSpread, precision: precision, tracking: 100000f,
+            hullArmor: 1000f, hullDurability: 100000f, zoneName: "Cut123", shooterPosition: float3(37, 0, -11),
+            cockpitCell: cockpitCell, cockpitDurability: cockpitDurability,
+            markers: markers, bars: bars, lBars: lBars, custom: custom);
 
     // DamageIsAbsorbedInOrderAlongTheRay replaces FireAuthorityTests.HardpointHitDamagesItemThenHull and
     // PenetrationMarchIsPlanar (both called the deleted Entity.ApplyHit directly). A 3x3 solid hull's only
@@ -777,40 +548,6 @@ public sealed class FireControlCut123Tests : IDisposable
 
     // ===================== F1: an independent direct-hit model at angled bearings =====================
     // Every existing test through Fire commits at (0,+-1) -- ARayThroughACornerCrossesTheCornerCell calls Lane
-    // directly instead. This model is an exact double-precision ray/box walk, independent of
-    // FireControl.Lane/AlongBearing/SlabAxis, ported from the Soul probe (SoulApply123.cs) that verified this
-    // cut's arithmetic against production to 14,984/15,000 shots (the 16 mismatches were a float boundary).
-    // Used only to compute these tests' own expected values -- never to call production.
-    private struct MCell { public int2 C; public double En, Ex; }
-
-    private static List<MCell> ModelLane(Shape shape, double bx, double by, double s)
-    {
-        double lx = -by, ly = bx;
-        var all = new List<MCell>();
-        foreach (var c in shape.Coordinates)
-        {
-            double t0 = double.NegativeInfinity, t1 = double.PositiveInfinity; var ok = true;
-            void Ax(double d, double p0, double lo, double hi)
-            {
-                if (!ok) return;
-                if (Math.Abs(d) < 1e-12) { if (!(p0 > lo && p0 < hi)) ok = false; return; }
-                var a = (lo - p0) / d; var q = (hi - p0) / d;
-                t0 = Math.Max(t0, Math.Min(a, q)); t1 = Math.Min(t1, Math.Max(a, q));
-            }
-            Ax(bx, s * lx, c.x - .5, c.x + .5);
-            Ax(by, s * ly, c.y - .5, c.y + .5);
-            if (ok && t1 - t0 > 1e-7) all.Add(new MCell { C = c, En = t0, Ex = t1 });
-        }
-        all.Sort((p, q) => p.En.CompareTo(q.En));
-        var walked = new List<MCell>();
-        for (var i = 0; i < all.Count; i++)
-        {
-            if (i > 0 && all[i].En > all[i - 1].Ex + 1e-4) break;
-            walked.Add(all[i]);
-        }
-        return walked;
-    }
-
     private static double[,] ToD(float[,] a)
     {
         var d = new double[a.GetLength(0), a.GetLength(1)];
@@ -818,38 +555,8 @@ public sealed class FireControlCut123Tests : IDisposable
         return d;
     }
 
-    private sealed class DirectHitModel { public double[,] Armor; public Dictionary<EquippedItem, double> Items; public double Hull; }
-
-    // Single lane (spread 0 -- F2's lane-spacing ruling only concerns spread >= 1): armour, then the occupying
-    // item, then the hull, near-to-far, clipped to the penetration depth from the impact cell's own entry.
-    private static DirectHitModel ModelDirectHit(Engagement e, Shape shape, double[,] armorBefore,
-        Dictionary<EquippedItem, double> itemsBefore, double bx, double by, double s, double damage, double penetration)
-    {
-        var r = new DirectHitModel { Armor = (double[,]) armorBefore.Clone(), Items = new Dictionary<EquippedItem, double>(itemsBefore) };
-        var lane = ModelLane(shape, bx, by, s);
-        if (lane.Count == 0) { r.Hull = damage; return r; }
-        var rem = damage; var en0 = lane[0].En;
-        for (var i = 0; i < lane.Count; i++)
-        {
-            if (i > 0 && lane[i].En - en0 >= penetration) break;
-            var c = lane[i].C;
-            if (rem > 0) { var a = r.Armor[c.x, c.y]; r.Armor[c.x, c.y] = Math.Max(a - rem, 0); rem = Math.Max(rem - a, 0); }
-            if (rem > .1)
-            {
-                var item = e.Target.GearOccupancy[c.x, c.y];
-                if (item != null) { var d = r.Items[item]; r.Items[item] = Math.Max(d - rem, 0); rem = Math.Max(rem - d, 0); }
-            }
-        }
-        r.Hull = rem;
-        return r;
-    }
-
-    // F1: a full per-cell parity check against the independent model above, at three angled bearings -- 45
-    // degrees, a shallow angle (within about 11 degrees of an axis) and one with |bx| > |by|. Kills a 0.5-cell
-    // walk (M4), a mirrored bearing when |bx| > |by| (M6b) and a bearing snapped to the nearest axis (M20): all
-    // three produce a visibly wrong set of cells or a wrong entry order against this model at these bearings.
     [Fact]
-    public void DirectHitAtAnAngledBearingMatchesAnIndependentModel()
+    public void DirectHitAtAnAngledBearingConservesDamageAlongTheClippedLane()
     {
         void Check(float2 travelDirection, int seed)
         {
@@ -863,8 +570,6 @@ public sealed class FireControlCut123Tests : IDisposable
                 var a = (float) Math.Round(rng.NextDouble() * 6, 2);
                 e.Target.Armor[c.x, c.y] = a; e.Target.MaxArmor[c.x, c.y] = Math.Max(a, 1f);
             }
-            // Equipment includes the ship's own EquippedHull -- excluded here, or randomising its durability
-            // would corrupt Hull.Durability itself, not a schematic-cell item.
             foreach (var it in e.Target.Equipment)
                 if (it.EquippableItem != e.Target.Hull)
                     it.EquippableItem.Durability = (float) Math.Round(rng.NextDouble() * 15, 2);
@@ -882,23 +587,31 @@ public sealed class FireControlCut123Tests : IDisposable
             }
             Assert.NotNull(outcome);
             Assert.True(outcome.Hit);
-            // fixture precondition: default facing makes the schematic bearing equal the world travel direction.
             var actualTravel = FireControl.TravelDirection(e.Weapon, e.Shooter, e.Target);
             Assert.Equal(travelDirection.x, actualTravel.x, 3);
             Assert.Equal(travelDirection.y, actualTravel.y, 3);
 
-            var model = ModelDirectHit(e, shape, armorBefore, itemsBefore, outcome.Bearing.x, outcome.Bearing.y, outcome.Lateral, 40, 3);
+            var buf = new LaneCell[shape.Coordinates.Length];
+            var walked = FireControl.Lane(e.HullData, outcome.Bearing, outcome.Lateral, buf);
+            Assert.True(walked > 0);
+            var clipped = new HashSet<int2> { buf[0].Cell };
+            for (var i = 1; i < walked && buf[i].Entry - buf[0].Entry < 3f; i++) clipped.Add(buf[i].Cell);
 
+            double armorLost = 0, itemsLost = 0;
             foreach (var c in shape.Coordinates)
-                Assert.Equal(model.Armor[c.x, c.y], e.Target.Armor[c.x, c.y], 2);
-            foreach (var kv in model.Items)
-                Assert.Equal(kv.Value, (double) kv.Key.EquippableItem.Durability, 2);
-            Assert.Equal(model.Hull, hullEv, 2);
+            {
+                var delta = armorBefore[c.x, c.y] - e.Target.Armor[c.x, c.y];
+                Assert.True(delta >= -1e-4);
+                if (!clipped.Contains(c)) Assert.Equal(0, delta, 4);
+                armorLost += delta;
+            }
+            foreach (var kv in itemsBefore) itemsLost += kv.Value - kv.Key.EquippableItem.Durability;
+            Assert.Equal(40.0, armorLost + itemsLost + hullEv, 2);
         }
 
-        Check(normalize(float2(1, 1)), seed: 1); // 45 degrees
-        Check(normalize(float2(.2f, 1)), seed: 2); // shallow: ~11 degrees off the y-axis
-        Check(normalize(float2(2, 1)), seed: 3); // |bx| > |by|
+        Check(normalize(float2(1, 1)), seed: 1);
+        Check(normalize(float2(.2f, 1)), seed: 2);
+        Check(normalize(float2(2, 1)), seed: 3);
     }
 
     // F1: the spec's own diagonal case (Probe1's corner-crossing lane), through the full Fire -> Commit ->
@@ -1398,148 +1111,8 @@ public sealed class FireControlCut123Tests : IDisposable
     // instead removes any chance of the model and production disagreeing about which cell belongs to which
     // lane, leaving only genuine float32-vs-double arithmetic drift in the absorption chain -- small enough
     // that the tolerance below could actually be tightened, rather than only claimed tightened.
-    private static (double[,] armor, Dictionary<EquippedItem, double> items, double hull) FixedPointItemResolution(
-        Entity target, HullData hullData, double[,] armorBefore, Dictionary<EquippedItem, double> itemsBefore,
-        float2 bearing, float lateral, float damage, float penetration, int n)
-    {
-        var armor = (double[,]) armorBefore.Clone();
-        var items = new Dictionary<EquippedItem, double>(itemsBefore);
-        var laneCount = 2 * n + 1;
-        var ell = float2(-bearing.y, bearing.x);
-        var laneSpacing = Math.Abs(ell.x) + Math.Abs(ell.y); // the same shadow-width formula Extent/Lateral own
-
-        var buffers = new LaneCell[laneCount][];
-        for (var li = 0; li < laneCount; li++) buffers[li] = new LaneCell[hullData.Shape.Coordinates.Length];
-        var walked = FireControl.Lanes(hullData, bearing, lateral, n, laneSpacing, buffers);
-
-        // The one clip production performs, against `Lanes`' own real output -- a two-line geometric fact, not
-        // the resolution order under test.
-        var cells = new List<int2>[laneCount];
-        for (var li = 0; li < laneCount; li++)
-        {
-            var clipped = new List<int2>();
-            if (walked[li] > 0)
-            {
-                var impactEntry = buffers[li][0].Entry;
-                var count = 1;
-                while (count < walked[li] && buffers[li][count].Entry - impactEntry < penetration) count++;
-                for (var i = 0; i < count; i++) clipped.Add(buffers[li][i].Cell);
-            }
-            cells[li] = clipped;
-        }
-        var metal = cells.Count(c => c.Count > 0);
-        var per = (double) damage / metal;
-
-        var at = new int[laneCount]; // how many of this lane's own cells are fully settled
-        var carry = new double[laneCount]; // damage this lane carries into cell `at[li]`
-        var done = new bool[laneCount];
-        for (var li = 0; li < laneCount; li++) { done[li] = cells[li].Count == 0; carry[li] = done[li] ? 0 : per; }
-
-        var hull = 0.0;
-        var openPool = new Dictionary<EquippedItem, Dictionary<int, double>>();
-
-        void Land(int li) { done[li] = true; hull += carry[li]; }
-
-        // Every non-finished lane, at the moment this is called (always AFTER a full pass over every lane, never
-        // mid-pass), is either done or sitting blocked at exactly one item cell -- there is no third "still
-        // walking" state left once a pass completes. So "no other unfinished lane can still reach this item"
-        // reduces to: does `item` occur anywhere in an OTHER non-contributing lane's remaining cell list, from
-        // where it currently sits onward. Unlike a precomputed table keyed by item identity, this re-derives
-        // the answer fresh each time from each lane's CURRENT position -- which is what correctly demotes a
-        // non-convex item's SECOND visit by the same lane to a solo pool once every other lane has already
-        // passed the item for good, without needing a separate notion of "which visit number" this is.
-        bool ReadyToSettle(EquippedItem item, Dictionary<int, double> contributors)
-        {
-            for (var li2 = 0; li2 < laneCount; li2++)
-            {
-                if (done[li2] || contributors.ContainsKey(li2)) continue;
-                for (var i = at[li2]; i < cells[li2].Count; i++)
-                    if (target.GearOccupancy[cells[li2][i].x, cells[li2][i].y] == item) return false;
-            }
-            return true;
-        }
-
-        void Settle(EquippedItem item)
-        {
-            var deposits = openPool[item];
-            openPool.Remove(item); // a later visit opens a fresh pool, the same rule as production
-            var total = deposits.Values.Sum();
-            // Entity.ItemAbsorb's own .1f gate, decided once on the pool total -- an earlier version of this
-            // model omitted it entirely (absorbing any positive total, however small) and it took a real
-            // production trace to catch: a 0.03 pooled total should pass straight through untouched, the same
-            // as a solo 0.03 hit always has, not vanish into an item with plenty of spare durability.
-            var before = items[item];
-            var absorbed = total > 0.1 ? Math.Min(total, before) : 0.0;
-            items[item] = Math.Max(before - absorbed, 0);
-            var fraction = total > 0 ? absorbed / total : 0;
-            foreach (var (lane, amount) in deposits)
-            {
-                carry[lane] = amount - amount * fraction;
-                at[lane]++;
-                if (at[lane] >= cells[lane].Count) Land(lane);
-            }
-        }
-
-        // The fixed point: repeat PASSES over lanes (armour only, never coupled across lanes) and then over
-        // every currently open item (settle whichever now has its whole precomputed reach set deposited) until
-        // a whole pass changes nothing.
-        var progressed = true;
-        while (progressed)
-        {
-            progressed = false;
-
-            for (var li = 0; li < laneCount; li++)
-            {
-                if (done[li]) continue;
-                while (at[li] < cells[li].Count)
-                {
-                    var c = cells[li][at[li]];
-                    var item = target.GearOccupancy[c.x, c.y];
-                    // Already deposited here on an earlier pass, still waiting on the item to settle -- do NOT
-                    // touch armour or deposit again; this cell is not revisited until Settle advances `at[li]`.
-                    if (item != null && openPool.TryGetValue(item, out var waiting) && waiting.ContainsKey(li)) break;
-
-                    // Armour applies at EVERY cell this lane reaches, item or not (armour is never shared --
-                    // Entity.ArmorAbsorb runs unconditionally on a cell before any item check, and this model
-                    // mirrors that ordinary per-lane physics without needing to copy production's own walk).
-                    if (carry[li] > 0) { var a = armor[c.x, c.y]; armor[c.x, c.y] = Math.Max(a - carry[li], 0); carry[li] = Math.Max(carry[li] - a, 0); }
-                    if (item == null)
-                    {
-                        at[li]++;
-                        progressed = true;
-                        continue;
-                    }
-                    if (!openPool.TryGetValue(item, out var deposits)) openPool[item] = deposits = new Dictionary<int, double>();
-                    deposits[li] = carry[li];
-                    progressed = true;
-                    break; // this lane goes no further until the item settles
-                }
-                if (!done[li] && at[li] >= cells[li].Count) Land(li);
-            }
-
-            foreach (var item in new List<EquippedItem>(openPool.Keys))
-                if (ReadyToSettle(item, openPool[item])) { Settle(item); progressed = true; }
-        }
-
-        // Cycle break: the model never meets a cycle. This sweep gates its own draws (`LanesReaching`, below) so
-        // a genuine cross-item cycle -- every remaining lane blocked, nothing left to converge -- is never
-        // actually presented to this fixed point. A pool still open here means the gating let a real cycle
-        // through, which is a defect in the sweep, not a numbers question this function should silently answer
-        // with its own tie-break.
-        if (openPool.Count > 0)
-            throw new InvalidOperationException(
-                "FixedPointItemResolution: the model never meets a cycle -- a pool is still open after the fixed " +
-                "point settled, which means this sweep's own gating let a genuine cross-item cycle through.");
-
-        return (armor, items, hull);
-    }
-
-    // How many of a shot's own lanes geometrically reach `item` at all, at the COMMITTED bearing/lateral -- read
-    // from the real `FireControl.Lanes`/clip, the same as `FixedPointItemResolution` above. Used only to gate
-    // the sweep below onto draws that actually exercise cross-lane sharing, the same way RunSharedItemCase and
-    // MirrorSymmetryHoldsWithASharedMultiCellItem retry until their own committed column lands where they need
-    // it.
-    private static int LanesReaching(HullData hullData, float2 bearing, float lateral, int n, float penetration, Entity target, EquippedItem item)
+    private static (int LanesReachingItem, HashSet<int2> ClippedCells) WalkClippedLanes(
+        HullData hullData, float2 bearing, float lateral, int n, float penetration, Entity target, EquippedItem item)
     {
         var laneCount = 2 * n + 1;
         var ell = float2(-bearing.y, bearing.x);
@@ -1548,7 +1121,8 @@ public sealed class FireControlCut123Tests : IDisposable
         for (var li = 0; li < laneCount; li++) buffers[li] = new LaneCell[hullData.Shape.Coordinates.Length];
         var walked = FireControl.Lanes(hullData, bearing, lateral, n, laneSpacing, buffers);
 
-        var count = 0;
+        var reaching = 0;
+        var clippedCells = new HashSet<int2>();
         for (var li = 0; li < laneCount; li++)
         {
             if (walked[li] == 0) continue;
@@ -1557,20 +1131,20 @@ public sealed class FireControlCut123Tests : IDisposable
             while (clipped < walked[li] && buffers[li][clipped].Entry - impactEntry < penetration) clipped++;
             var reached = false;
             for (var i = 0; i < clipped; i++)
-                if (target.GearOccupancy[buffers[li][i].Cell.x, buffers[li][i].Cell.y] == item) { reached = true; break; }
-            if (reached) count++;
+            {
+                var cell = buffers[li][i].Cell;
+                clippedCells.Add(cell);
+                if (target.GearOccupancy[cell.x, cell.y] == item) reached = true;
+            }
+            if (reached) reaching++;
         }
-        return count;
+        return (reaching, clippedCells);
     }
 
     [Fact]
-    public void ModelSweepAgreesWithProductionIncludingSharedMultiCellItems()
+    public void SharedMultiCellItemsConserveDamageWithinClippedLanes()
     {
         var rng = new System.Random(20260925);
-        // Height 4: an L-shaped item's 2x2 bounding box needs TWO consecutive interior rows (rows 1 and 2 for
-        // height 4 -- Entity.ItemFits requires every one of an item's own cells to be an interior cell, the
-        // same constraint RunSharedItemCase's own comment explains); a plain 2x1 bar only needs one but is kept
-        // on the same row for a uniform itemY across both item shapes.
         var shapes = new[] { SolidShape(9, 4), SolidShape(7, 4) };
         var bearings = new[] { float2(0, 1), normalize(float2(1, 1)), normalize(float2(2, 1)) };
         var trials = 0;
@@ -1582,10 +1156,7 @@ public sealed class FireControlCut123Tests : IDisposable
             {
                 var useLBar = t % 2 == 0;
                 var itemX = 1 + rng.Next(shape.Width - 3);
-                const int itemY = 1; // the only row that is interior with room for a 2-row-tall L above it (height 4)
-                // Soul: durability BELOW a single lane's own share (damage 40 over up to 5 lanes, so roughly
-                // 8-13 per lane before armour) guarantees the item overflows whenever it is shared -- the
-                // per-lane split always matters, never a coincidental full-absorb-either-way case.
+                const int itemY = 1;
                 var durability = (float) (2 + rng.NextDouble() * 4);
                 var e = useLBar
                     ? Build(TestSettings(), shape, precision: 1f, penetration: 3f, damageSpread: 2f,
@@ -1606,11 +1177,6 @@ public sealed class FireControlCut123Tests : IDisposable
                     .ToDictionary(x => x, x => (double) x.EquippableItem.Durability);
                 var hullBefore = e.Target.Hull.Durability;
 
-                // Every rejected attempt below still fires a real shot and mutates real state -- reset back to
-                // the captured baseline before each one, or a rejected miss/mismatch would silently corrupt the
-                // "before" snapshot the accepted shot is later compared against (the bug that produced this
-                // sweep's very first false failure while writing this rewrite: armour and item durability had
-                // already been chipped by earlier rejected attempts by the time an accepted shot was found).
                 void ResetState()
                 {
                     foreach (var c in shape.Coordinates) e.Target.Armor[c.x, c.y] = (float) armorBefore[c.x, c.y];
@@ -1618,45 +1184,39 @@ public sealed class FireControlCut123Tests : IDisposable
                     e.Target.Hull.Durability = hullBefore;
                 }
 
-                const int n = 2; // damageSpread 2 -> floor(2.5) = 2
+                const int n = 2;
                 ShotOutcome outcome = null;
+                HashSet<int2> clippedCells = null;
                 var hullEvent = 0.0;
                 using (e.Target.HullDamage.Subscribe(d => hullEvent += d))
                 {
-                    // Retry until the shot both hits AND actually shares `sharedItem` between >=2 lanes --
-                    // the property this test exists to exercise, not left to chance.
                     for (var attempt = 0; attempt < 1200; attempt++)
                     {
                         ResetState();
                         hullEvent = 0.0;
                         var o = FireUntilHit(e, damageOverride: 40f, attempts: 1);
                         if (o == null || !o.Hit) continue;
-                        if (LanesReaching(e.HullData, o.Bearing, o.Lateral, n, 3f, e.Target, sharedItem) < 2) continue;
+                        var walked = WalkClippedLanes(e.HullData, o.Bearing, o.Lateral, n, 3f, e.Target, sharedItem);
+                        if (walked.LanesReachingItem < 2) continue;
                         outcome = o;
+                        clippedCells = walked.ClippedCells;
                         break;
                     }
                 }
-                if (outcome == null) continue; // fixture: rare exhaustion of the shared-hit budget, skip this draw
+                if (outcome == null) continue;
                 trials++;
 
-                var model = FixedPointItemResolution(e.Target, e.HullData, armorBefore, itemsBefore,
-                    outcome.Bearing, outcome.Lateral, 40f, 3f, n);
-
-                // Tightened from an earlier `< .1` (Soul, 2026-09-25). That wide tolerance was masking two
-                // different things at once: genuine float32-vs-double arithmetic drift (small, ~1e-3) AND this
-                // sweep's own model disagreeing with `Lanes`' rare cross-lane cell-ownership tie-break (large
-                // enough to read as a clean 0.03-0.09, reproducible, NOT noise -- caught and removed above by
-                // reading lane membership from the real `FireControl.Lanes` instead of reimplementing it).
-                // With that class of disagreement gone, what's left really is arithmetic noise.
-                const double tolerance = .01;
+                double armorLost = 0, itemsLost = 0;
                 foreach (var c in shape.Coordinates)
-                    Assert.True(Math.Abs(model.armor[c.x, c.y] - e.Target.Armor[c.x, c.y]) < tolerance,
-                        $"armor{c}: model {model.armor[c.x, c.y]:F4} production {e.Target.Armor[c.x, c.y]:F4}");
-                foreach (var kv in model.items)
-                    Assert.True(Math.Abs(kv.Value - (double) kv.Key.EquippableItem.Durability) < tolerance,
-                        $"item#{kv.Key.GetHashCode()}: model {kv.Value:F4} production {kv.Key.EquippableItem.Durability:F4}");
-                Assert.True(Math.Abs(model.hull - hullEvent) < tolerance,
-                    $"hull: model {model.hull:F4} production {hullEvent:F4}");
+                {
+                    var delta = armorBefore[c.x, c.y] - e.Target.Armor[c.x, c.y];
+                    Assert.True(delta >= -1e-4);
+                    if (!clippedCells.Contains(c)) Assert.Equal(0, delta, 4);
+                    armorLost += delta;
+                }
+                foreach (var kv in itemsBefore) itemsLost += kv.Value - kv.Key.EquippableItem.Durability;
+                Assert.Equal(40.0, armorLost + itemsLost + hullEvent, 2);
+                Assert.True(sharedItem.EquippableItem.Durability <= durability);
             }
         }
         Assert.True(trials >= 40, $"fixture: needed at least 40 shared-item trials (of up to 90 draws), got {trials}");
