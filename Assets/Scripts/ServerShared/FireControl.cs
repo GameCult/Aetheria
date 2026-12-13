@@ -2312,11 +2312,14 @@ public static class FireControl
         var maxV = float.NegativeInfinity;
         var minZ = float.PositiveInfinity;
         var maxZ = float.NegativeInfinity;
-        var coreMinV = float.PositiveInfinity;
-        var coreMaxV = float.NegativeInfinity;
+        var refMinV = float.PositiveInfinity;
+        var refMaxV = float.NegativeInfinity;
+        var refFound = false;
 
-        void ExpandBox(float3 bMin, float3 bMax, in Matrix4x4 toWorld, bool isCore)
+        void ExpandBox(float3 bMin, float3 bMax, in Matrix4x4 toWorld, out float boxMinV, out float boxMaxV)
         {
+            boxMinV = float.PositiveInfinity;
+            boxMaxV = float.NegativeInfinity;
             for (var cx = 0; cx < 2; cx++)
             for (var cy = 0; cy < 2; cy++)
             for (var cz = 0; cz < 2; cz++)
@@ -2332,32 +2335,46 @@ public static class FireControl
                 if (v > maxV) maxV = v;
                 if (z < minZ) minZ = z;
                 if (z > maxZ) maxZ = z;
-                if (isCore)
-                {
-                    if (v < coreMinV) coreMinV = v;
-                    if (v > coreMaxV) coreMaxV = v;
-                }
+                if (v < boxMinV) boxMinV = v;
+                if (v > boxMaxV) boxMaxV = v;
             }
         }
 
+        // Track the vertical reference band containing v = 0 (aimWorld elevation): prefer Core (p == 0) when
+        // aiming at Core so lifted appendages never dilute Core POnHull, and fall back to whichever elevated or
+        // depressed part/mount spans v = 0 when aiming directly at that part/mount.
         for (var p = 0; p < partCount; p++)
-            if (hitModel.Parts[p].Bvh.TriangleCount > 0)
-                ExpandBox(hitModel.Parts[p].Bvh.BoundsMin, hitModel.Parts[p].Bvh.BoundsMax, partToWorld[p], p == 0);
+        {
+            if (hitModel.Parts[p].Bvh.TriangleCount <= 0) continue;
+            ExpandBox(hitModel.Parts[p].Bvh.BoundsMin, hitModel.Parts[p].Bvh.BoundsMax, partToWorld[p], out var bMinV, out var bMaxV);
+            if (!refFound && 0f >= bMinV && 0f <= bMaxV)
+            {
+                refMinV = bMinV;
+                refMaxV = bMaxV;
+                refFound = true;
+            }
+        }
         for (var m = 0; m < hitModel.Mounts.Length; m++)
         {
             var mv = hitModel.Mounts[m];
-            if (mv.Bvh.TriangleCount > 0)
-                ExpandBox(mv.Bvh.BoundsMin, mv.Bvh.BoundsMax, mv.RestMountToPartSim * partToWorld[mv.PartIndex], false);
+            if (mv.Bvh.TriangleCount <= 0) continue;
+            ExpandBox(mv.Bvh.BoundsMin, mv.Bvh.BoundsMax, mv.RestMountToPartSim * partToWorld[mv.PartIndex], out var bMinV, out var bMaxV);
+            if (!refFound && 0f >= bMinV && 0f <= bMaxV)
+            {
+                refMinV = bMinV;
+                refMaxV = bMaxV;
+                refFound = true;
+            }
         }
 
         var sigma = Sigma(precision);
         if (minU >= maxU || minV > maxV)
             return new Silhouette { Sigma = sigma, Span = 0f, POnHull = 0f };
 
-        if (coreMinV > coreMaxV)
+        if (!refFound)
         {
-            coreMinV = minV;
-            coreMaxV = maxV;
+            refMinV = minV;
+            refMaxV = maxV;
         }
 
         var sigmaMeters = max(1e-4f, sigma * cellSize);
@@ -2368,72 +2385,72 @@ public static class FireControl
         Span<float> uMids = stackalloc float[35];
         var nu = BuildAxisBins(minU, maxU, sigmaMeters, 16, uEdges, uMids);
 
-        // Build vertical bins cleanly around the Core reference band [coreMinV, coreMaxV] so swinging an
-        // articulated appendage far vertically never coarsens Core sampling or dilutes Core vertical weights.
+        // Build vertical bins cleanly around the aimed reference band [refMinV, refMaxV] so swinging an
+        // unoccluding appendage far vertically never coarsens sampling or dilutes vertical weights, while
+        // aiming directly at an elevated/depressed part resolves that part's full vertical band cleanly.
         Span<float> vLo = stackalloc float[24];
         Span<float> vHi = stackalloc float[24];
         Span<float> vMids = stackalloc float[24];
-        Span<bool> vIsFlatCore = stackalloc bool[24];
+        Span<bool> vIsFlatRef = stackalloc bool[24];
         var nv = 0;
 
-        if (minV < coreMinV - 1e-4f)
+        if (minV < refMinV - 1e-4f)
         {
             const int belowN = 4;
-            var step = (coreMinV - minV) / belowN;
+            var step = (refMinV - minV) / belowN;
             for (var i = 0; i < belowN; i++)
             {
                 vLo[nv] = minV + i * step;
                 vHi[nv] = minV + (i + 1) * step;
                 vMids[nv] = (vLo[nv] + vHi[nv]) * 0.5f;
-                vIsFlatCore[nv] = false;
+                vIsFlatRef[nv] = false;
                 nv++;
             }
         }
 
-        var coreFlat = (coreMaxV - coreMinV) <= 1e-4f;
-        if (coreFlat)
+        var refFlat = (refMaxV - refMinV) <= 1e-4f;
+        if (refFlat)
         {
-            vLo[nv] = coreMinV;
-            vHi[nv] = coreMaxV;
-            vMids[nv] = (coreMinV + coreMaxV) * 0.5f;
-            vIsFlatCore[nv] = true;
+            vLo[nv] = refMinV;
+            vHi[nv] = refMaxV;
+            vMids[nv] = (refMinV + refMaxV) * 0.5f;
+            vIsFlatRef[nv] = true;
             nv++;
         }
         else
         {
-            Span<float> coreEdges = stackalloc float[12];
-            Span<float> coreMids = stackalloc float[11];
-            var nCore = BuildAxisBins(coreMinV, coreMaxV, sigmaMeters, 4, coreEdges, coreMids);
-            for (var i = 0; i < nCore; i++)
+            Span<float> refEdges = stackalloc float[12];
+            Span<float> refMids = stackalloc float[11];
+            var nRef = BuildAxisBins(refMinV, refMaxV, sigmaMeters, 4, refEdges, refMids);
+            for (var i = 0; i < nRef; i++)
             {
-                vLo[nv] = coreEdges[i];
-                vHi[nv] = coreEdges[i + 1];
-                vMids[nv] = coreMids[i];
-                vIsFlatCore[nv] = false;
+                vLo[nv] = refEdges[i];
+                vHi[nv] = refEdges[i + 1];
+                vMids[nv] = refMids[i];
+                vIsFlatRef[nv] = false;
                 nv++;
             }
         }
 
-        if (maxV > coreMaxV + 1e-4f)
+        if (maxV > refMaxV + 1e-4f)
         {
             const int aboveN = 4;
-            var step = (maxV - coreMaxV) / aboveN;
+            var step = (maxV - refMaxV) / aboveN;
             for (var i = 0; i < aboveN; i++)
             {
-                vLo[nv] = coreMaxV + i * step;
-                vHi[nv] = coreMaxV + (i + 1) * step;
+                vLo[nv] = refMaxV + i * step;
+                vHi[nv] = refMaxV + (i + 1) * step;
                 vMids[nv] = (vLo[nv] + vHi[nv]) * 0.5f;
-                vIsFlatCore[nv] = false;
+                vIsFlatRef[nv] = false;
                 nv++;
             }
         }
 
-        // Reference vertical normalization uses ONLY the Core vertical band [coreMinV, coreMaxV], never articulated
-        // overhangs, so lifting an unoccluding petal cannot dilute Core POnHull. Each column's vertical hit sum is
-        // capped at 1.0 (with bin weights rescaled to preserve sum(hitBins.Weight) == pOnHull).
-        var coreSpanMass = !coreFlat ? Phi(coreMaxV / sigmaMeters) - Phi(coreMinV / sigmaMeters) : 1f;
-        var aimInCoreV = 0f >= coreMinV && 0f <= coreMaxV;
-        var vRefNorm = !coreFlat && aimInCoreV && coreSpanMass > 1e-6f ? coreSpanMass : 1f;
+        // Reference vertical normalization uses ONLY the aimed reference band [refMinV, refMaxV], never unrelated
+        // overhangs, so lifting an unoccluding petal cannot dilute Core POnHull and aiming directly at an elevated
+        // part preserves its full vertical probability mass.
+        var refSpanMass = !refFlat ? Phi(refMaxV / sigmaMeters) - Phi(refMinV / sigmaMeters) : 1f;
+        var vRefNorm = !refFlat && refFound && refSpanMass > 1e-6f ? refSpanMass : 1f;
 
         var pOnHull = 0f;
         for (var iu = 0; iu < nu; iu++)
@@ -2445,7 +2462,7 @@ public static class FireControl
             var binStart = hitBins?.Count ?? 0;
             for (var iv = 0; iv < nv; iv++)
             {
-                var wv = vIsFlatCore[iv]
+                var wv = vIsFlatRef[iv]
                     ? 1f
                     : (Phi(vHi[iv] / sigmaMeters) - Phi(vLo[iv] / sigmaMeters)) / vRefNorm;
                 if (wv <= 0f) continue;
