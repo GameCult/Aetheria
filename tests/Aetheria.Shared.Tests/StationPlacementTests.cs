@@ -15,22 +15,18 @@ using float2 = CultMath.float2;
 // zone (its orbits, its hulls) and spelled from the rule, never from the generator's own helpers.
 public sealed class StationPlacementTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationplacement-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory();
     private readonly List<CultCache> _caches = new List<CultCache>();
     private int _generation;
 
     private readonly ITestOutputHelper _output;
 
-    public StationPlacementTests(ITestOutputHelper output)
-    {
-        _output = output;
-        Directory.CreateDirectory(_root);
-    }
+    public StationPlacementTests(ITestOutputHelper output) => _output = output;
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private sealed record Built(uint Seed, Zone Zone, ItemManager Items);
@@ -42,15 +38,9 @@ public sealed class StationPlacementTests : IDisposable
     {
         for (uint seed = 1; seed <= seeds; seed++)
         {
-            var dir = Path.Combine(_root, $"galaxy{seed}-{_generation++}");
-            Directory.CreateDirectory(dir);
-            var catalog = Path.Combine(dir, "Aetheria.cc");
-            File.Copy(TestCatalog.Repo, catalog);
-            var cache = new CultCache(TestCatalog.Registry());
+            var cache = TestCatalog.OpenCopy(Path.Combine(_temp.Path, $"galaxy{seed}-{_generation++}"));
             _caches.Add(cache);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+            var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
             var settings = authored.Read<GameplaySettings>("GameplaySettings");
             var galaxy = new Galaxy(TestCasts.Wide,
                 authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),

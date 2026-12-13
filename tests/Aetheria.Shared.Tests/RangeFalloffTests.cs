@@ -13,7 +13,7 @@ using float2 = CultMath.float2;
 // Damage falloff (aetheria-release, damage-curve-fate-ruled): a weapon's damage is flat to its effective range, then one
 // lerp to DamageAtMaxRange at its Range, and 0 outside [MinRange, Range]. The function, the catalog authored through it,
 // and the fire-time freeze that reads it.
-public sealed class RangeFalloffTests
+public sealed class RangeFalloffTests : CombatFixture
 {
     private static PerformanceStat Span(float min, float max) => new PerformanceStat { Min = min, Max = max };
 
@@ -89,10 +89,7 @@ public sealed class RangeFalloffTests
             for (var i = 0; i <= 64; i++)
                 Assert.True(weapon.RatedRangeFactor(lerp(weapon.MinRange.Min, weapon.Range.Max, i / 64f)) <= 1f, $"{name}: factor above 1");
     }
-}
 
-public sealed partial class FireControlCut124Tests
-{
     private ShotRecord FreezeAt(float targetRange, float effective = 50f, float weaponRange = 150f, float? damageOverride = null)
     {
         var e = Build(TestSettings(), SolidShape(5, 4), velocity: 0, damage: 100f, weaponRange: weaponRange, targetRange: targetRange,

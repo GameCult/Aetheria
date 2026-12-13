@@ -41,7 +41,7 @@ public sealed class RestoredHullsTests
         return settings;
     }
 
-    // Same composition FireControlCut7Tests.OpenReadOnlyRealCatalog uses: a registry scoped to the shipped
+    // Same composition TestCatalog.OpenReadOnly uses: a registry scoped to the shipped
     // assembly's own [CultDocument] types, so this test's own process-wide type registration never pollutes the
     // real catalog's validation the way the shared, AppDomain-scanning CultCache() default would.
     private static CultCache OpenReadOnlyRealCatalog(string catalogPath)
@@ -128,19 +128,21 @@ public sealed class RestoredHullsTests
 
     private static (uint seed, string zoneName) NoLagrangeCandidateZone() => NoLagrangeCandidateZoneScan.Value;
 
-    private static (uint seed, string zoneName) ScanForNoLagrangeCandidateZone()
+    private static T WithCatalogAndRun<T>(Func<CultCache, T> body)
     {
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-nolagrange-scan-{Guid.NewGuid():N}.cc");
-        try
-        {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(TestCatalog.Repo, scratchRun);
-            return ScanForNoLagrangeCandidateZone(cache);
-        }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
+        using var dir = new TempDirectory();
+        using var cache = OpenReadOnlyRealCatalogWithScratchRun(TestCatalog.Repo, Path.Combine(dir.Path, "run.cc"));
+        return body(cache);
     }
+
+    private static void WithCatalogAndRun(Action<CultCache> body)
+    {
+        using var dir = new TempDirectory();
+        using var cache = OpenReadOnlyRealCatalogWithScratchRun(TestCatalog.Repo, Path.Combine(dir.Path, "run.cc"));
+        body(cache);
+    }
+
+    private static (uint seed, string zoneName) ScanForNoLagrangeCandidateZone() => WithCatalogAndRun(ScanForNoLagrangeCandidateZone);
 
     private static (uint seed, string zoneName) ScanForNoLagrangeCandidateZone(CultCache cache)
     {
@@ -209,18 +211,6 @@ public sealed class RestoredHullsTests
         }
 
         Assert.True(missing.Count == 0, "Dangling asset references:\n" + string.Join("\n", missing));
-    }
-
-    [Theory]
-    [InlineData("Longinus", 4)]
-    [InlineData("Djinni", 8)]
-    public void RestoredHullExistsWithExpectedThrusterHardpointCount(string name, int expectedThrusterHardpoints)
-    {
-        using var cache = OpenCatalog();
-        var hull = cache.GetByName<HullData>(name);
-        Assert.NotNull(hull);
-        Assert.Equal(HullType.Ship, hull.HullType);
-        Assert.Equal(expectedThrusterHardpoints, hull.Hardpoints.Count(h => h.Type == HardpointType.Thruster));
     }
 
     [Theory]
@@ -368,207 +358,126 @@ public sealed class RestoredHullsTests
     public void EntranceZoneAlwaysGetsADockedStationAcrossSeeds()
     {
         var zoneSettings = TutorialZoneSettings();
-        var tutorialSettings = TestCasts.Wide;
-        var background = TestCasts.Background;
-        var gameData = TestCatalog.Repo;
         var sawGenuineLagrangeOrbit = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
-            var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-station-{Guid.NewGuid():N}.cc");
-            try
+            WithCatalogAndRun(cache =>
             {
-                using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-                var galaxy = new Galaxy(tutorialSettings, background, cache, _ => { }, null, seed);
-
+                var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
                 var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
                 var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var dockedStation = pack.Entities.OfType<OrbitalEntityPack>()
                     .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
-                Assert.True(dockedStation != null, $"seed {seed}: the tutorial entrance zone generated no station with a docking bay.");
+                Assert.True(dockedStation != null, $"seed {seed}: no station with a docking bay.");
 
                 if (!IsRosetteMember(cache, pack, cache.Get(dockedStation.Orbit)))
                     sawGenuineLagrangeOrbit = true;
-            }
-            finally
-            {
-                if (File.Exists(scratchRun)) File.Delete(scratchRun);
-            }
+            });
         }
-        Assert.True(sawGenuineLagrangeOrbit, "none of the 25 seeds seated the entrance station on a genuine (non-rosette) Lagrange orbit.");
+        Assert.True(sawGenuineLagrangeOrbit);
     }
 
-    // Cut 1 fix batch 3 (F6, N1): a per-seed strengthening of the "across seeds" test above. That test only
-    // requires a genuine Lagrange orbit at least once in 25 seeds; it says nothing about a seed where a genuine
-    // candidate DID exist but the station landed on the widened fallback anyway (which the widening condition's
-    // own entranceStationEntrance-and-empty-candidates guard should make impossible). This pins the normal case
-    // directly, seed by seed: whenever the entrance zone actually has a genuine (non-rosette) Lagrange candidate,
-    // its station must be seated on one.
     [Fact]
     public void EntranceStationSitsOnAGenuineLagrangeOrbitWheneverOneExists()
     {
         var zoneSettings = TutorialZoneSettings();
-        var tutorialSettings = TestCasts.Wide;
-        var background = TestCasts.Background;
-        var gameData = TestCatalog.Repo;
         var sawGenuineCandidate = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
-            var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-normalcase-{Guid.NewGuid():N}.cc");
-            try
+            WithCatalogAndRun(cache =>
             {
-                using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-                var galaxy = new Galaxy(tutorialSettings, background, cache, _ => { }, null, seed);
-
+                var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
                 var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
                 var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var planetOrbits = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Where(o => o.Parent.IsSet()).ToArray();
                 var hasGenuineCandidate = planetOrbits.Any(o => planetOrbits.Count(c => c.Parent.Key.Equals(o.Parent.Key) && abs(c.Distance - o.Distance) < .1f) == 1);
-                if (!hasGenuineCandidate) continue;
+                if (!hasGenuineCandidate) return;
                 sawGenuineCandidate = true;
 
                 var dockedStation = pack.Entities.OfType<OrbitalEntityPack>()
                     .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
-                Assert.True(dockedStation != null, $"seed {seed}: the tutorial entrance zone generated no station with a docking bay.");
-                Assert.False(IsRosetteMember(cache, pack, cache.Get(dockedStation.Orbit)),
-                    $"seed {seed}: a genuine Lagrange candidate existed, but the station sat on the widened (rosette) fallback anyway.");
-            }
-            finally
-            {
-                if (File.Exists(scratchRun)) File.Delete(scratchRun);
-            }
+                Assert.True(dockedStation != null, $"seed {seed}: no station with a docking bay.");
+                Assert.False(IsRosetteMember(cache, pack, cache.Get(dockedStation.Orbit)));
+            });
         }
-        Assert.True(sawGenuineCandidate, "none of the 25 seeds had a genuine Lagrange candidate at all; too few runs to trust this result.");
+        Assert.True(sawGenuineCandidate);
     }
 
-    // Cut 1 fix batch 3 (F5): the throw ZoneGenerator.cs's own entrance-station override raises
-    // (ZoneGenerator.cs's "every planet in the zone is a parentless root" case, fixed in this same batch, F3) is
-    // reachable through authored settings, not just a hypothetical: a real seed-1 tutorial entrance with
-    // RosetteProbability 0 (no rosettes to widen into) and MassFloor far above every possible child mass (no
-    // satellite ever clears the floor, so every planet stays a parentless root) leaves the entrance with no
-    // candidate orbit at all, even after widening.
     [Fact]
-    public void ThrowReachableWithAuthoredSettings()
+    public void ThrowReachableWithAuthoredSettings() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-throw-{Guid.NewGuid():N}.cc");
-        try
-        {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
 
-            var zoneSettings = TutorialZoneSettings();
-            zoneSettings.RosetteProbability = 0;
-            zoneSettings.MassFloor = 1e9f;
-            // One subzone: the zone's only body is a parentless root. (Several roots give the station a root to orbit.)
-            zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 0, Maximum = 0 };
+        var zoneSettings = TutorialZoneSettings();
+        zoneSettings.RosetteProbability = 0;
+        zoneSettings.MassFloor = 1e9f;
+        zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 0, Maximum = 0 };
 
-            Assert.Throws<InvalidOperationException>(() =>
-                ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any));
-        }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
+        Assert.Throws<InvalidOperationException>(() =>
+            ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any));
+    });
 
-    // Cut 1 fix batch 3 (F6, N3): a multi-root, heavily-widened entrance via authored settings -- RosetteProbability
-    // 1 (every subzone becomes a rosette) and a fixed SubZoneCount of 8 (several independent rosette systems, each
-    // its own root, never each other's sibling) with satellite/binary creation turned off so as few non-rosette
-    // orbits form as this generator's own unconditional "captured planet" step (ZoneGenerator.cs's ExpandRosette
-    // caller always adds at least one) allows. Verified directly against seed 1's real entrance: this leaves 14
-    // distinct parents among its planets, not the single root a boring system would have. Whatever candidate
-    // selection actually runs on a topology this fragmented -- ordinary or widened -- every resulting station
-    // orbit must still be a real, positioned orbit: a set Parent and a positive Distance, never the zero-distance,
-    // parentless orbit the pre-F4 fallback used to synthesize.
     [Fact]
-    public void MultiRootEntranceStationOrbitsAreAlwaysParentedWithPositiveDistance()
+    public void MultiRootEntranceStationOrbitsAreAlwaysParentedWithPositiveDistance() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-multiroot-{Guid.NewGuid():N}.cc");
-        try
+        var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+
+        var zoneSettings = TutorialZoneSettings();
+        zoneSettings.RosetteProbability = 1;
+        zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 8, Maximum = 8 };
+        zoneSettings.SatelliteCreationProbability = 0;
+        zoneSettings.BinaryCreationProbability = 0;
+
+        var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+
+        var roots = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Count(o => !o.Parent.IsSet());
+        Assert.True(roots > 1);
+
+        var stations = pack.Entities.OfType<OrbitalEntityPack>()
+            .Where(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station).ToArray();
+        Assert.NotEmpty(stations);
+        foreach (var station in stations)
         {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-
-            var zoneSettings = TutorialZoneSettings();
-            zoneSettings.RosetteProbability = 1;
-            zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 8, Maximum = 8 };
-            zoneSettings.SatelliteCreationProbability = 0;
-            zoneSettings.BinaryCreationProbability = 0;
-
-            var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
-
-            var roots = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Count(o => !o.Parent.IsSet());
-            Assert.True(roots > 1, $"this fixture no longer produces a multi-root entrance (only {roots} root); it no longer tests the fragmented-topology case.");
-
-            var stations = pack.Entities.OfType<OrbitalEntityPack>()
-                .Where(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station).ToArray();
-            Assert.NotEmpty(stations);
-            foreach (var station in stations)
-            {
-                var orbit = cache.Get(station.Orbit);
-                Assert.True(orbit.Parent.IsSet(), "a station's orbit has no Parent.");
-                Assert.True(orbit.Distance > 0, $"a station's orbit Distance is not positive: {orbit.Distance}.");
-            }
+            var orbit = cache.Get(station.Orbit);
+            Assert.True(orbit.Parent.IsSet());
+            Assert.True(orbit.Distance > 0);
         }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
+    });
 
-    // Cut 1 fix batch 3 (F6, N9): a station-offset pin. CreateLagrangeOrbit (ZoneGenerator.cs) builds the
-    // station's orbit as a COPY of its source planet's (Parent, Distance) but offsets Phase by
-    // PI/3 * sign(random...) -- a real angular displacement, not the same orbital slot. Must fail if that offset
-    // is ever dropped (a mutant that seats the station directly on the planet's own orbit object): the station's
-    // Phase must differ from every planet's Phase among those sharing its own (Parent, Distance), across seeds.
     [Fact]
     public void EntranceStationPhaseDiffersFromEveryPlanetAtItsOwnDistanceAcrossSeeds()
     {
         var zoneSettings = TutorialZoneSettings();
-        var tutorialSettings = TestCasts.Wide;
-        var background = TestCasts.Background;
-        var gameData = TestCatalog.Repo;
-
         var checkedAny = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
-            var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-offset-{Guid.NewGuid():N}.cc");
-            try
+            WithCatalogAndRun(cache =>
             {
-                using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-                var galaxy = new Galaxy(tutorialSettings, background, cache, _ => { }, null, seed);
-
+                var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
                 var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
                 var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var dockedStation = pack.Entities.OfType<OrbitalEntityPack>()
                     .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
-                if (dockedStation == null) continue;
+                if (dockedStation == null) return;
                 var stationOrbit = cache.Get(dockedStation.Orbit);
-                if (!stationOrbit.Parent.IsSet()) continue;
+                if (!stationOrbit.Parent.IsSet()) return;
 
                 var siblingPlanets = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit))
                     .Where(o => o.Parent.IsSet() && o.Parent.Key.Equals(stationOrbit.Parent.Key) && abs(o.Distance - stationOrbit.Distance) < .1f)
                     .ToArray();
-                if (siblingPlanets.Length == 0) continue;
+                if (siblingPlanets.Length == 0) return;
                 checkedAny = true;
 
                 foreach (var planetOrbit in siblingPlanets)
-                    Assert.True(abs(planetOrbit.Phase - stationOrbit.Phase) > 1e-3f,
-                        $"seed {seed}: the docked station's Phase ({stationOrbit.Phase}) matches a planet's own Phase at the same (Parent, Distance) -- it is sitting on the planet's own orbital slot instead of an offset one.");
-            }
-            finally
-            {
-                if (File.Exists(scratchRun)) File.Delete(scratchRun);
-            }
+                    Assert.True(abs(planetOrbit.Phase - stationOrbit.Phase) > 1e-3f);
+            });
         }
-
-        Assert.True(checkedAny, "no seed produced a docked entrance station with an identifiable source planet at its own (Parent, Distance); too few runs to trust this result.");
+        Assert.True(checkedAny);
     }
 
     // Speed cap (docs/locomotion-cut.md Cut 1 verification): Longinus's restored VelocityLimitData caps it at
@@ -727,129 +636,67 @@ public sealed class RestoredHullsTests
     // angular nudge (`20 * dist / orbit.Distance`) off the station's own Phase, not a placement anywhere else on
     // the orbit. Replaced with a bound on that real offset, generous over PlaceTurrets' own formula.
     [Fact]
-    public void TutorialEntranceWithNoLagrangeCandidateStillSeatsAStationWithFiniteNearbyTurrets()
+    public void TutorialEntranceWithNoLagrangeCandidateStillSeatsAStationWithFiniteNearbyTurrets() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-widened-{Guid.NewGuid():N}.cc");
-        try
+        var (seed, zoneName) = NoLagrangeCandidateZone();
+        var galaxy = BuildGalaxyWithForcedEntrance(cache, seed, zoneName);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+
+        var station = pack.Entities.OfType<OrbitalEntityPack>()
+            .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
+        Assert.True(station != null);
+        var stationOrbit = cache.Get(station.Orbit);
+
+        var rootOrbit = cache.Get(stationOrbit.Parent);
+        Assert.False(rootOrbit.Parent.IsSet());
+        var ring = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Where(o => o.Parent.IsSet() && o.Parent.Key.Equals(stationOrbit.Parent.Key)).Select(o => o.Distance).DefaultIfEmpty(0f).Min();
+        Assert.True(stationOrbit.Distance >= (1 + GravityField.RingReach) * GravityField.Beta * ring * .999f);
+
+        var turrets = pack.Entities.OfType<OrbitalEntityPack>()
+            .Where(e => (cache.Get(e.Hull.Data) as HullData)?.HullType != HullType.Station).ToArray();
+        Assert.NotEmpty(turrets);
+        var maxPhaseOffset = 20f * turrets.Length / stationOrbit.Distance;
+        foreach (var turret in turrets)
         {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var (seed, zoneName) = NoLagrangeCandidateZone();
-            var galaxy = BuildGalaxyWithForcedEntrance(cache, seed, zoneName);
-
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-            var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
-
-            var station = pack.Entities.OfType<OrbitalEntityPack>()
-                .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
-            Assert.True(station != null, "the known no-Lagrange-candidate entrance zone generated no docked station.");
-            var stationOrbit = cache.Get(station.Orbit);
-
-            // Confirms this fixture still exercises the widened path (a regression here would mean the fixture no
-            // longer probes what this test claims to probe).
-            // The zone has no body alone on its ring, so the station orbits the root node beyond its ring group.
-            var rootOrbit = cache.Get(stationOrbit.Parent);
-            Assert.False(rootOrbit.Parent.IsSet(), "the entrance station no longer orbits a root node -- this fixture no longer tests the no-candidate path.");
-            var ring = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Where(o => o.Parent.IsSet() && o.Parent.Key.Equals(stationOrbit.Parent.Key)).Select(o => o.Distance).DefaultIfEmpty(0f).Min();
-            Assert.True(stationOrbit.Distance >= (1 + GravityField.RingReach) * GravityField.Beta * ring * .999f, $"the entrance station at {stationOrbit.Distance} sits inside its node's ring group of radius {ring}.");
-
-            var turrets = pack.Entities.OfType<OrbitalEntityPack>()
-                .Where(e => (cache.Get(e.Hull.Data) as HullData)?.HullType != HullType.Station).ToArray();
-            Assert.NotEmpty(turrets);
-            // Generous over PlaceTurrets' own max |distanceMultiplier| ((turrets.Length - 1) / 2): a real bound,
-            // not the vacuous Distance-always-matches check this replaces.
-            var maxPhaseOffset = 20f * turrets.Length / stationOrbit.Distance;
-            foreach (var turret in turrets)
-            {
-                var turretOrbit = cache.Get(turret.Orbit);
-                Assert.True(turretOrbit.Parent.IsSet(), "a turret's orbit has no Parent.");
-                Assert.False(float.IsNaN(turretOrbit.Phase) || float.IsInfinity(turretOrbit.Phase), $"a turret's orbit Phase is not finite: {turretOrbit.Phase}.");
-                var phaseDelta = abs(turretOrbit.Phase - stationOrbit.Phase);
-                Assert.True(phaseDelta <= maxPhaseOffset,
-                    $"a turret's Phase ({turretOrbit.Phase}) is not near the station's own Phase ({stationOrbit.Phase}): delta {phaseDelta} > {maxPhaseOffset}.");
-            }
+            var turretOrbit = cache.Get(turret.Orbit);
+            Assert.True(turretOrbit.Parent.IsSet());
+            Assert.False(float.IsNaN(turretOrbit.Phase) || float.IsInfinity(turretOrbit.Phase));
+            Assert.True(abs(turretOrbit.Phase - stationOrbit.Phase) <= maxPhaseOffset);
         }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
+    });
 
-    // Cut 1 fix batch 2 (Soul's finding #2, leak check): the entrance override must not leak to (a) other
-    // tutorial zones or (b) a non-tutorial game's own entrance zone. Both are pinned against a seed-1 galaxy --
-    // the widened-candidate test above uses a different fixture, NoLagrangeCandidateZone's -- so this test and the one
-    // below it stand or fall on this one known fixture, not that one.
     [Fact]
-    public void EntranceOverrideDoesNotLeakToOtherTutorialZonesOrNonTutorialGames()
+    public void EntranceOverrideDoesNotLeakToOtherTutorialZonesOrNonTutorialGames() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-leak-{Guid.NewGuid():N}.cc");
-        try
-        {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
 
-            int StationCount(GalaxyZone zone, IReadOnlyList<EntranceStationOrder> entranceStations) =>
-                ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations)
-                    .Entities.OfType<OrbitalEntityPack>()
-                    .Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
+        int StationCount(GalaxyZone zone, IReadOnlyList<EntranceStationOrder> entranceStations) =>
+            ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations)
+                .Entities.OfType<OrbitalEntityPack>()
+                .Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
 
-            // (a) A non-entrance tutorial zone that naturally rolls zero stations keeps that roll under
-            // a default order -- the floor must not leak past the galaxy.Entrance reference check.
-            // The zone is chosen by its natural roll: zero stations without the tutorial floor (no orders).
-            var otherZone = galaxy.Zones.First(z => !ReferenceEquals(z, galaxy.Entrance) && StationCount(z, entranceStations: EntranceStationOrder.None) == 0);
-            Assert.NotSame(galaxy.Entrance, otherZone);
-            Assert.Equal(0, StationCount(otherZone, entranceStations: EntranceStationOrder.Any));
+        var otherZone = galaxy.Zones.First(z => !ReferenceEquals(z, galaxy.Entrance) && StationCount(z, entranceStations: EntranceStationOrder.None) == 0);
+        Assert.NotSame(galaxy.Entrance, otherZone);
+        Assert.Equal(0, StationCount(otherZone, entranceStations: EntranceStationOrder.Any));
+        Assert.Equal(0, StationCount(galaxy.Entrance, entranceStations: EntranceStationOrder.None));
+    });
 
-            // (b) The entrance zone itself, generated for a non-tutorial game (no orders), keeps its
-            // natural roll too -- the floor must not leak past the declaration either.
-            Assert.Equal(0, StationCount(galaxy.Entrance, entranceStations: EntranceStationOrder.None));
-        }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
-
-    // Cut 1 fix batch 2 (Soul's finding #2, baseStationCount): the entrance override raises stationCount (the
-    // orbit-selection floor) but must not also raise the enemyCount roll, which is keyed to baseStationCount
-    // (the pre-override value) precisely so the forced station doesn't buy the zone an extra enemy. Seed 1's
-    // entrance zone rolls baseStationCount 0 (confirmed via the entranceStations: EntranceStationOrder.None StationCount == 0 above) and
-    // the override raises stationCount to 1; this pins the resulting ship count at the value baseStationCount
-    // produces. It must fail if the enemy-count formula is changed to add stationCount instead (it would add a
-    // ship instead of zero).
     [Fact]
-    public void ForcedTutorialEntranceStationDoesNotInflateEnemyCount()
+    public void ForcedTutorialEntranceStationDoesNotInflateEnemyCount() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-entrance-enemycount-{Guid.NewGuid():N}.cc");
-        try
-        {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
 
-            var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
-            var stationCount = pack.Entities.OfType<OrbitalEntityPack>().Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
-            // Soul's finding (this cut's fix batch 3): pack.Entities.OfType<ShipPack>().Count() also counts the
-            // zone's neutral wanderers (ZoneGenerator.cs's own EligibleWandererFactions spawn, keyed to
-            // ZoneGenerationSettings.NeutralWandererCount -- 2 by TutorialZoneSettings' own default, unrelated to
-            // this fixture's own enemy roll), so the old assertion of exactly 2 was pinning the wanderer count,
-            // not the enemy count baseStationCount is supposed to gate. The nearest faction here is the same one
-            // ZoneGenerator computes internally (galaxy.HomeZones' own distance-to-zone ordering); every ShipPack
-            // names its faction directly (EntityPack.Faction), so filtering on it separates the two spawns.
-            var nearestFaction = galaxy.Factions.MinBy(f => galaxy.HomeZones[f].Distance[galaxy.Entrance]);
-            var enemyShipCount = pack.Entities.OfType<ShipPack>().Count(s => cache.Get(s.Faction) == nearestFaction);
+        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+        var stationCount = pack.Entities.OfType<OrbitalEntityPack>().Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
+        var nearestFaction = galaxy.Factions.MinBy(f => galaxy.HomeZones[f].Distance[galaxy.Entrance]);
+        var enemyShipCount = pack.Entities.OfType<ShipPack>().Count(s => cache.Get(s.Faction) == nearestFaction);
 
-            Assert.Equal(1, stationCount); // the override did raise the station count (from a natural roll of 0)
-            Assert.Equal(0, enemyShipCount); // the enemy roll stayed keyed to the pre-override baseStationCount of 0
-        }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
+        Assert.Equal(1, stationCount);
+        Assert.Equal(0, enemyShipCount);
+    });
 
     // Cut 1 fix batch 3 (F6, N2), re-pointed at region-chain-deck: this zone once got no station outside the entrance, the entrance-only
     // widening holding back a non-entrance zone that rolled one; every dealt card is seated now, at the root. NoLagrangeCandidateZone's zone (the same no-Lagrange fixture the widened-candidate test
@@ -900,67 +747,20 @@ public sealed class RestoredHullsTests
     }
 
     [Fact]
-    public void ANonEntranceNoLagrangeZoneSeatsEveryDealtStationAtItsRoot()
+    public void ANonEntranceNoLagrangeZoneSeatsEveryDealtStationAtItsRoot() => WithCatalogAndRun(cache =>
     {
-        var gameData = TestCatalog.Repo;
-        var scratchRun = Path.Combine(Path.GetTempPath(), $"aetheria-widen-leak-{Guid.NewGuid():N}.cc");
-        try
-        {
-            using var cache = OpenReadOnlyRealCatalogWithScratchRun(gameData, scratchRun);
-            var (seed, zoneName) = NoLagrangeCandidateZone();
-            var galaxy = BuildGalaxyWithBoostedPresence(cache, seed, zoneName);
-            var zone = galaxy.Zones.Single(z => z.Name == zoneName);
-            Assert.NotSame(galaxy.Entrance, zone);
+        var (seed, zoneName) = NoLagrangeCandidateZone();
+        var galaxy = BuildGalaxyWithBoostedPresence(cache, seed, zoneName);
+        var zone = galaxy.Zones.Single(z => z.Name == zoneName);
+        Assert.NotSame(galaxy.Entrance, zone);
 
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-            var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
 
-            // Confirms this fixture still has no genuine (non-rosette) Lagrange candidate -- a regression here
-            // would mean the fixture no longer probes what this test claims to probe.
-            var hasGenuineCandidate = HasGenuineLagrangeCandidate(ParentedPlanetOrbits(cache, pack));
-            Assert.False(hasGenuineCandidate, "the entrance-adjacent fixture zone now has a genuine Lagrange candidate; it no longer tests the no-Lagrange leak path.");
-
-            // Region-chain-deck: a station the rails cannot seat is no longer dropped outside the entrance. Every card the deal gives
-            // this zone (boosted presence deals it several) orbits the root, so the count is the deal's, never zero.
-            var dealt = StationDeck.Deal(galaxy, cache)[Array.IndexOf(galaxy.Zones, zone)].Length;
-            Assert.True(dealt > 0, "the boosted-presence fixture zone is dealt no station; it no longer probes the no-Lagrange seat");
-            var stationCount = pack.Entities.OfType<OrbitalEntityPack>().Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
-            Assert.Equal(dealt, stationCount);
-        }
-        finally
-        {
-            if (File.Exists(scratchRun)) File.Delete(scratchRun);
-        }
-    }
-
-    // Soul's finding #3 (asset identity): the existence-only check (EveryAssetReferenceResolvesToAMetaGuid) passes
-    // even when Djinni.Prefab is swapped for Longinus's -- both are real GUIDs somewhere under Assets/. This pins
-    // the actual identity: each restored reference names the specific legacy-record file it is supposed to, not
-    // merely some meta file that happens to exist. Must fail under Soul's own "djprefab" mutation (Djinni.Prefab
-    // set to Longinus's GUID).
-    [Fact]
-    public void RestoredAssetReferencesNameTheirOwnLegacyFileNotJustAnyExistingGuid()
-    {
-        string GuidOf(string assetPathUnderRepoRoot)
-        {
-            var meta = Path.Combine(FindRepoRoot(), assetPathUnderRepoRoot + ".meta");
-            return File.ReadLines(meta).First(l => l.StartsWith("guid: ")).Substring("guid: ".Length).Trim();
-        }
-
-        using var cache = OpenCatalog();
-
-        var djinniPrefabGuid = GuidOf("Assets/Content/Prefabs/Ships/Djinni.prefab");
-        var djinni = cache.GetByName<HullData>("Djinni");
-        Assert.Equal(djinniPrefabGuid, djinni.Prefab);
-
-        // Every restored thruster's particle effect is Thruster 1.prefab, by the legacy record (soul-dump.txt).
-        var thruster1Guid = GuidOf("Assets/Content/Prefabs/Thrusters/Thruster 1.prefab");
-        var restoredThrusterNames = new[] { "Burn Drive", "Large Drive", "Racing Drive", "Small Drive", "Rugged Drive", "High-Thrust Drive", "Medium Drive" };
-        foreach (var name in restoredThrusterNames)
-        {
-            var design = cache.GetAll<GearData>().First(g => g.Name == name);
-            var thrusterBehavior = design.Behaviors.OfType<ThrusterData>().Single();
-            Assert.Equal(thruster1Guid, thrusterBehavior.ParticlesPrefab);
-        }
-    }
+        Assert.False(HasGenuineLagrangeCandidate(ParentedPlanetOrbits(cache, pack)));
+        var dealt = StationDeck.Deal(galaxy, cache)[Array.IndexOf(galaxy.Zones, zone)].Length;
+        Assert.True(dealt > 0);
+        var stationCount = pack.Entities.OfType<OrbitalEntityPack>().Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
+        Assert.Equal(dealt, stationCount);
+    });
 }

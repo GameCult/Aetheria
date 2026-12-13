@@ -20,7 +20,7 @@ using int2 = CultMath.int2;
 // hit is drawn at its cell). Unity's Projectile calls Round and integrates nothing, so these tests pin the drawing
 // against first principles (the shooter's position, the aim, the authored velocity and range, the hull's own frame)
 // rather than against the code that computes it. Shares the Cut 12.4 engagement fixture.
-public sealed partial class FireControlCut124Tests
+public sealed class BallisticFlightTests : CombatFixture
 {
     private const float BallisticSpeed = 20f;
 

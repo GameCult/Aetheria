@@ -15,50 +15,8 @@ using float4 = CultMath.float4;
 // Mining index (docs/aetheria-release-map.md, L3-L5; Soul F1, operator 2026-10-01: "Fix the belt freeze"): the zone's
 // targeting index answers range and best-first queries from providers, and a query near a few rocks examines few
 // rocks however large the belt. Every answer is compared with a test-local scan of every rock.
-public sealed partial class MiningCut3Tests
+public sealed class MiningIndexTests : MiningFixture
 {
-    private static void ChunksWithin(Scene s, float2 from, float range, List<ChunkId> into)
-    {
-        var candidates = new List<TargetCandidate>();
-        s.Zone.Targets.Within(new TargetSearch(from, range), candidates);
-        into.Clear();
-        into.AddRange(candidates.Where(c => c.Target.Chunk.HasValue).Select(c => c.Target.Chunk.Value));
-    }
-
-    private static IEnumerable<ChunkId> AllChunks(Scene s) =>
-        s.Belts.SelectMany(b => Enumerable.Range(0, ((AsteroidBeltData) s.Zone.Planets[b]).Asteroids.Length).Select(i => new ChunkId(b, i)));
-
-    // Rocks spread evenly over the annulus [inner, outer]: `count` of them at the same density per area as any other
-    // call with the same density.
-    private static Asteroid[] Annulus(System.Random rng, int count, float inner, float outer) =>
-        Enumerable.Range(0, count).Select(_ =>
-            Rock(sqrt(inner * inner + (float) rng.NextDouble() * (outer * outer - inner * inner)), (float) rng.NextDouble(),
-                (float) rng.NextDouble())).ToArray();
-
-    // A ship at `at` with one sensor of the given sensitivity and curve, and one gun of `reach`.
-    private Ship Observer(Scene s, float2 at, float reach, float sensitivity, BezierCurve curve)
-    {
-        var eye = Gear($"Eye {Guid.NewGuid():N}", new SensorData
-        {
-            Sensitivity = Constant(sensitivity),
-            SensitivityCurve = curve,
-            PingBoost = Constant(.02f),
-            PingEnergy = Constant(0f),
-            PingRange = Constant(300f),
-            PingCooldown = Constant(4f)
-        });
-        s.Cache.Upsert(eye);
-        var gun = Gear($"Gun {reach}", new InstantWeaponData { Range = Constant(reach) });
-        s.Cache.Upsert(gun);
-        var ship = new Ship(s.Items, s.Zone, Mint(s, s.Hull), new EntitySettings());
-        Assert.True(ship.TryEquip(Mint(s, eye)));
-        Assert.True(ship.TryEquip(Mint(s, gun)));
-        s.Zone.Admit(ship, piloted: false);
-        Hold(ship, at);
-        ship.Aim = float3(0, 0, 1);
-        Tick((ship, at)); // equipment comes online and weapons read their ranges on the first tick
-        return ship;
-    }
 
     // Within's chunks, at random positions and times -- including after time jumps that shear every band past its
     // re-key threshold many times over -- equal the scan of every rock, broken rocks left out.

@@ -1735,7 +1735,7 @@ public sealed partial class ContactRevealTests : IDisposable
         sense();
         Assert.Single(o.RevealsOf(departed)); // fixture: awaiting its prune
 
-        // The smallest of several rounds is the steady-state allocation (FireControlCut12Tests, the Lane and
+        // The smallest of several rounds is the steady-state allocation (FireSilhouetteTests, the Lane and
         // Silhouette pin): a one-off JIT or tier-up allocation lands in one round of a busy full-suite run, a
         // per-call allocation lands in every round.
         var smallest = long.MaxValue;

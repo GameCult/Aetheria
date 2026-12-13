@@ -226,10 +226,4 @@ public sealed partial class RunStartTests
         Assert.True(first.hullLost, "at least one fighter lost hull");
         Assert.Equal(first.digest, second.digest);
     }
-
-    internal static string HostClass() =>
-        (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "linux"
-            : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "windows"
-            : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx" : "other")
-        + "-" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
 }

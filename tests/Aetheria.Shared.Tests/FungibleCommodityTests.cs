@@ -15,23 +15,14 @@ using Xunit;
 // Ruling aetheria-living-world:ruling:simple-commodities-fungible (supersedes Mining Cut 5b, Q6b A): a simple commodity carries
 // no lot, so units of one design merge whatever their source, Extract mints nothing, and a save from before the ruling still
 // reads. Fixtures are Cut 3's belt scene and Cut 5a's bay and stock helpers.
-public sealed class FungibleCommodityTests : IDisposable
+public sealed class FungibleCommodityTests : MiningFixture
 {
-    private readonly MiningCut3Tests _scenes = new MiningCut3Tests();
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-mining5b-" + Guid.NewGuid().ToString("N"));
+    private string _root => Temp.Path;
     private uint _ordinal;
-
-    public FungibleCommodityTests() => Directory.CreateDirectory(_root);
-
-    public void Dispose()
-    {
-        _scenes.Dispose();
-        Directory.Delete(_root, true);
-    }
 
     private sealed class Field
     {
-        public MiningCut3Tests.Scene Scene;
+        public Scene Scene;
         public Galaxy Galaxy;
         public SimpleCommodityData Ore;
     }
@@ -39,12 +30,12 @@ public sealed class FungibleCommodityTests : IDisposable
     // Two belts of rocks (size .5: 4 whole units a rock), one ore, in a galaxy of three zones.
     private Field Build()
     {
-        var ore = MiningCut5aTests.Commodity("Rock");
-        var kind = MiningCut3Tests.Kind("Asteroid", 4f);
-        var scene = _scenes.BuildScene(new[] { kind },
-            MiningCut3Tests.Belt(kind, MiningCut3Tests.Rock(150f, 0f), MiningCut3Tests.Rock(155f, .3f)),
-            MiningCut3Tests.Belt(kind, MiningCut3Tests.Rock(160f, .6f)));
-        MiningCut5aTests.Stock(scene, kind, (ore, 1f));
+        var ore = Commodity("Rock");
+        var kind = Kind("Asteroid", 4f);
+        var scene = BuildScene(new[] { kind },
+            Belt(kind, Rock(150f, 0f), Rock(155f, .3f)),
+            Belt(kind, Rock(160f, .6f)));
+        Stock(scene, kind, (ore, 1f));
         var game = new SavedGame
         {
             InfluenceScale = 1,
@@ -60,7 +51,7 @@ public sealed class FungibleCommodityTests : IDisposable
 
     private static Zone ZoneOf(Field f, int index)
     {
-        var settings = MiningCut3Tests.PlanetSettings();
+        var settings = MiningFixture.PlanetSettings();
         settings.AsteroidYield = new ExponentialLerp { Minimum = 4f, Maximum = 4f, Exponent = 1f };
         return index < 0
             ? new Zone(f.Scene.Items, settings, f.Scene.Pack, new GalaxyZone { Name = "Lone", Owner = null }, null)
@@ -69,7 +60,7 @@ public sealed class FungibleCommodityTests : IDisposable
 
     private Ship Shooter(Field f, Zone zone)
     {
-        var ship = new Ship(f.Scene.Items, zone, MiningCut3Tests.Mint(f.Scene, f.Scene.Hull), new EntitySettings());
+        var ship = new Ship(f.Scene.Items, zone, MiningFixture.Mint(f.Scene, f.Scene.Hull), new EntitySettings());
         zone.Admit(ship, piloted: false);
         return ship;
     }
@@ -91,14 +82,14 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 1);
         var ship = Shooter(f, zone);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         Mine(f, zone, ship, 0, 0);
         Mine(f, zone, ship, 1, 0);
         Assert.Equal(8, Assert.Single(Stacks(bay)).Quantity);
 
         var otherZone = ZoneOf(f, 2);
         var other = Shooter(f, otherZone);
-        var otherBay = MiningCut5aTests.Bay(f.Scene, other, 4, 4, "Hold");
+        var otherBay = MiningFixture.Bay(f.Scene, other, 4, 4, "Hold");
         Mine(f, otherZone, other, 0, 1);
         Assert.True(bay.TryStore(otherBay.Remove(Assert.Single(Stacks(otherBay)), 4)));
         Assert.Equal(12, Assert.Single(Stacks(bay)).Quantity);
@@ -110,7 +101,7 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         Assert.True(bay.TryStore(Units(f, f.Ore, 5)));
         Mine(f, zone, ship, 0, 0);
         Assert.Equal(9, Assert.Single(Stacks(bay)).Quantity);
@@ -126,14 +117,14 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        var shells = MiningCut5aTests.Commodity("Shells");
+        var shells = MiningFixture.Commodity("Shells");
         f.Scene.Cache.Upsert(shells);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         Assert.True(bay.TryStore(Units(f, f.Ore, 5)));
         Assert.True(bay.TryStore(Units(f, shells, 5)));
         Assert.Equal(2, Stacks(bay).Length);
 
-        var small = MiningCut5aTests.Bay(f.Scene, ship, 1, 1, "Small");
+        var small = MiningFixture.Bay(f.Scene, ship, 1, 1, "Small");
         Assert.True(small.TryStore(Units(f, f.Ore, 90)));
         Assert.False(small.TryFindSpace(Units(f, shells, 5)));
         Assert.True(small.TryFindSpace(Units(f, f.Ore, 5)));
@@ -150,7 +141,7 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         var lots = f.Scene.Items.Lots;
         var (count, next) = (lots.Lots.Count, lots.NextLot);
         Mine(f, zone, ship, 0, 0);
@@ -164,7 +155,7 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         Mine(f, zone, ship, 0, 0);
         var stack = Assert.Single(Stacks(bay));
         var part = bay.Remove(stack, 3);
@@ -179,7 +170,7 @@ public sealed class FungibleCommodityTests : IDisposable
         var f = Build();
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 4, 4, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 4, 4, "Hold");
         for (var rock = 0; rock < 2; rock++) Mine(f, zone, ship, 0, rock);
 
         var pack = EntitySerializer.Pack(ship);
@@ -290,7 +281,7 @@ public sealed class FungibleCommodityTests : IDisposable
 
         var zone = ZoneOf(f, 0);
         var ship = Shooter(f, zone);
-        var bay = MiningCut5aTests.Bay(f.Scene, ship, 1, 1, "Hold");
+        var bay = MiningFixture.Bay(f.Scene, ship, 1, 1, "Hold");
         Assert.True(bay.TryStore(Units(f, f.Ore, 5)));
         Assert.True(bay.TryStore(lotted));
         Assert.Equal(12, Assert.Single(Stacks(bay)).Quantity);

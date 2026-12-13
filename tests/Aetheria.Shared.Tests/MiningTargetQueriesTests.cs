@@ -15,7 +15,7 @@ using float3 = CultMath.float3;
 // off-by-one"; reticle-exact: "Keep reticles exact"): the reticle, next, previous and nearest presses are Entity's
 // best-first questions to the zone's targeting index. Every answer is compared with a test-local sort or argmin of
 // every visible candidate.
-public sealed partial class MiningCut3Tests
+public sealed class MiningTargetQueriesTests : MiningFixture
 {
     // One key press at 30k or 300k rocks of one density examines under this many rocks (measured at most 635 across the presses below, at both sizes).
     private const long KeyPressExaminedCeiling = 700;

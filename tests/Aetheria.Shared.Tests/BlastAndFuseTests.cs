@@ -17,286 +17,8 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
-// Cut 12.4(b) (docs/fire-control-cut.md, "The detonation primitive"): behavioural tests for Detonate -- the
-// blast-as-area owner that replaces FireControl.Splash and Entity.Absorb -- and for Apply's switch on the
-// frozen Fuse (null/Proximity/Contact/Delayed). Builds its own fixtures, the convention every cut's test file
-// follows, with the rules this cut's own tests must obey: SchematicCellSize 2 throughout (the 12.3 fixture's
-// cell size of 1 would hide a missing `/ SchematicCellSize`), the target off the origin, and a hull whose
-// centre of mass is not an integer cell.
-public sealed partial class FireControlCut124Tests : IDisposable
+public sealed class BlastAndFuseTests : CombatFixture
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-firecontrolcut124-" + Guid.NewGuid().ToString("N"));
-    private string Catalog => Path.Combine(_root, "Aetheria.cc");
-
-    public FireControlCut124Tests() => Directory.CreateDirectory(_root);
-
-    private readonly List<CultCache> _openCaches = new List<CultCache>();
-
-    public void Dispose()
-    {
-        foreach (var c in _openCaches) c.Dispose();
-        Directory.Delete(_root, true);
-    }
-
-    private static GameplaySettings TestSettings(float commitHorizon = .5f) => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .1f,
-        TargetGearInfoThreshold = .8f,
-        FiringArc = 170,
-        CommitHorizon = commitHorizon,
-        SchematicCellSize = 2f,
-        UnaidedAccuracy = .05f,
-        UnaidedTracking = 10f,
-        UnaidedPrecision = 1000f,
-        AgentMinHitProbability = 0f,
-        BeamResolveInterval = .1f
-    };
-
-    private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
-
-    // 5 wide x 4 tall: centre of mass (2, 1.5) -- not an integer cell, the fixture rule this whole file obeys.
-    private static Shape SolidShape(int w, int h)
-    {
-        var shape = new Shape(w, h);
-        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
-        return shape;
-    }
-
-    // The interior cell (1,1) of a 3x3 solid hull, ringed by its 8 border cells -- Shape.Shrink needs all 8
-    // neighbours present, which only the centre of a 3x3 has (the same fixture 12.3's BuriedCockpitNeedsPenetration
-    // and PenetratorBurrowsBeforeItBursts both need: an item reachable only by penetrating the ring).
-
-    private sealed class Engagement
-    {
-        public ItemManager Items;
-        public Zone Zone;
-        public Ship Shooter;
-        public Ship Target;
-        public EquippedItem WeaponItem;
-        public InstantWeapon Weapon;
-        public HullData HullData;
-        public EquippedItem Cockpit;
-        public Dictionary<string, EquippedItem> Custom = new Dictionary<string, EquippedItem>();
-    }
-
-    // The gun's behaviour data: a plain InstantWeaponData, or a LockWeaponData whose lock either grows to full
-    // (LockAngle 180 admits any bearing) or never grows (LockAngle 0 admits none, so it only decays). A stat
-    // term on Range lets a test scale it below its authored value through the power supply.
-    private static InstantWeaponData WeaponBehavior(float damage, float range, StatSource? rangeTerm, float velocity, float penetration,
-        bool lockWeapon, bool lockAcquires, float effectiveRange = float.PositiveInfinity, float damageAtMaxRange = 0f)
-    {
-        var data = lockWeapon ? new LockWeaponData
-        {
-            LockSpeed = Constant(1000), SensorImpact = Constant(1), LockAngle = Constant(lockAcquires ? 180 : 0),
-            DirectionImpact = Constant(1), Decay = Constant(1)
-        } : new InstantWeaponData();
-        data.Damage = Constant(damage);
-        data.Range = rangeTerm == null ? Constant(range)
-            : new PerformanceStat { Min = range, Max = range, Terms = { new StatTerm { Source = rangeTerm.Value, Exponent = 1f } } };
-        data.MinRange = Constant(0);
-        data.EffectiveRange = Constant(effectiveRange);
-        data.DamageAtMaxRange = damageAtMaxRange;
-        data.Velocity = Constant(velocity);
-        data.Spread = Constant(0);
-        data.DamageSpread = Constant(0);
-        data.Penetration = Constant(penetration);
-        data.Count = Constant(1);
-        data.BurstTime = Constant(0);
-        data.Cooldown = Constant(1000);
-        return data;
-    }
-
-    private Engagement Build(
-        GameplaySettings settings, Shape hullShape,
-        float2? targetFacing = null, float targetRange = 100f, float velocity = 0f,
-        WeaponFuse? fuse = null, float blastRadius = 0f, float penetration = 0f, float damage = 500f,
-        WeaponModifiers modifiers = WeaponModifiers.None,
-        bool equipShield = false, float shieldCapacity = 1000f, bool shieldActive = true,
-        int2? cockpitCell = null, float cockpitDurability = 1000f,
-        (string Name, Shape Shape, int2 Cell, float Durability)[] custom = null,
-        float accuracy = 1f, int2? gunCell = null, float weaponRange = 100000f,
-        float hardpointArc = 0f, StatSource? rangeTerm = null, bool lockWeapon = false, bool lockAcquires = true,
-        float effectiveRange = float.PositiveInfinity, float damageAtMaxRange = 0f)
-    {
-        var hullData = new HullData
-        {
-            Name = "Hull", HullType = HullType.Ship, Shape = hullShape, Durability = 1000000, Mass = 1000, Armor = 0,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = gunCell ?? new int2(0, 0), Shape = new Shape() } }
-        };
-        var shooterHullData = new HullData
-        {
-            Name = "ShooterHull", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 1000000, Mass = 1000,
-            Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape(), FiringArc = hardpointArc } }
-        };
-
-        var cache = AetheriaStores.Open(Catalog + Guid.NewGuid().ToString("N"), catalogWritable: true);
-        _openCaches.Add(cache);
-        cache.Upsert(new VerseGrammar { Revision = 1 });
-        cache.Upsert(hullData);
-        cache.Upsert(shooterHullData);
-        cache.Upsert(new WeaponItemData
-        {
-            Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Fuse = fuse, BlastRadius = blastRadius, WeaponModifiers = modifiers,
-            Behaviors = { WeaponBehavior(damage, weaponRange, rangeTerm, velocity, penetration, lockWeapon, lockAcquires, effectiveRange, damageAtMaxRange) }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Targeting", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new TargetingSystemData { Accuracy = Constant(accuracy), Resolution = Constant(1000f), Precision = Constant(1000f), Tracking = Constant(1000000f) } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Cockpit", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new CockpitData() }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Marker", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        var barShape = new Shape(2, 1);
-        foreach (var v in barShape.AllCoordinates) barShape[v] = true;
-        cache.Upsert(new GearData
-        {
-            Name = "Bar", Hardpoint = HardpointType.Tool, Shape = barShape, Durability = 1000000,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Reactor", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 10,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new ReactorData { Charge = Constant(1000), Efficiency = Constant(1), OverloadEfficiency = Constant(1), ThrottlingFactor = Constant(2) } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "Shield", Hardpoint = HardpointType.Tool, Shape = new Shape(), Durability = 10,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new ShieldData { Efficiency = Constant(1), EnergyUsage = Constant(1), Capacity = Constant(shieldCapacity), RefillDuration = Constant(.01f), RestoreDuration = Constant(.01f) } }
-        });
-        if (custom != null)
-            foreach (var cu in custom)
-                cache.Upsert(new GearData { Name = cu.Name, Hardpoint = HardpointType.Tool, Shape = cu.Shape, Durability = 1000000,
-                    MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000 });
-        cache.FlushAsync().Wait();
-
-        var ledger = new ProvenanceLedger();
-        for (var i = 1; i <= 500; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
-        var items = new ItemManager(1u, cache, ledger, settings, _ => { });
-        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Cut124", Owner = null }, null);
-
-        EquippableItem Make(string name, int lot, float durability) => new EquippableItem
-        {
-            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<GearData>(name)), Durability = durability, Lot = lot
-        };
-        EquippableItem MakeWeapon(int lot) => new EquippableItem
-        {
-            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<WeaponItemData>("Gun")), Durability = 1, Lot = lot
-        };
-
-        var lot = 1;
-        var hullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("Hull"));
-        var shooterHullRef = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("ShooterHull"));
-        var shooter = new Ship(items, zone, new EquippableItem { Data = shooterHullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-        var gun = MakeWeapon(lot++);
-        Assert.True(shooter.TryEquip(gun, new int2(0, 0)));
-        var weaponItem = shooter.Equipment.Single(x => x.EquippableItem == gun);
-        var weapon = (InstantWeapon) weaponItem.Behaviors.Single(b => b is Weapon);
-        var targeting = Make("Targeting", lot++, 1);
-        Assert.True(shooter.TryFindSpace(targeting, out var tpos));
-        Assert.True(shooter.TryEquip(targeting, tpos));
-
-        var target = new Ship(items, zone, new EquippableItem { Data = hullRef, Durability = 1000000, Lot = lot++ }, new EntitySettings());
-        var targetGun = MakeWeapon(lot++);
-        Assert.True(target.TryEquip(targetGun, gunCell ?? new int2(0, 0)));
-
-        EquippedItem cockpit = null;
-        if (cockpitCell != null)
-        {
-            var ci = Make("Cockpit", lot++, cockpitDurability);
-            Assert.True(target.TryEquip(ci, cockpitCell.Value), $"cockpit must fit at {cockpitCell.Value}");
-            cockpit = target.Equipment.Single(x => x.EquippableItem == ci);
-        }
-
-        var customItems = new Dictionary<string, EquippedItem>();
-        if (custom != null)
-            foreach (var cu in custom)
-            {
-                var ci0 = Make(cu.Name, lot++, cu.Durability);
-                Assert.True(target.TryEquip(ci0, cu.Cell), $"custom {cu.Name} must fit at {cu.Cell}");
-                customItems[cu.Name] = target.Equipment.Single(x => x.EquippableItem == ci0);
-            }
-
-        if (equipShield)
-        {
-            var reactor = Make("Reactor", lot++, 10);
-            Assert.True(target.TryFindSpace(reactor, out var rpos));
-            Assert.True(target.TryEquip(reactor, rpos));
-            var shield = Make("Shield", lot++, 10);
-            Assert.True(target.TryFindSpace(shield, out var spos));
-            Assert.True(target.TryEquip(shield, spos));
-        }
-
-        zone.Admit(shooter, piloted: false);
-        zone.Admit(target, piloted: false);
-
-        // Off-origin (the fixture rule): the shooter sits away from the world origin, and the target sits
-        // `targetRange` ahead of it along the shooter's own +z, so a stationary target's TravelDirection is
-        // exactly (0,1) when targetFacing is left at its default.
-        shooter.Position = float3(-53, 0, -101);
-        target.Position = shooter.Position + float3(0, 0, targetRange);
-        if (targetFacing != null) target.Direction = normalize(targetFacing.Value);
-        shooter.SetTarget(target);
-        shooter.EntityInfoGathered[target] = 1f;
-        shooter.SetIff(target, true);
-
-        if (equipShield) target.Shield.Item.Enabled.Value = shieldActive;
-
-        zone.Update(1f); // fire times nonzero, same convention 12.3's fixture uses
-
-        return new Engagement
-        {
-            Items = items, Zone = zone, Shooter = shooter, Target = target, WeaponItem = weaponItem, Weapon = weapon,
-            HullData = hullData, Cockpit = cockpit, Custom = customItems
-        };
-    }
-
-    // Numeric cross-check, independent of FireControl's own exact-overlap implementation: the area of a disc
-    // (centred at world point (cx,cy), radius r) that lies inside the axis-aligned rectangle [xlo,xhi]x[ylo,yhi],
-    // by fine grid sampling. Used only to compute an EXPECTED value from first principles; the tests that need
-    // exact values instead (conservation, exact half-splits) get them from geometry, not sampling.
-    private static double DiscAreaInRect(double cx, double cy, double r, double xlo, double xhi, double ylo, double yhi, int samples = 1000)
-    {
-        var bxlo = Math.Max(xlo, cx - r);
-        var bxhi = Math.Min(xhi, cx + r);
-        var bylo = Math.Max(ylo, cy - r);
-        var byhi = Math.Min(yhi, cy + r);
-        if (bxhi <= bxlo || byhi <= bylo) return 0;
-        long inside = 0;
-        var dx = (bxhi - bxlo) / samples;
-        var dy = (byhi - bylo) / samples;
-        for (var i = 0; i < samples; i++)
-        {
-            var x = bxlo + (i + .5) * dx;
-            var dxc = x - cx;
-            for (var j = 0; j < samples; j++)
-            {
-                var y = bylo + (j + .5) * dy;
-                var dyc = y - cy;
-                if (dxc * dxc + dyc * dyc <= r * r) inside++;
-            }
-        }
-        return inside * dx * dy;
-    }
-
-    private static double DiscAreaInCell(double cx, double cy, double r, int2 cell, int samples = 1000) =>
-        DiscAreaInRect(cx, cy, r, cell.x - .5, cell.x + .5, cell.y - .5, cell.y + .5, samples);
 
     // ==== Geometry ====
 
@@ -474,7 +196,7 @@ public sealed partial class FireControlCut124Tests : IDisposable
     public void AGrazingBlastAtAShippedHullsFarthestCornerLands(string hullName)
     {
         Shape shape;
-        var cache = OpenReadOnlyRealCatalog(TestCatalog.Repo, out _);
+        var cache = TestCatalog.OpenReadOnly(TestCatalog.Repo, out _);
         try { shape = cache.GetByName<HullData>(hullName).Shape; }
         finally { cache.Dispose(); }
 
@@ -501,22 +223,6 @@ public sealed partial class FireControlCut124Tests : IDisposable
             FireControl.Detonate(e.Zone, e.Target.Position.xz + (centre - com) * 2f, 2f, 100f, DamageType.Kinetic);
 
         Assert.Equal(expected, total, 1);
-    }
-
-    // ==== 12.4 fix batch F3: a lethal blast must not break the entity enumeration ====
-
-    private Ship AddShip(Engagement e, float3 position, float hullDurability, int lot)
-    {
-        var hullRef = e.Items.ItemData.RefOf<ItemData>(e.Items.ItemData.GetByName<HullData>("Hull"));
-        var ship = new Ship(e.Items, e.Zone, new EquippableItem { Data = hullRef, Durability = hullDurability, Lot = lot }, new EntitySettings());
-        var marker = new EquippableItem
-        {
-            Data = e.Items.ItemData.RefOf<ItemData>(e.Items.ItemData.GetByName<GearData>("Marker")), Durability = 1000000, Lot = lot + 1
-        };
-        Assert.True(ship.TryEquip(marker, new int2(1, 1)));
-        e.Zone.Admit(ship, piloted: false);
-        ship.Position = position;
-        return ship;
     }
 
     // A blast that kills an entity mid-pass: death removes it from Zone.Entities, and the next MoveNext of the
@@ -822,7 +528,7 @@ public sealed partial class FireControlCut124Tests : IDisposable
     }
 
     // ABlastDamagesTheCellsNearestIt. This succeeds SplashDamagesTheSideTheBlastCameFrom
-    // (FireControlCut11Tests.cs) and SplashIsDirectional (FireControlCut4Tests.cs). Kills: a flip of
+    // Kills: a flip of
     // ToSchematicPoint's right axis, an x/y swap, and a missing `/ SchematicCellSize`.
     [Theory]
     [InlineData(0f, 1f)]
@@ -1156,8 +862,6 @@ public sealed partial class FireControlCut124Tests : IDisposable
     // aims the shooter along (2,1), a non-axis facing; witnesses sit at the burst point and beside it. Radius 4
     // with the witness hull 5x4 cells of 2 world units: a witness centred on the burst point is covered, and
     // one 30 units off the aim line is not.
-    private const float NoLockRange = 60f;
-
     private static float3 AimLine(Engagement e)
     {
         var aim = normalize(float2(2, 1));
@@ -1228,15 +932,6 @@ public sealed partial class FireControlCut124Tests : IDisposable
 
         Assert.Equal(5.65884256f, damage, 3);
     }
-
-    // ==== Operator rulings 2026-09-30 (Soul's pass on the no-lock fix): aim, invalid target, contact, shooter ====
-
-    private static void Aim(Engagement e, float2 direction) => e.Shooter.Aim = float3(direction.x, 0, direction.y);
-
-    private static float3 PointAlong(Engagement e, float2 direction, float distance) =>
-        e.Shooter.Position + float3(direction.x, 0, direction.y) * distance;
-
-    private static bool Alive(Engagement e, Entity entity) => e.Zone.Entities.Contains(entity);
 
     // Ruling 1: an aim beyond the mount's arc flies along the nearest edge of that arc. The mount is (0,1), the
     // arc 170 degrees (edge 85), and the aim (+-1,-1) sits 135 degrees off it; the witness on the edge dies and
@@ -2077,20 +1772,10 @@ public sealed partial class FireControlCut124Tests : IDisposable
         Assert.True(ReferenceEquals(committed, resolved), "the resolution republishes the commit unchanged");
     }
 
-    // ==== Soul's probes on hands/fuse-fix2 (2026-09-30), adopted as tests ====
-
-    private static float2 Dir(float degreesFromMount) => float2(sin(radians(degreesFromMount)), cos(radians(degreesFromMount)));
-
     private static float2 Clamped(Engagement e, float2 look)
     {
         Aim(e, look);
         return FireControl.AimDirection(e.WeaponItem, e.Shooter);
-    }
-
-    private static void Near(float2 expected, float2 actual, int digits = 3)
-    {
-        Assert.Equal(expected.x, actual.x, digits);
-        Assert.Equal(expected.y, actual.y, digits);
     }
 
     // AimDirection at the arc's edges: the mount is (0,1) and the arc 170 degrees, so the edge is 85. On the edge
@@ -2559,33 +2244,10 @@ public sealed partial class FireControlCut124Tests : IDisposable
         Assert.Equal(100f, e.Target.Armor[2, 1], 2);
     }
 
-    // ==== Commit's probes: the shipped catalog is neutral, and the field survives a full write/reopen. ====
-
-    private static string FindRepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj")))
-                return dir.FullName;
-        throw new DirectoryNotFoundException("Run from inside the Aetheria repository.");
-    }
-
-    private static CultCache OpenReadOnlyRealCatalog(string catalogPath, out SingleFileMessagePackBackingStore store)
-    {
-        var registry = TestCatalog.Registry();
-        var cache = new CultCache(registry);
-        store = new SingleFileMessagePackBackingStore(catalogPath, true);
-        cache.AddBackingStore(store, AetheriaStores.CatalogTypes);
-        return cache;
-    }
-
-    // Every WeaponItemData a product sells in the shipped catalog has a null BlastRadius and a null Fuse, and the weapon
-    // schema's own migration report is Exact. (Until the scenarios product-gap pass rewrote the catalog on
-    // 2026-09-30 it was CompatibleDrift with only slot 32 defaulted: the file predated BlastRadius and Fuse.)
     [Fact]
     public void ShippedCatalogIsNeutralOnBlastRadiusAndFuse()
     {
-        var gameData = TestCatalog.Repo;
-        var cache = OpenReadOnlyRealCatalog(gameData, out var store);
+        var cache = TestCatalog.OpenReadOnly(TestCatalog.Repo, out var store);
         try
         {
             var weapons = cache.GetAll<WeaponItemData>().ToList();
@@ -2626,12 +2288,12 @@ public sealed partial class FireControlCut124Tests : IDisposable
         foreach (var fuse in fuseValues)
         foreach (var radius in radiusValues)
         {
-            var tmp = Path.Combine(_root, "roundtrip-" + Guid.NewGuid().ToString("N") + ".cc");
+            var tmp = Path.Combine(Temp.Path, "roundtrip-" + Guid.NewGuid().ToString("N") + ".cc");
             File.Copy(src, tmp);
             try
             {
                 {
-                    var cache = OpenReadOnlyRealCatalog(tmp, out _);
+                    var cache = TestCatalog.OpenReadOnly(tmp, out _);
                     cache.Dispose();
                 }
                 var writeCache = new CultCache(TestCatalog.Registry());
@@ -2643,7 +2305,7 @@ public sealed partial class FireControlCut124Tests : IDisposable
                 writeCache.FlushAsync().Wait();
                 writeCache.Dispose();
 
-                var readCache = OpenReadOnlyRealCatalog(tmp, out _);
+                var readCache = TestCatalog.OpenReadOnly(tmp, out _);
                 var reopened = readCache.GetAll<WeaponItemData>().OrderBy(x => x.Name).First();
                 Assert.Equal(fuse, reopened.Fuse);
                 Assert.Equal(radius, reopened.BlastRadius);
@@ -2654,5 +2316,148 @@ public sealed partial class FireControlCut124Tests : IDisposable
                 File.Delete(tmp);
             }
         }
+    }
+
+    // ---- Consolidated blast, fuse, and shield-drain behavioral checks ----
+
+    [Fact]
+    public void ABlastHitsEveryEntityItCovers()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5));
+        var near = AddShip(e, float3(10, 0, 0), 1000f, 300);
+        var far = AddShip(e, float3(20, 0, 0), 1000f, 302);
+        var outOfRange = AddShip(e, float3(1000, 0, 0), 1000f, 304);
+
+        var nearBefore = near.Hull.Durability;
+        var farBefore = far.Hull.Durability;
+        var outBefore = outOfRange.Hull.Durability;
+
+        FireControl.Detonate(e.Zone, float2.zero, radius: 30, damage: 50, damageType: DamageType.Kinetic);
+
+        Assert.True(near.Hull.Durability < nearBefore);
+        Assert.True(far.Hull.Durability < farBefore);
+        Assert.Equal(outBefore, outOfRange.Hull.Durability);
+    }
+
+    [Fact]
+    public void UnabsorbableHitBreaksShield()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 50, velocity: 0, equipShield: true, shieldCapacity: 5, chargeShield: true);
+        Assert.False(e.Target.Shield.Broken);
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 50));
+
+        var beforeHull = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.1f);
+
+        Assert.True(e.Target.Shield.Broken);
+        Assert.True(e.Target.Hull.Durability < beforeHull);
+    }
+
+    [Fact]
+    public void ABlastBreaksUnabsorbedShield()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), equipShield: true, shieldCapacity: 5, chargeShield: true);
+        Assert.False(e.Target.Shield.Broken);
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 500));
+
+        FireControl.Detonate(e.Zone, e.Target.Position.xz, radius: 1, damage: 500, damageType: DamageType.Kinetic);
+        Assert.True(e.Target.Shield.Broken);
+    }
+
+    [Fact]
+    public void ProximityDetonatesEvenOnAGuaranteedMiss()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 0, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        Assert.True(e.Target.Hull.Durability < before);
+    }
+
+    [Fact]
+    public void AirburstAndDiscreteNeverDoubleUp()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 1, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        var actualDelta = before - e.Target.Hull.Durability;
+
+        var e2 = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 500, velocity: 0, accuracy: 1, targetRange: 50,
+            fuse: WeaponFuse.Proximity, blastRadius: 100);
+        var before2 = e2.Target.Hull.Durability;
+        FireControl.Detonate(e2.Zone, e2.Target.Position.xz, 100, 500, DamageType.Kinetic);
+        var expectedDelta = before2 - e2.Target.Hull.Durability;
+
+        Assert.True(expectedDelta > 0);
+        Assert.Equal(expectedDelta, actualDelta, 3);
+    }
+
+    [Fact]
+    public void NoFuseNeverDetonates()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 5), damage: 1000, velocity: 0, accuracy: 0, targetRange: 50);
+        var before = e.Target.Hull.Durability;
+        FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+        e.Zone.Update(.01f);
+        Assert.Equal(before, e.Target.Hull.Durability);
+    }
+
+    [Fact]
+    public void FireFreezesFuseOnlyWhenBlastRadiusIsPositive()
+    {
+        var withRadius = Build(TestSettings(), SolidShape(5, 5), fuse: WeaponFuse.Delayed, blastRadius: 40);
+        FireControl.Fire(withRadius.Weapon, withRadius.WeaponItem, withRadius.Shooter);
+        var shotWith = withRadius.Zone.PendingShots[0];
+        Assert.Equal(WeaponFuse.Delayed, shotWith.Fuse);
+        Assert.Equal(40f, shotWith.BlastRadius);
+
+        var withoutRadius = Build(TestSettings(), SolidShape(5, 5), fuse: WeaponFuse.Delayed, blastRadius: 0);
+        FireControl.Fire(withoutRadius.Weapon, withoutRadius.WeaponItem, withoutRadius.Shooter);
+        var shotWithout = withoutRadius.Zone.PendingShots[0];
+        Assert.Null(shotWithout.Fuse);
+        Assert.Equal(0f, shotWithout.BlastRadius);
+    }
+
+    [Fact]
+    public void DiscreteShieldAbsorptionDrainsTheReserve()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 3), damage: 5, equipShield: true, shieldCapacity: 30, chargeShield: true);
+        Assert.True(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        var hull = e.Target.Hull.Durability;
+
+        var shots = 0;
+        while (e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5) && shots < 200)
+        {
+            FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
+            e.Zone.Update(0f);
+            shots++;
+        }
+
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        Assert.False(e.Target.Shield.Broken);
+        Assert.Equal(hull, e.Target.Hull.Durability);
+    }
+
+    [Fact]
+    public void ABlastShieldAbsorptionDrainsTheReserve()
+    {
+        var e = Build(TestSettings(cellSize: 1f), SolidShape(5, 3), equipShield: true, shieldCapacity: 30, chargeShield: true);
+        Assert.True(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        var hull = e.Target.Hull.Durability;
+
+        var blasts = 0;
+        while (e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5) && blasts < 200)
+        {
+            FireControl.Detonate(e.Zone, e.Target.Position.xz, radius: 1, damage: 5, damageType: DamageType.Kinetic);
+            blasts++;
+        }
+
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, 5));
+        Assert.False(e.Target.Shield.Broken);
+        Assert.Equal(hull, e.Target.Hull.Durability);
     }
 }

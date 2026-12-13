@@ -20,19 +20,16 @@ public sealed class OreGeographyTests : IDisposable
     private static readonly CultCache Shared = RestoredHullsTests.OpenCatalog();
     private static readonly Dictionary<(bool, uint), Galaxy> Built = new();
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-oregeography-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory();
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new();
     private int _count;
-
-    public OreGeographyTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
-
-    // ---- fixtures
 
     private (string Catalog, string Run) NewPaths()
     {
@@ -41,7 +38,6 @@ public sealed class OreGeographyTests : IDisposable
         return (Path.Combine(dir, "Aetheria.cc"), Path.Combine(dir, "run.cc"));
     }
 
-    // An empty writable catalog.
     private CultCache Empty()
     {
         var (catalog, run) = NewPaths();
@@ -58,14 +54,12 @@ public sealed class OreGeographyTests : IDisposable
         return cache;
     }
 
-    // A writable copy of the shipped catalog and a scratch run store.
     private (CultCache Cache, string Catalog, string Run) Shipped()
     {
-        var (catalog, run) = NewPaths();
-        File.Copy(TestCatalog.Repo, catalog);
-        var cache = OpenCopy(catalog, run);
+        var dir = Path.Combine(_root, $"cache{_count++}");
+        var cache = TestCatalog.OpenCopy(dir);
         _caches.Add(cache);
-        return (cache, catalog, run);
+        return (cache, Path.Combine(dir, "Aetheria.cc"), Path.Combine(dir, "run.cc"));
     }
 
     private static CultRecordRef<T> Put<T>(CultCache cache, string key, T document) where T : class

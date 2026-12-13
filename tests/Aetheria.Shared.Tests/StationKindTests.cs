@@ -31,16 +31,15 @@ internal static class TestStationKinds
 // catalog copied to a temp directory, with Zenith taken off the market so the only station hulls are the ones a test adds.
 public sealed class StationKindTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationkinds-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory();
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private int _worlds;
-
-    public StationKindTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static CultRecordRef<StationKindData> Kind(string id) => new CultRecordRef<StationKindData>(StationKindData.KeyOf(id));
@@ -57,13 +56,8 @@ public sealed class StationKindTests : IDisposable
 
         public static World Make(StationKindTests host, bool zenithOffered)
         {
-            var dir = Path.Combine(host._root, "world" + host._worlds++);
-            Directory.CreateDirectory(dir);
-            File.Copy(TestCatalog.Repo, Path.Combine(dir, "Aetheria.cc"));
-            var cache = new CultCache(TestCatalog.Registry());
+            var cache = TestCatalog.OpenCopy(Path.Combine(host._temp.Path, "world" + host._worlds++));
             host._caches.Add(cache);
-            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "Aetheria.cc")), AetheriaStores.CatalogTypes);
-            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
             // The shipped catalog stands every faction in on mining (batch OresAndProvinces); these worlds hold only the stand-ins a test adds.
             foreach (var kind in cache.GetAll<StationKindData>().Where(k => k.StandIns.Count > 0).ToArray()) { kind.StandIns.Clear(); cache.Upsert(kind); }
             var world = new World { Cache = cache };
