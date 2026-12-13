@@ -161,7 +161,7 @@ public static class WeightedSampleElimination
 	private sealed class Grid2D
 	{
 		private readonly float2[] _points;
-		private readonly double _dMax;
+		private readonly double _cellSize;
 		private readonly float _dmax2;
 		private readonly Dictionary<long, int> _heads;
 		private readonly int[] _next;
@@ -169,7 +169,7 @@ public static class WeightedSampleElimination
 		public Grid2D(float2[] points, float dMax)
 		{
 			_points = points;
-			_dMax = dMax;
+			_cellSize = dMax * (1.0 + 1e-5);
 			_dmax2 = dMax * dMax;
 			_heads = new Dictionary<long, int>(points.Length);
 			_next = new int[points.Length];
@@ -181,7 +181,7 @@ public static class WeightedSampleElimination
 			}
 		}
 
-		private int Cell(float coord) => _dMax > 0.0 ? (int)Math.Floor(coord / _dMax) : 0;
+		private int Cell(float coord) => _cellSize > 0.0 ? (int)Math.Floor(coord / _cellSize) : 0;
 
 		private static long CellKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
 
