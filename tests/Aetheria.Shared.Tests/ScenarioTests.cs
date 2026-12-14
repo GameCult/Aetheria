@@ -18,78 +18,8 @@ using float3 = CultMath.float3;
 
 // Scenarios S2 (docs/scenarios-cut.md, R): every new run is a scenario. The fixture is RunStartTests': a scratch copy
 // of the shipped catalog, the authored settings and a cast galaxy at a fixed seed.
-public sealed partial class RunStartTests
+public sealed class ScenarioTests : RunStartFixture
 {
-    // A test's own scenario: a script given inline, staged into the fixture's arena or launched whole.
-    private sealed class Scripted : Scenario
-    {
-        private readonly bool _ambient;
-        private readonly Action<ScenarioStage> _stage;
-        private readonly uint _seed;
-        private readonly Func<GalaxyStage, Galaxy> _generate;
-
-        public Scripted(bool ambient, Action<ScenarioStage> stage, uint seed = GalaxySeed, Func<GalaxyStage, Galaxy> generate = null)
-        {
-            _ambient = ambient;
-            _stage = stage;
-            _seed = seed;
-            _generate = generate ?? (stage => stage.Cast(TestCasts.Wide));
-        }
-
-        public override string Name => "Scripted";
-        public override string Id => "test-scripted";
-        public override string Brief => "A test's own scenario.";
-        public override uint Seed => _seed;
-        public override bool Ambient => _ambient;
-        public override Galaxy Generate(GalaxyStage stage) => _generate(stage);
-        public override void Stage(ScenarioStage stage) => _stage(stage);
-    }
-
-    private static IEnumerable<Scenario> EveryScenario => Scenarios.Modes.Concat(Scenarios.Development).Concat(Scenarios.Tests);
-
-    // The galaxy inputs the menu hands to RunStart, read from the authored settings.
-    private GalaxyStage Inputs(Func<uint> clock = null, Action<string> progress = null)
-    {
-        var authored = AuthoredSettings.Load(FindRepoRoot());
-        return new GalaxyStage(
-            authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
-            authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
-            authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
-            _cache, _ => { }, progress, clock);
-    }
-
-    // What MainMenu.Launch and StartGame do with a scenario: its galaxy, its arena, then staging. beforeStaging stands in
-    // for whatever the game runs between the arena and staging.
-    private (Galaxy galaxy, Zone arena, RunStart.Staged staged, List<string> failures) Launch(Scenario scenario, GalaxyStage inputs = null, Action beforeStaging = null)
-    {
-        var galaxy = RunStart.Generate(scenario, inputs ?? Inputs());
-        var arena = new Zone(_items, _planetSettings, RunStart.GenerateArena(_items, _zoneSettings, _planetSettings, galaxy, scenario), galaxy.Entrance, galaxy);
-        beforeStaging?.Invoke();
-        var failures = new List<string>();
-        var staged = RunStart.Stage(_items, arena, scenario, _startingHull, failures);
-        return (galaxy, arena, staged, failures);
-    }
-
-    private RunStart.Staged Stage(Zone zone, Scenario scenario)
-    {
-        var failures = new List<string>();
-        var staged = RunStart.Stage(_items, zone, scenario, _startingHull, failures);
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
-        Assert.NotNull(staged);
-        return staged;
-    }
-
-    // Staging that must fail: it returns null and admits nothing. Returns the failures.
-    private List<string> Refused(Zone zone, Scenario scenario)
-    {
-        var entities = zone.Entities.ToList();
-        var agents = zone.Agents.ToList();
-        var failures = new List<string>();
-        Assert.Null(RunStart.Stage(_items, zone, scenario, _startingHull, failures));
-        SafeAssert.Unchanged(zone, entities, agents);
-        return failures;
-    }
-
     // The rot test: every scenario New Game lists generates its galaxy and stages against the live catalog and the
     // authored settings with no failure. A script naming a design the catalog lost fails here, by name.
     [Fact]

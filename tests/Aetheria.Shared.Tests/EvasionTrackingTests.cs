@@ -15,7 +15,7 @@ using float3 = CultMath.float3;
 // sweeping across the shooter's sky, one factor of every hit price. Rulings tracking-per-gun ("gun times ship"),
 // weapon-tracking-authored (a rate is authored per gun, never derived from its footprint), jink-per-ship and
 // evasion-angular-velocity. Reuses EvasionTermTests' fixtures: Longinus gun platforms and a generated Djinni.
-public sealed partial class RunStartTests
+public sealed class EvasionTrackingTests : EvasionFixture
 {
     private static PerformanceStat EvRate(float rate) => new PerformanceStat { Min = rate, Max = rate };
 

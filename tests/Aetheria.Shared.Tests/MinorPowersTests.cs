@@ -18,13 +18,11 @@ public sealed class MinorPowersTests : IDisposable
 {
     private static readonly string[] Minor = { "Aya", "Megiddo", "Forge" };
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "minor-powers-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("minor-powers-");
+    private string _root => _temp.Path;
     private string CatalogPath => Path.Combine(_root, "GameData", "Aetheria.cc");
 
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => _temp.Dispose();
 
     // A scratch copy of the shipped catalog with the three, their products and every allegiance toward them removed, through a
     // registry scoped to the shipped assembly (as PiratesFactionCommandTests does), so the command has all of it to author.
@@ -117,7 +115,7 @@ public sealed class MinorPowersTests : IDisposable
     }
 }
 
-public sealed partial class RunStartTests
+public sealed class MinorPowersRunStartTests : RunStartFixture
 {
     // Forge holds no zone in the prelude, so its gear reaches AU only through allegiance (ruling gear-without-presence); a
     // design-only slot draws among the makers AU can reach (ruling design-only-weighted-draw). Miss Terri's names none of them.

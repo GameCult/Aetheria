@@ -10,7 +10,7 @@ using Xunit;
 // Zone body identity (cut zone-body-sites, ruling zone-body-site-identity): a generated body's key is minted by the cache and
 // is identity only; its Site is the generation coordinate (zone seed, kind, place in the pack) that ore, tie-breaks, rock meshes
 // and names read. Every input is the production one: the fixture galaxy, GenerateZone, the run store.
-public sealed partial class RunStartTests
+public sealed class ZoneSiteTests : RegionFixture
 {
     private BodyData BodyOf(CultRecordRef<BodyData> body) => _cache.Get(body);
 

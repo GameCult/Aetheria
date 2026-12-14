@@ -15,7 +15,7 @@ using int2 = CultMath.int2;
 // update, so no conduction blurs the cell) for the exact heat arithmetic. A gun Visibility is 5 and the observer reveals
 // above .1 over its Eye, so a flash of 5 from 50 away is revealed (5 x 2 / (50 x .5) = .4) and a flash scaled by the
 // Suppressor factor .1 is not (.04). Factor, HeatPerUnit and RatedTemperature (400) are authored in the constructor.
-public sealed partial class ContactRevealTests
+public sealed class LaunchSuppressorTests : ContactRevealFixture
 {
     private static EquippedItem SuppressorItem(Entity e, string dataName) =>
         e.Equipment.Single(i => i.Behaviors.Any(b => b is LaunchSuppressor) && i.Data.Name == dataName);

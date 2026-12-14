@@ -19,33 +19,8 @@ using float3 = CultMath.float3;
 // "Roar" .5 (heard at 600), and both beam 10 degrees facing +z, so a hearer off the beam is never painted and its reveal
 // is the hearing alone. Every fixture drives the production path (Sensor.Execute and LockWeapon.Execute post through
 // Entity.Emit; Sense hears), ticking inside Zone.Update.
-public sealed partial class ContactRevealTests
+public sealed class EmissionTests : ContactRevealFixture
 {
-    private static Sensor SensorOf(Entity e) => e.Equipment.SelectMany(i => i.Behaviors).OfType<Sensor>().Single();
-
-    private static EquippedItem SensorItemOf(Entity e) => e.Equipment.Single(i => i.Behaviors.Any(b => b is Sensor));
-
-    // The pinger's first tick opens its ping cooldown; Ping() is refused before it. Returns the sweeping tick's clock.
-    private float PingAt(Entity pinger)
-    {
-        Tick(.1f);
-        SensorOf(pinger).Ping();
-        Tick(.1f);
-        return _zone.Time;
-    }
-
-    // A launcher at the origin locking a ship 200 ahead of it. Two ticks: the first paint is published on the second.
-    private (Ship locker, Ship target) LockOn(string launcher)
-    {
-        var locker = Add(float3(0, 0, 0), new[] { launcher });
-        var target = Add(float3(0, 0, 200));
-        locker.SetIff(target, true);
-        locker.EntityInfoGathered[target] = 1f;
-        locker.SetTarget(target);
-        locker.Aim = float3(0, 0, 1);
-        return (locker, target);
-    }
-
     // ---- APingIsHeardWithinRangeOverAlpha ----
 
     [Fact]
@@ -226,7 +201,7 @@ public sealed partial class ContactRevealTests
 
     private static (float track, int reveals) RunHeard(bool ping)
     {
-        using var t = new ContactRevealTests();
+        using var t = new EmissionTests();
         var p = t.Add(float3(0, 0, 0), new[] { "Shout" });
         var h = t.Add(float3(100, 0, 0), new[] { "Eye" });
         if (ping) t.PingAt(p);

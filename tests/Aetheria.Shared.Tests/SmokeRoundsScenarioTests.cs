@@ -5,15 +5,9 @@ using static CultMath.math;
 // aetheria-release, cut scenarios-smoke-rounds: what the Fused Rounds, Refused Rounds and AI Fused Discipline arenas stage,
 // read from the launched run, the shipped catalog and the production fire solution (FireControl.Solve) the HUD and the
 // weapons both ask.
-public sealed partial class RunStartTests
+public sealed class SmokeRoundsScenarioTests : EvasionFixture
 {
     private static readonly string[] SmokeWeapons = { "Smoke Proximity", "Smoke Delayed", "Smoke Refused", "Smoke Refused Beam", "Smoke Refused Charge" };
-
-    private static EquippedItem Carried(Entity ship, string design) => Assert.Single(ship.Equipment, item => item.Data.Name == design);
-
-    private static Weapon WeaponOf(EquippedItem mount) => mount.Behaviors.OfType<Weapon>().Single();
-
-    private static FireOutcome OutcomeOn(Entity shooter, EquippedItem mount, Entity target) => FireControl.Solve(WeaponOf(mount), mount, shooter, target).Outcome;
 
     // Fused Rounds: the player carries Smoke Proximity, Smoke Delayed and a direct weapon with nothing selected; a bare hull
     // lies within the arc on the initial aim line; the close hull is nearer than Smoke Proximity's blast radius; the stern

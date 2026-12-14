@@ -12,7 +12,7 @@ using static CultMath.math;
 // The overflow seat (aetheria-living-world, cut region-chain-deck; rulings overflow-station-clears-root-first and root-window-floor): a station
 // the rails cannot seat orbits a root, the roots move apart so the root's reach floor stays inside its subzone's isolation, and the zone's
 // boundary circle (fixed from its radius before any content) keeps holding every root.
-public sealed partial class RunStartTests
+public sealed class OverflowSeatTests : RegionFixture
 {
     // Seeds whose zones put a root outside the boundary under the unbounded spacing (47 of 6400 zones of seeds 1-100 did, at ddf0b4ec5: seeds 2, 6, 8, 11,
     // 12, 18, 21 and 28 among them), so the sweep exercises the bound; the full 100-seed sweep takes over half an hour.

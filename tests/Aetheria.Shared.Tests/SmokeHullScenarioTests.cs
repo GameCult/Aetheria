@@ -5,13 +5,8 @@ using Xunit;
 
 // aetheria-release, cut scenarios-smoke: what the Smoke Test Hull scenarios stage, read from the staged run and the
 // shipped catalog's hull.
-public sealed partial class RunStartTests
+public sealed class SmokeHullScenarioTests : EvasionFixture
 {
-    private static bool Bears(EquippedItem mount, Entity player, Entity target) => FireControl.InArc(mount, target.Position - player.Position);
-
-    private static List<EquippedItem> WeaponMounts(Entity ship) =>
-        ship.Equipment.Where(item => item.Behaviors.OfType<Weapon>().Any()).ToList();
-
     // Weapon Feel: the player flies the Smoke Test Hull with Charged Scatter Blaster on the 2x2 Energy hardpoint, Autocannon
     // on the 2x2 Ballistic hardpoint and a burst weapon; the bare hull ahead lies in every mount's arc.
     [Fact]

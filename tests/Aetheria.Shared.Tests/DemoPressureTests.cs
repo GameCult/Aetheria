@@ -12,7 +12,7 @@ using Xunit;
 
 // The demo's pressure curve (aetheria-release, cut demo-pressure-curve): how many hostiles of what hull tier a zone of
 // the demo galaxy holds, as one function of its depth toward the gate. The fixture is RunStartTests'.
-public sealed partial class RunStartTests
+public sealed class DemoPressureTests : RegionFixture
 {
     private sealed record ZoneRow(int Index, int Jumps, double Depth, DemoPressure.Pressure Asked, int Hostiles, int Friendly, string[] HostileHulls, int[] HostilePrices);
 

@@ -12,12 +12,8 @@ using float3 = CultMath.float3;
 // makes is stamped with the class its ship claims for the item (the true item's data unless claimed otherwise), the
 // observer's book keeps that claim beside the true item, and every classifying read takes the claim while aim keeps the
 // truth. The fixtures drive the production path: real ships fire, ping and lock inside Zone.Update.
-public sealed partial class ContactRevealTests
+public sealed class ClaimTests : ContactRevealFixture
 {
-    private EquippableItemData DataOf(string name) => (EquippableItemData) _items.ItemData.GetByName<ItemData>(name);
-
-    private static PerformanceStat Span(float min, float max) => new PerformanceStat { Min = min, Max = max };
-
     // ---- ClaimsDefaultToTheTruth ----
 
     [Fact]

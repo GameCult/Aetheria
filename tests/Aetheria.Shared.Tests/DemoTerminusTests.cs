@@ -10,12 +10,8 @@ using Xunit;
 
 // The demo scenario (aetheria-release, cut demo-galaxy): a galaxy of a fixed cast whose antagonist's home is the
 // boss zone and the exit. The cast, the Pirates included, is in the shipped catalog.
-public sealed partial class RunStartTests
+public sealed class DemoTerminusTests : RegionFixture
 {
-    private static readonly uint[] DemoSeeds = { 1, 2, 3, 4, 5 };
-
-    private Galaxy DemoGalaxy(uint seed) => RunStart.Generate(new DemoTerminus(), Inputs(() => seed));
-
     [Fact]
     public void DemoTerminus_fixed_cast()
     {

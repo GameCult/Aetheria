@@ -19,10 +19,8 @@ using float2 = CultMath.float2;
 // clock's. The item stream is seeded by whoever builds the ItemManager and by RunStart at each step of a run; the unpack
 // scatter rides the zone's own dice (ruling run-seed-drops-only); a scenario has a stable Id; and one fight between two
 // piloted ships is one history, pinned for the host class that records replays.
-public sealed partial class RunStartTests
+public sealed class DeterminismLedgerTests : EvasionFixture
 {
-    private const float TwoAiSeconds = 60f;
-
     [Fact]
     public void ItemManagerRefusesSeedZero()
     {
@@ -173,47 +171,6 @@ public sealed partial class RunStartTests
         Assert.Equal(every.Count, every.Select(scenario => scenario.Id).Distinct().Count());
         Assert.Equal("duel", new Duel().Id);
         Assert.Equal("demo-terminus", new DemoTerminus().Id);
-    }
-
-    // Two piloted fighters about 900 apart, each approaching the other, hostile both ways; the player bare, unpiloted
-    // and far from the fight. Steps TwoAiSeconds at `dt` (the game's step by default) and returns the SHA-256 of the joined
-    // snapshots, the hull each fighter ends with and the sim time a hull first reaches zero (TwoAiSeconds when none does).
-    private (string digest, bool bothPiloted, int hits, bool hullLost, float eastHull, float westHull, float firstKill, double stepSeconds) TwoAiFight(uint seed = GalaxySeed, float dt = SimClock.GameStep)
-    {
-        Ship east = null, west = null;
-        var (_, arena, _, failures) = Launch(new Scripted(false, stage =>
-        {
-            stage.Player(stage.Bare("Djinni"), float2(-50000, -50000));
-            east = stage.Place(EvLonginus(stage), float2(450, 0), facing: float2(-1, 0), piloted: true) as Ship;
-            west = stage.Place(EvLonginus(stage), float2(-450, 0), facing: float2(1, 0), piloted: true) as Ship;
-            stage.Approach(east, west);
-            stage.Approach(west, east);
-        }, seed));
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
-        east.SetIff(west, true);
-        west.SetIff(east, true);
-        var hullAtStart = east.Hull.Durability + west.Hull.Durability;
-        var bothPiloted = arena.Agents.Any(agent => agent.Ship == east) && arena.Agents.Any(agent => agent.Ship == west);
-
-        var shots = new List<string>();
-        var hits = 0;
-        using var _ = arena.ShotResolved.Subscribe(outcome =>
-        {
-            shots.Add($"{outcome.ShotId}:{outcome.Result}");
-            if (outcome.Hit) hits++;
-        });
-        var history = new StringBuilder();
-        var firstKill = TwoAiSeconds;
-        var steps = (int) MathF.Round(TwoAiSeconds / dt);
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        for (var step = 0; step < steps; step++)
-        {
-            arena.Update(dt);
-            history.Append(Snapshot(arena, shots)).Append('\n');
-            if (firstKill == TwoAiSeconds && (east.Hull.Durability <= 0 || west.Hull.Durability <= 0)) firstKill = (step + 1) * dt;
-        }
-        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(history.ToString()))).ToLowerInvariant();
-        return (digest, bothPiloted, hits, east.Hull.Durability + west.Hull.Durability < hullAtStart, east.Hull.Durability, west.Hull.Durability, firstKill, clock.Elapsed.TotalSeconds);
     }
 
     [Fact]

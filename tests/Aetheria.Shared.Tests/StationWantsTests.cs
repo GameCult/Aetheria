@@ -12,7 +12,7 @@ using float2 = CultMath.float2;
 // What a station buys on the shipped catalog (aetheria-living-world, cut station-sale-by-wants; rulings
 // installed-gear-decides-what-a-station-buys, transit-depots-buy-for-onward-haul, demo-zenith-ore-depot, no-market-absorption):
 // a recipe facility's draws, a silo's haul order, the silo as a bay, the order as a run record, and the room generated stock leaves.
-public sealed partial class RunStartTests
+public sealed class StationWantsTests : RegionFixture
 {
     // A hold that holds `units` of every design but the excluded ones.
     private sealed class FullHold : IProductionHold

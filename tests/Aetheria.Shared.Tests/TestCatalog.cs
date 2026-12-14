@@ -55,6 +55,36 @@ internal static class TestCatalog
         return cache;
     }
 
+    public static GameplaySettings Settings() => PinnedFlight(AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"));
+
+    public static GameplaySettings PinnedFlight(GameplaySettings settings)
+    {
+        settings.ThrustScale = 1f;
+        return settings;
+    }
+
+    public static PlanetSettings AuthoredPlanetSettings() => AuthoredSettings.Load(FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
+
+    public static ZoneGenerationSettings TutorialZoneSettings() => new ZoneGenerationSettings
+    {
+        MassFloor = 1, SunMass = 5000, GasGiantMass = 1000, PlanetMass = 100,
+        SatellitePasses = 5, SatelliteCreationMassFloor = 100, SatelliteCreationProbability = .25f,
+        BinaryCreationProbability = .1f, RosetteProbability = .1f,
+        ZoneRadius = new ExponentialLerp { Exponent = 1.5f, Minimum = 1000, Maximum = 10000 },
+        ZoneMass = new ExponentialLerp { Exponent = 1.5f, Minimum = 10000, Maximum = 500000 },
+        SubZoneCount = new ExponentialLerp { Exponent = 1.5f, Minimum = 0, Maximum = 8 },
+        ZoneBoundaryRadius = .9f, BeltProbability = .25f, BeltMassCeiling = 500,
+        AsteroidBeltWidth = new ExponentialCurve { Exponent = .666f, Multiplier = 5, Constant = 50 },
+        AsteroidCount = new ExponentialCurve { Exponent = .5f, Multiplier = 1, Constant = 11 },
+        AsteroidRotationSpeed = new ExponentialLerp { Exponent = 2, Minimum = .1f, Maximum = .5f },
+        SunColorSaturation = .85f, SunSecondaryColorDistance = .33f, SunLightSaturation = .5f, SunFogTintSaturation = .55f,
+        GasGiantBandCount = new ExponentialLerp { Exponent = 2, Minimum = 5, Maximum = 8 },
+        GasGiantBandColorSeparation = .25f, GasGiantBandAltColorChance = .25f,
+        GasGiantBandSaturation = new ExponentialLerp { Exponent = .5f, Minimum = 0, Maximum = .8f },
+        GasGiantBandBrightness = new ExponentialLerp { Exponent = .25f, Minimum = .25f, Maximum = 1 },
+        NameData = new string[0],
+    };
+
     // The shipped assembly's own [CultDocument] types and nothing the test assembly registers (CultDocumentRegistry.ForTypes
     // does not re-scan the AppDomain), so this assembly's fixture documents never become catalog globals the real catalog
     // must hold. The one registry every test that opens a real catalog, and the composition behind Repo, uses.

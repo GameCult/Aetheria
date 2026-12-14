@@ -5,7 +5,7 @@ using Xunit;
 
 // Ruling ballistics-real-ammo: generation stocks combatants with rounds, because a magazine weapon reloads from cargo and a ship with
 // no crates fires one magazine and goes quiet. Measured on ships the production generator returns, over the shipped catalog.
-public sealed partial class RunStartTests
+public sealed class AmmunitionStockingTests : RunStartFixture
 {
     // Every generated ship whose weapons draw an ammunition type carries crates of each such type; a ship whose weapons draw none
     // carries none of an ammunition commodity it does not draw. Kills: generation that stocks nothing (every NPC gun dies after one magazine),

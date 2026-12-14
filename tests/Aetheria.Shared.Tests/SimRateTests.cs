@@ -35,7 +35,7 @@ public sealed class SimRateClockTests
     }
 }
 
-public sealed partial class ContactRevealTests
+public sealed class SimRateCadenceTests : ContactRevealFixture
 {
     private static readonly float[] CadenceSteps = { 1f / 60f, 1f / 30f, 1f / 20f, 1f / 15f };
     private static readonly float[] Cooldowns = { .25f, .13f };
@@ -600,7 +600,7 @@ public sealed partial class ContactRevealTests
     }
 }
 
-public sealed partial class RunStartTests
+public sealed class SimRateEquivalenceTests : EvasionFixture
 {
     private static readonly string EquivalenceTable = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "simrate-equivalence.txt");
 

@@ -12,63 +12,8 @@ using Xunit;
 
 // The seeded legs in flight (aetheria-living-world, cut region-haul-legs): off screen HaulRun.Fly under RegionClock.Advance, on screen
 // the pilot's own flight, and the one cargo move (HaulRun.Call) for both.
-public sealed partial class RunStartTests
+public sealed class RegionLegsFlightTests : RegionFixture
 {
-    private sealed class Leg
-    {
-        public HaulOrderData Order;
-        public Ship Hauler;
-        public OrbitalEntity From, To;
-        public GalaxyZone FromZone, ToZone;
-        public CultRecordKey Good;
-        public GalaxyZone[] Path;
-    }
-
-    // A demo region of the seed as a run starts it (legs seeded), and its seeded legs. quiet switches off every Facility and Habitation unit
-    // of the region, so the only thing that moves goods is a hauler.
-    private (Galaxy Galaxy, RunStart.Staged Staged, List<Leg> Legs) SeededRegion(uint seed, bool quiet = false)
-    {
-        var (galaxy, staged, failures) = Begun(new DemoTerminus(), seed);
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
-        if (quiet)
-            foreach (var unit in galaxy.Zones.SelectMany(zone => zone.Contents.Entities).SelectMany(entity => entity.Equipment).ToList())
-                if (unit.Behaviors.Any(behavior => behavior is Facility || behavior is Habitation)) unit.Enabled.Value = false;
-        var stations = RegionStations(galaxy).ToArray();
-        var legs = new List<Leg>();
-        foreach (var zone in galaxy.Zones)
-            foreach (var hauler in zone.Contents.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()))
-            {
-                var order = HaulRun.OrderOf(_items, hauler.Haul.Key);
-                if (order == null || order.Commitment != RegionLegs.Commitment) continue;
-                var from = stations.Single(s => s.Station.OrbitData.Equals(order.From.Key));
-                var to = stations.Single(s => s.Station.OrbitData.Equals(order.To.Key));
-                // A leg is worth flying when its To station still wants one of its goods (a crew that is switched off eats nothing).
-                var good = order.Goods.Select(g => g.Key).FirstOrDefault(g => StationWants.Of(to.Station).Contains(g));
-                if (!good.IsSet()) continue;
-                legs.Add(new Leg
-                {
-                    Order = order, Hauler = hauler, From = from.Station, To = to.Station, FromZone = from.Zone, ToZone = to.Zone,
-                    Good = good, Path = galaxy.FindPath(from.Zone, to.Zone)
-                });
-            }
-        return (galaxy, staged, legs);
-    }
-
-    private static void Stock(OrbitalEntity station, CultRecordKey good, int units)
-    {
-        for (var left = units; left > 0; left -= 10)
-            Assert.True(StationWants.OutputBays(station, good).Any(bay => bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = Math.Min(10, left) })));
-    }
-
-    private static int Held(IEnumerable<Entity> entities, CultRecordKey good) => entities.Sum(entity => entity.CargoBays.Sum(bay => bay.Count(good)));
-
-    private static IEnumerable<Entity> EveryHolder(Galaxy galaxy) => galaxy.Zones.SelectMany(zone => zone.Contents.Entities);
-
-    private static void AdvanceBy(Galaxy galaxy, Zone current, double from, double to)
-    {
-        for (var time = from + RegionClock.Span; time <= to + 1e-9; time += RegionClock.Span) RegionClock.Advance(galaxy, current, time);
-    }
-
     // Seeding draws on its own stream (LegStep), writes orders as run documents and haulers as zone members: the same seed seeds the same
     // orders and hulls; a save and a Materialize of its zones add no order and no hauler; and every other entity of every zone is what a
     // run that seeds no legs draws.

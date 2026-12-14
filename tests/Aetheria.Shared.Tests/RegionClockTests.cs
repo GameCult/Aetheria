@@ -18,13 +18,13 @@ public static class LiveRegion
     public static void Fill(ItemManager items, Galaxy galaxy)
     {
         foreach (var zone in galaxy.Zones)
-            zone.Contents ??= new Zone(items, RestoredHullsTests.AuthoredPlanetSettings(), zone.PackedContents ?? new ZonePack(), zone, galaxy);
+            zone.Contents ??= new Zone(items, TestCatalog.AuthoredPlanetSettings(), zone.PackedContents ?? new ZonePack(), zone, galaxy);
     }
 }
 
 // RegionClock (aetheria-living-world, cut region-strategic-tick; ruling demo-chain-spans-the-region): the player's zone
 // steps, every other zone's facilities advance by spans, entering settles the zone, and saves and sightings are copies.
-public sealed partial class RunStartTests
+public sealed class RegionClockTests : RegionFixture
 {
     // The stations of the zones other than the entrance, each with its zone.
     private static IEnumerable<(Zone zone, OrbitalEntity station)> StationsElsewhere(Galaxy galaxy) =>
@@ -58,7 +58,6 @@ public sealed partial class RunStartTests
         Assert.Equal(run?.Progress, storedFacility.Run?.Progress);
     }
 
-    private static readonly CultRecordKey GoldOre = new CultRecordKey("commodity:native-gold");
     private static readonly MessagePackSerializerOptions Wire = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
 
     // Bounds (ruling lodur:ruling:deterministic-bound-margin: each sits at the geometric mean of the shipped reading and the
@@ -85,18 +84,6 @@ public sealed partial class RunStartTests
         {
             hauler.Deactivate();
             zone.Remove(hauler);
-        }
-    }
-
-    // The ore the station's refinery wants, as stacks of the design's size, wherever the bays have room.
-    private void Fill(OrbitalEntity station, int units)
-    {
-        for (var left = units; left > 0;)
-        {
-            var stack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(GoldOre), Quantity = 1 };
-            stack.Quantity = Math.Min(left, _items.MaxStack(stack));
-            Assert.True(station.CargoBays.Any(bay => bay.TryStore(stack)), $"no room for {left} more units");
-            left -= stack.Quantity;
         }
     }
 

@@ -6,7 +6,7 @@ using float2 = CultMath.float2;
 using static CultMath.math;
 
 // Formations (compiled groups a summon places, with a stable id and a cast faction) into a running arena.
-public sealed partial class RunStartTests
+public sealed class FormationTests : RunStartFixture
 {
     private sealed class FormationOf : Formation
     {
@@ -20,7 +20,7 @@ public sealed partial class RunStartTests
     }
 
     // The cast and size each formation is authored with: a literal, so a miscast formation cannot vouch for itself.
-    private static readonly (string Id, string Faction, int Ships)[] Authored =
+    private static new readonly (string Id, string Faction, int Ships)[] Authored =
     {
         ("sparring-target", null, 1),
         ("zhestokost-pair", "Zhestokost", 2),

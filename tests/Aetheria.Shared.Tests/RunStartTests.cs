@@ -19,90 +19,8 @@ using float3 = CultMath.float3;
 // RunStart owns what a new run starts with, and Zone.Admit is the one admission into a zone (docs/scenarios-cut.md,
 // 2.2 and R). Every test stages into a real arena: the entrance zone of a cast galaxy at a fixed seed, built from a
 // scratch copy of the catalog the game boots (TestCatalog) and the authored settings (Assets/Resources/Settings.asset).
-public sealed partial class RunStartTests : IDisposable
+public sealed class RunStartTests : RunStartFixture
 {
-    private const uint GalaxySeed = 1;
-
-    private sealed class Baseline
-    {
-        public readonly byte[] CatalogBytes;
-        public readonly AuthoredSettings Authored;
-        public readonly string StartingHull;
-
-        public Baseline()
-        {
-            var repo = TestCatalog.FindRepoRoot();
-            CatalogBytes = File.ReadAllBytes(TestCatalog.Repo);
-            Authored = AuthoredSettings.Load(repo);
-            StartingHull = File.ReadLines(Path.Combine(repo, "Assets", "Resources", "Settings.asset"))
-                .Select(line => Regex.Match(line, @"^  StartingHullName: (.+)$"))
-                .First(match => match.Success).Groups[1].Value.Trim();
-        }
-    }
-
-    private static readonly Lazy<Baseline> SharedBaseline = new Lazy<Baseline>(() => new Baseline());
-
-    private readonly TempDirectory _temp = new TempDirectory();
-    private string _root => _temp.Path;
-    private readonly CultCache _cache;
-    private readonly ItemManager _items;
-    private readonly Galaxy _galaxy;
-    private readonly ZoneGenerationSettings _zoneSettings;
-    private readonly PlanetSettings _planetSettings;
-    private readonly string _startingHull;
-    private readonly Faction _protagonist;
-
-    public RunStartTests()
-    {
-        var baseline = SharedBaseline.Value;
-        var catalog = Path.Combine(_root, "Aetheria.cc");
-        File.WriteAllBytes(catalog, baseline.CatalogBytes);
-
-        _cache = new CultCache(TestCatalog.Registry());
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(_root, "run.cc")), AetheriaStores.RunTypes);
-
-        _zoneSettings = baseline.Authored.Read<ZoneGenerationSettings>("ZoneSettings");
-        _planetSettings = baseline.Authored.Read<PlanetSettings>("PlanetSettings");
-        var tutorial = TestCasts.Wide;
-        _galaxy = new Galaxy(tutorial, baseline.Authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
-            _cache, _ => { }, null, GalaxySeed);
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RestoredHullsTests.PinnedFlight(baseline.Authored.Read<GameplaySettings>("GameplaySettings")), _ => { });
-        _protagonist = _galaxy.ResolveFaction(tutorial.ProtagonistFaction);
-        _startingHull = baseline.StartingHull;
-    }
-
-    public void Dispose()
-    {
-        _cache.Dispose();
-        _temp.Dispose();
-    }
-
-    internal static string FindRepoRoot() => TestCatalog.FindRepoRoot();
-
-    // The fixture galaxy's arena, with or without its generated ships and turrets.
-    private Zone Arena(bool ambient) =>
-        new Zone(_items, _planetSettings, RunStart.GenerateArena(_items, _zoneSettings, _planetSettings, _galaxy, new Scripted(ambient, _ => { })), _galaxy.Entrance, _galaxy);
-
-    private HullData Hull(string name) => _cache.GetAll<HullData>().Single(hull => hull.Name == name);
-
-    // The first turret hull, by name, that a manufacturer makes: a real turret, not a fixture.
-    private HullData TurretHull() => _cache.GetAll<HullData>()
-        .Where(hull => hull.HullType == HullType.Turret)
-        .Where(hull => _cache.GetAll<FactionProductData>().Any(p => p.Design.Key.Equals(_cache.RefOf(hull).Key)))
-        .OrderBy(hull => hull.Name, StringComparer.Ordinal)
-        .First();
-
-    // A loadout with only its hull, in memory.
-    private Loadout BareLoadout(HullData hull) =>
-        new Loadout { Name = "bare " + hull.Name, Hull = _cache.RefOf(hull), WeaponGroups = new int[0][] };
-
-    private static int AgentsOf(Zone zone, Entity entity) => zone.Agents.Count(agent => agent.Ship == entity);
-
-    // A heater is gear whose thermostat runs its heat only below a target: a low-pass thermotoggle, then heat.
-    private static bool IsHeater(EquippedItem item) =>
-        item.Behaviors.OfType<Thermotoggle>().Any(t => !t.ThermotoggleData.HighPass) && item.Behaviors.OfType<Heat>().Any();
-
     // Every generated station carries exactly one heater, and a reactor to power it.
     [Fact]
     public void EveryGeneratedStationCarriesOneHeaterAndAReactor()
@@ -117,17 +35,14 @@ public sealed partial class RunStartTests : IDisposable
         }
     }
 
-    private const float Freezing = 273.15f;
-
     // One minter: a generated galaxy never reads the clock, so seed 0 is refused by both generation constructors, naming
     // the field and echoing no input (no ActualValue). The settings are the authored ones: a galaxy that stops refusing must be able to
     // finish generating, so the test fails by assertion rather than wedging in the generator.
     [Fact]
     public void AGeneratedGalaxyRefusesSeedZero()
     {
-        var authored = AuthoredSettings.Load(FindRepoRoot());
-        var background = authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
-        var sector = authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
+        var background = Authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
+        var sector = Authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
         sector.ZoneCount = 8;
         var tutorial = TestCasts.Wide;
 
@@ -139,16 +54,6 @@ public sealed partial class RunStartTests : IDisposable
             Assert.Equal("seed", refusal.ParamName);
             Assert.Null(refusal.ActualValue);
         }
-    }
-
-    // A main-sector galaxy: each station's gear must come from manufacturers its faction can reach, the makers its
-    // allegiance names, present in the galaxy or not.
-    private Galaxy MainSectorGalaxy()
-    {
-        var authored = AuthoredSettings.Load(FindRepoRoot());
-        return new Galaxy(authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
-            authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
-            _cache, _ => { }, null, GalaxySeed);
     }
 
     // Every item a station carries, equipped or stocked, with the product it was made as.
@@ -390,25 +295,6 @@ public sealed partial class RunStartTests : IDisposable
         Assert.True(stalls.Count == 0, $"{stalls.Count} readings of an orbit standing still; first {stalls.FirstOrDefault()}");
     }
 
-    private LoadoutGenerator PreludeGenerator() =>
-        new LoadoutGenerator(ref _items.Random, _items, _galaxy, _galaxy.Entrance, _protagonist, .5f);
-
-    private bool Offered(LoadoutGenerator generator, EquippableItemData design) =>
-        generator.RandomProducts<EquippableItemData>(1, 0, candidate => candidate == design).Length > 0;
-
-    private GearData ScratchGear(string name, HardpointType type, int width, int height)
-    {
-        var shape = new Shape(width, height);
-        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
-        var design = new GearData { Name = name, Hardpoint = type, Shape = shape, Durability = 10, Mass = 10, Price = 1000 };
-        _cache.Upsert(design);
-        _cache.Upsert(new FactionProductData
-        {
-            Name = name, Design = new CultRecordRef<CraftedItemData>(_cache.RefOf(design).Key), Manufacturer = _cache.RefOf(_protagonist)
-        });
-        return design;
-    }
-
     // Hardpoint fit is loose (operator, 2026-09-30: "nobody's gonna stop you from putting a small reactor in a large
     // reactor's hardpoint"), and there is one fit rule, HardpointData.Takes. Generation offers every sold hardpoint
     // design that fits some hull's hardpoint of its type, and none that fits no hull.
@@ -522,28 +408,6 @@ public sealed partial class RunStartTests : IDisposable
         Assert.Equal(new[] { "Charged Blaster", "Charged Scatter Blaster", "Heat Pump", "Heavy Beam Laser" }, homeless);
     }
 
-
-    // An empty hull of this kind to equip into by hand.
-    private Entity BareHull(HullData hull) =>
-        new Ship(_items, null, (EquippableItem) _items.CreateInstance(_cache.GetAll<FactionProductData>().First(p => p.Design.Key.Equals(_cache.RefOf(hull).Key))),
-            _items.GameplaySettings.DefaultEntitySettings);
-
-    private HullData ScratchHull(string name, int size, params HardpointData[] hardpoints)
-    {
-        var shape = new Shape(size, size);
-        foreach (var cell in shape.AllCoordinates) shape[cell] = true;
-        var hull = new HullData { Name = name, HullType = HullType.Ship, Shape = shape, Durability = 100, Mass = 1000, Price = 1 };
-        hull.Hardpoints.AddRange(hardpoints);
-        _cache.Upsert(hull);
-        _cache.Upsert(new FactionProductData
-        {
-            Name = name, Design = new CultRecordRef<CraftedItemData>(_cache.RefOf(hull).Key), Manufacturer = _cache.RefOf(_protagonist)
-        });
-        return hull;
-    }
-
-    private EquippableItem Instance(EquippableItemData design) =>
-        (EquippableItem) _items.CreateInstance(_cache.GetAll<FactionProductData>().First(p => p.Design.Key.Equals(_cache.RefOf(design).Key)));
 
     // Placement searches every offset the fit rule does: an L-shaped hardpoint, whose origin cell is empty, takes the L
     // design that fills it, by hand and in generation.

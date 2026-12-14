@@ -12,7 +12,7 @@ using float2 = CultMath.float2;
 // The region's standing haul legs (aetheria-living-world, cut region-haul-legs; rulings demo-chain-spans-the-region,
 // economy-is-never-faked, demo-hauler-not-replaced, comms-cells-are-zones): RegionLegs seeds same-faction legs at generation,
 // haulers are zone members flown by the full sim on screen and by HaulRun.Fly off screen.
-public sealed partial class RunStartTests
+public sealed class RegionLegsTests : RegionFixture
 {
     private static string Name(CultRecordKey key) => key.Value;
 
@@ -24,9 +24,6 @@ public sealed partial class RunStartTests
     private IEnumerable<CultRecordKey> RecipeDraws(OrbitalEntity station) =>
         station.Equipment.Select(unit => unit.EquippableItem.Data.Key).Distinct().SelectMany(design => Production.RunList(_cache, design))
             .SelectMany(recipe => Production.Draws(_cache, recipe)).Distinct().ToArray();
-
-    private static IEnumerable<(GalaxyZone Zone, OrbitalEntity Station)> RegionStations(Galaxy galaxy) =>
-        galaxy.Zones.SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.OrbitData.IsSet()).Select(station => (zone, station)));
 
     // Every (station, drawable good it does not make) with a same-faction producer has exactly one order naming the good, from the nearest
     // such producer by jumps, then zone index, then entity order; a draw only another faction makes has none; no order names a good its To

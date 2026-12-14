@@ -15,7 +15,8 @@ using Xunit;
 // (Cycle 2, one unit) and a field kind that holds those two ores 3 to 1, and steps Zone.Update by SimClock.GameStep.
 public sealed class ExtractionTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-extraction-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-extraction-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly CultRecordKey _oreA, _oreB;
     private readonly FieldKindData _field;
@@ -23,7 +24,6 @@ public sealed class ExtractionTests : IDisposable
 
     public ExtractionTests()
     {
-        Directory.CreateDirectory(_root);
         var path = Path.Combine(_root, "catalog.cc");
         File.Copy(TestCatalog.Repo, path);
         _cache = new CultCache(TestCatalog.Registry());
@@ -65,7 +65,7 @@ public sealed class ExtractionTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static Shape Solid(int width, int height)
@@ -522,7 +522,7 @@ public sealed class ExtractionTests : IDisposable
 }
 
 // What a generated region's ground holds, on the zones a run boots (the run-start fixture builds them).
-public sealed partial class RunStartTests
+public sealed class RegionDepositsTests : RegionFixture
 {
     [Fact]
     public void DepositsReadTheZone()

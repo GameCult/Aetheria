@@ -18,13 +18,13 @@ public sealed class HabitationTests : IDisposable
     private const int Capacity = 20;
     private const float WaterRate = 90f, AirRate = 15f;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-habitation-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-habitation-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly CultRecordKey _water, _air;
 
     public HabitationTests()
     {
-        Directory.CreateDirectory(_root);
         var path = Path.Combine(_root, "catalog.cc");
         File.Copy(TestCatalog.Repo, path);
         _cache = new CultCache(TestCatalog.Registry());
@@ -48,7 +48,7 @@ public sealed class HabitationTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static Shape Solid(int width, int height)
@@ -284,7 +284,7 @@ public sealed class HabitationTests : IDisposable
 
 // Every station is a population (cut habitation-gear): a Crew Quarters in each station's interior, and what it eats is what the
 // station buys. These read the generated region and the demo's arena, so they belong to the run-start fixture.
-public sealed partial class RunStartTests
+public sealed class HabitationRegionTests : RegionFixture
 {
     private static bool IsCrewQuartersUnit(EquippedItem unit) => unit.Behaviors.OfType<Habitation>().Any();
 
