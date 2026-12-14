@@ -1852,8 +1852,7 @@ public static class FireControl
             var totalShare = 0f;
             if (radius > 0f)
             {
-                var use3DCore = (hullData.CoreTwoSided || hullData.CoreBasis != null) &&
-                                entity.HitModel != null && entity.HitModel.Parts.Length > 0;
+                var use3DCore = entity.HitModel != null && entity.HitModel.Is3DPosed && entity.HitModel.Parts.Length > 0;
                 if (use3DCore)
                 {
                     var coreFrame = entity.HitModel.Parts[0].Frame;
@@ -2799,7 +2798,7 @@ public static class FireControl
                 if (dedup[existingIdx].DirectItem == null && e.DirectItem != null)
                 {
                     var prev = dedup[existingIdx];
-                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem, e.Face);
+                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem, prev.Face);
                 }
                 continue;
             }
