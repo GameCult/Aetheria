@@ -10,7 +10,8 @@ using Xunit;
 // still the bin's. Lots here come from CreateLot(product), the production mint, on the AssemblyFromMakerTests fixture.
 public sealed class ProductBinTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-bins-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-bins-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly CultRecordRef<CraftedItemData> _lens;
@@ -18,7 +19,6 @@ public sealed class ProductBinTests : IDisposable
 
     public ProductBinTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         var gear = _cache.Upsert(new GearData
         {
@@ -26,13 +26,13 @@ public sealed class ProductBinTests : IDisposable
             Roles = { new ItemRole { Name = "lens" } }
         });
         _lens = new CultRecordRef<CraftedItemData>(gear.Key);
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _log.Add) { Random = new CultMath.Random(7u) };
+        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _log.Add) { Random = new CultMath.Random(7u) };
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static AssemblyDistribution A(float mean, float deviation) => new AssemblyDistribution { Mean = mean, StandardDeviation = deviation };

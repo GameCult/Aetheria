@@ -19,28 +19,27 @@ public sealed class LayerTests : IDisposable
 {
     private const float ShipHeight = 2.5f, OrbitalHeight = 9f, FloaterHeight = -1.25f;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-layers-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-layers-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
 
     public LayerTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "layers.cc"), catalogWritable: true);
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
-    private static GameplaySettings Settings() => new GameplaySettings
+    private static GameplaySettings Settings() => TestCatalog.TestSettings(s =>
     {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        ShipLayerHeight = ShipHeight, OrbitalLayerHeight = OrbitalHeight, FloaterLayerHeight = FloaterHeight
-    };
+        s.ShipLayerHeight = ShipHeight;
+        s.OrbitalLayerHeight = OrbitalHeight;
+        s.FloaterLayerHeight = FloaterHeight;
+    });
 
     private (ItemManager Items, Zone Zone) Build()
     {
@@ -96,7 +95,7 @@ public sealed class LayerTests : IDisposable
     [Fact]
     public void OrbitalsAboveShipsAboveFloaters()
     {
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var authored = TestCatalog.AuthoredGameplaySettings();
         Assert.True(authored.OrbitalLayerHeight > authored.ShipLayerHeight);
         Assert.True(authored.ShipLayerHeight > authored.FloaterLayerHeight);
     }
@@ -122,8 +121,7 @@ public sealed class LayerTests : IDisposable
         Assert.NotEmpty(keys);
         Assert.DoesNotContain(26, keys);
 
-        using var shipped = new CultCache(TestCatalog.Registry());
-        shipped.AddBackingStore(new SingleFileMessagePackBackingStore(TestCatalog.Repo, true), AetheriaStores.CatalogTypes);
+        using var shipped = TestCatalog.OpenReadOnly();
         Assert.NotEmpty(shipped.GetAll<HullData>());
     }
 }

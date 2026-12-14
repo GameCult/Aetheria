@@ -25,10 +25,7 @@ public sealed class HabitationTests : IDisposable
 
     public HabitationTests()
     {
-        var path = Path.Combine(_root, "catalog.cc");
-        File.Copy(TestCatalog.Repo, path);
-        _cache = new CultCache(TestCatalog.Registry());
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
+        _cache = TestCatalog.OpenCopy(_root, withRunStore: false);
         _water = Commodity("Test Water");
         _air = Commodity("Test Air");
         _cache.Upsert(new HullData
@@ -219,7 +216,7 @@ public sealed class HabitationTests : IDisposable
     // A station with the test Crew Quarters in its interior and a crate holding 400 of each good.
     private World Build()
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, "Test Berth"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint(items, "Test Crew Quarters"), new int2(2, 2)));

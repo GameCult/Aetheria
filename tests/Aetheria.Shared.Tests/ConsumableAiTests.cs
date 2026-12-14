@@ -23,19 +23,18 @@ using int2 = CultMath.int2;
 // authored against it.
 public sealed class ConsumableAiTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-consumable-ai-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-consumable-ai-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private static readonly int2 HardpointCell = new int2(0, 0);
     private static readonly int2 SecondHardpointCell = new int2(2, 2);
     private static readonly int2 HoldCell = new int2(1, 1);
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    public ConsumableAiTests() => Directory.CreateDirectory(_root);
-
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Const(float v) => new PerformanceStat { Min = v, Max = v };
@@ -136,7 +135,7 @@ public sealed class ConsumableAiTests : IDisposable
         });
         cache.FlushAsync().Wait();
 
-        var settings = RunSaveTests.TestSettings();
+        var settings = TestCatalog.TestSettings();
         settings.TargetDetectionInfoThreshold = .1f;
         settings.TargetGearInfoThreshold = .8f;
         settings.FiringArc = 170;

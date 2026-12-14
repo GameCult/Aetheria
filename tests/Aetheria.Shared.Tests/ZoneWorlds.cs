@@ -13,23 +13,17 @@ using float3 = CultMath.float3;
 // well curves (c = 45.08 m^.2, eps = 7.32 m^.25), each in its own store under one temporary root.
 internal sealed class ZoneWorlds : IDisposable
 {
-    public readonly string Root = Path.Combine(Path.GetTempPath(), "aetheria-orbitsfield-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-orbitsfield-");
+    public string Root => _temp.Path;
     public readonly List<CultCache> Caches = new List<CultCache>();
-
-    public ZoneWorlds() => Directory.CreateDirectory(Root);
 
     public void Dispose()
     {
         foreach (var cache in Caches) cache.Dispose();
-        Directory.Delete(Root, true);
+        _temp.Dispose();
     }
 
-    private static GameplaySettings GameSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private static GameplaySettings GameSettings() => TestCatalog.TestSettings();
 
     public static PlanetSettings Curves() => new PlanetSettings
     {

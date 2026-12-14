@@ -11,13 +11,13 @@ using Xunit;
 // disposes them at expiry, and ItemManager.CreateInstance is the one way a lot becomes a ConsumableItem.
 public sealed class ConsumableTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-consumable-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-consumable-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private static readonly int2 EngineCell = new int2(0, 0);
     private static readonly int2 HoldCell = new int2(1, 1);
 
-    public ConsumableTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private sealed class Rig
     {
@@ -76,7 +76,7 @@ public sealed class ConsumableTests : IDisposable
         var otherRef = cache.Upsert(new ConsumableItemData { Name = "Flare", Duration = 1f, Shape = new Shape() });
         cache.FlushAsync().Wait();
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var makerRef = cache.RefOf(cache.GetByName<Faction>("Maker"));
         EquippableItem Gear(EquippableItemData design) => (EquippableItem) items.CreateInstance(items.CreateLot(design, makerRef, .5f));
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);

@@ -13,22 +13,17 @@ using Xunit;
 // a source it declared actually moves.
 public sealed class StatResolverTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-statresolver-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-statresolver-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private static readonly int2 HardpointCell = new int2(0, 0);
     private static readonly int2 SecondHardpointCell = new int2(1, 0);
     private static readonly int2 FirstGunCell = new int2(2, 0);
     private static readonly int2 SecondGunCell = new int2(0, 1);
 
-    public StatResolverTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings();
 
     private CultCache OpenCatalog(CapacitorData capacitor, StatModifierData modifier = null)
     {

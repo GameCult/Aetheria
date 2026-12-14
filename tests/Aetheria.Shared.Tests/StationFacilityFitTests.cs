@@ -14,7 +14,7 @@ public sealed class StationFacilityFitTests
     // One station of the kind from this maker's generator, seeded; the entity unpacked from its pack.
     private static (ItemManager Items, Entity Station) Generate(CultCache cache, Faction maker, CultRecordRef<StationKindData> kind, uint seed)
     {
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var random = new CultMath.Random(seed);
         var generator = new LoadoutGenerator(ref random, items, null, null, maker, .5f);
         var pack = generator.GenerateStationLoadout(kind);
@@ -34,7 +34,7 @@ public sealed class StationFacilityFitTests
     [Fact]
     public void EveryServedKindGetsItsFacilities()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var cases = Cases(cache).ToArray();
         Assert.NotEmpty(cases);
         foreach (var (maker, kind, seed) in cases)
@@ -51,7 +51,7 @@ public sealed class StationFacilityFitTests
     [Fact]
     public void NoInteriorGearSitsOnAFacilityRow()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         foreach (var (maker, kind, seed) in Cases(cache))
         {
             var (_, station) = Generate(cache, maker, kind, seed);
@@ -68,7 +68,7 @@ public sealed class StationFacilityFitTests
     [Fact]
     public void AKindWithNoRowFailsByName()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var mining = cache.Get(Kind("mining"));
         var extra = cache.Get(Kind("processing")).Facilities.First();
         // Three times, so the kind needs five rows whichever hull of the kind is drawn: no hull has more than three (two for its facilities
@@ -86,9 +86,9 @@ public sealed class StationFacilityFitTests
     [Fact]
     public void FacilitiesSurviveThePack()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var (maker, kind, seed) = Cases(cache).First();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var random = new CultMath.Random(seed);
         var pack = new LoadoutGenerator(ref random, items, null, null, maker, .5f).GenerateStationLoadout(kind);
         var before = EntitySerializer.Unpack(items, null, pack);
@@ -104,8 +104,8 @@ public sealed class StationFacilityFitTests
     [Fact]
     public void EquipFacilitiesDrawsNothing()
     {
-        using var with = RestoredHullsTests.OpenCatalog();
-        using var without = RestoredHullsTests.OpenCatalog();
+        using var with = TestCatalog.OpenReadOnly();
+        using var without = TestCatalog.OpenReadOnly();
         foreach (var (maker, kind, seed) in Cases(with).Where(entry => entry.Seed <= 3))
         {
             without.Get(kind).Facilities.Clear();

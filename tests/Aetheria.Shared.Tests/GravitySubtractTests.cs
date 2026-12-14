@@ -11,31 +11,31 @@ using float3 = CultMath.float3;
 // nothing else. No zone-wide bowl sized by the pack, and no gas-giant or sun ripple that varies with zone time.
 public sealed class GravitySubtractTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-gravsub-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-gravsub-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
 
     public GravitySubtractTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "grav.cc"), Path.Combine(_root, "grav-run.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         _cache.FlushAsync().Wait();
-        var settings = new GameplaySettings
+        var settings = TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f, TargetGearInfoThreshold = .8f,
-            FiringArc = 170, CommitHorizon = .5f, SchematicCellSize = 2f
-        };
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 2f;
+        });
         _items = new ItemManager(1u, _cache, new ProvenanceLedger(), settings, _ => { });
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     // Curves for a body whose well, light and orbit all vary with mass, so a body that read a different

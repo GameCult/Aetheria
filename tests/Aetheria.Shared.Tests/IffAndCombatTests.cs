@@ -13,14 +13,14 @@ using static CultMath.math;
 // ZoneGenerator. No Zone/Galaxy save-load is exercised here; RunSaveTests covers that separately.
 public sealed class IffAndCombatTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-iff-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-iff-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
     private static readonly int2 HardpointCell = new int2(0, 0);
 
     public IffAndCombatTests()
     {
-        Directory.CreateDirectory(_root);
         using var cache = AetheriaStores.Open(Catalog, catalogWritable: true);
         cache.Upsert(new VerseGrammar { Revision = 1 });
         var hullShape = new Shape(3, 3);
@@ -43,7 +43,7 @@ public sealed class IffAndCombatTests : IDisposable
     public void Dispose()
     {
         _openCache?.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     // A world with one empty zone (no faction/security machinery engaged: GalaxyZone.Owner is null and
@@ -60,15 +60,9 @@ public sealed class IffAndCombatTests : IDisposable
         return (items, zone);
     }
 
-    // As RunSaveTests.TestSettings, plus a real detection threshold: 0 would never cross (0 < 0 is
+    // As TestCatalog.TestSettings, plus a real detection threshold: 0 would never cross (0 < 0 is
     // false), so the Detect() helper's 0 -> 1 EntityInfoGathered jump would silently do nothing.
-    private static GameplaySettings TestSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .5f
-    };
+    private static GameplaySettings TestSettings() => TestCatalog.TestSettings(s => s.TargetDetectionInfoThreshold = .5f);
 
     internal Ship NewShip(ItemManager items, Zone zone, Faction faction = null, bool isPlayerShip = false, bool equipGun = false, bool piloted = false)
     {

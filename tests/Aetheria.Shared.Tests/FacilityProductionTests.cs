@@ -15,12 +15,12 @@ using Xunit;
 public sealed class FacilityProductionTests : IDisposable
 {
     private const double IronCycle = 600;
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-facilityproduction-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-facilityproduction-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
 
     public FacilityProductionTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = Open("catalog.cc");
         Add(_cache);
     }
@@ -28,17 +28,10 @@ public sealed class FacilityProductionTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
-    private CultCache Open(string name)
-    {
-        var path = Path.Combine(_root, name);
-        File.Copy(TestCatalog.Repo, path);
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
-        return cache;
-    }
+    private CultCache Open(string name) => TestCatalog.OpenCopy(Path.Combine(_root, name), withRunStore: false);
 
     private static Shape Solid(int width, int height)
     {
@@ -95,7 +88,7 @@ public sealed class FacilityProductionTests : IDisposable
     // A station of Test Yard with the named facility on its row and the named bay, and a product bay: the shipped silo on its second row when asked, else a Warehouse.
     private World Build(string facility = "Refinery", string bay = "Crate", bool silo = false, bool twin = false, bool products = true)
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, _cache, "Test Yard"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint(items, _cache, facility), new int2(0, 0)));
@@ -423,7 +416,7 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void GeneralGearNeverTakesAFacilityRow()
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, _cache, "Test Yard"), default, new EntitySettings());
         // Fa.4 is empty and inside the hull: a lamp is refused there, taken beside it, and the row is not free space.
@@ -520,7 +513,7 @@ public sealed class FacilityProductionTests : IDisposable
     public void TheShippedRefineryRunsAnHourOnAHeaterlessShippedStation()
     {
         using var shipped = Open("shipped.cc");
-        var items = new ItemManager(1u, shipped, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, shipped, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, shipped, "Zenith"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint(items, shipped, "Refinery")));

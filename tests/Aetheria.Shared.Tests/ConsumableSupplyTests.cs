@@ -31,16 +31,15 @@ public sealed class ConsumableSupplyTests : IDisposable
     private const float StationChance = .25f, ShipChance = .1f;
     private const int StationUnits = 2, ShipUnits = 1;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-consumablesupply-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-consumablesupply-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private int _rigs;
-
-    public ConsumableSupplyTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private enum Offer { None, Reachable, Stranger }
@@ -162,7 +161,7 @@ public sealed class ConsumableSupplyTests : IDisposable
         return new Rig
         {
             Cache = cache,
-            Items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { }),
+            Items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { }),
             Galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { }),
             Maker = cache.GetByName<Faction>("Maker"),
             Kind = new CultRecordRef<StationKindData>(cache.GetAll<StationKindData>().Select(k => cache.RefOf(k).Key).Single())
@@ -276,13 +275,8 @@ public sealed class ConsumableSupplyTests : IDisposable
     [Fact]
     public void TheShippedHullsKeepTheRuledRates()
     {
-        var repo = Repo();
-        var catalog = Path.Combine(_root, "shipped.cc");
-        File.Copy(Path.Combine(repo, "GameData", "Aetheria.cc"), catalog);
-        var cache = new CultCache(CultDocumentRegistry.ForTypes(typeof(ItemData).Assembly.GetTypes()
-            .Where(t => t is { IsAbstract: false, IsInterface: false }).Where(t => t.GetCustomAttribute<CultDocumentAttribute>() != null)));
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(_root, "shipped-run.cc")), AetheriaStores.RunTypes);
+        var repo = TestCatalog.FindRepoRoot();
+        var cache = TestCatalog.OpenCopy(Path.Combine(_root, "shipped"), sourceCatalog: Path.Combine(repo, "GameData", "Aetheria.cc"));
         _caches.Add(cache);
         var maker = cache.RefOf(cache.GetAll<Faction>().First());
         var overdrive = cache.Upsert(new ConsumableItemData { Name = "Overdrive", Duration = 1f, Shape = new Shape(), Price = 50 });
@@ -304,13 +298,6 @@ public sealed class ConsumableSupplyTests : IDisposable
         }
         AssertWithinThreeSigma(stations, Seeds, StationChance, "shipped stations stocking a consumable");
         AssertWithinThreeSigma(ships, Seeds, ShipChance, "shipped ships carrying a consumable");
-    }
-
-    private static string Repo()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj"))) return dir.FullName;
-        throw new DirectoryNotFoundException();
     }
 
     [Fact]

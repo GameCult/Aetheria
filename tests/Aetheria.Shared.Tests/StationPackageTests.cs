@@ -15,31 +15,23 @@ public sealed class StationPackageTests : IDisposable
 {
     private const string Id = "aetheria.arsenal-depot";
     private const string RefineryId = "aetheria.seized-refinery";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationpackage-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-stationpackage-");
+    private string _root => _temp.Path;
     private int _caches;
 
-    public StationPackageTests() => Directory.CreateDirectory(_root);
-
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private static CultRecordRef<StationKindData> Kind(string id) => new CultRecordRef<StationKindData>(StationKindData.KeyOf(id));
 
     // The booted catalog (TestCatalog.Repo: shipped catalog with the first-party packages composed in), a private copy so a test may edit it.
-    private CultCache Catalog()
-    {
-        var path = Path.Combine(_root, $"catalog{_caches++}.cc");
-        File.Copy(TestCatalog.Repo, path);
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
-        return cache;
-    }
+    private CultCache Catalog() => TestCatalog.OpenCopy(Path.Combine(_root, $"catalog{_caches++}"), withRunStore: false);
 
     private static HullData Depot(CultCache cache) => cache.Get(new CultRecordRef<HullData>(ShipModCatalog.HullKey(Id)));
 
     // What stands in the way of this maker's generator drawing this hull and fitting a docking bay and a heater, or null.
     private static string Fault(CultCache cache, Faction maker, HullData hull)
     {
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var random = new CultMath.Random(1u);
         var generator = new LoadoutGenerator(ref random, items, null, null, maker, .5f);
         OrbitalEntityPack pack;

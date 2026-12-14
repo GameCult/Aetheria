@@ -12,7 +12,8 @@ using static CultMath.math;
 // during tick N is therefore what IncomingPaints holds after tick N+1, whatever order the ships sit in the zone.
 public sealed class LockWarningTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-lockwarn-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-lockwarn-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private static readonly int2 HardpointCell = new int2(0, 0);
     private CultCache _openCache;
@@ -21,7 +22,6 @@ public sealed class LockWarningTests : IDisposable
 
     public LockWarningTests()
     {
-        Directory.CreateDirectory(_root);
         using (var cache = AetheriaStores.Open(Catalog, catalogWritable: true))
         {
             cache.Upsert(new VerseGrammar { Revision = 1 });
@@ -40,29 +40,26 @@ public sealed class LockWarningTests : IDisposable
         _openCache = AetheriaStores.Open(Catalog, catalogWritable: true);
         var ledger = new ProvenanceLedger();
         for (var lot = 1; lot < 12; lot++) ledger.Lots[lot] = new Lot { Origin = new Attributed(), Quality = 1 };
-        _items = new ItemManager(1u, _openCache, ledger, new GameplaySettings
+        _items = new ItemManager(1u, _openCache, ledger, TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f,
-            TargetGearInfoThreshold = .8f,
-            FiringArc = 170,
-            CommitHorizon = .5f,
-            SchematicCellSize = 1f,
-            UnaidedAccuracy = .05f,
-            UnaidedTracking = 10f,
-            UnaidedPrecision = 2f,
-            AgentMinHitProbability = 0f,
-            BeamResolveInterval = .1f
-        }, _ => { });
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 1f;
+            s.UnaidedAccuracy = .05f;
+            s.UnaidedTracking = 10f;
+            s.UnaidedPrecision = 2f;
+            s.AgentMinHitProbability = 0f;
+            s.BeamResolveInterval = .1f;
+        }), _ => { });
         _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
     }
 
     public void Dispose()
     {
         _openCache?.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Const(float v) => new PerformanceStat { Min = v, Max = v };

@@ -18,28 +18,24 @@ using Random = CultMath.Random;
 // or LoadoutTests' private helpers.
 public sealed class TargetingSystemTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-targeting-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-targeting-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
-
-    public TargetingSystemTests() => Directory.CreateDirectory(_root);
 
     private CultCache _openCache;
 
     public void Dispose()
     {
         _openCache?.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
-    private static GameplaySettings TestSettings() => new GameplaySettings
+    private static GameplaySettings TestSettings() => TestCatalog.TestSettings(s =>
     {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetGearInfoThreshold = .9f,
-        UnaidedAccuracy = .1f,
-        FiringArc = 120
-    };
+        s.TargetGearInfoThreshold = .9f;
+        s.UnaidedAccuracy = .1f;
+        s.FiringArc = 120;
+    });
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

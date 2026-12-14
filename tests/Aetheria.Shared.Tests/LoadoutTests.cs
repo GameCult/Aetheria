@@ -13,7 +13,8 @@ using Random = CultMath.Random;
 // The fixture hull is 3x3: InteriorCells is Shape.Shrink(), so a 2x2 hull has no interior cell a cargo bay could use.
 public sealed class LoadoutTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-loadout-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-loadout-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private string Run => Path.Combine(_root, "run.cc");
     private string Player => Path.Combine(_root, "player.cc");
@@ -23,7 +24,6 @@ public sealed class LoadoutTests : IDisposable
 
     public LoadoutTests()
     {
-        Directory.CreateDirectory(_root);
         using var cache = AetheriaStores.Open(Catalog, catalogWritable: true);
         cache.Upsert(new VerseGrammar { Revision = 1 });
         var maker = cache.Upsert(new Faction { Name = "Maker", ShortName = "MKR" });
@@ -50,7 +50,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
     }
 
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     // The game's shape in every build, the editor included: a read-only catalog with the run and player stores.
     private CultCache Open() => AetheriaStores.Open(Catalog, Run, Player);
@@ -90,7 +90,7 @@ public sealed class LoadoutTests : IDisposable
         Loadout hand;
         using (var cache = Open())
         {
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             hand = Armed(cache);
             var failures = new List<string>();
             var ship = Build(items, hand, failures);
@@ -108,7 +108,7 @@ public sealed class LoadoutTests : IDisposable
             Assert.Equal(hand.Slots.Select(Describe), loaded.Slots.Select(Describe));
             Assert.Equal(hand.WeaponGroups, loaded.WeaponGroups);
 
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             var failures = new List<string>();
             var ship = Build(items, loaded, failures);
             Assert.Empty(failures);
@@ -364,7 +364,7 @@ public sealed class LoadoutTests : IDisposable
 
         using (var cache = Open())
         {
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             var missing = HandBuilt(cache);
             missing.Slots[1].Design = new CultRecordRef<EquippableItemData>(new CultRecordKey("absent-design"));
             var failures = new List<string>();
@@ -389,7 +389,7 @@ public sealed class LoadoutTests : IDisposable
     public void FailedFitBuildsNothing()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var clash = HandBuilt(cache);
         clash.Slots[1].Position = HardpointCell;
         var failures = new List<string>();
@@ -404,7 +404,7 @@ public sealed class LoadoutTests : IDisposable
     public void ADesignWithNoProductBuildsUnbranded()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var failures = new List<string>();
         var ship = Build(items, WithDesign(HandBuilt(cache), 0, cache, "Orphan"), failures);
         Assert.Empty(failures);
@@ -420,7 +420,7 @@ public sealed class LoadoutTests : IDisposable
     public void ADesignWhoseOnlyProductIsUnavailableStillFails()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var failures = new List<string>();
         var soleProduct = SoleProduct(cache);
         Assert.Null(Loadouts.Materialize(items, null, HandBuilt(cache), design => design.Name == "Lamp" ? null : soleProduct(design), failures));
@@ -450,7 +450,7 @@ public sealed class LoadoutTests : IDisposable
             var gun = cache.GetAll<FactionProductData>().Single(p => p.Name == "Gun by Maker");
             var bay = cache.GetAll<FactionProductData>().Single(p => p.Name == "Bay by Maker");
 
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
 
             EquippableItem Mint(FactionProductData product) => (EquippableItem) items.CreateInstance(product);
 
@@ -563,7 +563,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
 
         var random = new Random(1);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var generator = new LoadoutGenerator(ref random, items, null, null, null, .5f);
         var pack = generator.GenerateShipLoadout(candidate => candidate.Name == "Twin");
         Assert.NotNull(pack);
@@ -582,7 +582,7 @@ public sealed class LoadoutTests : IDisposable
     public void StatsReadTheLot()
     {
         using var cache = Open();
-        var settings = RunSaveTests.TestSettings();
+        var settings = TestCatalog.TestSettings();
         // Two tiers with distinct quality thresholds: a single-tier fixture cannot fail "GetTier ignores lot
         // quality", since every lot would resolve to the only tier regardless of its own Quality.
         settings.Tiers = new[]
@@ -645,7 +645,7 @@ public sealed class LoadoutTests : IDisposable
     public void GetTierHidesAnOverSpecPart()
     {
         using var cache = Open();
-        var settings = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var tiers = settings.Tiers;
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         var lamp = cache.GetByName<GearData>("Lamp");
@@ -681,7 +681,7 @@ public sealed class LoadoutTests : IDisposable
     public void GetTierToleranceIsOpenAtEveryShippedThreshold(int index)
     {
         using var cache = Open();
-        var settings = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var tiers = settings.Tiers;
         Assert.True(tiers.Length > index, "premise: the shipped asset carries this tier");
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
@@ -699,7 +699,7 @@ public sealed class LoadoutTests : IDisposable
     public void GetTierUpgradesAreStepsOfFortyNineNinetyNinePerTenThousand()
     {
         using var cache = Open();
-        var settings = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         var lamp = cache.GetByName<GearData>("Lamp");
         // Two steps and a hair above the lowest threshold: the step width decides whether that counts as two or one.
@@ -726,7 +726,7 @@ public sealed class LoadoutTests : IDisposable
     public void QualityTermAppliesItsOwnExponent()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var lamp = cache.GetByName<GearData>("Lamp");
         var lotId = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(lamp), Origin = new Attributed(), Quality = .5f, Roles = new List<RoleFill>() });
         var instance = (EquippableItem) items.CreateInstance(lotId);
@@ -742,7 +742,7 @@ public sealed class LoadoutTests : IDisposable
     public void GetPriceReadsEffectiveQuality()
     {
         using var cache = Open();
-        var settings = RunSaveTests.TestSettings();
+        var settings = TestCatalog.TestSettings();
         settings.QualityPriceModifier = new ExponentialLerp { Minimum = 0, Maximum = 1, Exponent = 1 };
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         var lamp = cache.GetByName<GearData>("Lamp");
@@ -781,7 +781,7 @@ public sealed class LoadoutTests : IDisposable
         var durable = cache.Upsert(new GearData { Name = "Durable", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 10, Durability = 100 });
         cache.FlushAsync().Wait();
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var lowLot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(durable.Key), Origin = new Attributed(), Quality = .1f, Roles = new List<RoleFill>() });
         var highLot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(durable.Key), Origin = new Attributed(), Quality = .9f, Roles = new List<RoleFill>() });
         var sleeperLot = items.Lots.Add(new Lot
@@ -809,7 +809,7 @@ public sealed class LoadoutTests : IDisposable
     public void EquippedItemExponentsReadEffectiveQuality()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var maker = cache.RefOf(cache.GetByName<Faction>("Maker"));
         var hullData = cache.GetByName<HullData>("Skiff");
         var lampData = cache.GetByName<GearData>("Lamp");
@@ -871,7 +871,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
         var thermalData = cache.Get(thermalGear);
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var hullItem = (EquippableItem) items.CreateInstance(items.CreateLot(hullData, maker, .5f));
         var ship = new Ship(items, null, hullItem, new EntitySettings());
         var gearItem = (EquippableItem) items.CreateInstance(items.CreateLot(thermalData, maker, .5f));
@@ -917,7 +917,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
         var thermalData = cache.Get(thermalGear);
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var hullItem = (EquippableItem) items.CreateInstance(items.CreateLot(hullData, maker, .5f));
         var ship = new Ship(items, null, hullItem, new EntitySettings());
         var gearItem = (EquippableItem) items.CreateInstance(items.CreateLot(thermalData, maker, .5f));
@@ -953,7 +953,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
         var consumableData = cache.Get(consumableRef);
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var hullItem = (EquippableItem) items.CreateInstance(items.CreateLot(hullData, maker, .5f));
         var ship = new Ship(items, null, hullItem, new EntitySettings());
         var consumableItem = (ConsumableItem) items.CreateInstance(items.CreateLot(consumableData, maker, .5f));
@@ -983,7 +983,7 @@ public sealed class LoadoutTests : IDisposable
         var consumableRef = cache.Upsert(new ConsumableItemData { Name = "Dose", Duration = 10, Behaviors = { gun } });
         cache.FlushAsync().Wait();
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var hullItem = (EquippableItem) items.CreateInstance(items.CreateLot(hullData, maker, .5f));
         var ship = new Ship(items, null, hullItem, new EntitySettings());
         var consumableItem = (ConsumableItem) items.CreateInstance(items.CreateLot(cache.Get(consumableRef), maker, .5f));
@@ -1014,7 +1014,7 @@ public sealed class LoadoutTests : IDisposable
         cache.FlushAsync().Wait();
 
         var product = cache.GetAll<FactionProductData>().Single(p => p.Name == "Lensed by Maker");
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var lotId = items.CreateLot(product);
         var roleFill = items.Lots[lotId].Roles.Single(r => r.Role == "lens");
         Assert.Equal(.9f, roleFill.Quality, 3);
@@ -1026,7 +1026,7 @@ public sealed class LoadoutTests : IDisposable
     {
         using var cache = Open();
         var maker = cache.RefOf(cache.GetByName<Faction>("Maker"));
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var lamp = cache.GetByName<GearData>("Lamp");
         var lotId = items.Lots.Add(new Lot
         {
@@ -1044,7 +1044,7 @@ public sealed class LoadoutTests : IDisposable
     public void OutOfRangeWeaponGroupIndexBuildsNothing()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var stale = Armed(cache);
         stale.WeaponGroups = new[] { new[] { 0, 2 }, new[] { -1 } };
         var failures = new List<string>();
@@ -1056,7 +1056,7 @@ public sealed class LoadoutTests : IDisposable
     public void UnequippingAGroupedWeaponRemovesItFromItsGroups()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var ship = Build(items, Armed(cache), new List<string>());
         var item = Assert.Single(ship.WeaponGroups[0].items);
         Assert.NotNull(item.GetBehavior<Weapon>());
@@ -1071,7 +1071,7 @@ public sealed class LoadoutTests : IDisposable
     public void NonWeaponGroupIndexBuildsNothing()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var lampGrouped = WithDesign(Armed(cache), 0, cache, "Lamp");
         var failures = new List<string>();
         Assert.Null(Build(items, lampGrouped, failures));
@@ -1082,7 +1082,7 @@ public sealed class LoadoutTests : IDisposable
     public void MoreWeaponGroupsThanTheGameHasBuildsNothing()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var wide = Armed(cache);
         wide.WeaponGroups = wide.WeaponGroups.Append(new[] { 0 }).ToArray();
         var failures = new List<string>();
@@ -1096,7 +1096,7 @@ public sealed class LoadoutTests : IDisposable
     public void FewerWeaponGroupsArePaddedToTheGameCount()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var armed = Armed(cache);
         armed.WeaponGroups = new[] { new[] { 0 } };
         foreach (var groups in new[] { armed.WeaponGroups, null })
@@ -1120,7 +1120,7 @@ public sealed class LoadoutTests : IDisposable
     public void EntitiesDoNotShareDefaultEntitySettings()
     {
         using var cache = Open();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var maker = cache.RefOf(cache.GetByName<Faction>("Maker"));
         var hullData = cache.GetByName<HullData>("Skiff");
         var template = items.GameplaySettings.DefaultEntitySettings;

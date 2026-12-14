@@ -167,27 +167,24 @@ public abstract class ContactRevealFixture : IDisposable
         _openCache = AetheriaStores.Open(Catalog, catalogWritable: true);
         var ledger = new ProvenanceLedger();
         for (var lot = 1000; lot < 2000; lot++) ledger.Lots[lot] = new Lot { Origin = new Attributed(), Quality = 1 };
-        _items = new ItemManager(1u, _openCache, ledger, new GameplaySettings
+        _items = new ItemManager(1u, _openCache, ledger, TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f,
-            TargetGearInfoThreshold = .8f,
-            TargetInfoDecay = .5f,
-            VisibilityDecay = 100f,
-            BearingMemory = 2f,
-            FiringArc = 170,
-            CommitHorizon = .5f,
-            SchematicCellSize = 2f,
-            UnaidedAccuracy = .05f,
-            UnaidedTracking = 10f,
-            UnaidedPrecision = 1000f,
-            AgentMinHitProbability = 0f,
-            BeamResolveInterval = .1f,
-            HeatRadiationMultiplier = 0f, // a hull radiates nothing unless a test says so
-            HeatRadiationExponent = 1f
-        }, _ => { });
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.TargetInfoDecay = .5f;
+            s.VisibilityDecay = 100f;
+            s.BearingMemory = 2f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 2f;
+            s.UnaidedAccuracy = .05f;
+            s.UnaidedTracking = 10f;
+            s.UnaidedPrecision = 1000f;
+            s.AgentMinHitProbability = 0f;
+            s.BeamResolveInterval = .1f;
+            s.HeatRadiationMultiplier = 0f; // a hull radiates nothing unless a test says so
+            s.HeatRadiationExponent = 1f;
+        }), _ => { });
         _maker = _openCache.RefOf(_openCache.GetByName<Faction>("Maker"));
         _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
     }

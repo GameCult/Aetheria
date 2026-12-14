@@ -24,15 +24,14 @@ using int2 = CultMath.int2;
 // number changes. Each fixture is the production path the rule is about: a real ship, real gear, real ticks.
 public sealed class SignatureTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-signature-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-signature-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public SignatureTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
@@ -42,26 +41,23 @@ public sealed class SignatureTests : IDisposable
     private float _radiationMultiplier = 0f; // the hull radiates nothing unless a test says so
     private float _radiationExponent = 1f;
 
-    private GameplaySettings Settings(float visibilityDecay) => new GameplaySettings
+    private GameplaySettings Settings(float visibilityDecay) => TestCatalog.TestSettings(s =>
     {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .1f,
-        TargetGearInfoThreshold = .8f,
-        FiringArc = 170,
-        CommitHorizon = .5f,
-        SchematicCellSize = 2f,
-        UnaidedAccuracy = .05f,
-        UnaidedTracking = 10f,
-        UnaidedPrecision = 1000f,
-        AgentMinHitProbability = .2f,
-        BeamResolveInterval = .1f,
-        VisibilityDecay = visibilityDecay,
+        s.TargetDetectionInfoThreshold = .1f;
+        s.TargetGearInfoThreshold = .8f;
+        s.FiringArc = 170;
+        s.CommitHorizon = .5f;
+        s.SchematicCellSize = 2f;
+        s.UnaidedAccuracy = .05f;
+        s.UnaidedTracking = 10f;
+        s.UnaidedPrecision = 1000f;
+        s.AgentMinHitProbability = .2f;
+        s.BeamResolveInterval = .1f;
+        s.VisibilityDecay = visibilityDecay;
         // The hull radiates nothing by default, so every sum below is the sum of the authored constants.
-        HeatRadiationMultiplier = _radiationMultiplier,
-        HeatRadiationExponent = _radiationExponent
-    };
+        s.HeatRadiationMultiplier = _radiationMultiplier;
+        s.HeatRadiationExponent = _radiationExponent;
+    });
 
     private static GearData Gear(string name, BehaviorData behavior) => new GearData
     {
