@@ -17,7 +17,7 @@ public sealed class ShieldCatalogTests
     [InlineData(ShieldCatalog.Heavy, 2)]
     public void EachProjectorIsAShieldOfItsFootprintWithAnOfferedProduct(string name, int size)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var design = Design(cache, name);
         Assert.Equal(HardpointType.Shield, design.Hardpoint);
         Assert.Equal((size, size), (design.Shape.Width, design.Shape.Height));
@@ -30,7 +30,7 @@ public sealed class ShieldCatalogTests
     [Fact]
     public void MegiddoSellsTheHeavyProjector()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         Assert.Contains(Offered(cache, Design(cache, ShieldCatalog.Heavy)), p => cache.Get(p.Manufacturer).ShortName == "Megiddo");
     }
 
@@ -38,7 +38,7 @@ public sealed class ShieldCatalogTests
     [Fact]
     public void TheProjectorsFitTheMountsTheGameBoots()
     {
-        using var cache = RestoredHullsTests.OpenCatalogWithFixtures();
+        using var cache = TestCatalog.OpenReadOnly(TestCatalog.RepoWithFixtures);
         var light = Design(cache, ShieldCatalog.Light);
         var heavy = Design(cache, ShieldCatalog.Heavy);
         var mounts = cache.GetAll<HullData>().SelectMany(h => h.Hardpoints).Where(m => m.Type == HardpointType.Shield).ToArray();

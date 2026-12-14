@@ -15,9 +15,9 @@ public sealed class CoastingTests
 
     private static float CoastedSpeed(float thrustScale, float launchSpeed, float seconds)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var hull = cache.GetByName<HullData>("Longinus");
-        var settings = RestoredHullsTests.Settings();
+        var settings = TestCatalog.Settings();
         settings.ThrustScale = thrustScale;
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         items.Random = new Random(1u);

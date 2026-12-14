@@ -9,10 +9,10 @@ using Xunit;
 // and the role recipes, owned by the MunitionsBills batch and not by Munitions.
 public sealed class MunitionsBillsTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-bills-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-bills-");
+    private string _root => _temp.Path;
 
-    public MunitionsBillsTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private string ShippedCopy(string name)
     {

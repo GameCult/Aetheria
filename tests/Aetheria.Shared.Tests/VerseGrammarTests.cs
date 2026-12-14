@@ -9,7 +9,6 @@ using System.Linq;
 using System.Reflection;
 using CultMath;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using Xunit;
 
 // The verse grammar (aetheria-release, cut verse-grammar; ghostlight-verse rulings verse-grammar-home-ruled,
@@ -21,10 +20,10 @@ public sealed class VerseGrammarTests : IDisposable
     // Set to a path to have FixtureWriterEmitsTheCatalogGhostlightReads leave the fixture there.
     public const string FixturePathVariable = "AETHERIA_VERSE_FIXTURE_PATH";
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "verse-grammar-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("verse-grammar-");
+    private string _root => _temp.Path;
 
-    public VerseGrammarTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private string PathOf(string name) => Path.Combine(_root, name + ".cc");
 
@@ -45,13 +44,6 @@ public sealed class VerseGrammarTests : IDisposable
         foreach (var verb in verbs) cache.Upsert(verb);
         cache.FlushAsync().Wait();
         return path;
-    }
-
-    private static CultCache OpenScoped(string path, bool readOnly)
-    {
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(path, readOnly), AetheriaStores.CatalogTypes);
-        return cache;
     }
 
     [Fact]
@@ -189,10 +181,7 @@ public sealed class VerseGrammarTests : IDisposable
     private string RootWith(VerseGrammar kept, params VerseVerb[] preexisting)
     {
         var gameData = Path.Combine(_root, "cmd", "GameData");
-        Directory.CreateDirectory(gameData);
-        var catalog = Path.Combine(gameData, "Aetheria.cc");
-        File.Copy(Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"), catalog, true);
-        using (var cache = OpenScoped(catalog, false))
+        using (var cache = TestCatalog.OpenCopy(gameData, withRunStore: false, sourceCatalog: Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc")))
         {
             foreach (var grammar in cache.GetAll<VerseGrammar>().ToArray()) Assert.True(cache.Remove(cache.RefOf(grammar).Key));
             foreach (var verb in cache.GetAll<VerseVerb>().ToArray()) Assert.True(cache.Remove(cache.RefOf(verb).Key));
@@ -220,7 +209,7 @@ public sealed class VerseGrammarTests : IDisposable
         var root = RootWithoutGrammar();
         Assert.Equal(0, VerseGrammarCommand.Run(apply: true, root: root));
 
-        using (var cache = OpenScoped(CatalogOf(root), true))
+        using (var cache = TestCatalog.OpenReadOnly(CatalogOf(root)))
         {
             Assert.Equal(1, cache.GetGlobal<VerseGrammar>().Revision);
             var verbs = cache.GetAll<VerseVerb>().ToDictionary(verb => verb.Name);
@@ -257,7 +246,7 @@ public sealed class VerseGrammarTests : IDisposable
         var root = RootWithoutGrammar(stale, Good("levy"));
         Assert.Equal(0, VerseGrammarCommand.Run(apply: true, root: root));
 
-        using var cache = OpenScoped(CatalogOf(root), true);
+        using var cache = TestCatalog.OpenReadOnly(CatalogOf(root));
         Assert.Equal(2, cache.GetByName<VerseVerb>("mine").Roles.Length);
         Assert.NotNull(cache.GetByName<VerseVerb>("levy"));
         Assert.Equal(1, cache.GetAll<VerseVerb>().Count(verb => verb.Name == "mine"));
@@ -276,7 +265,7 @@ public sealed class VerseGrammarTests : IDisposable
         var root = RootWithoutGrammar(stale);
         Assert.Equal(0, VerseGrammarCommand.Run(apply: true, root: root));
 
-        using var cache = OpenScoped(CatalogOf(root), true);
+        using var cache = TestCatalog.OpenReadOnly(CatalogOf(root));
         Assert.Equal(1, cache.GetAll<VerseVerb>().Count(verb => verb.Name == "haul"));
         var landed = cache.GetByName<VerseVerb>("haul");
         Assert.Equal(starter.Description, landed.Description);
@@ -293,7 +282,7 @@ public sealed class VerseGrammarTests : IDisposable
         var root = RootWith(new VerseGrammar { Revision = revision, Description = description });
         Assert.Equal(0, VerseGrammarCommand.Run(apply: true, root: root));
 
-        using var cache = OpenScoped(CatalogOf(root), true);
+        using var cache = TestCatalog.OpenReadOnly(CatalogOf(root));
         var grammar = Assert.Single(cache.GetAll<VerseGrammar>());
         Assert.Equal(VerseGrammarCommand.StarterRevision, grammar.Revision);
         Assert.Equal(VerseGrammarCommand.StarterDescription, grammar.Description);
@@ -303,7 +292,7 @@ public sealed class VerseGrammarTests : IDisposable
     [Fact]
     public void The_shipped_catalog_holds_revision_one_and_the_eight_starter_verbs()
     {
-        using var cache = OpenScoped(Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"), true);
+        using var cache = TestCatalog.OpenReadOnly(Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"));
         Assert.Equal(1, cache.GetGlobal<VerseGrammar>().Revision);
         var starter = VerseGrammarCommand.StarterVerbs();
         Assert.Equal(8, starter.Length);
@@ -322,7 +311,7 @@ public sealed class VerseGrammarTests : IDisposable
     public static void WriteFixture(string path)
     {
         if (File.Exists(path)) File.Delete(path);
-        using var cache = OpenScoped(path, false);
+        using var cache = AetheriaStores.Open(path, catalogWritable: true, registry: TestCatalog.Registry());
         var firstKey = new CultRecordKey("faction-adrasteia");
         var secondKey = new CultRecordKey("faction-brannoch");
         var first = new Faction { Name = "Adrasteia", ShortName = "ADR", Description = "First.", PrimaryColor = new float3(1, .5f, .25f) };
@@ -348,7 +337,7 @@ public sealed class VerseGrammarTests : IDisposable
     // faction content a reader consumes.
     private static string[] Content(string path)
     {
-        using var cache = OpenScoped(path, true);
+        using var cache = TestCatalog.OpenReadOnly(path);
         return cache.AllStoredDocuments.Select(stored => $"{stored.Descriptor.SchemaName}|{stored.Key.Value}|" + stored.Document switch
         {
             VerseGrammar grammar => $"{grammar.Revision}|{grammar.Description}",
@@ -380,7 +369,7 @@ public sealed class VerseGrammarTests : IDisposable
             Assert.Equal(content, Content(emitted));
         }
 
-        using var cache = OpenScoped(left, true);
+        using var cache = TestCatalog.OpenReadOnly(left);
         Assert.Equal(1, cache.GetGlobal<VerseGrammar>().Revision);
         Assert.Equal(new[] { "attack", "haul", "speak" }, cache.GetAll<VerseVerb>().Select(verb => verb.Name).OrderBy(name => name, StringComparer.Ordinal));
         Assert.All(cache.GetAll<VerseVerb>(), VerseGrammarValidation.Validate);

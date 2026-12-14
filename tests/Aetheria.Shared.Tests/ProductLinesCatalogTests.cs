@@ -17,7 +17,7 @@ public sealed class ProductLinesCatalogTests
     [Fact]
     public void EveryWeaponDesignWithAProductHasTwoMakers()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var unsold = new List<string>();
         foreach (var design in cache.GetAll<WeaponItemData>())
@@ -38,7 +38,7 @@ public sealed class ProductLinesCatalogTests
     [Fact]
     public void NoTwoProductsShareAName()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var shared = cache.GetAll<FactionProductData>()
             .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() > 1)
@@ -58,7 +58,7 @@ public sealed class ProductLinesCatalogTests
     [Fact]
     public void EveryRoleBearingGearDesignWithAProductHasTwoMakers()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var gear = cache.GetAll<GearData>().Where(d => d is not WeaponItemData && (d.Roles?.Count ?? 0) > 0).ToArray();
         Assert.All(OneMakerGear, name => Assert.Contains(gear, d => d.Name == name));
@@ -77,7 +77,7 @@ public sealed class ProductLinesCatalogTests
     [Fact]
     public void BinsBinAnUnbinnedLineOfTheirOwnDesignAndMaker()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var bins = cache.GetAll<FactionProductData>().Where(p => p.Bin != null).ToArray();
         Assert.NotEmpty(bins);
         foreach (var bin in bins)

@@ -11,11 +11,11 @@ public sealed class ShippedWeaponOperabilityTests
     [Fact]
     public void EveryShippedWeaponPerformsAtAHullsStartingTemperature()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var weapons = cache.GetAll<GearData>().OfType<WeaponItemData>().ToArray();
         Assert.NotEmpty(weapons);
 
-        var threshold = RestoredHullsTests.Settings().DefaultEntitySettings.ShutdownPerformance;
+        var threshold = TestCatalog.Settings().DefaultEntitySettings.ShutdownPerformance;
         Assert.True(threshold > 0f);
 
         var dead = weapons.Where(weapon => weapon.Performance(Entity.StartingCellTemperature) <= threshold)

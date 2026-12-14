@@ -17,16 +17,18 @@ using Random = CultMath.Random;
 public sealed class PlaceNamesTests : IDisposable
 {
     private static readonly Regex Designation = new(@"^EAC-\d{1,4}$");
-    private static readonly AuthoredSettings Authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
-    private static readonly CultCache Shared = RestoredHullsTests.OpenCatalog();
+    private static readonly AuthoredSettings Authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
+    private static readonly CultCache Shared = TestCatalog.OpenReadOnly();
     private static readonly Dictionary<(bool, uint), Galaxy> Built = new();
 
+    private readonly TempDirectory _temp = new TempDirectory("place-names-");
+    private int _scratchCount;
     private readonly List<CultCache> _own = new();
 
     public void Dispose()
     {
         foreach (var cache in _own) cache.Dispose();
-        foreach (var root in _scratch) Directory.Delete(root, true);
+        _temp.Dispose();
     }
 
     private static Galaxy Build(CultCache cache, bool prelude, uint seed) => prelude
@@ -115,7 +117,7 @@ public sealed class PlaceNamesTests : IDisposable
     public void ASpentListFallsBackToCatalogueDesignations()
     {
         // Its own cache: the faction's list is cut, which must not reach the galaxies the other tests share.
-        var cache = RestoredHullsTests.OpenCatalog();
+        var cache = TestCatalog.OpenReadOnly();
         _own.Add(cache);
         var galaxy = Enumerable.Range(1, 20).Select(seed => { try { return Build(cache, true, (uint)seed); } catch (Exception) { return null; } })
             .First(g => g != null && Placed(g).Any(f => Owned(g, f).Length >= 4));
@@ -136,7 +138,7 @@ public sealed class PlaceNamesTests : IDisposable
     [Fact]
     public void AnotherFactionsNameIsNotReusedWhateverItsCase()
     {
-        var cache = RestoredHullsTests.OpenCatalog();
+        var cache = TestCatalog.OpenReadOnly();
         _own.Add(cache);
         var galaxy = Enumerable.Range(1, 20).Select(seed => { try { return Build(cache, true, (uint)seed); } catch (Exception) { return null; } })
             .First(g => g != null && Placed(g).Count(f => Owned(g, f).Length >= 2) >= 2);
@@ -171,7 +173,7 @@ public sealed class PlaceNamesTests : IDisposable
     [InlineData(null)]
     public void AnInvalidEntryCountsAsAbsent(string bad)
     {
-        var cache = RestoredHullsTests.OpenCatalog();
+        var cache = TestCatalog.OpenReadOnly();
         _own.Add(cache);
         var galaxy = Enumerable.Range(1, 20).Select(seed => { try { return Build(cache, true, (uint)seed); } catch (Exception) { return null; } })
             .First(g => g != null && Placed(g).Any(f => Owned(g, f).Length >= 3));
@@ -189,7 +191,7 @@ public sealed class PlaceNamesTests : IDisposable
     [Fact]
     public void AFactionWithoutAHomeDoesNotEndTheNaming()
     {
-        var cache = RestoredHullsTests.OpenCatalog();
+        var cache = TestCatalog.OpenReadOnly();
         _own.Add(cache);
         var galaxy = Enumerable.Range(1, 20).Select(seed => { try { return Build(cache, true, (uint)seed); } catch (Exception) { return null; } })
             .First(g => g != null && Placed(g).Count(f => g.HomeZones[f].Owner == f) >= 2);
@@ -222,7 +224,7 @@ public sealed class PlaceNamesTests : IDisposable
     public void AFactionWithoutAListGetsCatalogueDesignations()
     {
         // Its own cache: the list is cleared, which must not reach the galaxies the other tests share.
-        var cache = RestoredHullsTests.OpenCatalog();
+        var cache = TestCatalog.OpenReadOnly();
         _own.Add(cache);
         var terris = cache.GetAll<Faction>().Single(f => f.ShortName == "Miss Terri's");
         Assert.NotEmpty(terris.Places);
@@ -265,13 +267,9 @@ public sealed class PlaceNamesTests : IDisposable
     // The command's scratch catalog: the shipped one with every list cleared, so an apply has all of it to author.
     private string ScratchWithoutLists()
     {
-        var root = Path.Combine(Path.GetTempPath(), "place-names-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Path.Combine(root, "GameData"));
-        var path = Path.Combine(root, "GameData", "Aetheria.cc");
-        File.Copy(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
-        using (var cache = new CultCache(TestCatalog.Registry()))
+        var root = Path.Combine(_temp.Path, $"scratch{_scratchCount++}");
+        using (var cache = TestCatalog.OpenCopy(Path.Combine(root, "GameData"), withRunStore: false, sourceCatalog: Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc")))
         {
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
             foreach (var faction in cache.GetAll<Faction>().ToArray())
             {
                 faction.Places = Array.Empty<FactionPlace>();
@@ -279,11 +277,9 @@ public sealed class PlaceNamesTests : IDisposable
             }
             cache.FlushAsync().Wait();
         }
-        _scratch.Add(root);
         return root;
     }
 
-    private readonly List<string> _scratch = new();
     private static string CatalogOf(string root) => Path.Combine(root, "GameData", "Aetheria.cc");
 
     [Fact]

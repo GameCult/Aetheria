@@ -976,46 +976,43 @@ public sealed class FlightTests : IDisposable
     [Fact]
     public void TheCatalogKeepsATunedDoctrine()
     {
-        var path = TempCatalog();
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
         FactionDoctrine Tuned(EngageOn on) => new FactionDoctrine
         {
             EngageOn = on, Grace = 99f, Hail = "Mine.", ComplySpeed = 3f,
             Combatant = new RoleDoctrine { RangeExponent = .7f, MinHitProbability = .9f, HoldStandoff = 5f }
         };
-        try
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                cache.Upsert(new Faction { Name = "Zhestokost", Doctrine = Tuned(EngageOn.Never) });
-                cache.Upsert(new Faction { Name = "Lucent Media", Doctrine = Tuned(EngageOn.Detection) });
-                cache.FlushAsync().Wait();
-            }
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new Faction { Name = "Zhestokost", Doctrine = Tuned(EngageOn.Never) });
+            cache.Upsert(new Faction { Name = "Lucent Media", Doctrine = Tuned(EngageOn.Detection) });
+            cache.FlushAsync().Wait();
+        }
 
-            var output = new StringWriter();
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                DoctrineCatalog.Run(cache, apply: true, output);
-                cache.FlushAsync().Wait();
-            }
+        var output = new StringWriter();
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+        {
+            DoctrineCatalog.Run(cache, apply: true, output);
+            cache.FlushAsync().Wait();
+        }
 
-            using (var cache = AetheriaStores.Open(path))
+        using (var cache = AetheriaStores.Open(path))
+        {
+            foreach (var (name, on) in new[] { ("Zhestokost", EngageOn.Never), ("Lucent Media", EngageOn.Detection) })
             {
-                foreach (var (name, on) in new[] { ("Zhestokost", EngageOn.Never), ("Lucent Media", EngageOn.Detection) })
-                {
-                    var kept = cache.GetAll<Faction>().Single(f => f.Name == name).Doctrine;
-                    Assert.Equal(on, kept.EngageOn);
-                    Assert.Equal(99f, kept.Grace);
-                    Assert.Equal("Mine.", kept.Hail);
-                    Assert.Equal(3f, kept.ComplySpeed);
-                    Assert.Equal(.7f, kept.Combatant.RangeExponent);
-                    Assert.Equal(.9f, kept.Combatant.MinHitProbability);
-                    Assert.Equal(5f, kept.Combatant.HoldStandoff);
-                    Assert.Contains($"{name}: already has a doctrine, kept", output.ToString());
-                }
+                var kept = cache.GetAll<Faction>().Single(f => f.Name == name).Doctrine;
+                Assert.Equal(on, kept.EngageOn);
+                Assert.Equal(99f, kept.Grace);
+                Assert.Equal("Mine.", kept.Hail);
+                Assert.Equal(3f, kept.ComplySpeed);
+                Assert.Equal(.7f, kept.Combatant.RangeExponent);
+                Assert.Equal(.9f, kept.Combatant.MinHitProbability);
+                Assert.Equal(5f, kept.Combatant.HoldStandoff);
+                Assert.Contains($"{name}: already has a doctrine, kept", output.ToString());
             }
         }
-        finally { File.Delete(path); }
     }
 
     // The catalog names a faction exactly: a prefix, a longer name or another case is another faction. Kills: the match
@@ -1023,164 +1020,147 @@ public sealed class FlightTests : IDisposable
     [Fact]
     public void TheCatalogMatchesFactionNamesExactly()
     {
-        var path = TempCatalog();
-        try
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
+        var near = new[] { "Zhestokost Prime", "zhestokost", "The Pirates", "Pirate", "Lucent Media " };
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            var near = new[] { "Zhestokost Prime", "zhestokost", "The Pirates", "Pirate", "Lucent Media " };
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                cache.Upsert(new Faction { Name = "Zhestokost" });
-                foreach (var name in near) cache.Upsert(new Faction { Name = name });
-                cache.FlushAsync().Wait();
-            }
-
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                DoctrineCatalog.Run(cache, apply: true, new StringWriter());
-                cache.FlushAsync().Wait();
-            }
-
-            using (var cache = AetheriaStores.Open(path))
-            {
-                var factions = cache.GetAll<Faction>().ToArray();
-                Assert.NotNull(factions.Single(f => f.Name == "Zhestokost").Doctrine);
-                Assert.All(factions.Where(f => near.Contains(f.Name)), f => Assert.Null(f.Doctrine));
-            }
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new Faction { Name = "Zhestokost" });
+            foreach (var name in near) cache.Upsert(new Faction { Name = name });
+            cache.FlushAsync().Wait();
         }
-        finally { File.Delete(path); }
+
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+        {
+            DoctrineCatalog.Run(cache, apply: true, new StringWriter());
+            cache.FlushAsync().Wait();
+        }
+
+        using (var cache = AetheriaStores.Open(path))
+        {
+            var factions = cache.GetAll<Faction>().ToArray();
+            Assert.NotNull(factions.Single(f => f.Name == "Zhestokost").Doctrine);
+            Assert.All(factions.Where(f => near.Contains(f.Name)), f => Assert.Null(f.Doctrine));
+        }
     }
 
     // A rerun that finds nothing to author writes nothing: the file is the same bytes.
     [Fact]
     public void ReapplyingTheCatalogLeavesTheBytesAlone()
     {
-        var path = TempCatalog();
-        try
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                foreach (var name in new[] { "Zhestokost", "Lucent Media", "Aeronautics Unlimited", "Pirates" }) cache.Upsert(new Faction { Name = name });
-                cache.FlushAsync().Wait();
-            }
-
-            void Apply()
-            {
-                using var cache = AetheriaStores.Open(path, catalogWritable: true);
-                DoctrineCatalog.Run(cache, apply: true, new StringWriter());
-                cache.FlushAsync().Wait();
-            }
-
-            Apply();
-            var first = File.ReadAllBytes(path);
-            System.Threading.Thread.Sleep(50); // a rewritten stamp would differ
-            Apply();
-
-            Assert.Equal(first, File.ReadAllBytes(path));
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            foreach (var name in new[] { "Zhestokost", "Lucent Media", "Aeronautics Unlimited", "Pirates" }) cache.Upsert(new Faction { Name = name });
+            cache.FlushAsync().Wait();
         }
-        finally { File.Delete(path); }
-    }
 
-    private static string TempCatalog() => Path.Combine(Path.GetTempPath(), "aetheria-doctrine-" + Guid.NewGuid().ToString("N") + ".cc");
+        void Apply()
+        {
+            using var cache = AetheriaStores.Open(path, catalogWritable: true);
+            DoctrineCatalog.Run(cache, apply: true, new StringWriter());
+            cache.FlushAsync().Wait();
+        }
+
+        Apply();
+        var first = File.ReadAllBytes(path);
+        System.Threading.Thread.Sleep(50); // a rewritten stamp would differ
+        Apply();
+
+        Assert.Equal(first, File.ReadAllBytes(path));
+    }
 
     [Fact]
     public void TheDoctrineRoundTrips()
     {
-        var path = TempCatalog();
-        try
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new Faction
             {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                cache.Upsert(new Faction
+                Name = "Armed",
+                Doctrine = new FactionDoctrine
                 {
-                    Name = "Armed",
-                    Doctrine = new FactionDoctrine
-                    {
-                        EngageOn = EngageOn.Trespass, Grace = 6, Hail = "Hold.", ComplySpeed = 10,
-                        Combatant = new RoleDoctrine { RangeExponent = .05f, MinHitProbability = .15f, HoldStandoff = 40 }
-                    }
-                });
-                cache.Upsert(new Faction { Name = "Bare" });
-                cache.FlushAsync().Wait();
-            }
-
-            using (var cache = AetheriaStores.Open(path))
-            {
-                var armed = cache.GetAll<Faction>().Single(f => f.Name == "Armed").Doctrine;
-                Assert.Equal(EngageOn.Trespass, armed.EngageOn);
-                Assert.Equal(6f, armed.Grace);
-                Assert.Equal("Hold.", armed.Hail);
-                Assert.Equal(10f, armed.ComplySpeed);
-                Assert.Equal(.05f, armed.Combatant.RangeExponent);
-                Assert.Equal(.15f, armed.Combatant.MinHitProbability);
-                Assert.Equal(40f, armed.Combatant.HoldStandoff);
-                Assert.Null(cache.GetAll<Faction>().Single(f => f.Name == "Bare").Doctrine);
-            }
+                    EngageOn = EngageOn.Trespass, Grace = 6, Hail = "Hold.", ComplySpeed = 10,
+                    Combatant = new RoleDoctrine { RangeExponent = .05f, MinHitProbability = .15f, HoldStandoff = 40 }
+                }
+            });
+            cache.Upsert(new Faction { Name = "Bare" });
+            cache.FlushAsync().Wait();
         }
-        finally { File.Delete(path); }
+
+        using (var cache = AetheriaStores.Open(path))
+        {
+            var armed = cache.GetAll<Faction>().Single(f => f.Name == "Armed").Doctrine;
+            Assert.Equal(EngageOn.Trespass, armed.EngageOn);
+            Assert.Equal(6f, armed.Grace);
+            Assert.Equal("Hold.", armed.Hail);
+            Assert.Equal(10f, armed.ComplySpeed);
+            Assert.Equal(.05f, armed.Combatant.RangeExponent);
+            Assert.Equal(.15f, armed.Combatant.MinHitProbability);
+            Assert.Equal(40f, armed.Combatant.HoldStandoff);
+            Assert.Null(cache.GetAll<Faction>().Single(f => f.Name == "Bare").Doctrine);
+        }
     }
 
     [Fact]
     public void ADryRunOfTheCatalogCommandWritesNothing()
     {
-        var path = TempCatalog();
-        try
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                cache.Upsert(new Faction { Name = "Zhestokost" });
-                cache.FlushAsync().Wait();
-            }
-
-            var before = File.ReadAllBytes(path);
-            var output = new StringWriter();
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                DoctrineCatalog.Run(cache, apply: false, output);
-                cache.FlushAsync().Wait();
-            }
-
-            Assert.Contains("Zhestokost: engage on", output.ToString());
-            Assert.Equal(before, File.ReadAllBytes(path));
-            using (var cache = AetheriaStores.Open(path))
-                Assert.Null(cache.GetAll<Faction>().Single().Doctrine);
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new Faction { Name = "Zhestokost" });
+            cache.FlushAsync().Wait();
         }
-        finally { File.Delete(path); }
+
+        var before = File.ReadAllBytes(path);
+        var output = new StringWriter();
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+        {
+            DoctrineCatalog.Run(cache, apply: false, output);
+            cache.FlushAsync().Wait();
+        }
+
+        Assert.Contains("Zhestokost: engage on", output.ToString());
+        Assert.Equal(before, File.ReadAllBytes(path));
+        using (var cache = AetheriaStores.Open(path))
+            Assert.Null(cache.GetAll<Faction>().Single().Doctrine);
     }
 
     [Fact]
     public void TheCatalogCommandNamesAMissingFaction()
     {
-        var path = TempCatalog();
-        try
+        using var dir = new TempDirectory("aetheria-doctrine-");
+        var path = Path.Combine(dir.Path, "catalog.cc");
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                cache.Upsert(new VerseGrammar { Revision = 1 });
-                foreach (var name in new[] { "Zhestokost", "Lucent Media", "Aeronautics Unlimited" }) cache.Upsert(new Faction { Name = name });
-                cache.FlushAsync().Wait();
-            }
-
-            var output = new StringWriter();
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                DoctrineCatalog.Run(cache, apply: true, output);
-                cache.FlushAsync().Wait();
-            }
-
-            Assert.Contains("Pirates: no Faction record, doctrine not written", output.ToString());
-            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
-            {
-                Assert.All(cache.GetAll<Faction>(), f => Assert.NotNull(f.Doctrine));
-                Assert.Equal(EngageOn.Trespass, cache.GetAll<Faction>().Single(f => f.Name == "Zhestokost").Doctrine.EngageOn);
-                cache.Upsert(new Faction { Name = "Pirates" });
-                DoctrineCatalog.Run(cache, apply: true, new StringWriter());
-                Assert.Equal(8f, cache.GetAll<Faction>().Single(f => f.Name == "Pirates").Doctrine.Grace);
-            }
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            foreach (var name in new[] { "Zhestokost", "Lucent Media", "Aeronautics Unlimited" }) cache.Upsert(new Faction { Name = name });
+            cache.FlushAsync().Wait();
         }
-        finally { File.Delete(path); }
+
+        var output = new StringWriter();
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+        {
+            DoctrineCatalog.Run(cache, apply: true, output);
+            cache.FlushAsync().Wait();
+        }
+
+        Assert.Contains("Pirates: no Faction record, doctrine not written", output.ToString());
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+        {
+            Assert.All(cache.GetAll<Faction>(), f => Assert.NotNull(f.Doctrine));
+            Assert.Equal(EngageOn.Trespass, cache.GetAll<Faction>().Single(f => f.Name == "Zhestokost").Doctrine.EngageOn);
+            cache.Upsert(new Faction { Name = "Pirates" });
+            DoctrineCatalog.Run(cache, apply: true, new StringWriter());
+            Assert.Equal(8f, cache.GetAll<Faction>().Single(f => f.Name == "Pirates").Doctrine.Grace);
+        }
     }
 }

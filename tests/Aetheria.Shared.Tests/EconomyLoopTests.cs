@@ -206,7 +206,7 @@ public sealed class EconomyLoopTests
         Assert.DoesNotContain("gear:bare", EconomyBalance.Prices(f.Cache, out _).Keys);
     }
 
-    private static string Root => RunStartTests.FindRepoRoot();
+    private static string Root => TestCatalog.FindRepoRoot();
 
     // The price the catalog authors for a simple commodity of that name.
     private static int PriceOf(string name)
@@ -371,7 +371,7 @@ public sealed class EconomyLoopTests
     public void BalanceLoopPrintsTheLoopAndTheLaddersAndLetsTheirFaultsFailTheCommand()
     {
         using var db = AetherDb.OpenShipped();
-        var settings = AuthoredSettings.Load(db.Root).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var report = EconomyLoop.Report(db.Cache, settings, new[] { Sample(7, 100, 100, 0, 60) });
         var plain = new StringWriter();
         EconomyCommand.Balance(db.Cache, settings.EconomyWageSpread, plain);

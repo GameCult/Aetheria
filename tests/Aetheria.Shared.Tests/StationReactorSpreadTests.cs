@@ -9,17 +9,17 @@ using Xunit;
 // design role, and a role missing or left at the unauthored default draws a flat .5 / .15 instead of the maker's spread.
 public sealed class StationReactorSpreadTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-station-spread-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-station-spread-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public StationReactorSpreadTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     // Read the way the mint does (ItemManager.Mint): the product's own Roles, matched by role name.
     [Fact]
     public void ShippedStationReactorProductsCarryTheirSourcesSpread()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         FactionProductData Find(string name, string maker) =>
             products.Single(p => p.Name == name && cache.Get(p.Manufacturer)?.ShortName == maker);

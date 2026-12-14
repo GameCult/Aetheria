@@ -858,10 +858,7 @@ public sealed class ShipRigTests : IDisposable
     [Fact]
     public void EveryShippedHullThatNamesARigPassesTheJudge()
     {
-        var path = Path.Combine(_directory.Path, "shipped.cc");
-        File.Copy(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
-        using var catalog = new CultCache(TestCatalog.Registry());
-        catalog.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
+        using var catalog = TestCatalog.OpenReadOnly(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"));
         var hulls = catalog.GetAll<ItemData>().OfType<HullData>().ToArray();
         Assert.NotEmpty(hulls);
         foreach (var hull in hulls.Where(hull => hull.Visual.IsSet()))

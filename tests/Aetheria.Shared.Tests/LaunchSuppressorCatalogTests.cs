@@ -30,7 +30,7 @@ public sealed class LaunchSuppressorCatalogTests
     // The recipe is RestoredHullsTests.BuildThrustedShip's; the suppressor takes the first free interior space, as generation does.
     internal sealed class Rig : IDisposable
     {
-        public readonly CultCache Cache = RestoredHullsTests.OpenCatalog();
+        public readonly CultCache Cache = TestCatalog.OpenReadOnly();
         public readonly Ship Ship;
         public readonly EquippedItem Suppressor;
         public readonly LaunchSuppressorData Data;
@@ -41,7 +41,7 @@ public sealed class LaunchSuppressorCatalogTests
             var hull = Cache.GetByName<HullData>(hullName);
             var design = Design(Cache, designName);
             Data = LaunchSuppressorCatalogTests.Data(design);
-            var settings = RestoredHullsTests.Settings();
+            var settings = TestCatalog.Settings();
             var ledger = new ProvenanceLedger();
             var suppressorLot = hull.Hardpoints.Count + 2;
             for (var i = 1; i <= suppressorLot; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = .5f };
@@ -139,7 +139,7 @@ public sealed class LaunchSuppressorCatalogTests
     private sealed class Observer : IDisposable
     {
         private readonly Rig _rig;
-        private readonly float _threshold = RestoredHullsTests.Settings().TargetDetectionInfoThreshold;
+        private readonly float _threshold = TestCatalog.Settings().TargetDetectionInfoThreshold;
 
         public Observer() => _rig = new Rig("Longinus", MildName, sensorName: SensorName);
 

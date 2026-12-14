@@ -9,7 +9,6 @@ using System.Linq;
 using System.Reflection;
 using CultMath;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using UniRx;
 using Xunit;
 using static CultMath.math;
@@ -2281,40 +2280,26 @@ public sealed class BlastAndFuseTests : CombatFixture
     [Fact]
     public void WeaponFuseAndBlastRadiusRoundTripThroughAWrittenCatalog()
     {
-        var src = TestCatalog.Repo;
         var fuseValues = new WeaponFuse?[] { null, WeaponFuse.Contact, WeaponFuse.Proximity, WeaponFuse.Delayed };
         var radiusValues = new float?[] { null, 0f, 12.5f };
 
         foreach (var fuse in fuseValues)
         foreach (var radius in radiusValues)
         {
-            var tmp = Path.Combine(Temp.Path, "roundtrip-" + Guid.NewGuid().ToString("N") + ".cc");
-            File.Copy(src, tmp);
-            try
+            using var dir = new TempDirectory("roundtrip-");
+            using (var writeCache = TestCatalog.OpenCopy(dir.Path, withRunStore: false))
             {
-                {
-                    var cache = TestCatalog.OpenReadOnly(tmp, out _);
-                    cache.Dispose();
-                }
-                var writeCache = new CultCache(TestCatalog.Registry());
-                writeCache.AddBackingStore(new SingleFileMessagePackBackingStore(tmp, false), AetheriaStores.CatalogTypes);
                 var w = writeCache.GetAll<WeaponItemData>().OrderBy(x => x.Name).First();
                 w.Fuse = fuse;
                 w.BlastRadius = radius;
                 writeCache.Upsert(w);
                 writeCache.FlushAsync().Wait();
-                writeCache.Dispose();
+            }
 
-                var readCache = TestCatalog.OpenReadOnly(tmp, out _);
-                var reopened = readCache.GetAll<WeaponItemData>().OrderBy(x => x.Name).First();
-                Assert.Equal(fuse, reopened.Fuse);
-                Assert.Equal(radius, reopened.BlastRadius);
-                readCache.Dispose();
-            }
-            finally
-            {
-                File.Delete(tmp);
-            }
+            using var readCache = TestCatalog.OpenReadOnly(Path.Combine(dir.Path, "Aetheria.cc"), out _);
+            var reopened = readCache.GetAll<WeaponItemData>().OrderBy(x => x.Name).First();
+            Assert.Equal(fuse, reopened.Fuse);
+            Assert.Equal(radius, reopened.BlastRadius);
         }
     }
 

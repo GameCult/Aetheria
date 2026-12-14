@@ -9,7 +9,7 @@ public sealed class MineLauncherCatalogTests
     [Fact]
     public void TheShippedCatalogHasAMineLauncherThatLaysMines()
     {
-        var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var launcher = Assert.Single(cache.GetAll<GearData>().OfType<WeaponItemData>(), item => item.Name == "Mine Launcher");
 
         Assert.Equal(HardpointType.Launcher, launcher.HardpointType);

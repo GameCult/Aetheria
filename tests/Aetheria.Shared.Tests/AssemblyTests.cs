@@ -251,28 +251,22 @@ public sealed class AssemblyTests
     public void HullPartsRoundTripThroughTheShipFile()
     {
         var ship = Fixture();
-        var path = Path.Combine(Path.GetTempPath(), $"aeth-part-rt-{Guid.NewGuid():N}.cc");
-        try
+        using var dir = new TempDirectory("aeth-part-rt-");
+        var path = Path.Combine(dir.Path, "ship.cc");
+        using (var cache = ShipAuthoringStore.Open(path, writable: true))
         {
-            using (var cache = ShipAuthoringStore.Open(path, writable: true))
-            {
-                ShipAuthoringStore.Write(cache, ship.Hull, ship.Visual);
-                cache.FlushAsync().GetAwaiter().GetResult();
-            }
+            ShipAuthoringStore.Write(cache, ship.Hull, ship.Visual);
+            cache.FlushAsync().GetAwaiter().GetResult();
+        }
 
-            var (hull, visual, _) = ShipAuthoringStore.Load(path);
-            ShipAuthoringStore.Validate(hull, visual);
-            var read = Assert.Single(hull.Parts);
-            Assert.Equal("A", read.Id);
-            Assert.Equal(25f, read.Armor);
-            Assert.Equal(30f, read.Slew);
-            Assert.Equal(2, read.Hardpoints.Count);
-            Assert.Equal(1f, read.SchematicBasis.CellSize);
-        }
-        finally
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
+        var (hull, visual, _) = ShipAuthoringStore.Load(path);
+        ShipAuthoringStore.Validate(hull, visual);
+        var read = Assert.Single(hull.Parts);
+        Assert.Equal("A", read.Id);
+        Assert.Equal(25f, read.Armor);
+        Assert.Equal(30f, read.Slew);
+        Assert.Equal(2, read.Hardpoints.Count);
+        Assert.Equal(1f, read.SchematicBasis.CellSize);
     }
 
     [Fact]

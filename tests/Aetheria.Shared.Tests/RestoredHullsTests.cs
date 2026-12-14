@@ -22,44 +22,6 @@ using Random = CultMath.Random;
 // thrust allocator -- proof of the restored content, not of a controller this cut does not touch.
 public sealed class RestoredHullsTests
 {
-    // Soul's finding #1 (this cut's fix batch 3): a hand-set GameplaySettings fixture left thermal radiation and
-    // conduction at their bare-class defaults (1/1/1) against the shipped 3 / 1e-8 / 0.01
-    // (Assets/Resources/Settings.asset), so equipped parts froze toward 0 K, performance collapsed to 0 from
-    // cold, and TorqueMultiplier defaulting to 0 on top of that made every thruster's yaw contribution silently
-    // zero (Thruster.Column applies Torque*Thrust*TorqueMultiplier/Mass) -- velocity moved but Direction never
-    // turned, which looks exactly like a content defect instead of a fixture gap. AuthoredSettings
-    // (tools/AetherDb/AuthoredSettings.cs) is the same headless YAML reader tools/AetherDb already uses to
-    // inspect Settings.asset outside Unity; this loads the real GameplaySettings the same way instead of
-    // hand-copying its fields a second time.
-    internal static GameplaySettings Settings() => TestCatalog.Settings();
-
-    // The authored settings with the global thrust tuning at 1 (GameplaySettings.ThrustScale, 0.1 in play): tests that pin
-    // what a thruster, a hull or a brain does read the gear's own thrust, so a retune of the knob does not move them.
-    internal static GameplaySettings PinnedFlight(GameplaySettings settings) => TestCatalog.PinnedFlight(settings);
-
-    // Same composition TestCatalog.OpenReadOnly uses: a registry scoped to the shipped
-    // assembly's own [CultDocument] types, so this test's own process-wide type registration never pollutes the
-    // real catalog's validation the way the shared, AppDomain-scanning CultCache() default would.
-    private static CultCache OpenReadOnlyRealCatalog(string catalogPath)
-    {
-        var registry = TestCatalog.Registry();
-        var cache = new CultCache(registry);
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalogPath, true), AetheriaStores.CatalogTypes);
-        return cache;
-    }
-
-    internal static string FindRepoRoot() => TestCatalog.FindRepoRoot();
-
-    internal static CultCache OpenCatalog() => OpenReadOnlyRealCatalog(TestCatalog.Repo);
-    internal static CultCache OpenCatalogWithFixtures() => OpenReadOnlyRealCatalog(TestCatalog.RepoWithFixtures);
-
-    // Shared cast-galaxy construction settings (Assets/Resources/Settings.asset's own values), factored out
-    // so every test that needs a real cast Galaxy -- not just EntranceZoneAlwaysGetsADockedStationAcrossSeeds
-    // -- builds it the same way instead of re-inlining the same ~20 fields.
-    internal static PlanetSettings AuthoredPlanetSettings() => TestCatalog.AuthoredPlanetSettings();
-
-    internal static ZoneGenerationSettings TutorialZoneSettings() => TestCatalog.TutorialZoneSettings();
-
     // A station's orbit is a copy of its source planet's own (Parent, Distance) (ZoneGenerator.CreateLagrangeOrbit),
     // so it always matches that one planet. It matches MORE than one planet only when the source planet shares its
     // distance with a sibling under the same parent -- exactly what ZoneGenerator's potentialLagrangePoints filter
@@ -118,13 +80,13 @@ public sealed class RestoredHullsTests
 
     private static (uint seed, string zoneName) ScanForNoLagrangeCandidateZone(CultCache cache)
     {
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
         for (var seed = 1u; seed <= 64u; seed++)
         {
             var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
             foreach (var zone in galaxy.Zones.Where(z => !ReferenceEquals(z, galaxy.Entrance)))
             {
-                var orbits = ParentedPlanetOrbits(cache, ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.None, ambient: false));
+                var orbits = ParentedPlanetOrbits(cache, ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.None, ambient: false));
                 if (orbits.Length > 0 && !HasGenuineLagrangeCandidate(orbits)) return (seed, zone.Name);
             }
         }
@@ -136,9 +98,7 @@ public sealed class RestoredHullsTests
     // catalog-only cache has no home for them. A scratch run file, deleted after the seed that used it.
     private static CultCache OpenReadOnlyRealCatalogWithScratchRun(string catalogPath, string runPath)
     {
-        var registry = TestCatalog.Registry();
-        var cache = new CultCache(registry);
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalogPath, true), AetheriaStores.CatalogTypes);
+        var cache = TestCatalog.OpenReadOnly(catalogPath);
         cache.AddBackingStore(new SingleFileMessagePackBackingStore(runPath), AetheriaStores.RunTypes);
         return cache;
     }
@@ -152,11 +112,11 @@ public sealed class RestoredHullsTests
     [Fact]
     public void EveryAssetReferenceResolvesToAMetaGuid()
     {
-        var assetGuids = new HashSet<string>(Directory.EnumerateFiles(Path.Combine(FindRepoRoot(), "Assets"), "*.meta", SearchOption.AllDirectories)
+        var assetGuids = new HashSet<string>(Directory.EnumerateFiles(Path.Combine(TestCatalog.FindRepoRoot(), "Assets"), "*.meta", SearchOption.AllDirectories)
             .Select(f => File.ReadLines(f).FirstOrDefault(l => l.StartsWith("guid: "))?.Substring("guid: ".Length).Trim())
             .Where(g => g != null));
 
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var missing = new List<string>();
         // A hull names one body (ShipAuthoringStore.RequireOneBody): a Unity prefab, or a mod ship's visual record, which
         // must be in the catalog under its own mod-ship key.
@@ -190,12 +150,12 @@ public sealed class RestoredHullsTests
     [InlineData("Djinni")]
     public void EveryThrusterHardpointAcceptsACatalogThrusterAtItsOwnPosition(string name)
     {
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var hull = cache.GetByName<HullData>(name);
         var thrusterDesigns = cache.GetAll<GearData>().Where(g => g.Hardpoint == HardpointType.Thruster).ToArray();
         Assert.NotEmpty(thrusterDesigns);
 
-        var settings = Settings();
+        var settings = TestCatalog.Settings();
         var ledger = new ProvenanceLedger();
         for (var i = 1; i <= hull.Hardpoints.Count + 1; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = .5f };
         var items = new ItemManager(1u, cache, ledger, settings, _ => { });
@@ -221,7 +181,7 @@ public sealed class RestoredHullsTests
     [Fact]
     public void EveryShippedShipHullHasATopSpeed()
     {
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ships = LoadoutGenerator.SoldHulls(cache).Where(h => h.HullType == HullType.Ship).OrderBy(h => h.Name, StringComparer.Ordinal).ToArray();
         Assert.Equal(new[] { "Djinni", "Longinus" }, ships.Select(h => h.Name));
         foreach (var hull in ships)
@@ -249,7 +209,7 @@ public sealed class RestoredHullsTests
         var hull = cache.GetByName<HullData>(name);
         var thrusterDesigns = cache.GetAll<GearData>().Where(g => g.Hardpoint == HardpointType.Thruster).ToArray();
 
-        var settings = Settings();
+        var settings = TestCatalog.Settings();
         var ledger = new ProvenanceLedger();
         for (var i = 1; i <= hull.Hardpoints.Count + 1; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = .5f };
         var items = new ItemManager(1u, cache, ledger, settings, _ => { });
@@ -296,7 +256,7 @@ public sealed class RestoredHullsTests
     [InlineData("Djinni")]
     public void RestoredHullMovesAndTurnsUnderMovementAndTurn(string name)
     {
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = BuildThrustedShip(cache, name);
         var zone = ship.Zone;
 
@@ -329,15 +289,15 @@ public sealed class RestoredHullsTests
     [Fact]
     public void EntranceZoneAlwaysGetsADockedStationAcrossSeeds()
     {
-        var zoneSettings = TutorialZoneSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
         var sawGenuineLagrangeOrbit = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
             WithCatalogAndRun(cache =>
             {
                 var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
-                var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+                var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
+                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var dockedStation = pack.Entities.OfType<OrbitalEntityPack>()
                     .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
@@ -353,15 +313,15 @@ public sealed class RestoredHullsTests
     [Fact]
     public void EntranceStationSitsOnAGenuineLagrangeOrbitWheneverOneExists()
     {
-        var zoneSettings = TutorialZoneSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
         var sawGenuineCandidate = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
             WithCatalogAndRun(cache =>
             {
                 var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
-                var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+                var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
+                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var planetOrbits = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Where(o => o.Parent.IsSet()).ToArray();
                 var hasGenuineCandidate = planetOrbits.Any(o => planetOrbits.Count(c => c.Parent.Key.Equals(o.Parent.Key) && abs(c.Distance - o.Distance) < .1f) == 1);
@@ -381,30 +341,30 @@ public sealed class RestoredHullsTests
     public void ThrowReachableWithAuthoredSettings() => WithCatalogAndRun(cache =>
     {
         var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
 
-        var zoneSettings = TutorialZoneSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
         zoneSettings.RosetteProbability = 0;
         zoneSettings.MassFloor = 1e9f;
         zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 0, Maximum = 0 };
 
         Assert.Throws<InvalidOperationException>(() =>
-            ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any));
+            ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any));
     });
 
     [Fact]
     public void MultiRootEntranceStationOrbitsAreAlwaysParentedWithPositiveDistance() => WithCatalogAndRun(cache =>
     {
         var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
 
-        var zoneSettings = TutorialZoneSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
         zoneSettings.RosetteProbability = 1;
         zoneSettings.SubZoneCount = new ExponentialLerp { Exponent = 1, Minimum = 8, Maximum = 8 };
         zoneSettings.SatelliteCreationProbability = 0;
         zoneSettings.BinaryCreationProbability = 0;
 
-        var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+        var pack = ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
         var roots = pack.Planets.Select(p => cache.Get(cache.Get(p).Orbit)).Count(o => !o.Parent.IsSet());
         Assert.True(roots > 1);
@@ -423,15 +383,15 @@ public sealed class RestoredHullsTests
     [Fact]
     public void EntranceStationPhaseDiffersFromEveryPlanetAtItsOwnDistanceAcrossSeeds()
     {
-        var zoneSettings = TutorialZoneSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
         var checkedAny = false;
         for (uint seed = 1; seed <= 25; seed++)
         {
             WithCatalogAndRun(cache =>
             {
                 var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed);
-                var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+                var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
+                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
                 var dockedStation = pack.Entities.OfType<OrbitalEntityPack>()
                     .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
@@ -459,9 +419,9 @@ public sealed class RestoredHullsTests
     //
     // Cut 1 fix batch 3 (Soul's finding #1): the comment this replaces claimed the run went "long enough to
     // approach its drag/thrust balance well past 100" while forcing OverrideShutdown on the hull and both
-    // firing thrusters for the whole scenario -- a fixture compensating for RestoredHullsTests.Settings() (then
+    // firing thrusters for the whole scenario -- a fixture compensating for TestCatalog.Settings() (then
     // hand-set, thermal radiation/conduction frozen at 1/1/1 against the shipped 3 / 1e-8 / 0.01) making every
-    // part freeze toward 0 K and shut down within about a second on real physics. Settings() now loads the real
+    // part freeze toward 0 K and shut down within about a second on real physics. TestCatalog.Settings() now loads the real
     // GameplaySettings (AuthoredSettings, above), so OverrideShutdown is no longer needed to keep the ship
     // flying: a real, unforced Longinus holds thrust (and the hull's own VelocityLimit) running well past the
     // window this test drives.
@@ -482,9 +442,9 @@ public sealed class RestoredHullsTests
     {
         const float LegacyTopSpeed = 100f; // Longinus's legacy-record TopSpeed (100..100)
 
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var hull = cache.GetByName<HullData>("Longinus");
-        var settings = Settings();
+        var settings = TestCatalog.Settings();
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         // ItemManager.Random defaults to a DateTime.Now-seeded instance; without pinning it here, the item
         // qualities LoadoutGenerator/EntitySerializer roll through it (not through the `random` below, which
@@ -527,10 +487,10 @@ public sealed class RestoredHullsTests
     [InlineData("Djinni")]
     public void LoadoutGeneratorFillsEveryThrusterHardpointAcrossSeeds(string name)
     {
-        using var cache = OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var hull = cache.GetByName<HullData>(name);
         var thrusterHardpoints = hull.Hardpoints.Where(h => h.Type == HardpointType.Thruster).ToArray();
-        var settings = Settings();
+        var settings = TestCatalog.Settings();
 
         for (uint seed = 1; seed <= 10; seed++)
         {
@@ -612,8 +572,8 @@ public sealed class RestoredHullsTests
     {
         var (seed, zoneName) = NoLagrangeCandidateZone();
         var galaxy = BuildGalaxyWithForcedEntrance(cache, seed, zoneName);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
+        var pack = ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
 
         var station = pack.Entities.OfType<OrbitalEntityPack>()
             .FirstOrDefault(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station && e.DockingBays.Length > 0);
@@ -642,10 +602,10 @@ public sealed class RestoredHullsTests
     public void EntranceOverrideDoesNotLeakToOtherTutorialZonesOrNonTutorialGames() => WithCatalogAndRun(cache =>
     {
         var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
 
         int StationCount(GalaxyZone zone, IReadOnlyList<EntranceStationOrder> entranceStations) =>
-            ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations)
+            ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, zone, entranceStations)
                 .Entities.OfType<OrbitalEntityPack>()
                 .Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
 
@@ -659,9 +619,9 @@ public sealed class RestoredHullsTests
     public void ForcedTutorialEntranceStationDoesNotInflateEnemyCount() => WithCatalogAndRun(cache =>
     {
         var galaxy = new Galaxy(TestCasts.Wide, TestCasts.Background, cache, _ => { }, null, seed: 1u);
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
 
-        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
+        var pack = ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, galaxy.Entrance, entranceStations: EntranceStationOrder.Any);
         var stationCount = pack.Entities.OfType<OrbitalEntityPack>().Count(e => (cache.Get(e.Hull.Data) as HullData)?.HullType == HullType.Station);
         var nearestFaction = galaxy.Factions.MinBy(f => galaxy.HomeZones[f].Distance[galaxy.Entrance]);
         var enemyShipCount = pack.Entities.OfType<ShipPack>().Count(s => cache.Get(s.Faction) == nearestFaction);
@@ -726,8 +686,8 @@ public sealed class RestoredHullsTests
         var zone = galaxy.Zones.Single(z => z.Name == zoneName);
         Assert.NotSame(galaxy.Entrance, zone);
 
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), Settings(), _ => { });
-        var pack = ZoneGenerator.GenerateZone(items, TutorialZoneSettings(), AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.Settings(), _ => { });
+        var pack = ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
 
         Assert.False(HasGenuineLagrangeCandidate(ParentedPlanetOrbits(cache, pack)));
         var dealt = StationDeck.Deal(galaxy, cache)[Array.IndexOf(galaxy.Zones, zone)].Length;

@@ -24,7 +24,7 @@ public sealed class CatalogResaveTests : IDisposable
     private string Stored => System.IO.Path.Combine(_directory.Path, "probe.cc");
 
     public CatalogResaveTests() =>
-        File.Copy(System.IO.Path.Combine(RunStartTests.FindRepoRoot(), "tests", "fixtures", "catalog-resave", "probe-v1.cc"), Stored);
+        File.Copy(System.IO.Path.Combine(TestCatalog.FindRepoRoot(), "tests", "fixtures", "catalog-resave", "probe-v1.cc"), Stored);
 
     public void Dispose() => _directory.Dispose();
 
@@ -78,7 +78,7 @@ public sealed class CatalogResaveTests : IDisposable
     public void TheShippedCatalogIsAlreadyCurrent()
     {
         var copy = System.IO.Path.Combine(_directory.Path, "Aetheria.cc");
-        File.Copy(System.IO.Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"), copy);
+        File.Copy(System.IO.Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), copy);
         using var cache = AetheriaStores.Open(copy, catalogWritable: true, registry: TestCatalog.Registry());
         var output = new StringWriter();
         Assert.Equal(0, CatalogResaveCommand.Run(cache, apply: true, output));

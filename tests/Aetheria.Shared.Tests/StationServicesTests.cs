@@ -10,14 +10,14 @@ using Xunit;
 // authored gameplay settings, so the defaults a Settings.asset without the new fields keeps are the ones tested.
 public sealed class StationServicesTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationservices-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-stationservices-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly Zone _zone;
 
     public StationServicesTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         var shape = new Shape(5, 5);
@@ -60,7 +60,7 @@ public sealed class StationServicesTests : IDisposable
         }, RecipeData.KeyOf(_cache.RefOf<ItemData>(bar).Key));
         _cache.FlushAsync().Wait();
 
-        var settings = AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         _items = new ItemManager(1u, _cache, new ProvenanceLedger(), settings, _ => { });
         _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
     }
@@ -68,7 +68,7 @@ public sealed class StationServicesTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private EquippableItem Mint(string design, float? durability = null)

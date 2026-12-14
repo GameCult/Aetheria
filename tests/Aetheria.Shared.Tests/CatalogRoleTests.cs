@@ -41,7 +41,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void ShippedCatalogRolesAreLive()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var broken = new List<string>();
         foreach (var design in cache.GetAll<EquippableItemData>().OrderBy(i => i.Name, StringComparer.Ordinal))
@@ -92,7 +92,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void EveryShippedProductHasAMaker()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var makerless = cache.GetAll<FactionProductData>().Where(p => cache.Get(p.Manufacturer) == null).Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
         Assert.True(makerless.Length == 0, "products with no maker: " + string.Join(", ", makerless));
     }
@@ -102,7 +102,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void EveryProductCarriesABrand()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var unbranded = cache.GetAll<EquippableItemData>().Where(design => design is not HullData)
             .Where(design => products.Any(p => p.Design.Key.Equals(cache.RefOf(design).Key) && p.Name == design.Name))
@@ -114,7 +114,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void NoDesignTextNamesAProduct()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var productNames = cache.GetAll<FactionProductData>().Select(p => p.Name).Where(n => n.Length > 3).ToHashSet();
         var branded = cache.GetAll<EquippableItemData>().Where(design => design is not HullData && design.Description != null)
             .Where(design => productNames.Any(n => design.Description.Contains(n)))
@@ -127,7 +127,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void NoProductTextIsAnAuthoringNote()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         string[] notes = { Program.AuthoringNote.Trim(), "[TODO]", "subsidiary plight" };
         var noted = products.Where(p => p.Description != null && notes.Any(n => p.Description.Contains(n))).Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
@@ -150,7 +150,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void TheCatalogCarriesSensorStats()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         string MakerOf(FactionProductData p) => cache.Get(p.Manufacturer).ShortName;
         var sensors = cache.GetAll<EquippableItemData>().Where(d => d.Behaviors.OfType<SensorData>().Any()).ToArray();
@@ -202,7 +202,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void ASensorsInterceptFactorIsDerivedFromItsEmissionDiscipline()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var sensors = cache.GetAll<EquippableItemData>().Where(d => d.Behaviors.OfType<SensorData>().Any()).ToArray();
         Assert.NotEmpty(sensors);
         float Alpha(EquippableItemData design, float discipline) =>

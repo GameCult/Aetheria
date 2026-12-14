@@ -12,14 +12,14 @@ using Xunit;
 // Each test gets its own temp directory holding a catalog built through Open(catalogWritable: true).
 public sealed class AetheriaStoresTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stores-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-stores-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private string Run => Path.Combine(_root, "run.cc");
     private string Player => Path.Combine(_root, "player.cc");
 
     public AetheriaStoresTests()
     {
-        Directory.CreateDirectory(_root);
         using var cache = AetheriaStores.Open(Catalog, catalogWritable: true);
         cache.Upsert(new VerseGrammar { Revision = 1 });
         var faction = new Faction { Name = "Adrasteia", ShortName = "ADR", PrimaryColor = new float3(1, .5f, .25f) };
@@ -31,7 +31,7 @@ public sealed class AetheriaStoresTests : IDisposable
         cache.FlushAsync().Wait();
     }
 
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     [Fact]
     public void OpenThenFlushLeavesEveryFileByteIdentical()

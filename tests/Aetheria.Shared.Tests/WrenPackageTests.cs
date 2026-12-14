@@ -19,7 +19,7 @@ public sealed class WrenPackageTests
     [Fact]
     public void TheStarterPackageIsInTheComposedCatalogWithTheStatsOfItsLike()
     {
-        using var cache = RestoredHullsTests.OpenCatalogWithFixtures();
+        using var cache = TestCatalog.OpenReadOnly(TestCatalog.RepoWithFixtures);
         var hull = Wren(cache);
         var like = cache.GetByName<HullData>("Djinni");
         Assert.NotNull(hull);
@@ -34,7 +34,7 @@ public sealed class WrenPackageTests
     [Fact]
     public void TheStarterIsMadeButNeverOffered()
     {
-        using var cache = RestoredHullsTests.OpenCatalogWithFixtures();
+        using var cache = TestCatalog.OpenReadOnly(TestCatalog.RepoWithFixtures);
         var hull = Wren(cache);
         var product = Assert.Single(cache.GetAll<FactionProductData>(), p => p.Design.Key.Equals(ShipModCatalog.HullKey(Id)));
         Assert.Equal("Aeronautics Unlimited", cache.Get(product.Manufacturer).Name);
@@ -47,7 +47,7 @@ public sealed class WrenPackageTests
     [Fact]
     public void EveryMountTakesACatalogDesign()
     {
-        using var cache = RestoredHullsTests.OpenCatalogWithFixtures();
+        using var cache = TestCatalog.OpenReadOnly(TestCatalog.RepoWithFixtures);
         var designs = cache.GetAll<EquippableItemData>().ToArray();
         var bare = Wren(cache).Hardpoints.Where(hardpoint => !designs.Any(hardpoint.Takes)).Select(hardpoint => $"{hardpoint.Transform} ({hardpoint.Type})").ToArray();
         Assert.Empty(bare);
@@ -56,7 +56,7 @@ public sealed class WrenPackageTests
     [Fact]
     public void TheStarterFliesUnderThrust()
     {
-        using var cache = RestoredHullsTests.OpenCatalogWithFixtures();
+        using var cache = TestCatalog.OpenReadOnly(TestCatalog.RepoWithFixtures);
         var ship = RestoredHullsTests.BuildThrustedShip(cache, "Wren");
         var start = ship.Velocity;
         ship.MovementDirection = float2(0, 1);

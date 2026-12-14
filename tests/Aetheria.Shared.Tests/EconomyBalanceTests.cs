@@ -169,7 +169,7 @@ public sealed class EconomyBalanceTests
     [Fact]
     public void ShippedCatalogBalanceListsTheMaterializedChain()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var report = EconomyBalance.Balance(cache);
         var expected = cache.GetAll<RecipeData>().Count(r => cache.Get(r.Output) != null && r.OutputCount > 0 && float.IsFinite(r.Cycle));
         Assert.Equal(expected, report.Links.Count);

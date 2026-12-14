@@ -31,15 +31,9 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         {
             for (uint seed = first; seed <= last; seed++)
             {
-                var dir = Path.Combine(_worlds.Root, $"galaxy{seed}");
-                Directory.CreateDirectory(dir);
-                var catalog = Path.Combine(dir, "Aetheria.cc");
-                File.Copy(TestCatalog.Repo, catalog);
-                var cache = new CultCache(TestCatalog.Registry());
+                var cache = TestCatalog.OpenCopy(Path.Combine(_worlds.Root, $"galaxy{seed}"));
                 _worlds.Caches.Add(cache);
-                cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-                cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
-                var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+                var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
                 var galaxy = new Galaxy(TestCasts.Wide,
                     authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
                     cache, _ => { }, null, seed);
@@ -242,7 +236,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
     // (wide) keeps whole. No rosette or binary: a bodyless node's own mass is renormalised with the rest.
     private static IEnumerable<(uint Seed, GeneratorPlanet[] Tight, GeneratorPlanet[] Wide)> TightAndWideTrees(float mass)
     {
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         var zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
         var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
         zoneSettings.RosetteProbability = 0;
@@ -426,7 +420,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
     [Fact]
     public void ANarrowAuthoredBeltKeepsItsWidth()
     {
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<ZoneGenerationSettings>("ZoneSettings").AsteroidBeltWidth;
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot()).Read<ZoneGenerationSettings>("ZoneSettings").AsteroidBeltWidth;
         using var narrow = new Zones(1, 3, z => z.AsteroidBeltWidth = new ExponentialCurve
             { Exponent = authored.Exponent, Multiplier = authored.Multiplier * .02f, Constant = authored.Constant * .02f });
         int belts = 0, filled = 0;
@@ -452,14 +446,12 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         return node;
     }
 
-    internal static PlanetSettings AuthoredPlanetSettings() => AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
-
     // Two belts side by side under one parent (production never draws them; follow-up belt-after-belt-edge-pin): the second
     // belt's slot starts a sibling spacing outside the first belt's outer edge, not its rail, so their rock intervals keep a spacing.
     [Fact]
     public void AdjacentBeltsKeepTheirSpacing()
     {
-        var settings = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<ZoneGenerationSettings>("ZoneSettings");
+        var settings = AuthoredSettings.Load(TestCatalog.FindRepoRoot()).Read<ZoneGenerationSettings>("ZoneSettings");
         // Wider than any slot, so each belt fills its slot and the second's inner edge is the slot's inner bound.
         settings.AsteroidBeltWidth = new ExponentialCurve { Exponent = 1f, Multiplier = 0f, Constant = 1e7f };
         var root = new GeneratorPlanet { Mass = 1e5f };
@@ -468,7 +460,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         var second = Body(root, 0f);
         Body(root, 100f, .5f);
         foreach (var belt in new[] { first, second }) { belt.Belt = true; belt.Settings = settings; }
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), 1e6f, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), 1e6f, float.PositiveInfinity);
         Assert.True(root.Children.Contains(first) && root.Children.Contains(second), "a belt folded");
         Assert.True(first.Distance < second.Distance, "the belts swapped order");
         Assert.True(first.BeltHalfWidth > 0 && second.BeltHalfWidth > 0, "a belt collapsed to a line");
@@ -488,7 +480,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         const float radius = 1e6f;
         var root = new GeneratorPlanet { Empty = true };
         var members = new[] { Body(root, 100f, 0, true), Body(root, 100f, .5f, true) };
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), radius, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), radius, float.PositiveInfinity);
         Assert.True(root.Empty && root.Children.Count == 2, "the ring folded into its node");
         foreach (var member in members)
             Assert.True(Math.Abs(member.Distance - .375f * radius) <= 1e-4f * radius, $"a ring member sits at {member.Distance}, not {.375f * radius}");
@@ -501,7 +493,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
     [InlineData(true)]
     public void ARingIsJudgedOnItsMembersSettledMasses(bool heavyGrows)
     {
-        var settings = AuthoredPlanetSettings();
+        var settings = TestCatalog.AuthoredPlanetSettings();
         const float mass = 1000f;
         var ringDistance = RocheMargin * settings.RocheLimit.Evaluate(mass) * 1.02f;
         var root = new GeneratorPlanet { Empty = true };
@@ -530,7 +522,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
             Body(member, 50f, 0, true);
             Body(member, 50f, .5f, true);
         }
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), radius, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), radius, float.PositiveInfinity);
         Assert.True(root.Empty && root.Children.Count == 2, "the ring folded into its node or lost a member");
         foreach (var member in new[] { a, b })
         {
@@ -554,7 +546,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         Body(bodyless, 300f, .5f, true);
         var body = Body(root, 100f, .5f, true);
         var outer = Body(root, 150f);
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), 1e8f, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), 1e8f, float.PositiveInfinity);
         Assert.True(root.Empty && root.Children.Count == 2 && !root.Children.Contains(outer), "the non-ring child did not fold out of the ring's way");
         Assert.True(Math.Abs(Total(root) - 850f) <= 1e-3f, $"the tree holds {Total(root)} of 850: a folded family's mass was lost");
         Assert.True(body.Mass == 100f, "the child folded into the lighter member, not the bodyless one whose family outweighs it");
@@ -568,7 +560,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
     [InlineData(1.02f, true)]
     public void ARingIsJudgedOnABodylessMembersFamily(float clearance, bool stands)
     {
-        var settings = AuthoredPlanetSettings();
+        var settings = TestCatalog.AuthoredPlanetSettings();
         settings.RocheLimit = new ExponentialCurve { Exponent = 2f, Multiplier = 1f, Constant = 0f };
         var ringDistance = clearance * RocheMargin * settings.RocheLimit.Evaluate(9000f);
         var root = new GeneratorPlanet { Empty = true };
@@ -588,7 +580,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         var child = Body(root, 500f);
         Body(child, 50f);
         Body(root, 700f);
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), 1e8f, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), 1e8f, float.PositiveInfinity);
         Assert.True(child.Children.All(c => c.Distance > 0), "a child's satellite was left at its centre, unsettled");
     }
 
@@ -602,7 +594,7 @@ public sealed class ChildrenWithinReachTests : IClassFixture<ChildrenWithinReach
         var root = new GeneratorPlanet { Empty = true };
         var members = Enumerable.Range(0, count).Select(i => Body(root, 100f, (float) i / count, true)).ToList();
         foreach (var member in members) { Body(member, 10f); Body(member, 10f); }
-        ZoneGenerator.Place(root, AuthoredPlanetSettings(), radius, float.PositiveInfinity);
+        ZoneGenerator.Place(root, TestCatalog.AuthoredPlanetSettings(), radius, float.PositiveInfinity);
         foreach (var member in members)
         {
             Assert.True(root.Children.Count == count && member.Children.Count == 2, "a ring member or its children folded");

@@ -24,7 +24,7 @@ public sealed class ConsumablesFirstSetTests
     // production lot path with the given quality per role.
     private sealed class Run : IDisposable
     {
-        public readonly CultCache Cache = RestoredHullsTests.OpenCatalog();
+        public readonly CultCache Cache = TestCatalog.OpenReadOnly();
         public readonly Ship Ship;
         public readonly Zone Zone;
 

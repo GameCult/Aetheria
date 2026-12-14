@@ -28,7 +28,7 @@ public sealed class SteeringTests
     [Fact]
     public void TowardIsZeroOnTheHeading()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
 
         Assert.Equal(0f, Steering.Toward(ship, ship.Direction));
@@ -39,7 +39,7 @@ public sealed class SteeringTests
     [Fact]
     public void TowardTurnsClockwiseForAStarboardHeading()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
 
         var expected = sqrt(sin(radians(45f)));
@@ -50,7 +50,7 @@ public sealed class SteeringTests
     [Fact]
     public void AHeadingBehindStillTurns()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
 
         Assert.Equal(1f, Steering.Toward(ship, -ship.Direction)); // exactly astern: no lateral component, so +1
@@ -61,7 +61,7 @@ public sealed class SteeringTests
     [Fact]
     public void ANonFiniteHeadingHoldsCourse()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
 
         foreach (var heading in new[] { float2.zero, float2(float.NaN, 1), float2(1, float.NaN), float2(float.PositiveInfinity, 0) })
@@ -76,7 +76,7 @@ public sealed class SteeringTests
     [Fact]
     public void HoldAndToggleAgree()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var held = new HelmInput { Held = true };
         var latched = new HelmInput();
@@ -96,7 +96,7 @@ public sealed class SteeringTests
     [Fact]
     public void FaceAimOffFollowsTheAxis()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var helm = new HelmInput();
 
@@ -117,7 +117,7 @@ public sealed class SteeringTests
     [Fact]
     public void TheHullIgnoresTheAim()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var start = ship.Direction;
 
@@ -131,7 +131,7 @@ public sealed class SteeringTests
     [Fact]
     public void TurnRotatesThroughTheThrusters()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var clockwise = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var counter = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var dead = RestoredHullsTests.BuildThrustedShip(cache, Hull);
@@ -159,7 +159,7 @@ public sealed class SteeringTests
     [Fact]
     public void AccelerateWritesTurnNotAim()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var agent = new Agent(ship, FactionDoctrine.Default(ship.ItemManager.GameplaySettings).Combatant);
         var aim = float3(0, 0, 1);
@@ -182,7 +182,7 @@ public sealed class SteeringTests
     [Fact]
     public void AccelerateThresholdsAreExact()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var agent = new Agent(ship, FactionDoctrine.Default(ship.ItemManager.GameplaySettings).Combatant);
         Assert.Equal(float2(0, 1), ship.Direction); // starboard is +x
@@ -214,7 +214,7 @@ public sealed class SteeringTests
     [Fact]
     public void AccelerateSteersByTheVelocityError()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var agent = new Agent(ship, FactionDoctrine.Default(ship.ItemManager.GameplaySettings).Combatant);
         ship.Velocity = float2(100, 0);
@@ -232,7 +232,7 @@ public sealed class SteeringTests
     [Fact]
     public void TheBehindRuleBeginsPastNinetyDegrees()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
 
         // Either side of the 90 degree boundary: sqrt shaping at 85, full demand at 95.
@@ -252,7 +252,7 @@ public sealed class SteeringTests
     [Fact]
     public void TheActuatorsBoundATurnBeyondOne()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var one = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var three = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var minusOne = RestoredHullsTests.BuildThrustedShip(cache, Hull);
@@ -296,10 +296,10 @@ public sealed class SteeringTests
     [InlineData(-.5f)]
     public void ATurnIsThatFractionOfTheHullsTurn(float turn)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         RestoredHullsTests.FreeThrusterPower(cache);
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
-        var settings = RestoredHullsTests.Settings();
+        var settings = TestCatalog.Settings();
         const float dt = 1f / 60f;
         var thrusters = ship.Equipment.SelectMany(i => i.Behaviors).OfType<Thruster>().ToArray();
         var nose = normalize(ship.Direction);
@@ -331,7 +331,7 @@ public sealed class SteeringTests
     [Fact]
     public void AnAgentWhoseStateStopsPilotingHoldsItsHeading()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var agent = new Agent(ship, FactionDoctrine.Default(ship.ItemManager.GameplaySettings).Combatant);
         var start = ship.Direction;
@@ -377,7 +377,7 @@ public sealed class SteeringTests
     [InlineData(-45f)]
     public void MoveToAimsAtTheTargetAndTurnsTowardIt(float degrees)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var ship = RestoredHullsTests.BuildThrustedShip(cache, Hull);
         var agent = new Agent(ship, FactionDoctrine.Default(ship.ItemManager.GameplaySettings).Combatant);
         var state = new MoveToPointState(agent);

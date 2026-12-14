@@ -15,16 +15,15 @@ public sealed class SunsNeverGreenTests : IDisposable
     // Hue recovered from a float RGB wobbles by a few millionths of a turn; the band is judged with this much margin.
     private const float Slack = 1e-3f;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-sunsgreen-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-sunsgreen-");
+    private string _root => _temp.Path;
     private int _runs;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public SunsNeverGreenTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     [Theory]
@@ -172,15 +171,9 @@ public sealed class SunsNeverGreenTests : IDisposable
         _runs++;
         for (uint seed = 1; seed <= 8; seed++)
         {
-            var dir = Path.Combine(_root, $"galaxy{_runs}-{seed}");
-            Directory.CreateDirectory(dir);
-            var catalog = Path.Combine(dir, "Aetheria.cc");
-            File.Copy(TestCatalog.Repo, catalog);
-            var cache = new CultCache(TestCatalog.Registry());
+            var cache = TestCatalog.OpenCopy(Path.Combine(_root, $"galaxy{_runs}-{seed}"));
             _caches.Add(cache);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+            var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
             var tutorial = TestCasts.Wide;
             var galaxy = new Galaxy(tutorial, authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
                 cache, _ => { }, null, seed);
@@ -190,7 +183,7 @@ public sealed class SunsNeverGreenTests : IDisposable
             foreach (var zone in galaxy.Zones)
             {
                 zones++;
-                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, RestoredHullsTests.AuthoredPlanetSettings(), galaxy, zone, EntranceStationOrder.None, false);
+                var pack = ZoneGenerator.GenerateZone(items, zoneSettings, TestCatalog.AuthoredPlanetSettings(), galaxy, zone, EntranceStationOrder.None, false);
                 suns.AddRange(pack.Planets.Select(p => cache.Get(p)).OfType<SunData>());
             }
         }

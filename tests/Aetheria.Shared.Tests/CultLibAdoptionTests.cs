@@ -1,9 +1,6 @@
 using System;
-using System.IO;
 using System.Linq;
 using System.Reflection;
-using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using MessagePack;
 using Xunit;
 
@@ -28,8 +25,7 @@ public sealed class CultLibAdoptionTests
     [Fact]
     public void NoShippedGearHoldsANullBehavior()
     {
-        using var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(TestCatalog.Repo, true), AetheriaStores.CatalogTypes);
+        using var cache = TestCatalog.OpenReadOnly();
         var gear = cache.GetAll<GearData>().ToArray();
         Assert.NotEmpty(gear);
         var bad = gear.Where(g => g.Behaviors != null && g.Behaviors.Any(b => b == null)).Select(g => g.Name).ToArray();
