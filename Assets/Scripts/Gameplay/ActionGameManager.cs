@@ -302,6 +302,7 @@ public class ActionGameManager : MonoBehaviour
     {
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
         Input.Dispose();
         ConsoleController.ClearCommands();
         EntityInstance.ClearWeaponManagers();
@@ -1433,6 +1434,7 @@ public class ActionGameManager : MonoBehaviour
     {
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
         UnbindEntity();
         CurrentEntity = null;
         MainMenu.gameObject.SetActive(true);

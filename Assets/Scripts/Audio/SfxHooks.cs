@@ -37,6 +37,11 @@ public static class SfxHooks
         _sink.Emit(in sfx);
     }
 
+    public static void UpdateFlight(in FlightSfxState state)
+    {
+        _sink.UpdateFlight(in state);
+    }
+
     public static void EmitUi(SfxCue cue, float intensity = 1f)
     {
         var sfx = new SfxEvent(cue, SfxChannel.Ui, default, intensity);

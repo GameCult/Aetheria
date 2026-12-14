@@ -1104,6 +1104,7 @@ public sealed class ZoneSfxObserver : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _sink.UpdateFlight(default);
         _zoneSubs.Dispose();
         foreach (var actions in _entityDetachActions.Values)
             foreach (var action in actions)

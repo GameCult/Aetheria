@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AquaSynth.Faust;
 using GameCult.Caching;
@@ -281,5 +282,276 @@ public sealed class AudioRuntimeTests
         Assert.Contains(
             "sha256:f1526b24086c50a8e692146eb094be8ccc1802bd02285491e5648bb79ab42a4c",
             descriptor.CompatibleSchemaIds);
+    }
+
+    [Fact]
+    public async Task ConcurrentMixFramesAndDisposeStressNeverCrashesOrThrows()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""ImpactBlast"": { ""patch"": ""sfxr/explosion.aqua"", ""trim"": 0.85, ""duration"": 0.75, ""polyphony"": 2 }
+  },
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""thruster/thruster.dsp"", ""trim"": 0.5, ""controlPath"": ""/thruster/rpm"", ""minControl"": 300.0, ""maxControl"": 5400.0 }
+  }
+}");
+
+        try
+        {
+            const int iterations = 12;
+            for (int iter = 0; iter < iterations; iter++)
+            {
+                var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+                if (iter % 2 == 0)
+                {
+                    // Half the iterations wait for compile to finish so MixFrames is actively executing native Faust DSP.
+                    await engine.InitialCompilationTask;
+                    engine.Trigger(SfxCue.ImpactBlast, SfxChannel.Effects, 1f, 0f);
+                    engine.SetContinuous(new FlightSfxState(0.8f, 0f, 0f, false, false));
+                }
+
+                int stopAudio = 0;
+                Exception audioException = null;
+                var audioTask = Task.Run(() =>
+                {
+                    var buf = new float[1024 * 2];
+                    try
+                    {
+                        while (Volatile.Read(ref stopAudio) == 0)
+                        {
+                            engine.MixFrames(buf, 2);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        audioException = ex;
+                    }
+                });
+
+                // Give the audio loop a moment to be actively inside MixFrames, then dispose concurrently.
+                Thread.Sleep(4);
+                engine.Dispose();
+
+                Volatile.Write(ref stopAudio, 1);
+                await audioTask;
+
+                Assert.Null(audioException);
+            }
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task ReloadPatchAsyncWhileLongOneShotVoicePlaysDoesNotDisposeActiveVoice()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""ImpactBlast"": { ""patch"": ""sfxr/explosion.aqua"", ""trim"": 0.85, ""duration"": 0.75, ""polyphony"": 2 },
+    ""WeaponFireLaserPulse"": { ""patch"": ""sfxr/laser.aqua"", ""trim"": 0.72, ""duration"": 0.35, ""polyphony"": 2 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            // Trigger 0.75s ImpactBlast (~33075 frames, ~64 callbacks of 512 frames).
+            engine.Trigger(SfxCue.ImpactBlast, SfxChannel.Effects, 1.0f, 0.0f);
+            var buf = new float[512 * 2];
+            for (int i = 0; i < 3; i++)
+            {
+                engine.MixFrames(buf, 2);
+            }
+
+            // Reload ImpactBlast while its voice is still actively playing.
+            string replacement1 = File.ReadAllText(Path.Combine(patchesDir, "sfxr", "hit.aqua"));
+            bool ok1 = await engine.ReloadPatchAsync(SfxCue.ImpactBlast, replacement1, trim: 0.8f, durationSeconds: 0.4f, polyphony: 2);
+            Assert.True(ok1, $"First ReloadPatchAsync failed: {engine.LastError}");
+
+            // Advance 4 audio generations (exceeding RetiredAtAudioGeneration + 2), while the 0.75s voice is still active.
+            for (int i = 0; i < 4; i++)
+            {
+                engine.MixFrames(buf, 2);
+                ComputeRms(buf);
+            }
+
+            // Trigger a second reload (which calls SweepRetiredBanksLocked) while the original ImpactBlast voice is STILL playing!
+            string replacement2 = File.ReadAllText(Path.Combine(patchesDir, "sfxr", "blip.aqua"));
+            bool ok2 = await engine.ReloadPatchAsync(SfxCue.WeaponFireLaserPulse, replacement2, trim: 0.7f, durationSeconds: 0.25f, polyphony: 2);
+            Assert.True(ok2, $"Second ReloadPatchAsync failed: {engine.LastError}");
+
+            // Finish rendering the entire remaining tail of the original 0.75s voice (must not throw ObjectDisposedException).
+            float tailPeakRms = 0f;
+            for (int i = 0; i < 70; i++)
+            {
+                engine.MixFrames(buf, 2);
+                float rms = ComputeRms(buf);
+                if (rms > tailPeakRms) tailPeakRms = rms;
+            }
+            Assert.True(tailPeakRms > 0.001f, $"Expected active ImpactBlast tail to continue rendering smoothly, got peak RMS={tailPeakRms}");
+
+            // Trigger the new hot-reloaded ImpactBlast and verify it renders cleanly too.
+            engine.Trigger(SfxCue.ImpactBlast, SfxChannel.Effects, 1.0f, 0.0f);
+            engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.005f, "Expected hot-reloaded ImpactBlast to render audible PCM");
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task AllFiveContinuousSlotsSustainOverFiveSecondsAndReengageCleanly()
+    {
+        var (patchesDir, realManifestPath, faustHome, faustLib) = ResolveRuntimePaths();
+
+        // Extract the exact "continuous" section from the real Assets/StreamingAssets/AquaSynth/cue-patches.json.
+        string continuousJson;
+        using (var doc = JsonDocument.Parse(File.ReadAllText(realManifestPath)))
+        {
+            continuousJson = doc.RootElement.GetProperty("continuous").GetRawText();
+        }
+
+        string manifestPath = WriteTempManifest("{\"version\":1,\"cues\":{},\"continuous\":" + continuousJson + "}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+
+            Assert.Equal(0, engine.FailedCompileCount);
+            Assert.Equal(5, engine.CompiledContinuousCount);
+
+            var slots = new (string Name, FlightSfxState ActiveState)[]
+            {
+                ("Thruster", new FlightSfxState(0.85f, 0f, 0f, false, false)),
+                ("Rcs",      new FlightSfxState(0f, 0.85f, 0f, false, false)),
+                ("Warp",     new FlightSfxState(0f, 0f, 0.85f, false, false)),
+                ("Mining",   new FlightSfxState(0f, 0f, 0f, true, false)),
+                ("Tractor",  new FlightSfxState(0f, 0f, 0f, false, true)),
+            };
+
+            var buf = new float[2048 * 2];
+            int blocksForFiveSeconds = (44100 * 5) / 2048 + 2; // > 5.0 seconds
+
+            foreach (var (name, activeState) in slots)
+            {
+                // Engage
+                engine.SetContinuous(activeState);
+                engine.MixFrames(buf, 2);
+                engine.MixFrames(buf, 2);
+                float startRms = ComputeRms(buf);
+                Assert.True(startRms > 0.002f, $"Slot '{name}' silent at start: RMS={startRms}");
+
+                // Sustain for > 5 seconds
+                for (int b = 0; b < blocksForFiveSeconds; b++)
+                {
+                    engine.MixFrames(buf, 2);
+                }
+                float after5sRms = ComputeRms(buf);
+                Assert.True(after5sRms > 0.002f, $"Slot '{name}' decayed silent after 5s: RMS={after5sRms}");
+
+                // Disengage -> silence
+                engine.SetContinuous(default);
+                for (int b = 0; b < 16; b++)
+                {
+                    engine.MixFrames(buf, 2);
+                }
+                float disengagedRms = ComputeRms(buf);
+                Assert.True(disengagedRms < 0.0005f, $"Slot '{name}' failed to silence after disengage: RMS={disengagedRms}");
+
+                // Re-engage -> non-zero RMS again
+                engine.SetContinuous(activeState);
+                engine.MixFrames(buf, 2);
+                engine.MixFrames(buf, 2);
+                float reengageRms = ComputeRms(buf);
+                Assert.True(reengageRms > 0.002f, $"Slot '{name}' failed to re-engage: RMS={reengageRms}");
+
+                // Cleanly disengage before next slot
+                engine.SetContinuous(default);
+                for (int b = 0; b < 16; b++)
+                {
+                    engine.MixFrames(buf, 2);
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public void ImportPreAttachCountsFiltersOutAuthoredCues()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""WeaponFireLaserPulse"": { ""patch"": ""sfxr/laser.aqua"", ""trim"": 0.7, ""duration"": 0.35, ""polyphony"": 2 },
+    ""UiClick"": { ""patch"": ""sfxr/blip.aqua"", ""trim"": 0.5, ""duration"": 0.16, ""polyphony"": 2 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            var preAttach = new Dictionary<SfxCue, int>
+            {
+                { SfxCue.WeaponFireLaserPulse, 5 }, // authored -> must be ignored
+                { SfxCue.UiClick, 3 },              // authored -> must be ignored
+                { SfxCue.HypothermiaWarning, 4 }    // unauthored -> must be kept
+            };
+
+            engine.ImportPreAttachCounts(preAttach);
+
+            var unauthored = engine.GetUnauthoredCounts();
+            Assert.False(unauthored.ContainsKey(SfxCue.WeaponFireLaserPulse));
+            Assert.False(unauthored.ContainsKey(SfxCue.UiClick));
+            Assert.True(unauthored.TryGetValue(SfxCue.HypothermiaWarning, out int count));
+            Assert.Equal(4, count);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task DeepFaustGraphCompilesSafelyOnDedicatedSixteenMiBWorkerThread()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string deepPatchPath = Path.Combine(patchesDir, "advanced", "electro-drop-demo.aqua");
+        Assert.True(File.Exists(deepPatchPath), $"Expected staged patch at {deepPatchPath}");
+
+        string manifestPath = WriteTempManifest("{\"version\":1,\"cues\":{},\"continuous\":{}}");
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            string deepScript = File.ReadAllText(deepPatchPath);
+            bool ok = await engine.ReloadPatchAsync(SfxCue.RunStart, deepScript, trim: 0.7f, durationSeconds: 0.5f, polyphony: 1);
+            Assert.True(ok, $"electro-drop-demo.aqua failed to compile on 16 MiB worker thread: {engine.LastError}");
+
+            engine.Trigger(SfxCue.RunStart, SfxChannel.Effects, 1.0f, 0.0f);
+            var buf = new float[2048 * 2];
+            engine.MixFrames(buf, 2);
+            ComputeRms(buf);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
     }
 }

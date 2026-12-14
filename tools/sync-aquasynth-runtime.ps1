@@ -28,9 +28,25 @@ function Invoke-BelowNormalDotnet {
 }
 
 function Copy-TreeFiltered {
-    param([string]$Source, [string]$Destination, [string[]]$Extensions)
+    param(
+        [string]$Source,
+        [string]$Destination,
+        [string[]]$Extensions,
+        [string[]]$PreserveSubdirs = @()
+    )
     if (Test-Path $Destination) {
-        Get-ChildItem -Path $Destination -Recurse -File | Where-Object { $_.Extension -ne ".meta" } | Remove-Item -Force
+        $destFull = (Resolve-Path $Destination).Path.TrimEnd('\', '/')
+        Get-ChildItem -Path $Destination -Recurse -File | Where-Object {
+            if ($_.Extension -eq ".meta") { return $false }
+            $relPath = $_.FullName.Substring($destFull.Length).TrimStart('\', '/')
+            foreach ($sub in $PreserveSubdirs) {
+                if ($relPath.StartsWith("$sub\", [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $relPath.StartsWith("$sub/", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $false
+                }
+            }
+            return $true
+        } | Remove-Item -Force
     }
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     $count = 0
@@ -119,7 +135,7 @@ foreach ($dll in @("AquaSynth.Core.dll", "AquaSynth.Faust.dll")) {
     Copy-Item -Path $src -Destination (Join-Path $pluginsDir $dll) -Force
 }
 
-$patchCount = Copy-TreeFiltered -Source (Join-Path $AquaSynthRoot "patches") -Destination $patchesDest -Extensions @(".aqua", ".dsp")
+$patchCount = Copy-TreeFiltered -Source (Join-Path $AquaSynthRoot "patches") -Destination $patchesDest -Extensions @(".aqua", ".dsp") -PreserveSubdirs @("continuous")
 $libCount = Copy-TreeFiltered -Source (Join-Path $FaustHome "share\faust") -Destination $faustLibDest -Extensions @(".lib")
 
 $faustDll = Join-Path $FaustHome "lib\faust.dll"
@@ -251,9 +267,9 @@ $manifest = [ordered]@{
     continuous = [ordered]@{
         Thruster = [ordered]@{ patch = "thruster/thruster.dsp"; trim = 0.45; controlPath = "/thruster/rpm"; minControl = 300.0; maxControl = 5400.0 }
         Rcs      = [ordered]@{ patch = "thruster/thruster.dsp"; trim = 0.22; controlPath = "/thruster/rpm"; minControl = 900.0; maxControl = 3200.0 }
-        Warp     = [ordered]@{ patch = "advanced/aurora-pad.aqua"; trim = 0.35; controlPath = ""; minControl = 0.0; maxControl = 1.0 }
-        Mining   = [ordered]@{ patch = "advanced/machine-breath.aqua"; trim = 0.30; controlPath = ""; minControl = 0.0; maxControl = 1.0 }
-        Tractor  = [ordered]@{ patch = "advanced/additive-pad.aqua"; trim = 0.28; controlPath = ""; minControl = 0.0; maxControl = 1.0 }
+        Warp     = [ordered]@{ patch = "continuous/warp.dsp"; trim = 0.35; controlPath = "/warp/intensity"; minControl = 0.0; maxControl = 1.0 }
+        Mining   = [ordered]@{ patch = "continuous/mining.dsp"; trim = 0.30; controlPath = "/mining/intensity"; minControl = 0.0; maxControl = 1.0 }
+        Tractor  = [ordered]@{ patch = "continuous/tractor.dsp"; trim = 0.28; controlPath = "/tractor/intensity"; minControl = 0.0; maxControl = 1.0 }
     }
 }
 

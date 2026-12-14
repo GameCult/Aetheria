@@ -55,6 +55,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         public readonly int DurationFrames;
         public int NextInstanceCursor;
         public long RetiredAtAudioGeneration;
+        public int ActiveVoiceCount;
 
         public CompiledCueBank(AquaSynthCompiledPatch ownedPatch, AquaSynthStreamingPatch[] instances, float trim, int durationFrames)
         {
@@ -110,6 +111,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
     private struct ActiveVoice
     {
         public bool Active;
+        public CompiledCueBank Bank;
         public AquaSynthStreamingPatch Instance;
         public int RemainingFrames;
         public int ChannelIndex;
@@ -126,12 +128,19 @@ public sealed class AquaSynthVoiceEngine : IDisposable
     private readonly AquaSynthNativeOptions _nativeOptions;
     private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
-    // Shared compiler & owned factories (accessed ONLY on background compile worker + Dispose).
+    private const int CompileWorkerStackBytes = 16 * 1024 * 1024;
+
+    // Shared compiler & owned factories (accessed ONLY on dedicated 16 MiB compile worker + Dispose after Join).
     private readonly object _compileGate = new object();
+    private readonly object _workQueueLock = new object();
+    private readonly Queue<Action> _workQueue = new Queue<Action>();
+    private Thread _compileThread;
+    private bool _compileWorkerStop;
     private AquaSynthPatchCompiler _compiler;
     private readonly Dictionary<string, AquaSynthCompiledPatch> _sharedFactories = new Dictionary<string, AquaSynthCompiledPatch>(StringComparer.OrdinalIgnoreCase);
     private readonly List<CompiledCueBank> _retiredBanks = new List<CompiledCueBank>();
     private int _hotReloadRevision;
+    private int _inFlightMixCount;
 
     // Lock-free published state read by audio thread.
     private readonly int[] _authoredMask = new int[CueCount];
@@ -211,7 +220,22 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
         if (startBackgroundCompilation)
         {
-            InitialCompilationTask = Task.Run(() => CompileAllManifestPatches(_cts.Token), _cts.Token);
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            InitialCompilationTask = tcs.Task;
+            if (!EnqueueCompileWork(() =>
+            {
+                try
+                {
+                    CompileAllManifestPatches(_cts.Token);
+                }
+                finally
+                {
+                    tcs.TrySetResult(true);
+                }
+            }))
+            {
+                tcs.TrySetResult(true);
+            }
         }
         else
         {
@@ -247,7 +271,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         foreach (var pair in counts)
         {
             int idx = (int)pair.Key;
-            if (idx >= 0 && idx < CueCount && pair.Value > 0)
+            if (idx >= 0 && idx < CueCount && pair.Value > 0 && Volatile.Read(ref _authoredMask[idx]) == 0)
             {
                 Interlocked.Add(ref _unauthoredCounts[idx], pair.Value);
             }
@@ -316,7 +340,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Tractor], state.TractorActive ? 1f : 0f);
     }
 
-    // Compiles a new .aqua script off the audio thread and hot-swaps the cue atomically.
+    // Compiles a new .aqua script off the audio thread (on the 16 MiB compile worker) and hot-swaps the cue atomically.
     public Task<bool> ReloadPatchAsync(
         SfxCue cue,
         string aquaScript,
@@ -330,71 +354,159 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             return Task.FromResult(false);
         }
 
-        return Task.Run(() =>
+        if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
         {
-            if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+            return Task.FromResult(false);
+        }
+
+        int idx = (int)cue;
+        if (idx < 0 || idx >= CueCount)
+        {
+            return Task.FromResult(false);
+        }
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = EnqueueCompileWork(() =>
+        {
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+                {
+                    tcs.TrySetResult(false);
+                    return;
+                }
+
+                int revision = Interlocked.Increment(ref _hotReloadRevision);
+                string id = "hot_" + cue.ToString() + "_" + revision;
+                int voiceCount = polyphony < 1 ? 1 : (polyphony > 8 ? 8 : polyphony);
+
+                CompiledCueBank newBank;
+                lock (_compileGate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+                    {
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
+                    if (_compiler == null) _compiler = new AquaSynthPatchCompiler(_nativeOptions);
+
+                    if (!_compiler.TryCompileScript(new AquaSynthCompileIdentity(id, id, aquaScript, revision), out var compiled, out var error) || compiled == null)
+                    {
+                        Volatile.Write(ref _lastError, error ?? "Hot-reload compilation failed.");
+                        Interlocked.Increment(ref _failedCompileCount);
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
+                    var instances = new AquaSynthStreamingPatch[voiceCount];
+                    try
+                    {
+                        for (int i = 0; i < voiceCount; i++)
+                        {
+                            instances[i] = compiled.CreateStreamingPatch();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        for (int i = 0; i < voiceCount; i++) instances[i]?.Dispose();
+                        compiled.Dispose();
+                        Volatile.Write(ref _lastError, ex.Message);
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
+                    int durationFrames = Math.Max(1, (int)(Math.Max(0.05f, durationSeconds) * _sampleRate));
+                    newBank = new CompiledCueBank(compiled, instances, Clamp(trim, 0f, 2f), durationFrames);
+                }
+
+                Volatile.Write(ref _authoredMask[idx], 1);
+                var previous = Interlocked.Exchange(ref _cueBanks[idx], newBank);
+                if (previous == null)
+                {
+                    Interlocked.Increment(ref _compiledCueCount);
+                }
+                else
+                {
+                    previous.RetiredAtAudioGeneration = Volatile.Read(ref _audioGeneration);
+                    lock (_compileGate)
+                    {
+                        _retiredBanks.Add(previous);
+                        SweepRetiredBanksLocked();
+                    }
+                }
+
+                tcs.TrySetResult(true);
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, ex.Message);
+                tcs.TrySetResult(false);
+            }
+        });
+
+        if (!enqueued)
+        {
+            tcs.TrySetResult(false);
+        }
+
+        return tcs.Task;
+    }
+
+    private bool EnqueueCompileWork(Action work)
+    {
+        lock (_workQueueLock)
+        {
+            if (_compileWorkerStop || Volatile.Read(ref _disposed) != 0)
             {
                 return false;
             }
 
-            int idx = (int)cue;
-            if (idx < 0 || idx >= CueCount) return false;
-
-            int revision = Interlocked.Increment(ref _hotReloadRevision);
-            string id = "hot_" + cue.ToString() + "_" + revision;
-            int voiceCount = polyphony < 1 ? 1 : (polyphony > 8 ? 8 : polyphony);
-
-            CompiledCueBank newBank;
-            lock (_compileGate)
+            if (_compileThread == null)
             {
-                if (Volatile.Read(ref _disposed) != 0) return false;
-                if (_compiler == null) _compiler = new AquaSynthPatchCompiler(_nativeOptions);
-
-                if (!_compiler.TryCompileScript(new AquaSynthCompileIdentity(id, id, aquaScript, revision), out var compiled, out var error) || compiled == null)
+                _compileThread = new Thread(CompileWorkerLoop, CompileWorkerStackBytes)
                 {
-                    Volatile.Write(ref _lastError, error ?? "Hot-reload compilation failed.");
-                    Interlocked.Increment(ref _failedCompileCount);
-                    return false;
-                }
-
-                var instances = new AquaSynthStreamingPatch[voiceCount];
-                try
-                {
-                    for (int i = 0; i < voiceCount; i++)
-                    {
-                        instances[i] = compiled.CreateStreamingPatch();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    for (int i = 0; i < voiceCount; i++) instances[i]?.Dispose();
-                    compiled.Dispose();
-                    Volatile.Write(ref _lastError, ex.Message);
-                    return false;
-                }
-
-                int durationFrames = Math.Max(1, (int)(Math.Max(0.05f, durationSeconds) * _sampleRate));
-                newBank = new CompiledCueBank(compiled, instances, Clamp(trim, 0f, 2f), durationFrames);
+                    IsBackground = true,
+                    Name = "AquaSynthCompileWorker"
+                };
+                _compileThread.Start();
             }
 
-            Volatile.Write(ref _authoredMask[idx], 1);
-            var previous = Interlocked.Exchange(ref _cueBanks[idx], newBank);
-            if (previous == null)
-            {
-                Interlocked.Increment(ref _compiledCueCount);
-            }
-            else
-            {
-                previous.RetiredAtAudioGeneration = Volatile.Read(ref _audioGeneration);
-                lock (_compileGate)
-                {
-                    _retiredBanks.Add(previous);
-                    SweepRetiredBanksLocked();
-                }
-            }
-
+            _workQueue.Enqueue(work);
+            Monitor.Pulse(_workQueueLock);
             return true;
-        }, cancellationToken);
+        }
+    }
+
+    private void CompileWorkerLoop()
+    {
+        while (true)
+        {
+            Action work;
+            lock (_workQueueLock)
+            {
+                while (_workQueue.Count == 0 && !_compileWorkerStop)
+                {
+                    Monitor.Wait(_workQueueLock);
+                }
+
+                if (_workQueue.Count == 0 && _compileWorkerStop)
+                {
+                    return;
+                }
+
+                work = _workQueue.Dequeue();
+            }
+
+            try
+            {
+                work();
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, ex.Message);
+            }
+        }
     }
 
     // Audio-thread render entry point. Strictly ZERO allocations, ZERO locks, ZERO compilation.
@@ -407,44 +519,56 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         // Clear buffer first so Unity's OnAudioFilterRead never leaks stale data.
         Array.Clear(interleaved, 0, interleaved.Length);
 
-        if (Volatile.Read(ref _disposed) != 0) return;
-
-        DrainTriggerCommands();
-
-        if (Volatile.Read(ref _muted) != 0)
+        Interlocked.Increment(ref _inFlightMixCount);
+        if (Volatile.Read(ref _disposed) != 0)
         {
-            AdvanceSilentVoices(totalFrames);
-            Interlocked.Increment(ref _audioGeneration);
+            Interlocked.Decrement(ref _inFlightMixCount);
             return;
         }
 
-        int frameOffset = 0;
-        while (frameOffset < totalFrames)
+        try
         {
-            int chunk = totalFrames - frameOffset;
-            if (chunk > MaxScratchFrames) chunk = MaxScratchFrames;
+            DrainTriggerCommands();
 
-            MixOneShotVoices(interleaved, channels, frameOffset, chunk);
-            MixContinuousVoices(interleaved, channels, frameOffset, chunk);
+            if (Volatile.Read(ref _muted) != 0)
+            {
+                AdvanceSilentVoices(totalFrames);
+                Interlocked.Increment(ref _audioGeneration);
+                return;
+            }
 
-            frameOffset += chunk;
+            int frameOffset = 0;
+            while (frameOffset < totalFrames)
+            {
+                int chunk = totalFrames - frameOffset;
+                if (chunk > MaxScratchFrames) chunk = MaxScratchFrames;
+
+                MixOneShotVoices(interleaved, channels, frameOffset, chunk);
+                MixContinuousVoices(interleaved, channels, frameOffset, chunk);
+
+                frameOffset += chunk;
+            }
+
+            // Soft limiter to guarantee finite, bounded [-1, 1] PCM output.
+            for (int i = 0; i < interleaved.Length; i++)
+            {
+                float s = interleaved[i];
+                if (float.IsNaN(s) || float.IsInfinity(s))
+                {
+                    interleaved[i] = 0f;
+                }
+                else if (s > 1f || s < -1f)
+                {
+                    interleaved[i] = (float)Math.Tanh(s);
+                }
+            }
+
+            Interlocked.Increment(ref _audioGeneration);
         }
-
-        // Soft limiter to guarantee finite, bounded [-1, 1] PCM output.
-        for (int i = 0; i < interleaved.Length; i++)
+        finally
         {
-            float s = interleaved[i];
-            if (float.IsNaN(s) || float.IsInfinity(s))
-            {
-                interleaved[i] = 0f;
-            }
-            else if (s > 1f || s < -1f)
-            {
-                interleaved[i] = (float)Math.Tanh(s);
-            }
+            Interlocked.Decrement(ref _inFlightMixCount);
         }
-
-        Interlocked.Increment(ref _audioGeneration);
     }
 
     private void DrainTriggerCommands()
@@ -485,7 +609,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             {
                 if (_activeVoices[v].Active && ReferenceEquals(_activeVoices[v].Instance, instance))
                 {
-                    _activeVoices[v].Active = false;
+                    ReleaseActiveVoice(v);
                     voiceSlot = v;
                 }
                 else if (!_activeVoices[v].Active && voiceSlot < 0)
@@ -500,19 +624,40 @@ public sealed class AquaSynthVoiceEngine : IDisposable
                 }
             }
 
-            if (voiceSlot < 0) voiceSlot = oldestSlot;
+            if (voiceSlot < 0)
+            {
+                voiceSlot = oldestSlot;
+                if (_activeVoices[voiceSlot].Active)
+                {
+                    ReleaseActiveVoice(voiceSlot);
+                }
+            }
 
+            Interlocked.Increment(ref bank.ActiveVoiceCount);
             instance.Reset();
 
             float angle = (pan + 1f) * 0.25f * (float)Math.PI;
             float baseGain = intensity * bank.Trim;
             _activeVoices[voiceSlot].Active = true;
+            _activeVoices[voiceSlot].Bank = bank;
             _activeVoices[voiceSlot].Instance = instance;
             _activeVoices[voiceSlot].RemainingFrames = bank.DurationFrames;
             _activeVoices[voiceSlot].ChannelIndex = channelIndex;
             _activeVoices[voiceSlot].LeftGain = baseGain * (float)Math.Cos(angle);
             _activeVoices[voiceSlot].RightGain = baseGain * (float)Math.Sin(angle);
             _activeVoices[voiceSlot].StartOrder = ++_voiceStartCounter;
+        }
+    }
+
+    private void ReleaseActiveVoice(int voiceSlot)
+    {
+        var oldBank = _activeVoices[voiceSlot].Bank;
+        _activeVoices[voiceSlot].Active = false;
+        _activeVoices[voiceSlot].Instance = null;
+        _activeVoices[voiceSlot].Bank = null;
+        if (oldBank != null)
+        {
+            Interlocked.Decrement(ref oldBank.ActiveVoiceCount);
         }
     }
 
@@ -524,8 +669,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             _activeVoices[v].RemainingFrames -= frames;
             if (_activeVoices[v].RemainingFrames <= 0)
             {
-                _activeVoices[v].Active = false;
-                _activeVoices[v].Instance = null;
+                ReleaseActiveVoice(v);
             }
         }
     }
@@ -539,7 +683,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             var instance = _activeVoices[v].Instance;
             if (instance == null)
             {
-                _activeVoices[v].Active = false;
+                ReleaseActiveVoice(v);
                 continue;
             }
 
@@ -549,8 +693,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
             if (framesToRender <= 0)
             {
-                _activeVoices[v].Active = false;
-                _activeVoices[v].Instance = null;
+                ReleaseActiveVoice(v);
                 continue;
             }
 
@@ -570,8 +713,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             _activeVoices[v].RemainingFrames -= framesToRender;
             if (_activeVoices[v].RemainingFrames <= 0)
             {
-                _activeVoices[v].Active = false;
-                _activeVoices[v].Instance = null;
+                ReleaseActiveVoice(v);
             }
         }
     }
@@ -830,9 +972,11 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         long currentGen = Volatile.Read(ref _audioGeneration);
         for (int i = _retiredBanks.Count - 1; i >= 0; i--)
         {
-            if (currentGen >= _retiredBanks[i].RetiredAtAudioGeneration + 2)
+            var bank = _retiredBanks[i];
+            if (Volatile.Read(ref bank.ActiveVoiceCount) == 0 &&
+                currentGen >= bank.RetiredAtAudioGeneration + 2)
             {
-                _retiredBanks[i].DisposeInstances();
+                bank.DisposeInstances();
                 _retiredBanks.RemoveAt(i);
             }
         }
@@ -853,10 +997,34 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         try { _cts.Cancel(); } catch { }
-        try { InitialCompilationTask?.Wait(1500); } catch { }
+
+        Thread workerToJoin;
+        lock (_workQueueLock)
+        {
+            _compileWorkerStop = true;
+            workerToJoin = _compileThread;
+            Monitor.PulseAll(_workQueueLock);
+        }
+
+        if (workerToJoin != null && workerToJoin != Thread.CurrentThread)
+        {
+            workerToJoin.Join();
+        }
+
+        // Wait until all in-flight MixFrames audio callbacks have exited before freeing native DSP or pinned buffers.
+        var spin = new SpinWait();
+        while (Volatile.Read(ref _inFlightMixCount) > 0)
+        {
+            spin.SpinOnce();
+        }
 
         lock (_compileGate)
         {
+            for (int v = 0; v < MaxActiveVoices; v++)
+            {
+                _activeVoices[v] = default;
+            }
+
             for (int i = 0; i < CueCount; i++)
             {
                 var bank = Interlocked.Exchange(ref _cueBanks[i], null);

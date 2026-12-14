@@ -570,23 +570,23 @@
                                    "maxControl":  3200
                                },
                        "Warp":  {
-                                    "patch":  "advanced/aurora-pad.aqua",
+                                    "patch":  "continuous/warp.dsp",
                                     "trim":  0.35,
-                                    "controlPath":  "",
+                                    "controlPath":  "/warp/intensity",
                                     "minControl":  0,
                                     "maxControl":  1
                                 },
                        "Mining":  {
-                                      "patch":  "advanced/machine-breath.aqua",
+                                      "patch":  "continuous/mining.dsp",
                                       "trim":  0.3,
-                                      "controlPath":  "",
+                                      "controlPath":  "/mining/intensity",
                                       "minControl":  0,
                                       "maxControl":  1
                                   },
                        "Tractor":  {
-                                       "patch":  "advanced/additive-pad.aqua",
+                                       "patch":  "continuous/tractor.dsp",
                                        "trim":  0.28,
-                                       "controlPath":  "",
+                                       "controlPath":  "/tractor/intensity",
                                        "minControl":  0,
                                        "maxControl":  1
                                    }
