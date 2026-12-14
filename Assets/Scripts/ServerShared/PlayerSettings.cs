@@ -6,7 +6,8 @@ using CultMath;
 using MessagePack;
 using static CultMath.math;
 
-[CultDocument("aetheria.playersettings", "1"), CultGlobal, MessagePackObject]
+// CompatibleSchemaIds accepts pre-cut-t9b player.cc stores written before Key(7) (AudioSettings) was added.
+[CultDocument("aetheria.playersettings", "1", CompatibleSchemaIds = new[] { "sha256:f1526b24086c50a8e692146eb094be8ccc1802bd02285491e5648bb79ab42a4c" }), CultGlobal, MessagePackObject]
 public class PlayerSettings
 {
     [Key(0)] public string Name = "Anonymous";
@@ -15,6 +16,7 @@ public class PlayerSettings
     [Key(4)] public PlayerGameplaySettings GameplaySettings = new PlayerGameplaySettings();
     [Key(5)] public PlayerInputSettings InputSettings = new PlayerInputSettings();
     [Key(6)] public PlayerGraphicsSettings GraphicsSettings = new PlayerGraphicsSettings();
+    [Key(7)] public PlayerAudioSettings AudioSettings = new PlayerAudioSettings();
 
     public string FormatTemperature(float t)
     {
@@ -76,6 +78,33 @@ public class PlayerInputSettings
     [Key(0)] public Dictionary<string, Dictionary<int, string>> InputActionMap = new Dictionary<string, Dictionary<int, string>>();
     [Key(1)] public List<string> ActionBarInputs = new List<string>();
     [Key(2)] public float2 Sensitivity = float2(-0.001f, 0.001f);
+}
+
+[MessagePackObject]
+public class PlayerAudioSettings
+{
+    [Key(0)] public float MasterVolume = 1f;
+    [Key(1)] public float EffectsVolume = 1f;
+    [Key(2)] public float UiVolume = 1f;
+    [Key(3)] public float AlertsVolume = 1f;
+    [Key(4)] public float AmbienceVolume = 1f;
+    [Key(5)] public float MusicVolume = 1f;
+    [Key(6)] public bool Muted = false;
+
+    public float GainFor(SfxChannel channel)
+    {
+        if (Muted) return 0f;
+        float channelGain;
+        switch (channel)
+        {
+            case SfxChannel.Effects: channelGain = EffectsVolume; break;
+            case SfxChannel.Ui: channelGain = UiVolume; break;
+            case SfxChannel.Alerts: channelGain = AlertsVolume; break;
+            case SfxChannel.Ambience: channelGain = AmbienceVolume; break;
+            default: channelGain = 1f; break;
+        }
+        return clamp(MasterVolume, 0f, 1f) * clamp(channelGain, 0f, 1f);
+    }
 }
 
 public enum Quality

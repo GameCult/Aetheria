@@ -88,6 +88,7 @@ public class ActionGameManager : MonoBehaviour
     public static void SavePlayerSettings()
     {
         var settings = PlayerSettings;
+        SfxRouter.Instance?.ApplySettings(settings.AudioSettings);
         CultCache.Commit(batch => batch.Upsert(settings));
     }
 
@@ -309,6 +310,7 @@ public class ActionGameManager : MonoBehaviour
     void Start()
     {
         Instance = this;
+        SfxRouter.EnsureInitialized(PlayerSettings.AudioSettings);
         EntityInstance.EffectManagerParent = EffectManagerParent;
         ConsoleController.MessageReceiver = this;
         
@@ -1647,6 +1649,15 @@ public class ActionGameManager : MonoBehaviour
                     if (warning.Mode == PaintMode.Search) _pendingSweeps.Add((warning.Bearing, steppedZone.Time));
         });
         EnterNewZone();
+        if (SfxRouter.Instance != null)
+        {
+            var cam = Camera.main;
+            Vector3 listenerPos = CurrentEntity != null
+                ? new Vector3(CurrentEntity.Position.x, CurrentEntity.Position.y, CurrentEntity.Position.z)
+                : (cam != null ? cam.transform.position : Vector3.zero);
+            Vector3 listenerRight = cam != null ? cam.transform.right : Vector3.right;
+            SfxRouter.Instance.UpdateListenerPose(listenerPos, listenerRight);
+        }
     }
 
     private static string ResultLabel(ShotResult result) => result switch

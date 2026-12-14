@@ -1,0 +1,47 @@
+patch gain=0.42 soft_clip=true
+
+param path=/bird/left/pressure default=.82 min=0 max=1 step=.001
+param path=/bird/right/pressure default=.70 min=0 max=1 step=.001
+param path=/bird/left/opening default=.24 min=0 max=1 step=.001
+param path=/bird/right/opening default=.21 min=0 max=1 step=.001
+param path=/bird/left/tension default=.38 min=0 max=1 step=.001
+param path=/bird/right/tension default=.45 min=0 max=1 step=.001
+param path=/bird/left/mass default=.32 min=.02 max=2 step=.001
+param path=/bird/right/mass default=.34 min=.02 max=2 step=.001
+param path=/bird/left/damping default=.14 min=0 max=2 step=.001
+param path=/bird/right/damping default=.16 min=0 max=2 step=.001
+param path=/bird/left/stiffness default=.025 min=0 max=1 step=.001
+param path=/bird/right/stiffness default=.03 min=0 max=1 step=.001
+param path=/bird/left/flow_scale default=1.2 min=0 max=4 step=.001
+param path=/bird/right/flow_scale default=1.1 min=0 max=4 step=.001
+param path=/bird/left/tissue_loss default=.18 min=0 max=1 step=.001
+param path=/bird/right/tissue_loss default=.20 min=0 max=1 step=.001
+param path=/bird/left/load_coupling default=.42 min=0 max=2 step=.001
+param path=/bird/right/load_coupling default=.42 min=0 max=2 step=.001
+param path=/bird/left/rest_opening default=.025 min=0 max=1 step=.001
+param path=/bird/right/rest_opening default=.025 min=0 max=1 step=.001
+param path=/bird/load default=.85 min=0 max=2 step=.001
+param path=/bird/beak/opening default=.95 min=0 max=1.5 step=.001
+
+curve name=left_pressure path=/bird/left/pressure points=0:.08,.035:.82,.32:.88,.78:.74,1.08:.38 depth=1
+curve name=right_pressure path=/bird/right/pressure points=0:.04,.04:.68,.28:.74,.72:.62,1.08:.28 depth=1
+curve name=left_opening path=/bird/left/opening points=0:.02,.03:.24,.76:.20,1.08:.04 depth=.85
+curve name=right_opening path=/bird/right/opening points=0:.02,.035:.21,.70:.18,1.08:.04 depth=.85
+curve name=beak_opening path=/bird/beak/opening points=0:.35,.06:.92,.82:1.05,1.08:.55 depth=.7
+
+path name=left_bronchus length_cm=3.8 diameters=.22,.30,.36,.42
+path name=right_bronchus length_cm=3.6 diameters=.20,.28,.34,.40
+path name=trachea length_cm=8.4 diameters=.38,.48,.56,.46
+
+source_port name=left_labium path=left_bronchus kind=syrinx model=tissue_valve position=0 pressure=@/bird/left/pressure tension=@/bird/left/tension opening=@/bird/left/opening noise=.025 impedance=@/bird/load mass=@/bird/left/mass damping=@/bird/left/damping stiffness=@/bird/left/stiffness saturation=.9 flow_scale=@/bird/left/flow_scale tissue_loss=@/bird/left/tissue_loss aperture_shape=.40 flow_loss=.35 load_coupling=@/bird/left/load_coupling rest_opening=@/bird/left/rest_opening
+source_port name=right_labium path=right_bronchus kind=syrinx model=tissue_valve position=0 pressure=@/bird/right/pressure tension=@/bird/right/tension opening=@/bird/right/opening noise=.02 balance=.96 impedance=@/bird/load mass=@/bird/right/mass damping=@/bird/right/damping stiffness=@/bird/right/stiffness saturation=.9 flow_scale=@/bird/right/flow_scale tissue_loss=@/bird/right/tissue_loss aperture_shape=.40 flow_loss=.35 load_coupling=@/bird/right/load_coupling rest_opening=@/bird/right/rest_opening
+
+terminal name=left_merge path=left_bronchus position=1 kind=junction area_scale=1
+terminal name=right_merge path=right_bronchus position=1 kind=junction area_scale=1
+terminal name=trachea_base path=trachea position=0 kind=junction area_scale=1
+connect name=syrinx_merge terminals=left_merge,right_merge,trachea_base law=area_scatter coupling=1
+
+radiation_port name=beak path=trachea kind=beak position=1 opening=@/bird/beak/opening reflection=-.72
+wave_clock name=bird_clock strategy=linear max_delay=1024 smoothing_ms=2
+acoustic_network name=bird_syrinx path=trachea wave_clock=bird_clock sources=left_labium,right_labium radiation=beak terminals=left_merge,right_merge,trachea_base connections=syrinx_merge
+acoustic network=bird_syrinx freq=1120 gain=.32 sustain=1.08 decay=.08

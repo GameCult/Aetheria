@@ -13,6 +13,10 @@
     <ProjectReference Include="..\..\tools\AetherDb\AetherDb.csproj" />
     <!-- The player build's staging rules: Unity-free, owned by Assets/Editor, compiled here so the suite can prove them. -->
     <Compile Include="..\..\Assets\Editor\PlayerStaging.cs" Link="PlayerStaging.cs" />
+    <!-- Pure netstandard2.1 native-Faust voice engine, compiled here so AudioRuntimeTests exercises the exact Unity DSP path headlessly. -->
+    <Compile Include="..\..\Assets\Scripts\Audio\AquaSynthVoiceEngine.cs" Link="AquaSynthVoiceEngine.cs" />
+    <ProjectReference Include="$(AquaSynthRoot)\src\AquaSynth.Core\AquaSynth.Core.csproj" AdditionalProperties="SkipCultLibRevisionCheck=true" />
+    <ProjectReference Include="$(AquaSynthRoot)\src\AquaSynth.Faust\AquaSynth.Faust.csproj" AdditionalProperties="SkipCultLibRevisionCheck=true" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.4.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />

@@ -54,6 +54,7 @@ public class MainMenu : MonoBehaviour
 
         _currentMenu.panel.gameObject.SetActive(false);
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
+        SfxRouter.EnsureInitialized(ActionGameManager.PlayerSettings.AudioSettings);
         UiSfxBinder.BindTree(this);
         
         ShowMain();
@@ -472,12 +473,87 @@ public class MainMenu : MonoBehaviour
             });
     }
 
+    private float _lastAudioPreviewTime = -1f;
+
+    private void PreviewAudioChirp(SfxCue cue, SfxChannel channel)
+    {
+        float now = Time.unscaledTime;
+        if (now - _lastAudioPreviewTime < 0.12f) return;
+        _lastAudioPreviewTime = now;
+        var sfx = new SfxEvent(cue, channel, default, 0.85f);
+        SfxHooks.Emit(in sfx);
+    }
+
     private void ShowAudioSettings()
     {
         Next(TitleSubtitle("audio", "settings"));
+        var audio = ActionGameManager.PlayerSettings.AudioSettings;
+        SfxRouter.EnsureInitialized(audio);
+
+        _nextMenu.panel.AddField("Master Volume",
+            () => audio.MasterVolume,
+            f =>
+            {
+                audio.MasterVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+                PreviewAudioChirp(SfxCue.UiSliderTick, SfxChannel.Ui);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("Effects Volume",
+            () => audio.EffectsVolume,
+            f =>
+            {
+                audio.EffectsVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+                PreviewAudioChirp(SfxCue.WeaponFireLaserPulse, SfxChannel.Effects);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("UI Volume",
+            () => audio.UiVolume,
+            f =>
+            {
+                audio.UiVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+                PreviewAudioChirp(SfxCue.UiClick, SfxChannel.Ui);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("Alerts Volume",
+            () => audio.AlertsVolume,
+            f =>
+            {
+                audio.AlertsVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+                PreviewAudioChirp(SfxCue.RadarPingReturn, SfxChannel.Alerts);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("Ambience Volume",
+            () => audio.AmbienceVolume,
+            f =>
+            {
+                audio.AmbienceVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("Music Volume",
+            () => audio.MusicVolume,
+            f =>
+            {
+                audio.MusicVolume = f;
+                SfxRouter.Instance?.ApplySettings(audio);
+            },
+            0f, 1f);
+        _nextMenu.panel.AddField("Mute",
+            () => audio.Muted,
+            b =>
+            {
+                audio.Muted = b;
+                SfxRouter.Instance?.ApplySettings(audio);
+                if (!b) PreviewAudioChirp(SfxCue.UiToggleOn, SfxChannel.Ui);
+            });
         _nextMenu.panel.AddButton("Back",
             () =>
             {
+                ActionGameManager.SavePlayerSettings();
                 ShowSettings();
                 Fade(false);
             });

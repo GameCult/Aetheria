@@ -317,15 +317,15 @@ public sealed class ZoneSfxObserver : IDisposable
         foreach (var entity in _zone.Entities)
             AttachEntity(entity);
 
-        _zone.Entities.ObserveAdd().Subscribe(add => AttachEntity(add.Value)).AddTo(_zoneSubs);
-        _zone.Entities.ObserveRemove().Subscribe(remove => DetachEntity(remove.Value)).AddTo(_zoneSubs);
+        _zoneSubs.Add(_zone.Entities.ObserveAdd().Subscribe(add => AttachEntity(add.Value)));
+        _zoneSubs.Add(_zone.Entities.ObserveRemove().Subscribe(remove => DetachEntity(remove.Value)));
 
-        _zone.ShotResolved.Subscribe(OnShotResolved).AddTo(_zoneSubs);
-        _zone.ChunkCapabilities.Absorb.Subscribe(OnChunkAbsorb).AddTo(_zoneSubs);
-        _zone.BlastDetonated.Subscribe(OnBlastDetonated).AddTo(_zoneSubs);
-        _zone.Contacted.Subscribe(OnContacted).AddTo(_zoneSubs);
-        _zone.CargoGained.Subscribe(OnCargoGained).AddTo(_zoneSubs);
-        _zone.CargoTransferred.Subscribe(OnCargoTransferred).AddTo(_zoneSubs);
+        _zoneSubs.Add(_zone.ShotResolved.Subscribe(OnShotResolved));
+        _zoneSubs.Add(_zone.ChunkCapabilities.Absorb.Subscribe(OnChunkAbsorb));
+        _zoneSubs.Add(_zone.BlastDetonated.Subscribe(OnBlastDetonated));
+        _zoneSubs.Add(_zone.Contacted.Subscribe(OnContacted));
+        _zoneSubs.Add(_zone.CargoGained.Subscribe(OnCargoGained));
+        _zoneSubs.Add(_zone.CargoTransferred.Subscribe(OnCargoTransferred));
     }
 
     private Entity Listener => _getListener?.Invoke();
