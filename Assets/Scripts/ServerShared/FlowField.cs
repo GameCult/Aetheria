@@ -11,6 +11,47 @@ using float3 = CultMath.float3;
 /// </summary>
 public static class FlowField
 {
+    /// <summary>
+    /// Unmanaged blittable snapshot of <see cref="FlowSettings"/> so Burst jobs (such as SpringSolveJob)
+    /// execute the exact single-owner FlowField math without duplicating Tri3D or scroll logic.
+    /// </summary>
+    public readonly struct FlowParameters
+    {
+        public readonly float GlobalScale;
+        public readonly float GlobalAmplitude;
+        public readonly float GlobalScrollSpeed;
+        public readonly float Period;
+        public readonly float SlopeAmplitude;
+        public readonly float SwirlAmplitude;
+
+        public FlowParameters(
+            float globalScale,
+            float globalAmplitude,
+            float globalScrollSpeed,
+            float period,
+            float slopeAmplitude,
+            float swirlAmplitude)
+        {
+            GlobalScale = globalScale;
+            GlobalAmplitude = globalAmplitude;
+            GlobalScrollSpeed = globalScrollSpeed;
+            Period = period;
+            SlopeAmplitude = slopeAmplitude;
+            SwirlAmplitude = swirlAmplitude;
+        }
+
+        public static FlowParameters From(FlowSettings settings) =>
+            settings == null
+                ? default
+                : new FlowParameters(
+                    settings.GlobalScale,
+                    settings.GlobalAmplitude,
+                    settings.GlobalScrollSpeed,
+                    settings.Period,
+                    settings.SlopeAmplitude,
+                    settings.SwirlAmplitude);
+    }
+
     // The second octave of the noise samples at position * Golden (Volumetric.cginc Tri3D).
     const float Golden = 1.61803398875f;
 
@@ -18,11 +59,14 @@ public static class FlowField
     // Every term of Tri3D reaches the scrolled axis through frac, so a phase is only meaningful modulo 1: the fold
     // happens here in double, where zone time is exact, and the float that reaches the shaders is in [0, 1) however
     // old the zone is. x is the first octave's phase, y the second's (the second octave's axis is scaled by Golden).
-    public static float2 Scroll(FlowSettings settings, double zoneTime)
+    public static float2 Scroll(FlowParameters settings, double zoneTime)
     {
         var scroll = (double) settings.GlobalScrollSpeed * zoneTime;
         return float2(Phase(scroll), Phase(scroll * Golden));
     }
+
+    public static float2 Scroll(FlowSettings settings, double zoneTime) =>
+        Scroll(FlowParameters.From(settings), zoneTime);
 
     // A phase in [0, 1) strictly: a double just below an integer rounds up to 1f in the cast, and 1 is 0 modulo 1.
     static float Phase(double value)
@@ -37,30 +81,39 @@ public static class FlowField
 
     // The procedural term (Volumetric.cginc globalFlow): a Tri3D field of position / scale, scrolled along y.
     // Skipped when its amplitude is zero, as the shader's FLOW_GLOBAL keyword skips it.
-    public static float3 Global(FlowSettings settings, float3 position, float2 scroll)
+    public static float3 Global(FlowParameters settings, float3 position, float2 scroll)
     {
-        if (settings.GlobalAmplitude == 0f) return float3.zero;
+        if (settings.GlobalAmplitude == 0f) return default;
         var field = position / settings.GlobalScale;
         var sample = Tri3D(field - float3(0f, scroll.x, 0f), field * Golden - float3(0f, scroll.y, 0f)) * settings.GlobalAmplitude;
         sample.y *= .5f;
         return sample;
     }
 
+    public static float3 Global(FlowSettings settings, float3 position, float2 scroll) =>
+        Global(FlowParameters.From(settings), position, scroll);
+
     // The slope term (Volumetric.cginc slopeFlow): swirl around and slide along the gravity gradient.
     // `downhill` is the DOWNHILL gradient, -grad(height) in world xz. The shader's texel gradient is that same
     // vector (getUV negates the world x and z axes), and Zone.GetNormal's xz is proportional to it.
     // Skipped when both amplitudes are zero (the FLOW_SLOPE keyword), and zero for a zero gradient.
-    public static float3 Slope(FlowSettings settings, float2 downhill)
+    public static float3 Slope(FlowParameters settings, float2 downhill)
     {
-        if (settings.SlopeAmplitude == 0f && settings.SwirlAmplitude == 0f) return float3.zero;
-        if (dot(downhill, downhill) == 0f) return float3.zero;
+        if (settings.SlopeAmplitude == 0f && settings.SwirlAmplitude == 0f) return default;
+        if (dot(downhill, downhill) == 0f) return default;
         var direction = normalize(downhill);
         return float3(direction.y, 0f, -direction.x) * settings.SwirlAmplitude
              + float3(direction.x, 0f, direction.y) * settings.SlopeAmplitude;
     }
 
-    public static float3 At(FlowSettings settings, float3 position, float2 scroll, float2 downhill) =>
+    public static float3 Slope(FlowSettings settings, float2 downhill) =>
+        Slope(FlowParameters.From(settings), downhill);
+
+    public static float3 At(FlowParameters settings, float3 position, float2 scroll, float2 downhill) =>
         Global(settings, position, scroll) + Slope(settings, downhill);
+
+    public static float3 At(FlowSettings settings, float3 position, float2 scroll, float2 downhill) =>
+        At(FlowParameters.From(settings), position, scroll, downhill);
 
     // Volumetric.cginc tri / tri3 / Tri3D, term for term.
     static float Tri(float x) => abs(frac(x) - .5f);

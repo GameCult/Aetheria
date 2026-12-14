@@ -38,6 +38,8 @@ namespace Aetheria.FaunaDisplay
         [Range(0f, 0.5f)] public float Hysteresis = 0.15f;
         [Tooltip("Drawn seconds over which the tendrils ease to rest when the level leaves Full: 0.5 to 1 reads as settling, a quarter second as a flare.")]
         public float BlendSeconds = 0.75f;
+        [Tooltip("Coupling of tendril bones to the zone's volumetric FlowField (0 disables volumetric drift).")]
+        public float FlowDrag = 0.25f;
         public Camera LodCamera;
 
         public SpringRigData Data { get; private set; }
@@ -120,7 +122,16 @@ namespace Aetheria.FaunaDisplay
         }
 
         // The one entry: swim pose, solver substeps, skin write, upload, bounds. drawnTime is DrawAhead.Time.
-        public SpringLod Present(double drawnTime, Vector3 position, Quaternion rotation, float scale)
+        public SpringLod Present(double drawnTime, Vector3 position, Quaternion rotation, float scale) =>
+            Present(drawnTime, position, rotation, scale, default, default);
+
+        public SpringLod Present(
+            double drawnTime,
+            Vector3 position,
+            Quaternion rotation,
+            float scale,
+            FlowField.FlowParameters flow,
+            CultMath.float2 flowScroll)
         {
             if (Data == null) throw new InvalidOperationException("SpringRig.Present before Initialize.");
             Level = Classify(position, scale);
@@ -167,6 +178,7 @@ namespace Aetheria.FaunaDisplay
                     bonePos = _bonePos, boneRot = _boneRot, simPos = _simPos, simPrev = _simPrev,
                     drawn = _drawn, seedDrawn = seedDrawn,
                     substeps = steps, step = 1f / SubstepRate, scale = scale, frac = full ? frac : _lastFrac, blend = full ? 0f : _restWeight, reset = reset,
+                    flow = flow, flowScroll = new float2(flowScroll.x, flowScroll.y), flowDrag = FlowDrag,
                 }.Schedule(Data.ChainCount, 4, pose);
             }
             var skinned = new SkinJob

@@ -99,6 +99,7 @@ public class ZoneRenderer : MonoBehaviour
     private CapabilityPresentationBinder _chunkBinder;
     private PlanetObject[] _suns;
     private DioramaPlanetBaker _planetBaker;
+    private LeviathanPresenter _leviathans;
 
     public Dictionary<Wormhole, (GameObject gravity, CompassIcon icon)> WormholeInstances = new Dictionary<Wormhole, (GameObject, CompassIcon)>();
     private Dictionary<FloatingItem, ItemPickup> _floatingItems = new Dictionary<FloatingItem, ItemPickup>();
@@ -273,6 +274,9 @@ public class ZoneRenderer : MonoBehaviour
         _chunkBinder.Bind(zone.ChunkCapabilities);
         _zoneSubscriptions.Add(Disposable.Create(ClearChunkImpacts));
 
+        _leviathans ??= new LeviathanPresenter();
+        _leviathans.Load(zone, ZoneRoot != null ? ZoneRoot : transform);
+
         // Every mine, whoever laid it, is drawn through this one subscription. A mine leaves Zone.Mines only by
         // its blast, so a removal plays the blast; ClearZone below destroys the rest without one.
         foreach (var mine in zone.Mines) LoadMine(zone, mine);
@@ -378,6 +382,8 @@ public class ZoneRenderer : MonoBehaviour
     void OnDestroy()
     {
         ClearChunkImpacts();
+        _leviathans?.Dispose();
+        _leviathans = null;
         _gravityWells?.Release();
         _gravityWells = null;
         _planetBaker?.Dispose();
@@ -387,6 +393,7 @@ public class ZoneRenderer : MonoBehaviour
     public void ClearZone()
     {
         if (Zone == null) return;
+        _leviathans?.Clear();
         _gravityWells?.Release();
         _gravityWells = null;
         foreach (var wormhole in WormholeInstances.Values)
@@ -611,6 +618,7 @@ public class ZoneRenderer : MonoBehaviour
         
 
         DrawBelts(lead);
+        _leviathans?.Present(Zone, DrawAhead.Time(Zone, lead), MainCamera != null ? MainCamera : Camera.main);
 
         foreach (var planet in Planets)
         {
