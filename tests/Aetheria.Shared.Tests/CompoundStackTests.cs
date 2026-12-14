@@ -124,7 +124,7 @@ public sealed class CompoundStackTests : IDisposable
         var station = new OrbitalEntity(_items, _zone, Mint("Hub"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint("Pantry"), new int2(1, 1)));
         Assert.True(station.TryEquip(Mint("Store")));
-        if (wants) Assert.True(station.TryEquip(Mint("Smelter"), new int2(0, 0)));
+        if (wants) Assert.True(station.TryEquip(TestTooling.Tool(_cache, Mint("Smelter")), new int2(0, 0)));
         return station;
     }
 

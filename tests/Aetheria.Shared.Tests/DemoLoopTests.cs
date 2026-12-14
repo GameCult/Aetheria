@@ -153,4 +153,14 @@ public sealed class DemoLoopTests : RegionFixture
         Assert.True(value / repair >= BaseRepairRatio / Margin && value / repair <= BaseRepairRatio * Margin, measured);
         Assert.True(value / cheapest >= BaseBuyRatio / Margin && value / cheapest <= BaseBuyRatio * Margin, measured);
     }
+
+    // Tuned thermal wear exponents (0.0005f) keep 150s starter mining repair around ~27 cr (vs ~425 cr prior),
+    // yielding net-positive starter mining income without bypassing StationServices.RepairFraction.
+    [Fact]
+    public void StarterSortieNetsPositiveWithTunedThermalWear()
+    {
+        var sample = EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), 1, EconomyLoop.DefaultCap).Single();
+        Assert.InRange(sample.Repair, 1, 60);
+        Assert.True(sample.Net > 0, $"seed 1 net {sample.Net} (sell {sample.SellValue}, repair {sample.Repair})");
+    }
 }

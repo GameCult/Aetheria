@@ -7,7 +7,7 @@ using MessagePack;
 using Newtonsoft.Json;
 
 // A facility's cycle in progress, on the installed unit (EquippableItem.Run): the recipe it last ran or is running, and the sim
-// seconds of the running cycle. Progress 0 is idle, and Recipe is then the round-robin cursor. Written only by Facility from
+// seconds of the running cycle. Progress 0 is idle, and Recipe is then the recipe last run (a rig's cursor over its ground). Written only by Facility from
 // Production.Advance's result, which carries Cycles on every run it returns; the inputs of a running cycle are already taken and
 // live nowhere else.
 [MessagePackObject, JsonObject(MemberSerialization.OptIn)]
@@ -53,7 +53,8 @@ public static class Production
         return held != null && Runs(catalog, held) ? held : null;
     }
 
-    // The recipes a facility design runs, in recipe-key order. Derived from the catalog, never stored.
+    // The design's book: the recipes a facility design runs, in recipe-key order, what a unit of it can be tooled for. Derived from the
+    // catalog, never stored. An installed unit's list is Tooling.RunList.
     public static IReadOnlyList<RecipeData> RunList(CultCache catalog, CultRecordKey facilityDesign) =>
         Recipes.RunOn(catalog, facilityDesign).Where(recipe => Runs(catalog, recipe)).ToArray();
 

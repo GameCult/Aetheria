@@ -795,13 +795,11 @@ public class Zone
         var ores = FieldKinds.Yield(belt.Data.Kind, GalaxyZone?.Province?.Type ?? default, catalog);
         if (ores.Length == 0) return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
 
-        var site = belt.Data.SiteOr(chunk.Field);
+        var raw = new (CultRecordKey Key, float Amount)[ores.Length];
+        for (var i = 0; i < ores.Length; i++) raw[i] = (ores[i].Commodity.Key, ores[i].Amount);
+        var weights = Deposits.RockWeights(this, chunk.Field, chunk.Index, raw);
         var result = new (CultRecordRef<SimpleCommodityData> Commodity, float Weight)[ores.Length];
-        for (var i = 0; i < ores.Length; i++)
-        {
-            var g = $"{site}:{chunk.Index}:{ores[i].Commodity.Key.Value}".StableHash() / 2147483648.0 - 1.0;
-            result[i] = (ores[i].Commodity, ores[i].Amount * (float) Math.Exp(Settings.ChunkCompositionVariance * g));
-        }
+        for (var i = 0; i < ores.Length; i++) result[i] = (ores[i].Commodity, weights[i]);
         return result;
     }
 

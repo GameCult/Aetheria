@@ -138,7 +138,6 @@ public class LoadoutGenerator
             throw new InvalidLoadoutException("Failed to equip selected heater!");
 
         FillInterior(entity);
-        FitRoleBays(entity);
 
         // The consumable goes in before the gear stock: sixteen gear picks drawn with replacement can fill a real hold,
         // and a roll that hit must leave the entity holding one (the ruled rate is the rule). With no consumable on
@@ -402,26 +401,31 @@ public class LoadoutGenerator
     }
 
     // Fits the ingredient bays then the product bays the station needs (StationWants.Need), one role bay at a time, into the interior
-    // FillInterior left. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
+    // FillInterior left. Called by Tooling.Deal once each station is tooled, because the bays a station needs follow what its units run. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
     // fit is a hull fault, named.
     //
     // CONJURE (ruling economy-is-never-faked): like EquipFacilities, every station is handed bays from a not-offered product no facility
     // makes. Interim scaffolding, deleted with follow-up conjuring-site-deletions once bays come from production.
-    private void FitRoleBays(Entity entity)
+    internal void FitRoleBays(Entity entity, Deposits.SortieRig? sortieRig = null)
     {
         var hullName = ItemManager.GetData(entity.Hull).Name;
         foreach (var (role, type) in new[] { (BayRole.Ingredients, typeof(IngredientBayData)), (BayRole.Products, typeof(ProductBayData)) })
         {
-            var design = ItemManager.ItemData.GetAll<CargoBayData>().Where(bay => bay.GetType() == type).OrderBy(bay => bay.Name, StringComparer.Ordinal).FirstOrDefault();
-            var need = StationWants.Need(entity, role);
-            while (need > 0 && entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < need)
+            var designs = ItemManager.ItemData.GetAll<CargoBayData>()
+                .Where(bay => bay.GetType() == type)
+                .OrderByDescending(bay => bay.InteriorShape.Coordinates.Length)
+                .ThenBy(bay => bay.Name, StringComparer.Ordinal)
+                .ToArray();
+            var need = StationWants.Need(entity, role, sortieRig);
+            while (need > 0)
             {
+                var have = entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                var missing = need - have;
+                if (missing <= 0) break;
+                var design = designs.Length == 0 ? null : designs.LastOrDefault(bay => bay.InteriorShape.Coordinates.Length >= missing) ?? designs[0];
                 var product = design == null ? null : InstalledProduct(design);
                 if (product == null || !entity.TryEquip(ItemManager.CreateInstance(product) as EquippableItem))
-                {
-                    var cells = entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
-                    throw new InvalidLoadoutException($"Station hull '{hullName}' has no room for a {role} bay: needs {need} cells, has {cells}.");
-                }
+                    throw new InvalidLoadoutException($"Station hull '{hullName}' has no room for a {role} bay: needs {need} cells, has {have}.");
             }
         }
     }

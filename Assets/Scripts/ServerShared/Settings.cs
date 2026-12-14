@@ -230,8 +230,8 @@ public class GameplaySettings
     public float WormholeDistanceRatio = .75f;
     public float WormholeAnimationDuration = 4;
     public float WormholeExitCurveStart = .8f;
-    public float ThermalWearExponent = .01f;
-    public float DeltaTempWearExponent = .01f;
+    public float ThermalWearExponent = .0005f;
+    public float DeltaTempWearExponent = .0005f;
     public float QualityWearExponent = 2;
     public int WeaponGroupCount = 6;
     public float WarpDistance = 25;
