@@ -33,32 +33,45 @@ public class MainMenu : MonoBehaviour
     // True from the moment a run is being generated or entered until it fails; the scene reload ends it.
     public bool Launching { get; private set; }
     private Vector3 _panelPosition;
+    private bool _initialized;
     //private Task<DatabaseCache> _databaseLoad;
-    
-    void Start()
+
+    private void Awake() => EnsureInitialized();
+
+    private void EnsureInitialized()
     {
-        // Start loading the database in the background 'cause it takes a few seconds
-        //_databaseLoad = Task.Run(() => ActionGameManager.Database);
-        
+        if (_initialized) return;
+        _initialized = true;
+
         _panelPosition = PanelPrototype.transform.position;
-        
+
         var panel1 = PanelPrototype.Instantiate<PropertiesPanel>();
         var detail1 = PanelPrototype.Instantiate<PropertiesPanel>();
         ScenarioPicker.Dock(detail1, panel1);
         _currentMenu = (panel1, panel1.GetComponent<CanvasGroup>(), detail1);
-        
+
         var panel2 = PanelPrototype.Instantiate<PropertiesPanel>();
         var detail2 = PanelPrototype.Instantiate<PropertiesPanel>();
         ScenarioPicker.Dock(detail2, panel2);
         _nextMenu = (panel2, panel2.GetComponent<CanvasGroup>(), detail2);
 
         _currentMenu.panel.gameObject.SetActive(false);
+        _nextMenu.panel.gameObject.SetActive(false);
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
         SfxRouter.EnsureInitialized(ActionGameManager.PlayerSettings.AudioSettings);
         UiSfxBinder.BindTree(this);
-        
-        ShowMain();
-        Fade(true);
+    }
+
+    void Start()
+    {
+        // Start loading the database in the background 'cause it takes a few seconds
+        //_databaseLoad = Task.Run(() => ActionGameManager.Database);
+        EnsureInitialized();
+        if (!Launching)
+        {
+            ShowMain();
+            Fade(true);
+        }
     }
 
     private void Update()
@@ -89,6 +102,9 @@ public class MainMenu : MonoBehaviour
 
     private void Fade(bool fromRight)
     {
+        EnsureInitialized();
+        _currentMenu.group.interactable = false;
+        _nextMenu.group.interactable = true;
         _nextMenu.panel.gameObject.SetActive(true);
         _nextMenu.group.alpha = 0;
         _fading = true;
@@ -127,6 +143,7 @@ public class MainMenu : MonoBehaviour
                 Debug.Log("run store has no SavedGame; Continue disabled");
             _nextMenu.panel.AddButton("Continue", saved == null ? (Action) null : () =>
             {
+                if (Launching) return;
                 Galaxy galaxy;
                 try
                 {
@@ -251,81 +268,77 @@ public class MainMenu : MonoBehaviour
         }, Dialog.Confirm);
     }
 
-    // The only way into a new run: generates, stages, and materializes the region off the main thread, commits
-    // SeedLegs inside RunSave.Replace/Beside on the main thread, and hands the prepared run to ARPG. A run that
-    // cannot generate or stage is refused here with zero scene change or save write.
+    // The only way into a new run: awaits ShipModShips.Loading, discards any live simulation, then generates, stages,
+    // materializes, and seeds standing legs off the main thread inside RunSave.Replace/Beside before handing the
+    // prepared run to ARPG. A run that cannot generate or stage rolls back inside RunSave with zero scene change or leak.
     private const float PhaseDisplaySeconds = 0.35f;
     private const string MaterializingPrefix = "Materializing zones: ";
 
     public void Launch(Scenario scenario)
     {
-        var generatorState = "Loading Database Contents";
-        var phases = new ConcurrentQueue<string>();
-
+        if (Launching) return;
+        EnsureInitialized();
         Launching = true;
-        Fade(true);
-        _nextMenu.panel.gameObject.SetActive(false);
-        Dialog.Clear();
-        Dialog.Title.text = "Generating Galaxy";
-        Dialog.AddProperty(() => generatorState);
-        Dialog.Show();
-
-        var cache = ActionGameManager.CultCache;
-        var zoneSettings = Settings.ZoneSettings;
-        var planetSettings = Settings.PlanetSettings;
-        var startingHull = Settings.StartingHullName;
-        var itemManager = new ItemManager(
-            RunStart.NoRunSeed,
-            cache, new ProvenanceLedger(),
-            Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
-
-        var stage = new GalaxyStage(
-            Settings.SectorGenerationSettings,
-            Settings.SectorBackgroundSettings,
-            Settings.CastBackgroundSettings,
-            cache,
-            Debug.Log,
-            state =>
-            {
-                if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
-            });
-        var failures = new List<string>();
-        var preparation = Task.Run(() =>
+        try
         {
-            var galaxy = RunStart.Generate(scenario, stage);
-            var staged = RunStart.PrepareRun(itemManager, zoneSettings, planetSettings, galaxy, scenario, startingHull, failures);
-            return (galaxy, staged);
-        });
-        StartCoroutine(PaceGalaxyLaunch(scenario, cache, itemManager, preparation, failures, phases, () => generatorState, state => generatorState = state));
+            var generatorState = "Loading Database Contents";
+            var phases = new ConcurrentQueue<string>();
+
+            Fade(true);
+            _nextMenu.panel.gameObject.SetActive(false);
+            Dialog.EnsureInitialized();
+            Dialog.LockDialog = true;
+            Dialog.Clear();
+            Dialog.Title.text = "Generating Galaxy";
+            Dialog.AddProperty(() => generatorState);
+            Dialog.Show();
+
+            StartCoroutine(PaceGalaxyLaunch(scenario, phases, () => generatorState, state => generatorState = state));
+        }
+        catch
+        {
+            Launching = false;
+            if (Dialog != null) Dialog.LockDialog = false;
+            throw;
+        }
     }
 
     private void LaunchContinue(SavedGame saved, Galaxy galaxy)
     {
-        var loaderState = "Materializing zones";
-        var phases = new ConcurrentQueue<string>();
-
+        if (Launching) return;
+        EnsureInitialized();
         Launching = true;
-        Fade(true);
-        _nextMenu.panel.gameObject.SetActive(false);
-        Dialog.Clear();
-        Dialog.Title.text = "Loading Saved Run";
-        Dialog.AddProperty(() => loaderState);
-        Dialog.Show();
+        try
+        {
+            var loaderState = "Materializing zones";
+            var phases = new ConcurrentQueue<string>();
 
-        var cache = ActionGameManager.CultCache;
-        var zoneSettings = Settings.ZoneSettings;
-        var planetSettings = Settings.PlanetSettings;
-        var itemManager = new ItemManager(
-            RunStart.ItemSeed(galaxy, RunStart.ContinueStep),
-            cache, RunSave.Lots(cache),
-            Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
+            Fade(true);
+            _nextMenu.panel.gameObject.SetActive(false);
+            Dialog.EnsureInitialized();
+            Dialog.LockDialog = true;
+            Dialog.Clear();
+            Dialog.Title.text = "Loading Saved Run";
+            Dialog.AddProperty(() => loaderState);
+            Dialog.Show();
 
-        var materialize = Task.Run(() =>
-            RunStart.Materialize(itemManager, zoneSettings, planetSettings, galaxy, state =>
-            {
-                if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
-            }));
-        StartCoroutine(PaceContinueLaunch(saved, galaxy, itemManager, materialize, phases, () => loaderState, state => loaderState = state));
+            StartCoroutine(PaceContinueLaunch(saved, galaxy, phases, () => loaderState, state => loaderState = state));
+        }
+        catch
+        {
+            Launching = false;
+            if (Dialog != null) Dialog.LockDialog = false;
+            throw;
+        }
+    }
+
+    private void AbortLaunch(Action showRefusal)
+    {
+        Launching = false;
+        if (Dialog != null) Dialog.LockDialog = false;
+        ShowMain();
+        Fade(false);
+        showRefusal?.Invoke();
     }
 
     private IEnumerator PacePhases(
@@ -368,133 +381,180 @@ public class MainMenu : MonoBehaviour
 
     private IEnumerator PaceGalaxyLaunch(
         Scenario scenario,
-        GameCult.Caching.CultCache cache,
-        ItemManager itemManager,
-        Task<(Galaxy galaxy, RunStart.Staged staged)> preparation,
-        List<string> failures,
         ConcurrentQueue<string> phases,
         Func<string> currentState,
         Action<string> setState)
     {
-        yield return PacePhases(preparation, phases, currentState, setState);
-
-        if (preparation.IsFaulted)
+        var handedOff = false;
+        try
         {
-            Debug.LogException(preparation.Exception);
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            Refuse($"{scenario.Name} could not generate its galaxy", preparation.Exception.GetBaseException().Message);
-            yield break;
-        }
-
-        var (galaxy, staged) = preparation.Result;
-        if (staged == null)
-        {
-            if (failures.Count == 0) failures.Add("the start produced no run");
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            Refuse($"{scenario.Name} could not start", string.Join("\n", failures));
-            yield break;
-        }
-
-        var loading = ShipModShips.Loading;
-        while (!loading.IsCompleted) yield return null;
-        if (loading.IsFaulted)
-        {
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            if (loading.Exception.GetBaseException() is ShipModShips.ImportFault fault) RefuseMods("Mod ships failed to load", fault.Faults);
-            else Refuse("Mod ships failed to load", loading.Exception.GetBaseException().Message);
-            yield break;
-        }
-
-        ActionGameManager.DiscardLiveSimulation();
-        RunSave.Simulation simulation = null;
-        var committed = RunStart.Launch(() =>
-        {
-            Func<RunStart.Staged> complete = () =>
+            var loading = ShipModShips.Loading;
+            while (!loading.IsCompleted) yield return null;
+            if (loading.IsFaulted)
             {
-                RunStart.CompleteRunLegs(itemManager, galaxy);
-                return staged;
+                AbortLaunch(() =>
+                {
+                    if (loading.Exception.GetBaseException() is ShipModShips.ImportFault fault) RefuseMods("Mod ships failed to load", fault.Faults);
+                    else Refuse("Mod ships failed to load", loading.Exception.GetBaseException().Message);
+                });
+                yield break;
+            }
+
+            ActionGameManager.DiscardLiveSimulation();
+
+            var cache = ActionGameManager.CultCache;
+            var zoneSettings = Settings.ZoneSettings;
+            var planetSettings = Settings.PlanetSettings;
+            var startingHull = Settings.StartingHullName;
+            var itemManager = new ItemManager(
+                RunStart.NoRunSeed,
+                cache, new ProvenanceLedger(),
+                Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
+
+            var stage = new GalaxyStage(
+                Settings.SectorGenerationSettings,
+                Settings.SectorBackgroundSettings,
+                Settings.CastBackgroundSettings,
+                cache,
+                Debug.Log,
+                state =>
+                {
+                    if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
+                });
+            var failures = new List<string>();
+            var preparation = Task.Run(() =>
+            {
+                Galaxy generated = null;
+                RunSave.Simulation begunSimulation = null;
+                Func<RunStart.Staged> prepare = () =>
+                {
+                    generated = RunStart.Generate(scenario, stage);
+                    var staged = RunStart.PrepareRun(itemManager, zoneSettings, planetSettings, generated, scenario, startingHull, failures);
+                    if (staged == null) return null;
+                    RunStart.CompleteRunLegs(itemManager, generated);
+                    return staged;
+                };
+                var prepared = RunStart.Launch(() =>
+                {
+                    if (scenario.Saved) return RunSave.Replace(cache, prepare);
+                    var (started, begun) = RunSave.Beside(cache, prepare);
+                    begunSimulation = begun;
+                    return started;
+                }, failures, Debug.LogException);
+                return (generated, prepared, begunSimulation);
+            });
+
+            yield return PacePhases(preparation, phases, currentState, setState);
+
+            if (preparation.IsFaulted)
+            {
+                Debug.LogException(preparation.Exception);
+                AbortLaunch(() => Refuse($"{scenario.Name} could not generate its galaxy", preparation.Exception.GetBaseException().Message));
+                yield break;
+            }
+
+            var (galaxy, committed, simulation) = preparation.Result;
+            if (committed == null)
+            {
+                if (failures.Count == 0) failures.Add("the start produced no run");
+                AbortLaunch(() => Refuse($"{scenario.Name} could not start", string.Join("\n", failures)));
+                yield break;
+            }
+
+            setState("Done!");
+            ActionGameManager.CurrentGalaxy = galaxy;
+            ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
+            {
+                Galaxy = galaxy,
+                ItemManager = itemManager,
+                Staged = committed,
+                Simulation = simulation
             };
-            if (scenario.Saved) return RunSave.Replace(cache, complete);
-            var (started, begun) = RunSave.Beside(cache, complete);
-            simulation = begun;
-            return started;
-        }, failures, Debug.LogException);
-
-        if (committed == null)
-        {
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            Refuse($"{scenario.Name} could not start", string.Join("\n", failures));
-            yield break;
+            SceneManager.LoadScene("ARPG");
+            handedOff = true;
         }
-
-        setState("Done!");
-        ActionGameManager.CurrentGalaxy = galaxy;
-        ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
+        finally
         {
-            Galaxy = galaxy,
-            ItemManager = itemManager,
-            Staged = committed,
-            Simulation = simulation
-        };
-        SceneManager.LoadScene("ARPG");
+            if (!handedOff)
+            {
+                Launching = false;
+                if (Dialog != null) Dialog.LockDialog = false;
+            }
+        }
     }
 
     private IEnumerator PaceContinueLaunch(
         SavedGame saved,
         Galaxy galaxy,
-        ItemManager itemManager,
-        Task materialize,
         ConcurrentQueue<string> phases,
         Func<string> currentState,
         Action<string> setState)
     {
-        yield return PacePhases(materialize, phases, currentState, setState);
-
-        if (materialize.IsFaulted)
+        var handedOff = false;
+        try
         {
-            Debug.LogException(materialize.Exception);
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            Refuse("Cannot continue this run", materialize.Exception.GetBaseException().Message);
-            yield break;
+            var loading = ShipModShips.Loading;
+            while (!loading.IsCompleted) yield return null;
+            if (loading.IsFaulted)
+            {
+                AbortLaunch(() =>
+                {
+                    if (loading.Exception.GetBaseException() is ShipModShips.ImportFault fault) RefuseMods("Mod ships failed to load", fault.Faults);
+                    else Refuse("Mod ships failed to load", loading.Exception.GetBaseException().Message);
+                });
+                yield break;
+            }
+
+            ActionGameManager.DiscardLiveSimulation();
+
+            var cache = ActionGameManager.CultCache;
+            var zoneSettings = Settings.ZoneSettings;
+            var planetSettings = Settings.PlanetSettings;
+            var itemManager = new ItemManager(
+                RunStart.ItemSeed(galaxy, RunStart.ContinueStep),
+                cache, RunSave.Lots(cache),
+                Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
+
+            var materialize = Task.Run(() =>
+                RunStart.Materialize(itemManager, zoneSettings, planetSettings, galaxy, state =>
+                {
+                    if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
+                }));
+
+            yield return PacePhases(materialize, phases, currentState, setState);
+
+            if (materialize.IsFaulted)
+            {
+                Debug.LogException(materialize.Exception);
+                AbortLaunch(() => Refuse("Cannot continue this run", materialize.Exception.GetBaseException().Message));
+                yield break;
+            }
+
+            setState("Done!");
+            ActionGameManager.CurrentGalaxy = galaxy;
+            ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
+            {
+                Galaxy = galaxy,
+                ItemManager = itemManager,
+                Saved = saved
+            };
+            SceneManager.LoadScene("ARPG");
+            handedOff = true;
         }
-
-        var loading = ShipModShips.Loading;
-        while (!loading.IsCompleted) yield return null;
-        if (loading.IsFaulted)
+        finally
         {
-            Launching = false;
-            ShowMain();
-            Fade(false);
-            if (loading.Exception.GetBaseException() is ShipModShips.ImportFault fault) RefuseMods("Mod ships failed to load", fault.Faults);
-            else Refuse("Mod ships failed to load", loading.Exception.GetBaseException().Message);
-            yield break;
+            if (!handedOff)
+            {
+                Launching = false;
+                if (Dialog != null) Dialog.LockDialog = false;
+            }
         }
-
-        ActionGameManager.DiscardLiveSimulation();
-        setState("Done!");
-        ActionGameManager.CurrentGalaxy = galaxy;
-        ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
-        {
-            Galaxy = galaxy,
-            ItemManager = itemManager,
-            Saved = saved
-        };
-        SceneManager.LoadScene("ARPG");
     }
 
     public void Refuse(string title, string reason)
     {
         Debug.LogError($"{title}: {reason}");
+        Dialog.EnsureInitialized();
         Dialog.Clear();
         Dialog.Title.text = title;
         Dialog.AddProperty(() => reason);
@@ -511,6 +571,7 @@ public class MainMenu : MonoBehaviour
         var open = faults.Where(fault => !_removedPackages.Contains(fault.Package)).ToArray();
         var reason = string.Join("\n", faults.Select(fault => fault.ToString()));
         Debug.LogError($"{title}: {reason}");
+        Dialog.EnsureInitialized();
         Dialog.Clear();
         Dialog.Title.text = title;
         Dialog.AddProperty(() => reason);

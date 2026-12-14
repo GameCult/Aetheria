@@ -78,9 +78,10 @@ public static class RunStart
         return zone.Contents;
     }
 
-    // Pure off-main-thread preparation of a new run: generates and builds the arena, stages the scenario, and
-    // materializes the region when staging succeeds. Writes no RunSave documents and touches no Unity scene object;
-    // the caller finishes with CompleteRunLegs inside RunSave.Replace/Beside on the main thread.
+    // Off-main-thread preparation of a new run: generates and builds the arena, stages the scenario, and materializes
+    // the region when staging succeeds. Writes OrbitData, BodyData, and staged HaulOrderData to itemManager.ItemData
+    // without touching Unity scene objects; MUST run inside RunSave.Replace/Beside (after any live simulation has been
+    // discarded) together with CompleteRunLegs so rollback/replacement owns every written run record.
     public static Staged PrepareRun(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings,
         Galaxy galaxy, Scenario scenario, string startingHull, List<string> failures)
     {
@@ -92,8 +93,8 @@ public static class RunStart
         return staged;
     }
 
-    // Main-thread completion of a prepared run: seeds standing haul legs (writing their run documents to the store)
-    // and emits generation's final "Done!" progress mark.
+    // Completion of a prepared run: seeds standing haul legs (writing their run documents to the store)
+    // and emits generation's final "Done!" progress mark. Runs inside the same RunSave.Replace/Beside boundary as PrepareRun.
     public static void CompleteRunLegs(ItemManager itemManager, Galaxy galaxy)
     {
         SeedLegs(itemManager, galaxy);
