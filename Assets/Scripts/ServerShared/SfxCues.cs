@@ -268,7 +268,6 @@ public sealed class ZoneSfxObserver : IDisposable
 {
     private const float CapacitorLowThreshold = 0.2f;
     private const float CapacitorRecoveryThreshold = 0.3f;
-    private const float WorldAudibleRadius = 200f;
 
     private readonly Zone _zone;
     private readonly ISfxSink _sink;
@@ -277,10 +276,10 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly CompositeDisposable _zoneSubs = new CompositeDisposable();
     private readonly Dictionary<Entity, List<Action>> _entityDetachActions = new Dictionary<Entity, List<Action>>();
     private readonly Dictionary<Entity, IDisposable> _dockSubs = new Dictionary<Entity, IDisposable>();
+    private readonly HashSet<Entity> _lostVisibleThisTick = new HashSet<Entity>();
 
     private bool _disposed;
-    private Entity _lastLostVisibleEntity;
-    private double _lastLostVisibleTime;
+    private double _lostVisibleTime = double.NaN;
 
     // Listener edge-tracking state (derived from existing owners on SampleState).
     private Entity _trackedListener;
@@ -346,13 +345,40 @@ public sealed class ZoneSfxObserver : IDisposable
         return _canHearWorldEntity(entity);
     }
 
-    private bool CanHearPosition(float3 position, float extraRadius = 0f, Entity source = null, Entity target = null)
+    private void RecordLostVisible(Entity entity)
     {
-        var listener = Listener;
-        if (listener == null) return true;
-        if (source != null && CanHear(source)) return true;
-        if (target != null && CanHear(target)) return true;
-        return length(listener.Position.xz - position.xz) <= WorldAudibleRadius + extraRadius;
+        if (entity == null) return;
+        if (_lostVisibleTime != _zone.ExactTime)
+        {
+            _lostVisibleThisTick.Clear();
+            _lostVisibleTime = _zone.ExactTime;
+        }
+        _lostVisibleThisTick.Add(entity);
+    }
+
+    private bool WasLostVisibleThisTick(Entity entity)
+    {
+        if (entity == null) return false;
+        if (_lostVisibleTime != _zone.ExactTime)
+        {
+            _lostVisibleThisTick.Clear();
+            _lostVisibleTime = _zone.ExactTime;
+            return false;
+        }
+        return _lostVisibleThisTick.Contains(entity);
+    }
+
+    private bool CanHearOrRecentlyLost(Entity entity) =>
+        entity != null && (CanHear(entity) || WasLostVisibleThisTick(entity));
+
+    private void DisposeDockSub(Entity entity)
+    {
+        if (entity == null) return;
+        if (_dockSubs.TryGetValue(entity, out var dockSub))
+        {
+            dockSub.Dispose();
+            _dockSubs.Remove(entity);
+        }
     }
 
     private bool IsListener(Entity entity)
@@ -668,14 +694,8 @@ public sealed class ZoneSfxObserver : IDisposable
 
         AddSub(detach, entity.Death.Subscribe(_ =>
         {
-            if (_dockSubs.TryGetValue(entity, out var dockSub))
-            {
-                dockSub.Dispose();
-                _dockSubs.Remove(entity);
-            }
-            if (ReferenceEquals(_lastLostVisibleEntity, entity))
-                _lastLostVisibleEntity = null;
-            if (!CanHear(entity)) return;
+            DisposeDockSub(entity);
+            if (!CanHearOrRecentlyLost(entity)) return;
             Emit(SfxCue.ShipDestroyed, SfxChannel.Effects, entity.Position, 1f, subject: entity);
         }));
 
@@ -703,15 +723,16 @@ public sealed class ZoneSfxObserver : IDisposable
         }));
 
         // Dock / Undock / Wormhole
-        // Entity.TryDock calls Zone.Remove(ship) before ship.Docked.OnNext(this), so keep one Docked
-        // subscription per ship until death/dispose instead of detaching it on Zone.Entities removal.
+        // Entity.TryDock sets ship.Parent and calls Zone.Remove(ship) before ship.Docked.OnNext(this),
+        // so keep _dockSubs[entity] alive across a TryDock-triggered Zone.Remove (entity.Parent != null)
+        // and dispose it immediately once Docked fires, or on any non-dock Zone.Remove / Death / Dispose.
         if (entity is Ship && !_dockSubs.ContainsKey(entity))
         {
             _dockSubs[entity] = entity.Docked.Subscribe(station =>
             {
-                var wasJustVisible = ReferenceEquals(_lastLostVisibleEntity, entity) && _lastLostVisibleTime == _zone.ExactTime;
-                if (wasJustVisible) _lastLostVisibleEntity = null;
-                if (!CanHear(entity) && !wasJustVisible && (station == null || !CanHear(station))) return;
+                var audible = CanHearOrRecentlyLost(entity) || (station != null && CanHearOrRecentlyLost(station));
+                DisposeDockSub(entity);
+                if (!audible) return;
                 Emit(SfxCue.DockSuccess, SfxChannel.Effects, entity.Position, 1f, subject: entity);
             });
         }
@@ -793,8 +814,7 @@ public sealed class ZoneSfxObserver : IDisposable
         AddSub(detach, entity.VisibleEntities.ObserveRemove().Subscribe(remove =>
         {
             if (!IsListener(entity)) return;
-            _lastLostVisibleEntity = remove.Value;
-            _lastLostVisibleTime = _zone.ExactTime;
+            RecordLostVisible(remove.Value);
             Emit(SfxCue.ContactLost, SfxChannel.Alerts, remove.Value.Position, 1f, subject: remove.Value);
         }));
 
@@ -826,6 +846,9 @@ public sealed class ZoneSfxObserver : IDisposable
             foreach (var action in actions) action();
             _entityDetachActions.Remove(entity);
         }
+        // Only preserve _dockSubs across TryDock's synchronous Zone.Remove (which calls SetParent first).
+        if (entity.Parent == null)
+            DisposeDockSub(entity);
     }
 
     private void OnShotResolved(ShotOutcome outcome)
@@ -842,16 +865,41 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private void OnChunkAbsorb(AbsorbEvent absorb)
     {
-        if (!CanHearPosition(absorb.Position)) return;
+        var listener = Listener;
+        if (listener != null)
+        {
+            var heardSource = CanHearOrRecentlyLost(absorb.Source);
+            var visibleChunk = absorb.Chunk is ChunkId chunk && listener.ChunkVisible(chunk);
+            if (!heardSource && !visibleChunk) return;
+        }
         Emit(SfxCue.MiningRockHit, SfxChannel.Effects, absorb.Position, saturate(absorb.Magnitude / 20f), absorb.DamageType);
     }
 
-    private void OnBlastDetonated((float2 center, float radius, float damage, DamageType damageType, bool isMine, Entity source, Entity target) blast)
+    private bool CanHearBlast(in BlastDetonation blast)
     {
-        var pos = float3(blast.center.x, 0f, blast.center.y);
-        if (!CanHearPosition(pos, blast.radius, blast.source, blast.target)) return;
-        var cue = blast.isMine ? SfxCue.MineDetonate : SfxCue.ImpactBlast;
-        Emit(cue, SfxChannel.Effects, pos, saturate(blast.damage / 50f), blast.damageType, subject: blast.source);
+        var listener = Listener;
+        if (listener == null) return true;
+        if (!blast.IsMine && CanHearOrRecentlyLost(blast.Source)) return true;
+        if (CanHearOrRecentlyLost(blast.Target)) return true;
+        if (blast.AffectedEntities != null)
+        {
+            for (var i = 0; i < blast.AffectedEntities.Count; i++)
+                if (CanHearOrRecentlyLost(blast.AffectedEntities[i])) return true;
+        }
+        if (blast.AffectedChunks != null)
+        {
+            for (var i = 0; i < blast.AffectedChunks.Count; i++)
+                if (listener.ChunkVisible(blast.AffectedChunks[i])) return true;
+        }
+        return false;
+    }
+
+    private void OnBlastDetonated(BlastDetonation blast)
+    {
+        if (!CanHearBlast(in blast)) return;
+        var pos = float3(blast.Center.x, 0f, blast.Center.y);
+        var cue = blast.IsMine ? SfxCue.MineDetonate : SfxCue.ImpactBlast;
+        Emit(cue, SfxChannel.Effects, pos, saturate(blast.Damage / 50f), blast.DamageType, subject: blast.Source);
     }
 
     private void OnContacted(ContactEvent contact)
@@ -1064,6 +1112,6 @@ public sealed class ZoneSfxObserver : IDisposable
         foreach (var dockSub in _dockSubs.Values)
             dockSub.Dispose();
         _dockSubs.Clear();
-        _lastLostVisibleEntity = null;
+        _lostVisibleThisTick.Clear();
     }
 }

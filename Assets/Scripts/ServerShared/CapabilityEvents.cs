@@ -28,14 +28,18 @@ public readonly struct AbsorbEvent
     public readonly float Magnitude;
     public readonly DamageType DamageType;
     public readonly AbsorbLayer Layer;
+    public readonly ChunkId? Chunk;
+    public readonly Entity Source;
 
-    public AbsorbEvent(float3 position, float3 direction, float magnitude, DamageType damageType, AbsorbLayer layer)
+    public AbsorbEvent(float3 position, float3 direction, float magnitude, DamageType damageType, AbsorbLayer layer, ChunkId? chunk = null, Entity source = null)
     {
         Position = position;
         Direction = direction;
         Magnitude = magnitude;
         DamageType = damageType;
         Layer = layer;
+        Chunk = chunk;
+        Source = source;
     }
 }
 

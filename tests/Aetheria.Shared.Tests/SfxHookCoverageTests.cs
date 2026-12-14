@@ -345,7 +345,7 @@ public sealed class SfxHookCoverageTests : IDisposable
         Assert.True(sink.Has(SfxCue.MineDetonate));
 
         // 5. General blast detonation (non-mine)
-        FireControl.Detonate(zone, float2(50, 50), 10f, 30f, DamageType.Thermal);
+        FireControl.Detonate(zone, float2(50, 50), 10f, 30f, DamageType.Thermal, source: shooter);
         Assert.True(sink.Has(SfxCue.ImpactBlast));
 
         // 6. Hitscan & Projectile impacts via ShotResolved
@@ -561,7 +561,7 @@ public sealed class SfxHookCoverageTests : IDisposable
         Assert.True(sink.Has(SfxCue.TractorGrabCancel));
 
         // Mining rock hit, ore extracted, pickup collected
-        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(5, 0, 5), float3(0, 0, 1), 10f, DamageType.Optical, AbsorbLayer.Hull));
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(5, 0, 5), float3(0, 0, 1), 10f, DamageType.Optical, AbsorbLayer.Hull, source: ship));
         zone.CargoGained.OnNext(new CargoGain { Taker = ship, Design = cache.RefOf<ItemData>(oreData), Stored = 1, Kind = GainKind.Mined });
         zone.CargoGained.OnNext(new CargoGain { Taker = ship, Design = cache.RefOf<ItemData>(oreData), Stored = 1, Kind = GainKind.Collected });
         Assert.True(sink.Has(SfxCue.MiningRockHit));
@@ -1070,31 +1070,351 @@ public sealed class SfxHookCoverageTests : IDisposable
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "StealthBlasts" }, null);
 
         var listener = CreateShip(cache, items, zone, hull, isPlayer: true);
-        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
-        unseenEnemy.Position = float3(1000, 0, 1000);
+        var stealthEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        var distantEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        stealthEnemy.Position = float3(150, 0, 0);
+        distantEnemy.Position = float3(1000, 0, 1000);
         zone.Admit(listener, piloted: false);
-        zone.Admit(unseenEnemy, piloted: false);
+        zone.Admit(stealthEnemy, piloted: false);
+        zone.Admit(distantEnemy, piloted: false);
 
         var sink = new RecordingSink();
         using var observer = new ZoneSfxObserver(zone, sink, () => listener);
 
-        // Distant unseen rock hit, blast, and mine detonation must all be silent.
-        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(1000, 0, 1000), float3(0, 0, 1), 10f, DamageType.Kinetic, AbsorbLayer.Hull));
-        FireControl.Detonate(zone, float2(1000, 1000), 15f, 30f, DamageType.Kinetic, source: unseenEnemy);
-        FireControl.Detonate(zone, float2(1000, 1000), 15f, 30f, DamageType.Kinetic, isMine: true, source: unseenEnemy);
+        // Stealth unperceived enemy at 150m AND distant unperceived enemy at 1000m must all be silent.
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(150, 0, 0), float3(0, 0, 1), 10f, DamageType.Kinetic, AbsorbLayer.Hull, source: stealthEnemy));
+        FireControl.Detonate(zone, float2(150, 0), 15f, 30f, DamageType.Kinetic, source: stealthEnemy);
+        FireControl.Detonate(zone, float2(150, 0), 15f, 30f, DamageType.Kinetic, isMine: true, source: stealthEnemy);
+
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(1000, 0, 1000), float3(0, 0, 1), 10f, DamageType.Kinetic, AbsorbLayer.Hull, source: distantEnemy));
+        FireControl.Detonate(zone, float2(1000, 1000), 15f, 30f, DamageType.Kinetic, source: distantEnemy);
+        FireControl.Detonate(zone, float2(1000, 1000), 15f, 30f, DamageType.Kinetic, isMine: true, source: distantEnemy);
 
         Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
         Assert.Equal(0, sink.Count(SfxCue.ImpactBlast));
         Assert.Equal(0, sink.Count(SfxCue.MineDetonate));
 
-        // Nearby rock hit, blast, and mine detonation must be audible.
-        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(20, 0, 20), float3(0, 0, 1), 10f, DamageType.Kinetic, AbsorbLayer.Hull));
-        FireControl.Detonate(zone, float2(20, 20), 15f, 30f, DamageType.Kinetic);
-        FireControl.Detonate(zone, float2(20, 20), 15f, 30f, DamageType.Kinetic, isMine: true);
+        // Perceived source or blast affecting listener must be audible.
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(20, 0, 20), float3(0, 0, 1), 10f, DamageType.Kinetic, AbsorbLayer.Hull, source: listener));
+        FireControl.Detonate(zone, float2(20, 20), 15f, 30f, DamageType.Kinetic, source: listener);
+        FireControl.Detonate(zone, float2(0, 0), 15f, 5f, DamageType.Kinetic, isMine: true);
 
         Assert.Equal(1, sink.Count(SfxCue.MiningRockHit));
         Assert.Equal(1, sink.Count(SfxCue.ImpactBlast));
         Assert.Equal(1, sink.Count(SfxCue.MineDetonate));
+    }
+
+    [Fact]
+    public void PlayerLaidMineTriggeredAt600mByUnperceivedEnemyIsSilent()
+    {
+        using var cache = OpenCatalog("remote-mine");
+        var hull = new HullData
+        {
+            Name = "Hull",
+            HullType = HullType.Ship,
+            Shape = Solid(3, 3),
+            Durability = 100,
+            Mass = 500,
+            Armor = 10
+        };
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(13u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "RemoteMine" }, null);
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        player.Position = float3(0, 0, 0);
+        unseenEnemy.Position = float3(600, 0, 0);
+        player.SetIff(unseenEnemy, true);
+        unseenEnemy.SetIff(player, true);
+
+        zone.Admit(player, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        var mine = new Mine
+        {
+            Layer = player,
+            Body = new KinematicBody { Position = float2(600, 0), Velocity = float2.zero },
+            BlastRadius = 20f,
+            Damage = 25f,
+            DamageType = DamageType.Kinetic,
+            LaidAt = zone.ExactTime,
+            ArmingDelay = 0f,
+            FuseDelay = 0.05f,
+            Lifetime = 10f
+        };
+        zone.Mines.Add(mine);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+
+        Assert.Empty(zone.Mines);
+        Assert.Equal(0, sink.Count(SfxCue.MineDetonate));
+    }
+
+    [Fact]
+    public void VisibleChunkMinedAt250mByPlayerBeamEmitsMiningRockHit()
+    {
+        using var cache = OpenCatalog("mining-250m", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[] { new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f } }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Miner",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(2, 0), Shape = Solid(1, 1), FiringArc = 360 }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                },
+                new TargetingSystemData
+                {
+                    Accuracy = Const(1f),
+                    Resolution = Const(1000f),
+                    Precision = Const(100f),
+                    Tracking = Const(1000000f)
+                }
+            }
+        });
+        var beamData = Thermal(new WeaponItemData
+        {
+            Name = "MiningBeam",
+            Hardpoint = HardpointType.Energy,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.Laser,
+            WeaponFireTypes = WeaponFireType.Continuous,
+            Behaviors = new List<BehaviorData>
+            {
+                new ConstantWeaponData
+                {
+                    DamageType = DamageType.Optical,
+                    Damage = Const(10f),
+                    Range = Const(400f),
+                    MinRange = Const(0f),
+                    EffectiveRange = Const(400f),
+                    Energy = Const(1f),
+                    Heat = Const(0f),
+                    Velocity = Const(0f)
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.Upsert(beamData);
+        cache.FlushAsync().Wait();
+
+        var settings = TestCatalog.TestSettings(s => s.BeamResolveInterval = 0.05f);
+        var items = new ItemManager(17u, cache, new ProvenanceLedger(), settings, _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var planetSettings = MiningFixture.PlanetSettings(2000f);
+        var zone = new Zone(items, planetSettings, pack, new GalaxyZone { Name = "Mining250m" }, null);
+
+        var chunk = new ChunkId(beltKey, 0);
+        var rockPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, sensor), 0, int2(1, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, beamData), 0, int2(2, 0)));
+        player.Position = float3(rockPos.x - 250f, 0f, rockPos.y);
+        player.Aim = float3(rockPos.x, 0f, rockPos.y);
+        zone.Admit(player, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(player.ChunkVisible(chunk));
+        Assert.True(player.SetTarget(new TargetRef(chunk)));
+
+        var beam = player.Weapons.OfType<ConstantWeapon>().First();
+        beam.Activate();
+        for (var i = 0; i < 6; i++) zone.Update(0.05f);
+        beam.Deactivate();
+
+        Assert.True(sink.Count(SfxCue.WeaponBeamTick) > 0);
+        Assert.True(sink.Count(SfxCue.MiningRockHit) > 0);
+    }
+
+    [Fact]
+    public void UnseenEnemyUntargetedBlastSplashingVisibleAllyAt300mEmitsImpactBlast()
+    {
+        using var cache = OpenCatalog("ally-splash");
+        var hull = new HullData
+        {
+            Name = "Hull",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 200,
+            Mass = 1000,
+            Armor = 100
+        };
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(14u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "AllySplash" }, null);
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var visibleAlly = CreateShip(cache, items, zone, hull, isPlayer: false);
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        player.Position = float3(0, 0, 0);
+        visibleAlly.Position = float3(300, 0, 0);
+        unseenEnemy.Position = float3(500, 0, 0);
+
+        zone.Admit(player, piloted: false);
+        zone.Admit(visibleAlly, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+        player.VisibleEntities.Add(visibleAlly);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        // Untargeted blast (shot == null, target == null) from unseen enemy splashing visible ally at 300m.
+        FireControl.Detonate(zone, float2(300, 0), 20f, 30f, DamageType.Kinetic, source: unseenEnemy);
+
+        Assert.True(sink.Count(SfxCue.ArmorHitOuter) > 0);
+        Assert.Equal(1, sink.Count(SfxCue.ImpactBlast));
+
+        // Even if a lethal blast kills the visible ally during DetonateAt, both ShipDestroyed and ImpactBlast emit.
+        sink.Clear();
+        FireControl.Detonate(zone, float2(300, 0), 20f, 500000f, DamageType.Kinetic, source: unseenEnemy);
+        Assert.Equal(1, sink.Count(SfxCue.ShipDestroyed));
+        Assert.Equal(1, sink.Count(SfxCue.ImpactBlast));
+    }
+
+    [Fact]
+    public void PreExistingVisibleEnemyKilledEmitsShipDestroyedInPopulateLevelOrder()
+    {
+        using var cache = OpenCatalog("preexisting-kill");
+        var hull = new HullData { Name = "Ship", HullType = HullType.Ship, Shape = Solid(3, 3), Durability = 50, Mass = 500, Armor = 10 };
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(15u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "PopulateOrder" }, null);
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var enemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        enemy.Position = float3(0, 0, 100);
+
+        // Match ActionGameManager.PopulateLevel: Zone.Admit runs BEFORE ZoneSfxObserver is constructed.
+        zone.Admit(player, piloted: false);
+        zone.Admit(enemy, piloted: false);
+        player.VisibleEntities.Add(enemy);
+        player.EntityInfoGathered[enemy] = 1f;
+
+        var sink = new RecordingSink();
+        // Match ActionGameManager's DrawsAt gate (ContactOf(entity).Tracked).
+        using var observer = new ZoneSfxObserver(zone, sink, () => player, e => ReferenceEquals(e, player) || player.ContactOf(e).Tracked);
+
+        enemy.DamageHull(500f);
+
+        Assert.Equal(1, sink.Count(SfxCue.ShipDestroyed));
+    }
+
+    [Fact]
+    public void NonDockZoneRemoveAndPostDockDeathCleanUpDockSubscriptions()
+    {
+        using var cache = OpenCatalog("dock-sub-cleanup");
+        var shipHull = new HullData { Name = "Ship", HullType = HullType.Ship, Shape = Solid(3, 3), Durability = 50, Mass = 500, Armor = 10 };
+        var stationHull = new HullData { Name = "Station", HullType = HullType.Station, Shape = Solid(5, 5), Durability = 500, Mass = 10000, Armor = 50 };
+        var dockBayData = new DockingBayData { Name = "Dock", Shape = Solid(1, 1), InteriorShape = Solid(3, 3), MaxSize = int2(10, 10), Durability = 100 };
+        cache.Upsert(shipHull);
+        cache.Upsert(stationHull);
+        cache.Upsert(dockBayData);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(16u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "DockCleanup" }, null);
+
+        var listener = CreateShip(cache, items, zone, shipHull, isPlayer: true);
+        var wormholeNpc = CreateShip(cache, items, zone, shipHull, isPlayer: false);
+        var postDockNpc = CreateShip(cache, items, zone, shipHull, isPlayer: false);
+        var visibleStation = new OrbitalEntity(items, zone, Mint(cache, items, stationHull), default, new EntitySettings());
+        visibleStation.DockingBays.Add(new EquippedDockingBay(items, Mint(cache, items, dockBayData), int2(1, 1), visibleStation, "d0"));
+
+        zone.Admit(listener, piloted: false);
+        zone.Admit(wormholeNpc, piloted: false);
+        zone.Admit(postDockNpc, piloted: false);
+        zone.Admit(visibleStation, piloted: false);
+        listener.VisibleEntities.Add(wormholeNpc);
+        listener.VisibleEntities.Add(postDockNpc);
+        listener.VisibleEntities.Add(visibleStation);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => listener);
+
+        // 1. Non-dock Zone.Remove (e.g. wormhole exit) cleans up _dockSubs immediately.
+        Assert.True(zone.Remove(wormholeNpc));
+        sink.Clear();
+        wormholeNpc.Docked.OnNext(visibleStation);
+        Assert.Equal(0, sink.Count(SfxCue.DockSuccess));
+
+        // 2. Normal dock emits DockSuccess once, then cleans up _dockSubs so post-dock Death/events do not leak.
+        sink.Clear();
+        Assert.NotNull(visibleStation.TryDock(postDockNpc));
+        Assert.Equal(1, sink.Count(SfxCue.DockSuccess));
+
+        postDockNpc.DamageHull(500f);
+        sink.Clear();
+        postDockNpc.Docked.OnNext(visibleStation);
+        Assert.Equal(0, sink.Count(SfxCue.DockSuccess));
     }
 
     [Fact]

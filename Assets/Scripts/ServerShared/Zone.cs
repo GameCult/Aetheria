@@ -92,8 +92,8 @@ public class Zone
     public Subject<ContactEvent> Contacted = new Subject<ContactEvent>();
     // Published by FireControl.Extract and TryPickUp once ore or an item enters (or is offered to) a hold; read by presentations only.
     public Subject<CargoGain> CargoGained = new Subject<CargoGain>();
-    // Published by FireControl.DetonateAt once per area blast (covering mine detonations and fused blasts).
-    public Subject<(float2 center, float radius, float damage, DamageType damageType, bool isMine, Entity source, Entity target)> BlastDetonated = new Subject<(float2, float, float, DamageType, bool, Entity, Entity)>();
+    // Published by FireControl.DetonateAt once per area blast after hit entities and chunks are resolved.
+    public Subject<BlastDetonation> BlastDetonated = new Subject<BlastDetonation>();
     // Published by CargoTransfer when units move or a give order closes cleanly.
     public Subject<(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)> CargoTransferred = new Subject<(Entity, Entity, ItemData, int, GiveEnd?)>();
     private int _nextShotId;
@@ -610,7 +610,7 @@ public class Zone
             var fused = mine.TriggeredAt + mine.FuseDelay <= _time;
             if (!fused && mine.LaidAt + mine.Lifetime > _time) continue;
             Mines.Remove(mine);
-            FireControl.Detonate(this, mine.Body.Position, mine.BlastRadius, mine.Damage, mine.DamageType, isMine: true, source: mine.Layer);
+            FireControl.Detonate(this, mine.Body.Position, mine.BlastRadius, mine.Damage, mine.DamageType, isMine: true);
         }
     }
 
@@ -1018,6 +1018,41 @@ public class AsteroidBelt
 // Cut 2 (docs/mining-cut.md): a chunk is (field, index). "Field" is deliberate, not "belt" -- the operator's
 // ruling generalizes chunks to other kinds of debris field later; only AsteroidBelt/AsteroidBeltData, the one
 // live field kind, keep their existing names.
+public readonly struct BlastDetonation
+{
+    public readonly float2 Center;
+    public readonly float Radius;
+    public readonly float Damage;
+    public readonly DamageType DamageType;
+    public readonly bool IsMine;
+    public readonly Entity Source;
+    public readonly Entity Target;
+    public readonly IReadOnlyList<Entity> AffectedEntities;
+    public readonly IReadOnlyList<ChunkId> AffectedChunks;
+
+    public BlastDetonation(
+        float2 center,
+        float radius,
+        float damage,
+        DamageType damageType,
+        bool isMine,
+        Entity source,
+        Entity target,
+        IReadOnlyList<Entity> affectedEntities,
+        IReadOnlyList<ChunkId> affectedChunks)
+    {
+        Center = center;
+        Radius = radius;
+        Damage = damage;
+        DamageType = damageType;
+        IsMine = isMine;
+        Source = source;
+        Target = target;
+        AffectedEntities = affectedEntities;
+        AffectedChunks = affectedChunks;
+    }
+}
+
 public readonly struct ChunkId : IEquatable<ChunkId>
 {
     public readonly CultRecordKey Field;

@@ -1334,7 +1334,7 @@ public static class FireControl
         {
             var direction = float3(shot.TravelDirection.x, 0, shot.TravelDirection.y);
             var surface = centre - shot.TravelDirection * zone.ChunkRadius(rock);
-            Publish(zone.ChunkCapabilities, AbsorbLayer.Hull, float3(surface.x, 0f, surface.y), direction, shot.Damage, shot.DamageType);
+            Publish(zone.ChunkCapabilities, AbsorbLayer.Hull, float3(surface.x, 0f, surface.y), direction, shot.Damage, shot.DamageType, chunk: rock, source: shot.Source);
             var absorbed = zone.Wear(rock, shot.Damage);
             Extract(zone, rock, absorbed, shot.Source, SimulationDice.For(zone.DropSeed, SimulationDice.OreStream, (uint) shot.ShotId));
             return;
@@ -1438,16 +1438,16 @@ public static class FireControl
 
     // The one publisher of an absorbed impact: once per receiver, on its CapabilityEvents (an entity's, or the zone's
     // for a rock), before the damage it reports.
-    private static void Publish(CapabilityEvents receiver, AbsorbLayer layer, float3 position, float3 direction, float magnitude, DamageType damageType) =>
-        receiver.PublishAbsorb(new AbsorbEvent(position, direction, magnitude, damageType, layer));
+    private static void Publish(CapabilityEvents receiver, AbsorbLayer layer, float3 position, float3 direction, float magnitude, DamageType damageType, ChunkId? chunk = null, Entity source = null) =>
+        receiver.PublishAbsorb(new AbsorbEvent(position, direction, magnitude, damageType, layer, chunk, source));
 
     // A blast's impact on one receiver: at the blast point (at the receiver's height), travelling from the blast out
     // through the receiver's planar centre, or zero when they coincide. An entity and a rock go through it alike.
-    private static void PublishBlast(CapabilityEvents receiver, float2 centre, float height, float2 blast, AbsorbLayer layer, float magnitude, DamageType damageType)
+    private static void PublishBlast(CapabilityEvents receiver, float2 centre, float height, float2 blast, AbsorbLayer layer, float magnitude, DamageType damageType, ChunkId? chunk = null, Entity source = null)
     {
         var away = centre - blast;
         var direction = lengthsq(away) > 0f ? normalize(away) : float2.zero;
-        Publish(receiver, layer, float3(blast.x, height, blast.y), float3(direction.x, 0, direction.y), magnitude, damageType);
+        Publish(receiver, layer, float3(blast.x, height, blast.y), float3(direction.x, 0, direction.y), magnitude, damageType, chunk, source);
     }
 
     // Cut 12.4(b) (docs/fire-control-cut.md, "Where P is"): a contact or delayed blast needs a committed hit --
@@ -1826,7 +1826,8 @@ public static class FireControl
 
     private static void DetonateAt(Zone zone, float2 worldPlanar, float? worldY, float radius, float damage, DamageType damageType, PendingShot? shot = null, bool isMine = false, Entity source = null)
     {
-        zone.BlastDetonated.OnNext((worldPlanar, radius, damage, damageType, isMine, source ?? shot?.Source, shot?.Target));
+        List<Entity> affectedEntities = null;
+        List<ChunkId> affectedChunks = null;
 
         // No distance prefilter: RectDiskOverlap is the one decider of whether the disc touches a hull. A
         // prefilter measured from Position (the centre of mass) with the bounding box's half-diagonal is not a
@@ -1930,6 +1931,7 @@ public static class FireControl
             }
             // An entity the disc does not touch has nothing to decide: no shield is consulted, nothing is dealt.
             if (covered == null) continue;
+            (affectedEntities ??= new List<Entity>()).Add(entity);
 
             var shield = entity.Shield;
             var shieldActive = shield != null && shield.Item.Active.Value;
@@ -1968,33 +1970,47 @@ public static class FireControl
             entity.DamageHull(hullTotal);
         }
 
-        if (!(radius > 0f) || zone.AsteroidBelts.Count == 0) return; // no area, or no rocks to cover
-        // Rocks, through the targeting index (no observer: entities stay out of it). Reach is exact on a rock's
-        // centre, so it is the blast radius plus the widest any rock can be. Walked in (field, index) order so the
-        // order of wear -- and any later dice on it -- is fixed.
-        var rocks = _rockScratch ??= new List<TargetCandidate>();
-        zone.Targets.Within(new TargetSearch(worldPlanar, radius + Zone.LargestChunkRadius(zone.Settings)), rocks);
-        rocks.RemoveAll(c => !c.Target.Chunk.HasValue);
-        rocks.Sort((a, b) =>
+        if (radius > 0f && zone.AsteroidBelts.Count > 0)
         {
-            var byField = string.CompareOrdinal(a.Target.Chunk.Value.Field.Value, b.Target.Chunk.Value.Field.Value);
-            return byField != 0 ? byField : a.Target.Chunk.Value.Index.CompareTo(b.Target.Chunk.Value.Index);
-        });
-        var discArea = PI * radius * radius;
-        // Mining Cut 5a: a shot's blast pays its Source for the rocks it wears, from the shot's own dice, once for the
-        // blast, drawn in the rock order above. A mine (no shot) wears rocks and yields nothing.
-        var dice = shot != null ? SimulationDice.For(zone.DropSeed, SimulationDice.OreStream, (uint) shot.Value.ShotId) : default;
-        foreach (var rock in rocks)
-        {
-            var chunk = rock.Target.Chunk.Value;
-            if (!zone.ChunkExists(chunk)) continue;
-            var centre = zone.ChunkPose(chunk.Field, chunk.Index).xy;
-            var share = damage * CircleCircleOverlap(length(centre - worldPlanar), radius, zone.ChunkRadius(chunk)) / discArea;
-            if (!(share > 0f)) continue;
-            PublishBlast(zone.ChunkCapabilities, centre, 0f, worldPlanar, AbsorbLayer.Hull, share, damageType);
-            var absorbed = zone.Wear(chunk, share);
-            if (shot != null) Extract(zone, chunk, absorbed, shot.Value.Source, dice);
+            // Rocks, through the targeting index (no observer: entities stay out of it). Reach is exact on a rock's
+            // centre, so it is the blast radius plus the widest any rock can be. Walked in (field, index) order so the
+            // order of wear -- and any later dice on it -- is fixed.
+            var rocks = _rockScratch ??= new List<TargetCandidate>();
+            zone.Targets.Within(new TargetSearch(worldPlanar, radius + Zone.LargestChunkRadius(zone.Settings)), rocks);
+            rocks.RemoveAll(c => !c.Target.Chunk.HasValue);
+            rocks.Sort((a, b) =>
+            {
+                var byField = string.CompareOrdinal(a.Target.Chunk.Value.Field.Value, b.Target.Chunk.Value.Field.Value);
+                return byField != 0 ? byField : a.Target.Chunk.Value.Index.CompareTo(b.Target.Chunk.Value.Index);
+            });
+            var discArea = PI * radius * radius;
+            // Mining Cut 5a: a shot's blast pays its Source for the rocks it wears, from the shot's own dice, once for the
+            // blast, drawn in the rock order above. A mine (no shot) wears rocks and yields nothing.
+            var dice = shot != null ? SimulationDice.For(zone.DropSeed, SimulationDice.OreStream, (uint) shot.Value.ShotId) : default;
+            foreach (var rock in rocks)
+            {
+                var chunk = rock.Target.Chunk.Value;
+                if (!zone.ChunkExists(chunk)) continue;
+                var centre = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+                var share = damage * CircleCircleOverlap(length(centre - worldPlanar), radius, zone.ChunkRadius(chunk)) / discArea;
+                if (!(share > 0f)) continue;
+                (affectedChunks ??= new List<ChunkId>()).Add(chunk);
+                PublishBlast(zone.ChunkCapabilities, centre, 0f, worldPlanar, AbsorbLayer.Hull, share, damageType, chunk: chunk, source: shot?.Source);
+                var absorbed = zone.Wear(chunk, share);
+                if (shot != null) Extract(zone, chunk, absorbed, shot.Value.Source, dice);
+            }
         }
+
+        zone.BlastDetonated.OnNext(new BlastDetonation(
+            worldPlanar,
+            radius,
+            damage,
+            damageType,
+            isMine,
+            isMine ? null : source ?? shot?.Source,
+            shot?.Target,
+            affectedEntities,
+            affectedChunks));
     }
 
     // Mining Cut 5a: the one loot owner of a rock. A worn rock pays the shooter at the wear site, at arrival or detonation,
