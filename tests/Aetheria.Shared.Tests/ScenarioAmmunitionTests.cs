@@ -5,7 +5,7 @@ using Xunit;
 
 // Scenarios that author a weapon's ammunition-fed crates in a hold (ruling ballistics-real-ammo): the staged hold is what the weapon reloads from, so a
 // scenario whose check rests on a weapon firing past its first magazine states the crates it needs. Each test launches through the production path.
-public sealed partial class RunStartTests
+public sealed class ScenarioAmmunitionTests : RunStartFixture
 {
     // The Arcs turret fits two Light Machine Guns of a hundred rounds and a bay of Ammo: its hold holds what the scenario states, and across a minute
     // in range of the player it fires past both first magazines, each reload taking a crate. Kills: a turret fit without a bay or with no authored

@@ -13,7 +13,7 @@ using Xunit;
 // advance-pace-and-flight-bound-unpinned, stale-dive-handler-throws-after-fly, legs-wedge-at-a-full-stock-bay, to-can-call-space-clause-hangs,
 // stream-copy-and-stale-comments): off screen a hauler crosses a zone in about the time its pilot takes on screen, and the stream, the
 // dive and the stock bay are pinned.
-public sealed partial class RunStartTests
+public sealed class RegionLegsPaceTests : RegionFixture
 {
     private float FirstHopReach(Leg candidate) => math.length(candidate.FromZone.Contents.WormholeTo(candidate.Path[1]) - candidate.FromZone.Contents.GetOrbitPosition(candidate.From.OrbitData));
 

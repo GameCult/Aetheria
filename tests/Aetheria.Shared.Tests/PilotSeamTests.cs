@@ -16,32 +16,8 @@ using float3 = CultMath.float3;
 // PilotApplier, in Zone.Update, is the one writer of the control fields. Held fields hold across steps (ruling
 // lower-game-sim-rate), one-shots apply once, a command is per entity (ruling brain-one-per-side-r2), and the apply order
 // is pinned here because the two-AI digest cannot see it.
-public sealed partial class RunStartTests
+public sealed class PilotSeamTests : EvasionFixture
 {
-    private const float SeamDt = 1f / 60f;
-
-    // Two Longinus 2 * half apart (200 by default), facing each other, the bare player far away. Piloted ones get the
-    // zone's pilot.
-    private (Zone arena, Ship east, Ship west) SeamPair(bool piloted, Action<ScenarioStage, Ship, Ship> more = null, float half = 100)
-    {
-        Ship east = null, west = null;
-        var (_, arena, _, failures) = Launch(new Scripted(false, stage =>
-        {
-            stage.Player(stage.Bare("Djinni"), float2(-50000, -50000));
-            east = stage.Place(EvLonginus(stage), float2(half, 0), facing: float2(-1, 0), piloted: piloted) as Ship;
-            west = stage.Place(EvLonginus(stage), float2(-half, 0), facing: float2(1, 0), piloted: piloted) as Ship;
-            more?.Invoke(stage, east, west);
-        }));
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
-        return (arena, east, west);
-    }
-
-    private static object SeamState(Agent agent) =>
-        typeof(Agent).GetField("_currentState", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(agent);
-
-    private static InstantWeapon SeamGun(Ship ship) =>
-        Assert.IsAssignableFrom<InstantWeapon>(ship.Weapons.First(w => w.Item.Data.Name == "Cell Blaster"));
-
     [Fact]
     public void AnAgentWritesOnlyItsCommand()
     {

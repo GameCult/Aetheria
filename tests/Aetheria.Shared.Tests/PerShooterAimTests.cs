@@ -9,7 +9,7 @@ using float3 = CultMath.float3;
 
 // Fire control is per shooter (ruling per-shooter-fire-control): a pilot flies, aims and fires on what its own sensors
 // track, not on a track only a sidemate holds.
-public sealed partial class RunStartTests
+public sealed class PerShooterAimTests : EvasionFixture
 {
     // East and west are one side, one view; only west tracks x. East is designated on x: it must not aim or pull on west's
     // track (Combat reads TrackOf for the shooter, not SideTrack). The positive control has east track x as well, and it aims.

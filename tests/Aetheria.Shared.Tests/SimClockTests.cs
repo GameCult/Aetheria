@@ -129,7 +129,7 @@ public sealed class SimClockTests
     }
 }
 
-public sealed partial class RunStartTests
+public sealed class SimClockRunTests : EvasionFixture
 {
     private const float ClockFrame = SimClock.GameStep;
     private const int HistorySteps = 1800;
@@ -145,29 +145,6 @@ public sealed partial class RunStartTests
         foreach (var ship in launched.arena.Entities.OfType<Ship>())
             ship.SetTarget(launched.arena.Entities.OfType<Ship>().First(other => other != ship));
         return (launched.arena, launched.staged.Player);
-    }
-
-    private static string R(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    // Everything the step decides, as text: the zone clock, each entity's pose and condition, and each shot resolved.
-    private static string Snapshot(Zone zone, List<string> shots)
-    {
-        var text = new StringBuilder(R(zone.Time));
-        foreach (var entity in zone.Entities)
-        {
-            text.Append($"|{entity.Name} {R(entity.Position.x)},{R(entity.Position.z)} v{R(entity.Velocity.x)},{R(entity.Velocity.y)} " +
-                        $"d{R(entity.Direction.x)},{R(entity.Direction.y)} w{R(entity.TurnRate)} h{R(entity.Hull.Durability)}");
-            if (entity.Shield != null) text.Append($" s{R(entity.Shield.Progress)}");
-            if (entity.Temperature != null)
-            {
-                var heat = 0f;
-                foreach (var cell in entity.Temperature) heat += cell;
-                text.Append($" t{R(heat)}");
-            }
-        }
-        text.Append($"|shots {string.Join(",", shots)}");
-        shots.Clear();
-        return text.ToString();
     }
 
     // Feeds the zone through one SimClock with the frames cycled, snapshotting every step until HistorySteps have run.
@@ -212,9 +189,6 @@ public sealed partial class RunStartTests
         for (var step = 0; step < steady.Count; step++)
             Assert.True(steady[step] == irregular[step], $"step {step}: {steady[step]} != {irregular[step]}");
     }
-
-    private static float SignedTurn(float2 before, float2 after) =>
-        atan2(before.x * after.y - before.y * after.x, dot(before, after));
 
     [Fact]
     public void TurnRateIsTheActuatorsTurn()

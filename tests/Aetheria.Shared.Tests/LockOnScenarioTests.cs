@@ -5,7 +5,7 @@ using static CultMath.math;
 
 // The arena the operator flies to check the incoming-lock warning (map: Scenarios for operator checks, SC5 and SC14). The
 // test launches the scenario the way New Game does and steps what it staged.
-public sealed partial class RunStartTests
+public sealed class LockOnScenarioTests : RunStartFixture
 {
     // Lock On: the hostile starts piloted, facing the player, beyond its own sight of the player, and the player has no
     // incoming paint. Stepped at .1 s, it closes, finds the player and locks: a Track paint reaches the player bearing

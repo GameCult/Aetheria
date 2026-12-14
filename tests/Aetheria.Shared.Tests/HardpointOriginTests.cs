@@ -6,7 +6,7 @@ using static CultMath.math;
 
 // Hardpoint gear holds the hardpoint it was seated in across save and reload: an origin two hardpoints accept is
 // resolved by the item's saved Rotation (HardpointData.Rotation), not by hardpoint declaration order.
-public sealed partial class RunStartTests
+public sealed class HardpointOriginTests : RunStartFixture
 {
     // Two disjoint ballistic hardpoints, A (None, cell (6,5)) and B (Reversed, cell (5,5)). The edge gun's single cell is
     // (1,0): origin (5,5) puts it at (6,5) unturned and at (5,5) turned 180 degrees, so both hardpoints take it there.
@@ -132,7 +132,7 @@ public sealed class ShippedHardpointOriginTests
     [Fact]
     public void TheShippedCatalogHasNoAmbiguousOrigin()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var designs = cache.GetAll<EquippableItemData>().Where(d => !(d is HullData) && d.HardpointType != HardpointType.Tool).ToArray();
         var ambiguous = new List<string>();
         var pairs = 0;

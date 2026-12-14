@@ -600,7 +600,7 @@ public sealed class SimRateCadenceTests : ContactRevealFixture
     }
 }
 
-public sealed partial class RunStartTests
+public sealed class SimRateEquivalenceTests : EvasionFixture
 {
     private static readonly string EquivalenceTable = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "simrate-equivalence.txt");
 

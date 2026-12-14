@@ -10,7 +10,7 @@ using Xunit;
 // Gear does not need its maker present: LoadoutGenerator.IsAvailable reaches by allegiance alone, and an absent
 // maker only weighs less (operator, 2026-10-06: a faction need not be present in the galaxy for its gear to be
 // available). Every galaxy reaches the same way, the prelude included.
-public sealed partial class RunStartTests
+public sealed class RunStartGearTests : RunStartFixture
 {
     // A maker the galaxy does not carry, with one product made from a real design, and a generator for a fresh
     // faction whose allegiance names exactly the makers given (the absent one among them, or not).

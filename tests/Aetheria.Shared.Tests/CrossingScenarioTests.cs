@@ -7,7 +7,7 @@ using float3 = CultMath.float3;
 // The arenas the operator flies to check the evasion term and the articulated barrel (map: Scenarios for operator
 // checks). Each test launches the scenario the way New Game does and reads what it staged, so a script that stops
 // staging what its brief claims fails here.
-public sealed partial class RunStartTests
+public sealed class CrossingScenarioTests : EvasionFixture
 {
     // Crossing: the demo's cast; projector and Cell Blaster fitted in separate weapon groups with the Fire Control Array
     // aboard; an unpiloted hostile Djinni, coasting at 25 m/s, that crosses the bow inside 400 m; and an unpiloted neutral one inside the Lightning Projector's

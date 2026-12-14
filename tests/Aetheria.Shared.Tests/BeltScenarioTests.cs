@@ -5,7 +5,7 @@ using static CultMath.math;
 
 // The arena the operator flies to check mining target queries (map: Scenarios for operator checks, SC11 and SC14; ruling
 // mining-merge-on-agent-proof). The test launches the scenario the way New Game does and reads what it staged.
-public sealed partial class RunStartTests
+public sealed class BeltScenarioTests : RunStartFixture
 {
     // The scan behind Belt's seed: seeds 1-90 of the demo cast's arena, no ambient traffic, the most asteroids in one belt
     // per seed. Seed 86 holds 484.

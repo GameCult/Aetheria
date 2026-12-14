@@ -13,7 +13,7 @@ using float3 = CultMath.float3;
 // PilotCommand, as the agents do, and PilotApplier lands it at the next zone step. Its target presses are verbs the entity's
 // chooser answers, its stance and aim-cycle presses are one-shots, its helm and tractor are held, and its triggers are
 // edges: a press is one pull and a let-go one release.
-public sealed partial class RunStartTests
+public sealed class PilotSeamPlayerTests : EvasionFixture
 {
     // East, west 200 away and a third about 277 away, both ahead of east and seen by it once the zone has stepped.
     private (Zone arena, Ship east, Ship west, Ship third) PlayerSeamTrio()

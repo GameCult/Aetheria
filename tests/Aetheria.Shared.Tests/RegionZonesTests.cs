@@ -9,34 +9,8 @@ using Xunit;
 
 // The region's zones (aetheria-living-world, cut region-zones-live; ruling demo-chain-spans-the-region): every zone of
 // a run exists as a live Zone from the start of the run and on Continue, and RunStart.Materialize owns that.
-public sealed partial class RunStartTests
+public sealed class RegionZonesTests : RegionFixture
 {
-    private static readonly uint[] RegionSeeds = { 1, 2, 3, 69, 97 };
-
-    // What MainMenu.Launch does after the arena stages: the demo's galaxy and arena, then every other zone.
-    private (Galaxy galaxy, Zone arena, RunStart.Staged staged) RegionRun(uint seed, bool materialize = true)
-    {
-        var (galaxy, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
-        Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
-        galaxy.Entrance.Contents = arena;
-        galaxy.Entrance.PackedContents = null; // the pack is the Zone's construction input, which RunStart.Live clears
-        if (materialize) RunStart.Materialize(_items, _zoneSettings, _planetSettings, galaxy);
-        return (galaxy, arena, staged);
-    }
-
-    // What a zone's generation drew, as a person reads it: each entity's hull, faction, kind, equipment and cargo designs.
-    // A lot's workmanship is a draw; its serial counts the run's mints, which no zone's draws decide, so it is left out.
-    private string[] Drawn(GalaxyZone zone) => zone.Contents.PackZone().Entities.Select(entity =>
-    {
-        string Design(ItemInstance item) => _items.GetData(item).Name
-            + (item is ICommodityStack stack ? "x" + stack.Quantity : "")
-            + (item is CraftedItemInstance crafted && crafted.Lot != 0 ? "@" + _items.Lots[crafted.Lot].EffectiveQuality().ToString("R") : "");
-        var kind = entity is OrbitalEntityPack orbital ? orbital.Kind.ToString() : "";
-        return string.Join("|", entity.Name, Design(entity.Hull), entity.Faction.ToString(), kind,
-            string.Join(",", entity.Equipment.Select(e => Design(e.item))),
-            string.Join(",", entity.CargoContents.SelectMany(bay => bay).Select(c => Design(c.item))));
-    }).ToArray();
-
     [Fact]
     public void EveryZoneIsLive()
     {
@@ -126,16 +100,6 @@ public sealed partial class RunStartTests
             Assert.NotNull(restored.Zones[i].Contents);
             Assert.Equal(Drawn(fresh.Zones[i]), Drawn(restored.Zones[i]));
         }
-    }
-
-    // The real start, as the game runs it: only a staged scenario has the region materialized (RunStart.Begin).
-    private (Galaxy galaxy, RunStart.Staged staged, List<string> failures) Begun(Scenario scenario, uint seed)
-    {
-        var galaxy = RunStart.Generate(scenario, Inputs(() => seed));
-        var failures = new List<string>();
-        var staged = RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures,
-            () => RegionClock.Enter(galaxy, null, galaxy.Entrance)); // PopulateLevel's entry
-        return (galaxy, staged, failures);
     }
 
     [Fact]
