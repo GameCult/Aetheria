@@ -19,7 +19,7 @@ public static class ShipStarterCommand
 
     private sealed class Part
     {
-        public string Id, Role, Parent;
+        public string Id, Role, Parent, Joint, AnchorParent;
         public HardpointType? Mount;
         public int2 Cell, Size = new int2(1, 1);
         public float3 Position;
@@ -29,9 +29,11 @@ public static class ShipStarterCommand
         // would fire exhaust both ways along the push. These drives push toward the bow (Reversed), so the exhaust leaves aft, +Y.
         public (int Axis, int Sign)? Face;
         public float3? Scale;
+        public bool IsJoint;
+        public bool EmitRole;
     }
 
-    public static string Write(string modsRoot, string id, string name, HullData like)
+    public static string Write(string modsRoot, string id, string name, HullData like, bool articulated = false)
     {
         ShipAuthoringStore.RequireShipId(id);
         var directory = Path.Combine(Path.GetFullPath(modsRoot), id);
@@ -40,7 +42,7 @@ public static class ShipStarterCommand
             throw new InvalidOperationException($"Refusing to replace the package in {directory}");
 
         // Metres, nose toward -Y, up +Z, as the Blender add-on's kit frame has it; the GLB writer converts to glTF's Y-up.
-        var parts = new[]
+        var partList = new List<Part>
         {
             new Part { Id = "map", Role = "map-icon", Half = new float3(3f, 5f, .05f) },
             new Part { Id = "collider", Role = "hull-collider", Half = new float3(3f, 5f, 1f) },
@@ -50,10 +52,17 @@ public static class ShipStarterCommand
             new Part { Id = "thruster.starboard", Role = "thruster-emitter", Mount = HardpointType.Thruster, Cell = new int2(2, 0), Size = new int2(2, 1), Position = new float3(-2.2f, 5.4f, 0f), Half = new float3(.4f, .6f, .4f), Face = (1, 1) },
             new Part { Id = "radiator", Role = "radiator-mesh", Mount = HardpointType.Radiator, Cell = new int2(1, 1), Size = new int2(2, 1), Position = new float3(0f, 2f, 1.1f), Half = new float3(1.5f, .8f, .08f) },
             new Part { Id = "gun.port", Role = "weapon-mount", Mount = HardpointType.Energy, Cell = new int2(0, 5), Position = new float3(1.8f, -3f, 1.1f) },
-            new Part { Id = "gun.port.muzzle", Role = "weapon-muzzle", Parent = "gun.port", Position = new float3(1.8f, -4f, 1.1f) },
+            new Part { Id = "gun.port.muzzle", Role = "weapon-muzzle", Parent = "gun.port", AnchorParent = "gun.port", Position = new float3(1.8f, -4f, 1.1f) },
             new Part { Id = "gun.starboard", Role = "weapon-mount", Mount = HardpointType.Energy, Cell = new int2(3, 5), Position = new float3(-1.8f, -3f, 1.1f) },
-            new Part { Id = "gun.starboard.muzzle", Role = "weapon-muzzle", Parent = "gun.starboard", Position = new float3(-1.8f, -4f, 1.1f) },
+            new Part { Id = "gun.starboard.muzzle", Role = "weapon-muzzle", Parent = "gun.starboard", AnchorParent = "gun.starboard", Position = new float3(-1.8f, -4f, 1.1f) },
         };
+        if (articulated)
+        {
+            partList.Add(new Part { Id = "joint.wing.port", Position = new float3(3.2f, 0f, 0f), IsJoint = true });
+            partList.Add(new Part { Id = "wing.port", Role = "hull-part", Parent = "joint.wing.port", Joint = "joint.wing.port", Position = new float3(4.5f, 0f, 0f), Half = new float3(1.2f, 2.5f, .2f), EmitRole = true });
+            partList.Add(new Part { Id = "schematic:wing.port", Role = "schematic-box", Parent = "wing.port", AnchorParent = "wing.port", Position = new float3(4.5f, 0f, 0f), Scale = new float3(1.2f, 2.5f, .2f), EmitRole = true });
+        }
+        var parts = partList.ToArray();
         // Internal modules show on no model, so they have a cell and no anchor.
         var internals = new[]
         {
@@ -65,8 +74,18 @@ public static class ShipStarterCommand
         {
             Id = id,
             ModelAsset = "ship.glb",
-            Anchors = parts.Select(part => new ShipAnchor { Id = part.Id, Role = part.Role, ModelNodeId = part.Id, ParentId = part.Parent }).ToList()
+            Anchors = parts.Where(part => !part.IsJoint).Select(part => new ShipAnchor
+            {
+                Id = part.Id, Role = part.Role, ModelNodeId = part.Id, ParentId = part.AnchorParent, Joint = part.Joint
+            }).ToList()
         };
+        if (articulated)
+        {
+            ship.Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "joint.wing.port", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -45f }, Max = new[] { 45f } }
+            };
+        }
         var hull = ShipAuthoringStore.HullLike(like, name, id);
         hull.Shape = new Shape(Width, Height);
         for (var x = 0; x < Width; x++)
@@ -82,6 +101,32 @@ public static class ShipStarterCommand
                 // authoring grid spells Reversed (as Djinni's stern drives are).
                 Rotation = row.Item2 == HardpointType.Thruster ? ItemRotation.Reversed : ItemRotation.None
             }).ToList();
+        if (articulated)
+        {
+            hull.Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "wing.port",
+                    Shape = Block(new int2(2, 4)),
+                    Armor = 100f,
+                    IsTwoSided = true,
+                    Slew = 45f,
+                    Hardpoints = new List<HardpointData>
+                    {
+                        new HardpointData
+                        {
+                            Type = HardpointType.Sensors,
+                            Position = new int2(0, 1),
+                            Shape = Block(new int2(1, 1)),
+                            Transform = "wing.port.sensors",
+                            Rotation = ItemRotation.None,
+                            Face = PartFace.Outer
+                        }
+                    }
+                }
+            };
+        }
         ShipAuthoringStore.Validate(hull, ship);
 
         Directory.CreateDirectory(directory);
@@ -176,7 +221,10 @@ public static class ShipStarterCommand
             json.Append($@",""translation"":[{F(g[0])},{F(g[1])},{F(g[2])}]");
             var children = parts.Where(child => child.Parent == part.Id).Select(child => nodeIndex[child.Id]).ToArray();
             if (children.Length > 0) json.Append($@",""children"":[{string.Join(",", children)}]");
-            json.Append($@",""extras"":{{""aetheria.id"":""{part.Id}""}}}}");
+            if (part.EmitRole && !string.IsNullOrEmpty(part.Role))
+                json.Append($@",""extras"":{{""aetheria.id"":""{part.Id}"",""aetheria.role"":""{part.Role}""}}}}");
+            else
+                json.Append($@",""extras"":{{""aetheria.id"":""{part.Id}""}}}}");
             return json.ToString();
         }
         var roots = parts.Where(part => part.Parent == null).Select(part => nodeIndex[part.Id]);

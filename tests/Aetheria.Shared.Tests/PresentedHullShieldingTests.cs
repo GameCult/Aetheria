@@ -2308,6 +2308,59 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         var cleanFallback = new PartSchematicBasis { Origin = float3(-1.5f, 0f, -1f), AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 1.25f };
         var fallbackPkg = BuildBoxPackage("fallback", (_, _, _, _) => { }, explicitBasis: cleanFallback);
         var fallbackModel = ShipModCatalog.BuildHitModel(fallbackPkg.Hull, fallbackPkg.Visual, fallbackPkg.ModelPath, fallbackPkg.NodeIndices);
+
+        // 4. Negative scale / det <= 0 schematic-box is refused.
+        Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("negscale", (glb, _, petalNode, anchors) =>
+        {
+            glb.AddNode("schematic:wing.a", "schematic:wing.a", -1, petalNode, float3.zero, float3(-2f, 0.25f, 1.5f), aetheriaRole: "schematic-box");
+            anchors.Add(new ShipAnchor { Id = "schematic:wing.a", Role = "schematic-box", ModelNodeId = "schematic:wing.a", ParentId = "wing.a" });
+        }, explicitBasis: null));
+
+        // 5. Orphaned schematic-box GLB tag (root-level, not parented to core or a hull-part) is refused.
+        Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("orphanbox", (glb, _, _, _) =>
+        {
+            glb.AddNode("schematic:ghost", "schematic:ghost", -1, -1, float3.zero, float3(2f, 0.25f, 1.5f), aetheriaRole: "schematic-box");
+        }, explicitBasis: cleanFallback));
+
+        // 6. Orphaned hull-part GLB tag (not declared in HullData.Parts) is refused.
+        Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("orphanpart", (glb, _, _, _) =>
+        {
+            var extraBox = glb.AddSimBox(float3(-1f, -0.2f, -1f), float3(1f, 0.2f, 1f));
+            glb.AddNode("rogue-part", "rogue-part", extraBox, -1, float3.zero, float3(1f, 1f, 1f), aetheriaRole: "hull-part");
+        }, explicitBasis: cleanFallback));
+
+        // 7. Schematic-box declaring a broken/out-of-range mesh fails closed (no silent [-1..1] fallback).
+        Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("brokenboxmesh", (glb, _, petalNode, anchors) =>
+        {
+            glb.AddNode("schematic:wing.a", "schematic:wing.a", 999, petalNode, float3.zero, float3(2f, 0.25f, 1.5f), aetheriaRole: "schematic-box");
+            anchors.Add(new ShipAnchor { Id = "schematic:wing.a", Role = "schematic-box", ModelNodeId = "schematic:wing.a", ParentId = "wing.a" });
+        }, explicitBasis: null));
+
+        // 8. HullPartData.Id matching "core" (case-insensitive) is refused by ShipAuthoringStore.Validate.
+        var badHull = new HullData
+        {
+            Name = "CoreCollide",
+            Shape = SolidShape(2, 2),
+            HullType = HullType.Ship,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey("mod.corecollide")),
+            Parts = { new HullPartData { Id = "Core", Shape = SolidShape(2, 2), Armor = 10f, Slew = 30f, SchematicBasis = cleanFallback } },
+            Behaviors = { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+        var badVisual = new ShipAuthoring
+        {
+            Id = "mod.corecollide",
+            ModelAsset = "box.glb",
+            Anchors =
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "Core", Role = "hull-part", ModelNodeId = "Core", Joint = "j.core" }
+            },
+            Joints = { new ShipJoint { Id = "j.core", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -30f }, Max = new[] { 30f } } }
+        };
+        Assert.Contains("collides with the hull core", Assert.Throws<InvalidOperationException>(() => ShipAuthoringStore.Validate(badHull, badVisual)).Message);
         Assert.Equal(1.25f, fallbackModel.Parts[1].Frame.CellSize, 3);
 
         // 4. Misparented schematic-box anchor (child of Core instead of wing.a) -> refused loudly at Bind.

@@ -196,6 +196,11 @@ public static class ShipModShips
             foreach (var boxId in plan.SchematicBoxes)
                 HideSchematicBox(Node(boxId));
         }
+        if (visual.SchematicBoxes != null)
+        {
+            foreach (var box in visual.SchematicBoxes)
+                HideSchematicBox(box);
+        }
 
         var lines = visual.Root.transform.Find("Schematic Lines");
         if (lines != null) lines.gameObject.SetActive(false);

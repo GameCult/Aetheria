@@ -9,7 +9,7 @@ using System.Linq;
 // Uses the existing database executable; mod authoring does not earn another binary target.
 public static class ShipAuthoringCommands
 {
-    private const string Usage = "ship-authoring create <ship.cc> <stable-id> <name> [--like <shipped ship or station hull name>] | starter <mods-dir> <stable-id> <name> --like <shipped hull name> | regenerate <ship.cc> [apply] | inspect <ship.cc> | open <ship.cc> | push <ship.cc> [apply] (request on stdin) | centre <ship.cc> | validate <ship.cc> | product <ship.cc> <maker> (--name <name> [--description <text>] [--not-offered] | --remove) | price <ship.cc> <price> | stats <ship.cc> [--mass m] [--durability d] [--armor a] [--drag x] [--top-speed v] | kind <ship.cc> <kind-id> | compose <shipped.cc> <derived.cc> <mods-dir>";
+    private const string Usage = "ship-authoring create <ship.cc> <stable-id> <name> [--like <shipped ship or station hull name>] | starter <mods-dir> <stable-id> <name> --like <shipped hull name> [--articulated] | regenerate <ship.cc> [apply] | inspect <ship.cc> | open <ship.cc> | push <ship.cc> [apply] (request on stdin) | centre <ship.cc> | validate <ship.cc> | product <ship.cc> <maker> (--name <name> [--description <text>] [--not-offered] | --remove) | price <ship.cc> <price> | stats <ship.cc> [--mass m] [--durability d] [--armor a] [--drag x] [--top-speed v] | kind <ship.cc> <kind-id> | compose <shipped.cc> <derived.cc> <mods-dir>";
 
     private static readonly string[] StatFlags = { "--mass", "--durability", "--armor", "--drag", "--top-speed" };
 
@@ -32,7 +32,10 @@ public static class ShipAuthoringCommands
             if (args[0] == "inspect" && args.Length == 2)
             {
                 var (hull, ship, products) = ShipAuthoringStore.Load(args[1]);
-                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints?.Count ?? 0} hardpoints, {ship.SchematicLines?.Count ?? 0} lines, {ship.SchematicLines?.Sum(line => line.Points?.Length / 3 ?? 0) ?? 0} points");
+                var partCount = hull.Parts?.Count ?? 0;
+                var jointCount = ship.Joints?.Count ?? 0;
+                var boxCount = ship.Anchors?.Count(a => a.Role == "schematic-box") ?? 0;
+                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints?.Count ?? 0} hardpoints, {partCount} parts, {jointCount} joints, {boxCount} schematic-boxes, {ship.SchematicLines?.Count ?? 0} lines, {ship.SchematicLines?.Sum(line => line.Points?.Length / 3 ?? 0) ?? 0} points");
                 foreach (var product in products) Console.WriteLine($"product {product.Manufacturer.Key.Value}: {product.Name}");
                 return 0;
             }
@@ -50,7 +53,10 @@ public static class ShipAuthoringCommands
             {
                 var (hull, ship, products) = ShipAuthoringStore.Load(args[1]);
                 var judged = Judge(args[1], hull, ship, products);
-                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints.Count} hardpoints, {ship.Anchors.Count} anchors, {ship.SchematicLines.Count} lines ({judged})");
+                var partCount = hull.Parts?.Count ?? 0;
+                var jointCount = ship.Joints?.Count ?? 0;
+                var boxCount = ship.Anchors?.Count(a => a.Role == "schematic-box") ?? 0;
+                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints.Count} hardpoints, {ship.Anchors.Count} anchors, {partCount} parts, {jointCount} joints, {boxCount} schematic-boxes, {ship.SchematicLines.Count} lines ({judged})");
                 return 0;
             }
             if (args[0] == "create" && (args.Length == 4 || args.Length == 6 && args[4] == "--like"))
@@ -76,9 +82,11 @@ public static class ShipAuthoringCommands
                 Console.WriteLine($"Created draft {path}; fill its model bindings and schematic in Blender.");
                 return 0;
             }
-            if (args[0] == "starter" && args.Length == 6 && args[4] == "--like")
+            if (args[0] == "starter" && args.Length >= 6 && args[4] == "--like" &&
+                (args.Length == 6 || (args.Length == 7 && args[6] == "--articulated")))
             {
-                var path = ShipStarterCommand.Write(args[1], args[2], args[3], ShippedShipHull(args[5]));
+                var articulated = args.Length == 7;
+                var path = ShipStarterCommand.Write(args[1], args[2], args[3], ShippedShipHull(args[5]), articulated);
                 Console.WriteLine($"Wrote a flyable starter package {path}; replace its stand-in model through Blender and Package, then set price and product.");
                 return 0;
             }

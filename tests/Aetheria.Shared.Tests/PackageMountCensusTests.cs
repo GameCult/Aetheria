@@ -24,9 +24,11 @@ public sealed class PackageMountCensusTests
             .ToArray();
     }
 
-    // One line per hardpoint no catalog item of its type fits, naming package, row and type.
+    // One line per hardpoint no catalog item of its type fits, naming package, row and type (Core and all HullPartData parts).
     private static string[] Unfilled(IEnumerable<(string Package, HullData Hull)> packages, IReadOnlyCollection<EquippableItemData> items) =>
-        packages.SelectMany(package => package.Hull.Hardpoints
+        packages.SelectMany(package =>
+                (package.Hull.Hardpoints ?? new List<HardpointData>())
+                .Concat((package.Hull.Parts ?? new List<HullPartData>()).SelectMany(part => part.Hardpoints ?? new List<HardpointData>()))
                 .Where(row => items.Any(item => item.HardpointType == row.Type) && !items.Any(row.Takes))
                 .Select(row => $"{package.Package}: row {row.Transform} ({row.Type}) takes no catalog item"))
             .ToArray();
@@ -70,6 +72,21 @@ public sealed class PackageMountCensusTests
                 Assert.Equal(new[] { $"probe.census: row {row.Transform} ({row.Type}) takes no catalog item" }, Unfilled(new[] { ("probe.census", hull) }, items));
                 row.Shape = shape;
             }
+    }
+
+    [Fact]
+    public void TheCensusNamesAHullPartMountNothingFits()
+    {
+        using var cache = TestCatalog.OpenReadOnly();
+        var items = cache.GetAll<EquippableItemData>().ToArray();
+        using var work = new TempDirectory();
+        var hull = ShipModCatalog.ReadPackage(ShipStarterCommand.Write(Path.Combine(work.Path, "GameData", "Mods"), "probe.articulated", "Probe Articulated", Like(), articulated: true)).Hull;
+        Assert.Empty(Unfilled(new[] { ("probe.articulated", hull) }, items));
+
+        var part = Assert.Single(hull.Parts);
+        var starvedType = items.Where(i => i.Shape.Coordinates.Length > 1).Select(i => i.HardpointType).First(t => items.All(i => i.HardpointType != t || i.Shape.Coordinates.Length > 1));
+        part.Hardpoints.Add(new HardpointData { Type = starvedType, Position = new CultMath.int2(1, 0), Shape = new Shape(1, 1), Transform = "wing.starved" });
+        Assert.Equal(new[] { $"probe.articulated: row wing.starved ({starvedType}) takes no catalog item" }, Unfilled(new[] { ("probe.articulated", hull) }, items));
     }
 
     // Enumeration reads every package of the composed catalog, not the first: two packages compose, and both are censused.

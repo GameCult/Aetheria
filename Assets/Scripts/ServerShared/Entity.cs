@@ -266,6 +266,102 @@ public abstract class Entity
         return copy;
     }
 
+    private static readonly float YawAxisCos = MathF.Cos(5f * MathF.PI / 180f);
+
+    private void UpdateJointTargets()
+    {
+        if (HitModel == null || HitModel.WeaponJoints == null || HitModel.WeaponJoints.Length == 0) return;
+
+        var aimPlanar = Aim.xz;
+        var hasAim = lengthsq(aimPlanar) >= 1e-6f;
+        var look = hasAim ? normalize(aimPlanar) : float2(0f, 0f);
+
+        for (var w = 0; w < HitModel.WeaponJoints.Length; w++)
+        {
+            var wj = HitModel.WeaponJoints[w];
+            var desiredDeg = 0f;
+
+            if (hasAim)
+            {
+                var hasEquipped = false;
+                var hasLive = false;
+                for (var i = 0; i < Equipment.Count; i++)
+                {
+                    var eq = Equipment[i];
+                    if (eq.Hardpoint == null) continue;
+                    if (Array.IndexOf(wj.HardpointTransforms, eq.Hardpoint.Transform) < 0) continue;
+                    hasEquipped = true;
+                    if (!eq.EquippableItem.IsDestroyed)
+                    {
+                        hasLive = true;
+                        break;
+                    }
+                }
+
+                if (!hasEquipped || hasLive)
+                {
+                    float2 mount;
+                    if (wj.PartIndex > 0 && wj.PartIndex < HitModel.Parts.Length)
+                    {
+                        var itemLocalFwd = float2(0f, 1f).Rotate(wj.Rotation);
+                        var frame = HitModel.Parts[wj.PartIndex].Frame;
+                        var localVec = frame.AxisU * itemLocalFwd.x + frame.AxisV * itemLocalFwd.y;
+                        var shipVec = GlbFrame.TransformVector(localVec, PartToShip(wj.PartIndex));
+                        var shipFwdPlanar = float2(shipVec.x, shipVec.z);
+                        var f = lengthsq(shipFwdPlanar) > 1e-12f ? normalize(shipFwdPlanar) : itemLocalFwd;
+                        mount = float2(Direction.x * f.y + Direction.y * f.x, -Direction.x * f.x + Direction.y * f.y);
+                    }
+                    else
+                    {
+                        mount = Direction.Rotate(wj.Rotation);
+                    }
+                    mount = lengthsq(mount) > 1e-12f ? normalize(mount) : float2(0f, 1f);
+
+                    var cross = mount.x * look.y - mount.y * look.x;
+                    var dotVal = mount.x * look.x + mount.y * look.y;
+                    desiredDeg = MathF.Atan2(cross, dotVal) * (180f / MathF.PI);
+
+                    var halfArc = wj.FiringArc > 0f ? MathF.Min(wj.FiringArc * 0.5f, 180f) : 180f;
+                    desiredDeg = Math.Clamp(desiredDeg, -halfArc, halfArc);
+                }
+            }
+
+            // One-joint-one-driver: drive only the weapon mount's directly assigned weapon joint, never shared ancestors.
+            var jointId = wj.JointId;
+            if (string.IsNullOrEmpty(jointId) || !HitModel.JointIndexById.TryGetValue(jointId, out var jIdx)) continue;
+            var joint = HitModel.Joints[jIdx].Joint;
+            var dofs = joint.Min?.Length ?? 0;
+            if (dofs == 0) continue;
+
+            var targets = _jointTargets.TryGetValue(jointId, out var existing) && existing.Length == dofs
+                ? (float[])existing.Clone()
+                : new float[dofs];
+
+            var remaining = desiredDeg;
+            var hasYaw = false;
+            for (var d = 0; d < dofs; d++)
+            {
+                var ay = joint.Axes[3 * d + 1];
+                if (MathF.Abs(ay) < YawAxisCos) continue;
+                hasYaw = true;
+                if (ay > 0f)
+                {
+                    var angle = Math.Clamp(remaining, joint.Min[d], joint.Max[d]);
+                    targets[d] = angle;
+                    remaining -= angle;
+                }
+                else
+                {
+                    var angle = Math.Clamp(-remaining, joint.Min[d], joint.Max[d]);
+                    targets[d] = angle;
+                    remaining += angle;
+                }
+            }
+
+            if (hasYaw) SetJointTarget(jointId, targets);
+        }
+    }
+
     public void StepJoints(float delta)
     {
         if (delta <= 0f || _jointTargets.Count == 0) return;
@@ -2209,6 +2305,7 @@ public abstract class Entity
             if (_visibilitySources[v].Strength < 0.1f) _visibilitySources.Remove(v);
         }
 
+        UpdateJointTargets();
         StepJoints(delta);
         UpdateTemperature(delta);
 

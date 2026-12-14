@@ -29,6 +29,42 @@ public static class ShipAuthoringPush
         [JsonProperty("lines")] public List<LineRow> Lines;
         [JsonProperty("hull")] public HullSection Hull;
         [JsonProperty("products")] public List<ProductRow> Products;
+        [JsonProperty("coreTwoSided", NullValueHandling = NullValueHandling.Ignore)] public bool? CoreTwoSided;
+        [JsonProperty("coreBasis", NullValueHandling = NullValueHandling.Ignore)] public BasisRow CoreBasis;
+        [JsonProperty("parts", NullValueHandling = NullValueHandling.Ignore)] public List<PartRow> Parts;
+        [JsonProperty("joints", NullValueHandling = NullValueHandling.Ignore)] public List<JointRow> Joints;
+    }
+
+    [JsonObject(MemberSerialization.OptIn)]
+    internal sealed class BasisRow
+    {
+        [JsonProperty("origin", Required = Required.DisallowNull)] public float[] Origin;
+        [JsonProperty("axisU", Required = Required.DisallowNull)] public float[] AxisU;
+        [JsonProperty("axisV", Required = Required.DisallowNull)] public float[] AxisV;
+        [JsonProperty("normal", Required = Required.DisallowNull)] public float[] Normal;
+        [JsonProperty("cellSize", Required = Required.Always)] public float CellSize;
+    }
+
+    [JsonObject(MemberSerialization.OptIn)]
+    internal sealed class PartRow
+    {
+        [JsonProperty("id", Required = Required.DisallowNull)] public string Id;
+        [JsonProperty("grid", Required = Required.DisallowNull)] public string Grid;
+        [JsonProperty("armor", Required = Required.Always)] public float Armor;
+        [JsonProperty("isTwoSided", Required = Required.Always)] public bool IsTwoSided;
+        [JsonProperty("slew", Required = Required.Always)] public float Slew;
+        [JsonProperty("basis", NullValueHandling = NullValueHandling.Ignore)] public BasisRow Basis;
+        [JsonProperty("hardpoints", Required = Required.DisallowNull)] public List<HardpointRow> Hardpoints;
+    }
+
+    [JsonObject(MemberSerialization.OptIn)]
+    internal sealed class JointRow
+    {
+        [JsonProperty("id", Required = Required.DisallowNull)] public string Id;
+        [JsonProperty("parent", Required = Required.AllowNull)] public string Parent;
+        [JsonProperty("axes", Required = Required.DisallowNull)] public float[] Axes;
+        [JsonProperty("min", Required = Required.DisallowNull)] public float[] Min;
+        [JsonProperty("max", Required = Required.DisallowNull)] public float[] Max;
     }
 
     [JsonObject(MemberSerialization.OptIn)]
@@ -71,6 +107,7 @@ public static class ShipAuthoringPush
         [JsonProperty("rotation", Required = Required.Always)] public int Rotation;
         [JsonProperty("armor", Required = Required.Always)] public float Armor;
         [JsonProperty("arc", Required = Required.Always)] public float Arc;
+        [JsonProperty("face", NullValueHandling = NullValueHandling.Ignore)] public string Face;
     }
 
     [JsonObject(MemberSerialization.OptIn)]
@@ -88,6 +125,7 @@ public static class ShipAuthoringPush
         [JsonProperty("node", Required = Required.DisallowNull)] public string Node;
         [JsonProperty("parent", Required = Required.AllowNull)] public string Parent;
         [JsonProperty("order", Required = Required.Always)] public int Order;
+        [JsonProperty("joint", NullValueHandling = NullValueHandling.Ignore)] public string Joint;
     }
 
     [JsonObject(MemberSerialization.OptIn)]
@@ -139,24 +177,15 @@ public static class ShipAuthoringPush
             Layout = new LayoutSection
             {
                 Grid = Footprint(hull.Shape),
-                Hardpoints = (hull.Hardpoints ?? new List<HardpointData>()).Select(hardpoint => new HardpointRow
-                {
-                    Element = hardpoint.Id ?? "",
-                    Mount = hardpoint.Transform,
-                    Kind = hardpoint.Type.ToString(),
-                    Cell = new[] { hardpoint.Position.x, hardpoint.Position.y },
-                    Footprint = Footprint(hardpoint.Shape),
-                    Rotation = (int)hardpoint.Rotation,
-                    Armor = hardpoint.Armor,
-                    Arc = hardpoint.FiringArc
-                }).ToList()
+                Hardpoints = (hull.Hardpoints ?? new List<HardpointData>()).Select(ToHardpointRow).ToList()
             },
             Visual = new VisualSection
             {
                 Model = ship.ModelAsset,
                 Anchors = (ship.Anchors ?? new List<ShipAnchor>()).Select(anchor => new AnchorRow
                 {
-                    Id = anchor.Id, Role = anchor.Role, Node = anchor.ModelNodeId, Parent = anchor.ParentId, Order = anchor.Order
+                    Id = anchor.Id, Role = anchor.Role, Node = anchor.ModelNodeId, Parent = anchor.ParentId, Order = anchor.Order,
+                    Joint = string.IsNullOrEmpty(anchor.Joint) ? null : anchor.Joint
                 }).ToList()
             },
             Lines = (ship.SchematicLines ?? new List<ShipPolyline>()).Select(line => new LineRow
@@ -172,9 +201,47 @@ public static class ShipAuthoringPush
             Products = products.OrderBy(product => product.Manufacturer.Key.Value, StringComparer.Ordinal).Select(product => new ProductRow
             {
                 Maker = product.Manufacturer.Key.Value, Name = product.Name, Description = product.Description, Offered = !product.NotOffered
-            }).ToList()
+            }).ToList(),
+            CoreTwoSided = hull.CoreTwoSided ? true : (bool?)null,
+            CoreBasis = ToBasisRow(hull.CoreBasis),
+            Parts = hull.Parts != null && hull.Parts.Count > 0 ? hull.Parts.Select(part => new PartRow
+            {
+                Id = part.Id,
+                Grid = Footprint(part.Shape),
+                Armor = part.Armor,
+                IsTwoSided = part.IsTwoSided,
+                Slew = part.Slew,
+                Basis = ToBasisRow(part.SchematicBasis),
+                Hardpoints = (part.Hardpoints ?? new List<HardpointData>()).Select(ToHardpointRow).ToList()
+            }).ToList() : null,
+            Joints = ship.Joints != null && ship.Joints.Count > 0 ? ship.Joints.Select(joint => new JointRow
+            {
+                Id = joint.Id, Parent = joint.Parent, Axes = joint.Axes, Min = joint.Min, Max = joint.Max
+            }).ToList() : null
         };
     }
+
+    private static HardpointRow ToHardpointRow(HardpointData hardpoint) => new HardpointRow
+    {
+        Element = hardpoint.Id ?? "",
+        Mount = hardpoint.Transform,
+        Kind = hardpoint.Type.ToString(),
+        Cell = new[] { hardpoint.Position.x, hardpoint.Position.y },
+        Footprint = Footprint(hardpoint.Shape),
+        Rotation = (int)hardpoint.Rotation,
+        Armor = hardpoint.Armor,
+        Arc = hardpoint.FiringArc,
+        Face = hardpoint.Face == PartFace.Outer ? null : hardpoint.Face.ToString()
+    };
+
+    private static BasisRow ToBasisRow(PartSchematicBasis basis) => basis == null ? null : new BasisRow
+    {
+        Origin = new[] { basis.Origin.x, basis.Origin.y, basis.Origin.z },
+        AxisU = new[] { basis.AxisU.x, basis.AxisU.y, basis.AxisU.z },
+        AxisV = new[] { basis.AxisV.x, basis.AxisV.y, basis.AxisV.z },
+        Normal = new[] { basis.Normal.x, basis.Normal.y, basis.Normal.z },
+        CellSize = basis.CellSize
+    };
 
     // The hull, the ship and every product record the package holds, each by the store's version token.
     private static Dictionary<string, string> Versions(CultCache cache, string shipId) =>
@@ -239,6 +306,15 @@ public static class ShipAuthoringPush
             if (request.Visual != null) DeriveVisual(request.Visual, ship, newShip, shipKey.Value, lines);
             if (request.Lines != null) DeriveLines(request.Lines, ship, newShip, shipKey.Value, lines);
             if (request.Hull != null) DeriveHull(request.Hull, hull, newHull, hullKey.Value, ship.Id, lines);
+            if (request.CoreTwoSided.HasValue)
+            {
+                if (newHull.CoreTwoSided != request.CoreTwoSided.Value)
+                    lines.Add($"{hullKey.Value} coreTwoSided: {(newHull.CoreTwoSided ? "true" : "false")} -> {(request.CoreTwoSided.Value ? "true" : "false")}");
+                newHull.CoreTwoSided = request.CoreTwoSided.Value;
+            }
+            if (request.CoreBasis != null) DeriveCoreBasis(request.CoreBasis, hull, newHull, hullKey.Value, lines);
+            if (request.Parts != null) DeriveParts(request.Parts, hull, newHull, hullKey.Value, lines);
+            if (request.Joints != null) DeriveJoints(request.Joints, ship, newShip, shipKey.Value, lines);
             var productWrites = request.Products != null ? DeriveProducts(request.Products, products, newHull, ship.Id, lines) : new List<Write>();
 
             var writes = new List<Write>();
@@ -477,6 +553,12 @@ public static class ShipAuthoringPush
             target.Rotation = (ItemRotation)row.Rotation;
             target.Armor = row.Armor;
             target.FiringArc = row.Arc;
+            if (row.Face != null)
+            {
+                if (!Enum.TryParse<PartFace>(row.Face, ignoreCase: false, out var parsedFace))
+                    throw new InvalidOperationException($"layout: {row.Mount}: face {row.Face} is not a PartFace (Outer, Inner).");
+                target.Face = parsedFace;
+            }
             rows.Add(target);
             if (row.Element == "") lines.Add($"{key} hardpoint[{row.Mount}] added");
             else Diff(lines, key, "hardpoint", row.Element, HardpointFields(stored[row.Element]), HardpointFields(target));
@@ -490,7 +572,8 @@ public static class ShipAuthoringPush
     {
         ("mount", hardpoint.Transform), ("kind", hardpoint.Type.ToString()),
         ("cell", Text(hardpoint.Position.x) + "," + Text(hardpoint.Position.y)), ("footprint", Footprint(hardpoint.Shape)),
-        ("rotation", Text((int)hardpoint.Rotation)), ("armor", Text(hardpoint.Armor)), ("arc", Text(hardpoint.FiringArc))
+        ("rotation", Text((int)hardpoint.Rotation)), ("armor", Text(hardpoint.Armor)), ("arc", Text(hardpoint.FiringArc)),
+        ("face", hardpoint.Face.ToString())
     };
 
     // The footprint text of a shape: rows of # and . joined by /, the top row highest y.
@@ -537,6 +620,7 @@ public static class ShipAuthoringPush
             target.ModelNodeId = row.Node;
             target.ParentId = row.Parent;
             target.Order = row.Order;
+            if (row.Joint != null) target.Joint = string.IsNullOrEmpty(row.Joint) ? null : row.Joint;
             rows.Add(target);
             if (found == null) lines.Add($"{key} anchor[{row.Id}] added");
             else Diff(lines, key, "anchor", row.Id, AnchorFields(found), AnchorFields(target));
@@ -547,8 +631,127 @@ public static class ShipAuthoringPush
 
     private static (string Field, string Value)[] AnchorFields(ShipAnchor anchor) => new[]
     {
-        ("role", anchor.Role), ("node", anchor.ModelNodeId), ("parent", anchor.ParentId), ("order", Text(anchor.Order))
+        ("role", anchor.Role), ("node", anchor.ModelNodeId), ("parent", anchor.ParentId), ("order", Text(anchor.Order)),
+        ("joint", anchor.Joint)
     };
+
+    // ---- t6: CoreBasis, Parts, Joints --------------------------------------------------------------------------------
+
+    private static PartSchematicBasis ParseBasis(BasisRow row, string label)
+    {
+        if (row == null) return null;
+        if (row.Origin?.Length != 3 || row.AxisU?.Length != 3 || row.AxisV?.Length != 3 || row.Normal?.Length != 3)
+            throw new InvalidOperationException($"{label}: origin, axisU, axisV, and normal must each be 3 floats.");
+        return new PartSchematicBasis
+        {
+            Origin = new CultMath.float3(row.Origin[0], row.Origin[1], row.Origin[2]),
+            AxisU = new CultMath.float3(row.AxisU[0], row.AxisU[1], row.AxisU[2]),
+            AxisV = new CultMath.float3(row.AxisV[0], row.AxisV[1], row.AxisV[2]),
+            Normal = new CultMath.float3(row.Normal[0], row.Normal[1], row.Normal[2]),
+            CellSize = row.CellSize
+        };
+    }
+
+    private static string BasisText(PartSchematicBasis basis) => basis == null ? null :
+        $"{Text(basis.Origin.x)},{Text(basis.Origin.y)},{Text(basis.Origin.z)}|{Text(basis.AxisU.x)},{Text(basis.AxisU.y)},{Text(basis.AxisU.z)}|{Text(basis.AxisV.x)},{Text(basis.AxisV.y)},{Text(basis.AxisV.z)}|{Text(basis.Normal.x)},{Text(basis.Normal.y)},{Text(basis.Normal.z)}|{Text(basis.CellSize)}";
+
+    private static void DeriveCoreBasis(BasisRow row, HullData held, HullData derived, string key, List<string> lines)
+    {
+        derived.CoreBasis = ParseBasis(row, "coreBasis");
+        var before = BasisText(held.CoreBasis);
+        var after = BasisText(derived.CoreBasis);
+        if (!string.Equals(before, after, StringComparison.Ordinal))
+            lines.Add($"{key} coreBasis: {before ?? "null"} -> {after ?? "null"}");
+    }
+
+    private static void DeriveParts(List<PartRow> request, HullData held, HullData derived, string key, List<string> lines)
+    {
+        var stored = (held.Parts ?? new List<HullPartData>()).ToDictionary(part => part.Id, StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var rows = new List<HullPartData>();
+        foreach (var row in request)
+        {
+            if (string.IsNullOrWhiteSpace(row.Id)) throw new InvalidOperationException("parts: every part needs an id.");
+            if (!seen.Add(row.Id)) throw new InvalidOperationException($"parts: part id {row.Id} is used twice.");
+            var grid = ParseFootprint(row.Grid, $"parts.{row.Id}.grid");
+            var found = stored.TryGetValue(row.Id, out var existing) ? existing : null;
+            var target = found != null ? Copy(found) : new HullPartData { Id = row.Id };
+            target.Shape = grid;
+            target.Armor = row.Armor;
+            target.IsTwoSided = row.IsTwoSided;
+            target.Slew = row.Slew;
+            target.SchematicBasis = row.Basis != null ? ParseBasis(row.Basis, $"parts.{row.Id}.basis") : null;
+            var storedHps = (found?.Hardpoints ?? new List<HardpointData>()).ToDictionary(hp => hp.Id, StringComparer.Ordinal);
+            var hpMounts = new HashSet<string>(StringComparer.Ordinal);
+            var hpElements = new HashSet<string>(StringComparer.Ordinal);
+            var hpRows = new List<HardpointData>();
+            foreach (var hpRow in row.Hardpoints)
+            {
+                if (string.IsNullOrWhiteSpace(hpRow.Mount)) throw new InvalidOperationException($"parts.{row.Id}: every hardpoint needs a mount id.");
+                if (!hpMounts.Add(hpRow.Mount)) throw new InvalidOperationException($"parts.{row.Id}: mount id {hpRow.Mount} is used twice.");
+                if (!Enum.GetNames(typeof(HardpointType)).Contains(hpRow.Kind, StringComparer.Ordinal))
+                    throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: kind {hpRow.Kind} is not a hardpoint type.");
+                if (hpRow.Rotation < 0 || hpRow.Rotation > 3) throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: rotation {hpRow.Rotation} is not 0..3.");
+                if (!(hpRow.Armor >= 0) || float.IsInfinity(hpRow.Armor)) throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: armor must be finite and at least 0.");
+                if (!(hpRow.Arc >= 0 && hpRow.Arc <= 360)) throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: arc must be finite, 0 to 360.");
+                if (hpRow.Cell.Length != 2 || hpRow.Cell[0] < 0 || hpRow.Cell[1] < 0) throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: cell is [x, y], whole numbers of at least 0.");
+                var footprint = ParseFootprint(hpRow.Footprint, $"parts.{row.Id}: {hpRow.Mount}: footprint");
+                HardpointData hpTarget;
+                if (hpRow.Element == "")
+                    hpTarget = new HardpointData();
+                else
+                {
+                    if (!hpElements.Add(hpRow.Element)) throw new InvalidOperationException($"parts.{row.Id}: element {hpRow.Element} is used twice.");
+                    if (!storedHps.TryGetValue(hpRow.Element, out var foundHp))
+                        throw new InvalidOperationException($"parts.{row.Id}: element {hpRow.Element} is not a hardpoint of this part.");
+                    hpTarget = Copy(foundHp);
+                }
+                hpTarget.Type = Enum.Parse<HardpointType>(hpRow.Kind);
+                hpTarget.Position = new int2(hpRow.Cell[0], hpRow.Cell[1]);
+                hpTarget.Shape = footprint;
+                hpTarget.Transform = hpRow.Mount;
+                hpTarget.Rotation = (ItemRotation)hpRow.Rotation;
+                hpTarget.Armor = hpRow.Armor;
+                hpTarget.FiringArc = hpRow.Arc;
+                if (hpRow.Face != null)
+                {
+                    if (!Enum.TryParse<PartFace>(hpRow.Face, ignoreCase: false, out var parsedFace))
+                        throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: face {hpRow.Face} is not a PartFace (Outer, Inner).");
+                    hpTarget.Face = parsedFace;
+                }
+                hpRows.Add(hpTarget);
+            }
+            target.Hardpoints = hpRows;
+            rows.Add(target);
+            if (found == null) lines.Add($"{key} part[{row.Id}] added");
+            else if (!Pack(target).AsSpan().SequenceEqual(Pack(found))) lines.Add($"{key} part[{row.Id}] updated");
+        }
+        foreach (var gone in stored.Keys.Where(id => !seen.Contains(id))) lines.Add($"{key} part[{gone}] removed");
+        derived.Parts = rows;
+    }
+
+    private static void DeriveJoints(List<JointRow> request, ShipAuthoring held, ShipAuthoring derived, string key, List<string> lines)
+    {
+        var stored = (held.Joints ?? new List<ShipJoint>()).ToDictionary(joint => joint.Id, StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var rows = new List<ShipJoint>();
+        foreach (var row in request)
+        {
+            if (string.IsNullOrWhiteSpace(row.Id)) throw new InvalidOperationException("joints: every joint needs an id.");
+            if (!seen.Add(row.Id)) throw new InvalidOperationException($"joints: joint id {row.Id} is used twice.");
+            var found = stored.TryGetValue(row.Id, out var existing) ? existing : null;
+            var target = found != null ? Copy(found) : new ShipJoint { Id = row.Id };
+            target.Parent = string.IsNullOrEmpty(row.Parent) ? null : row.Parent;
+            target.Axes = row.Axes;
+            target.Min = row.Min;
+            target.Max = row.Max;
+            rows.Add(target);
+            if (found == null) lines.Add($"{key} joint[{row.Id}] added");
+            else if (!Pack(target).AsSpan().SequenceEqual(Pack(found))) lines.Add($"{key} joint[{row.Id}] updated");
+        }
+        foreach (var gone in stored.Keys.Where(id => !seen.Contains(id))) lines.Add($"{key} joint[{gone}] removed");
+        derived.Joints = rows;
+    }
 
     // ---- lines: ShipAuthoring.SchematicLines -------------------------------------------------------------------------
 

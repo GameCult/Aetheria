@@ -20,6 +20,7 @@ public static class ShipModCatalog
         public ShipAuthoring Visual;
         public string ModelPath;
         public Dictionary<string, uint> NodeIndices;
+        public uint[] SchematicBoxNodeIndices = Array.Empty<uint>();
         // The package's own products, read from its ship.cc; empty for a package taken from the catalog, where gameplay reads products.
         public FactionProductData[] Products = Array.Empty<FactionProductData>();
     }
@@ -288,14 +289,24 @@ public static class ShipModCatalog
         foreach (var anchor in ship.Anchors)
             if (anchor.Role == "shield" && !modelNodes[anchor.ModelNodeId].PositiveScale)
                 throw new InvalidOperationException($"{ship.Id}: shield anchor {anchor.Id} needs three positive scale radii on model node {anchor.ModelNodeId}, with no matrix.");
-        BindExhaust(hull, ship, modelNodes, modelPath);
+        var model = GlbGeometry.Read(modelPath);
+        foreach (var anchor in ship.Anchors)
+        {
+            var nodeIndex = (int)modelNodes[anchor.ModelNodeId].Index;
+            var isMeshRole = anchor.Role == "thruster-emitter" || anchor.Role == "radiator-mesh" ||
+                             anchor.Role == "map-icon" || anchor.Role == "hull-collider" || anchor.Role == "hull-part";
+            if (isMeshRole || (anchor.Role == "weapon-mount" && (modelNodes[anchor.ModelNodeId].HasMesh || model.HasDeclaredMesh(nodeIndex))))
+                model.ValidateMeshNode(nodeIndex, ship.Id, anchor.Id);
+        }
+        BindExhaust(hull, ship, modelNodes, model);
         BindRig(ship, modelNodes);
-        BindParts(hull, ship, modelNodes, modelPath);
+        var schematicBoxes = BindParts(hull, ship, modelNodes, model);
         CultRecordRefs.Validate(hull);
         return new Package
         {
             Hull = hull, Visual = ship, Products = products, ModelPath = modelPath,
-            NodeIndices = modelNodes.ToDictionary(node => node.Key, node => node.Value.Index, StringComparer.Ordinal)
+            NodeIndices = modelNodes.ToDictionary(node => node.Key, node => node.Value.Index, StringComparer.Ordinal),
+            SchematicBoxNodeIndices = schematicBoxes
         };
     }
 
@@ -304,11 +315,10 @@ public static class ShipModCatalog
     // is the opposite way, and an emitter triangle whose normal has a non-negative dot with the push would fire exhaust
     // along it (a closed box fires both ways). A thruster of another class, a ring thruster whose exhaust leaves radially,
     // is not this rule's to judge: it would come with its own class on the hardpoint and its own rule beside this one.
-    private static void BindExhaust(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, string modelPath)
+    private static void BindExhaust(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
     {
         var emitters = ship.Anchors.Where(anchor => anchor.Role == "thruster-emitter").ToArray();
         if (emitters.Length == 0) return;
-        var model = GlbGeometry.Read(modelPath);
         foreach (var anchor in emitters)
         {
             var hardpoint = (hull.Hardpoints ?? new List<HardpointData>())
@@ -375,20 +385,36 @@ public static class ShipModCatalog
 
     // Verifies HullData.CoreBasis / Core schematic-box (when authored) and every HullPartData mesh project with non-zero
     // area onto both AxisU and AxisV of their resolved PartSchematicFrame (failing Bind loudly on edge-on, misparented,
-    // skewed, or degenerate projections).
-    private static void BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, string modelPath)
+    // skewed, or degenerate projections), and refuses any orphaned/misparented schematic-box or hull-part GLB tags.
+    private static uint[] BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
     {
         var parts = hull.Parts;
         var hasParts = parts != null && parts.Count > 0;
         var hasCoreBasis = hull.CoreBasis != null;
-        var hasBoxAnchors = ship.Anchors.Any(a => a.Role == "schematic-box");
         var coreAnchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-collider");
-        if (!hasParts && !hasCoreBasis && !hasBoxAnchors && coreAnchor == null) return;
-
-        var model = GlbGeometry.Read(modelPath);
         var nodeIndices = nodes.ToDictionary(kv => kv.Key, kv => kv.Value.Index, StringComparer.Ordinal);
         var partIds = new HashSet<string>((parts ?? new List<HullPartData>()).Select(p => p.Id), StringComparer.Ordinal);
         var hullColliderId = coreAnchor?.Id ?? "core";
+
+        var validParentTargets = new Dictionary<int, string>();
+        if (coreAnchor != null)
+            validParentTargets[(int)nodes[coreAnchor.ModelNodeId].Index] = "core";
+        var declaredPartNodes = new HashSet<int>();
+        if (hasParts)
+        {
+            foreach (var part in parts)
+            {
+                var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);
+                var idx = (int)nodes[anchor.ModelNodeId].Index;
+                declaredPartNodes.Add(idx);
+                validParentTargets[idx] = part.Id;
+            }
+        }
+
+        var schematicBoxNodes = model.ValidateTaggedNodesAndCollectBoxes(
+            ship.Id, validParentTargets, declaredPartNodes, hullColliderId);
+        foreach (var anchor in ship.Anchors.Where(a => a.Role == "schematic-box"))
+            schematicBoxNodes.Add(nodes[anchor.ModelNodeId].Index);
 
         if (coreAnchor != null)
         {
@@ -408,19 +434,23 @@ public static class ShipModCatalog
             }
         }
 
-        if (!hasParts) return;
-        foreach (var part in parts)
+        if (hasParts)
         {
-            var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);
-            var nodeIndex = (int)nodes[anchor.ModelNodeId].Index;
-            var frame = ResolvePartFrame(model, ship, nodeIndices, nodeIndex, part.Id, hullColliderId, partIds,
-                part.Shape, part.SchematicBasis, 1f, allowDefaultCore: false);
-            var triangles = model.LocalTrianglesSim(nodeIndex);
-            var bvh = MeshBvh.FromTriangles(triangles);
-            bvh.ComputeBasisExtent(frame, out var spanU, out var spanV);
-            if (!(spanU > 1e-4f) || !(spanV > 1e-4f))
-                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} mesh projects with zero extent onto its PartSchematicBasis (spanU={spanU:F4}, spanV={spanV:F4}).");
+            foreach (var part in parts)
+            {
+                var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);
+                var nodeIndex = (int)nodes[anchor.ModelNodeId].Index;
+                var frame = ResolvePartFrame(model, ship, nodeIndices, nodeIndex, part.Id, hullColliderId, partIds,
+                    part.Shape, part.SchematicBasis, 1f, allowDefaultCore: false);
+                var triangles = model.LocalTrianglesSim(nodeIndex);
+                var bvh = MeshBvh.FromTriangles(triangles);
+                bvh.ComputeBasisExtent(frame, out var spanU, out var spanV);
+                if (!(spanU > 1e-4f) || !(spanV > 1e-4f))
+                    throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} mesh projects with zero extent onto its PartSchematicBasis (spanU={spanU:F4}, spanV={spanV:F4}).");
+            }
         }
+
+        return schematicBoxNodes.OrderBy(index => index).ToArray();
     }
 
     // Builds the immutable cached HullHitModel (static per-part local BVHs, visible mount sub-BVHs, and root-first
@@ -542,7 +572,30 @@ public static class ShipModCatalog
                 MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb), owner.Hardpoint.Face));
         }
 
-        return new HullHitModel(true, partVolumes, mounts.ToArray(), jointNodes);
+        // Collect directly assigned weapon-mount joints (excluding any HullPartData root joint) for Entity.UpdateJointTargets.
+        // One-joint-one-driver: never walk up and overwrite shared ancestor joints across sibling mounts.
+        var weaponJointList = new List<HullHitModel.WeaponJointNode>();
+        if (orderedJoints.Count > 0)
+        {
+            var partOwnedJoints = new HashSet<string>(
+                partVolumes.Where(v => !string.IsNullOrEmpty(v.JointId)).Select(v => v.JointId),
+                StringComparer.Ordinal);
+            var weaponGroups = ship.Anchors
+                .Where(a => a.Role == "weapon-mount" && !string.IsNullOrEmpty(a.Joint) && hardpointOwnerPart.ContainsKey(a.Id))
+                .GroupBy(a => a.Joint, StringComparer.Ordinal);
+            foreach (var group in weaponGroups)
+            {
+                if (partOwnedJoints.Contains(group.Key)) continue;
+                var leadAnchor = group.First();
+                var owner = hardpointOwnerPart[leadAnchor.Id];
+                var transforms = group.Select(a => hardpointOwnerPart[a.Id].Hardpoint.Transform).Distinct(StringComparer.Ordinal).ToArray();
+                weaponJointList.Add(new HullHitModel.WeaponJointNode(
+                    group.Key, owner.PartIndex, owner.Hardpoint.Transform, transforms,
+                    owner.Hardpoint.Rotation, owner.Hardpoint.FiringArc));
+            }
+        }
+
+        return new HullHitModel(true, partVolumes, mounts.ToArray(), jointNodes, weaponJointList.ToArray());
     }
 
     // The triangles of a GLB as the node tree places them, read for emitter orientation and local-space hit BVHs.
@@ -559,12 +612,174 @@ public static class ShipModCatalog
         public static GlbGeometry Read(string path)
         {
             var bytes = File.ReadAllBytes(path);
-            var jsonLength = (int)BitConverter.ToUInt32(bytes, 12);
-            var json = JObject.Parse(Encoding.UTF8.GetString(bytes, 20, jsonLength));
-            var at = 20 + jsonLength;
-            var bin = at + 8 <= bytes.Length && BitConverter.ToUInt32(bytes, at + 4) == 0x004E4942u
-                ? bytes.Skip(at + 8).Take((int)BitConverter.ToUInt32(bytes, at)).ToArray() : Array.Empty<byte>();
+            if (bytes.Length < 20 || BitConverter.ToUInt32(bytes, 0) != 0x46546C67u ||
+                BitConverter.ToUInt32(bytes, 4) != 2u || BitConverter.ToUInt32(bytes, 8) != (uint)bytes.Length)
+                throw new InvalidOperationException($"{path}: invalid GLB 2 header.");
+            var jsonLength = BitConverter.ToUInt32(bytes, 12);
+            var jsonType = BitConverter.ToUInt32(bytes, 16);
+            if (jsonType != 0x4E4F534Au || jsonLength > (uint)(bytes.Length - 20))
+                throw new InvalidOperationException($"{path}: invalid or truncated GLB JSON chunk.");
+            var json = JObject.Parse(Encoding.UTF8.GetString(bytes, 20, (int)jsonLength));
+            var at = 20L + jsonLength;
+            byte[] bin = Array.Empty<byte>();
+            if (at < bytes.Length)
+            {
+                if (at + 8 > bytes.Length)
+                    throw new InvalidOperationException($"{path}: truncated GLB BIN chunk header.");
+                var binLength = BitConverter.ToUInt32(bytes, (int)at);
+                var binType = BitConverter.ToUInt32(bytes, (int)at + 4);
+                if (binType == 0x004E4942u)
+                {
+                    if (binLength > (uint)(bytes.Length - (at + 8)))
+                        throw new InvalidOperationException($"{path}: GLB BIN chunk length ({binLength}) exceeds file bounds.");
+                    bin = new byte[binLength];
+                    Buffer.BlockCopy(bytes, (int)at + 8, bin, 0, (int)binLength);
+                }
+            }
             return new GlbGeometry(json, bin, path);
+        }
+
+        private void CheckGlobalExtensions()
+        {
+            if (_json["extensionsRequired"] is JArray req)
+            {
+                foreach (var ext in req)
+                {
+                    var name = ext?.Type == JTokenType.String ? (string)ext : null;
+                    if (name != null && HidesGeometry(name))
+                        throw Unreadable($"model requires unsupported geometry compression extension {name}");
+                }
+            }
+        }
+
+        public bool HasDeclaredMesh(int node)
+        {
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null || node < 0 || node >= nodes.Count || nodes[node] is not JObject obj) return false;
+            return obj["mesh"] != null && obj["mesh"].Type != JTokenType.Null;
+        }
+
+        private JArray PrimitivesOf(int node, out int meshIndex)
+        {
+            CheckGlobalExtensions();
+            var nodes = _json["nodes"] as JArray ?? throw Unreadable("missing nodes array");
+            if (node < 0 || node >= nodes.Count || nodes[node] is not JObject nodeObj)
+                throw Unreadable($"node {node} is out of range");
+            var meshTok = nodeObj["mesh"];
+            if (meshTok == null || meshTok.Type == JTokenType.Null)
+            {
+                meshIndex = -1;
+                return null;
+            }
+            if (meshTok.Type != JTokenType.Integer)
+                throw Unreadable($"node {node} has non-integer mesh index");
+            meshIndex = (int)meshTok;
+            var meshes = _json["meshes"] as JArray;
+            if (meshes == null || meshIndex < 0 || meshIndex >= meshes.Count || meshes[meshIndex] is not JObject meshObj)
+                throw Unreadable($"mesh {meshIndex} is out of range");
+            var primitives = meshObj["primitives"] as JArray;
+            if (primitives == null || primitives.Count == 0)
+                throw Unreadable($"mesh {meshIndex} has no primitives");
+            return primitives;
+        }
+
+        public void ValidateMeshNode(int node, string shipId, string label)
+        {
+            var primitives = PrimitivesOf(node, out var meshIndex);
+            if (primitives == null)
+                throw new InvalidOperationException($"{shipId}: mesh for {label} is missing.");
+            var nonDegenerate = 0;
+            foreach (var primTok in primitives)
+            {
+                if (primTok is not JObject primitive)
+                    throw Unreadable($"mesh {meshIndex} contains a non-object primitive");
+                if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
+                    throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
+                if (primitive["mode"] != null && (primitive["mode"].Type != JTokenType.Integer || (int)primitive["mode"] != 4))
+                    throw Unreadable($"mesh {meshIndex} uses non-triangle primitive mode");
+                var attributes = primitive["attributes"] as JObject ?? throw Unreadable($"mesh {meshIndex} primitive has no attributes");
+                if (attributes["POSITION"] == null || attributes["POSITION"].Type != JTokenType.Integer)
+                    throw Unreadable($"mesh {meshIndex} primitive has no POSITION accessor");
+                var positions = Vectors((int)attributes["POSITION"]);
+                if (attributes["NORMAL"] != null)
+                {
+                    if (attributes["NORMAL"].Type != JTokenType.Integer)
+                        throw Unreadable($"mesh {meshIndex} primitive has invalid NORMAL accessor");
+                    Vectors((int)attributes["NORMAL"]);
+                }
+                int[] indices;
+                if (primitive["indices"] == null)
+                {
+                    indices = Enumerable.Range(0, positions.Length).ToArray();
+                }
+                else
+                {
+                    if (primitive["indices"].Type != JTokenType.Integer)
+                        throw Unreadable($"mesh {meshIndex} primitive has invalid indices accessor");
+                    indices = Indices((int)primitive["indices"]);
+                }
+                for (var i = 0; i < indices.Length; i++)
+                {
+                    if (indices[i] < 0 || indices[i] >= positions.Length)
+                        throw Unreadable($"mesh {meshIndex} has out-of-range vertex index {indices[i]} (vertex count {positions.Length})");
+                }
+                for (var i = 0; i + 2 < indices.Length; i += 3)
+                {
+                    var face = Vector3.Cross(positions[indices[i + 1]] - positions[indices[i]], positions[indices[i + 2]] - positions[indices[i]]);
+                    if (face.LengthSquared() > 1e-12f) nonDegenerate++;
+                }
+            }
+            if (nonDegenerate == 0)
+                throw new InvalidOperationException($"{shipId}: mesh for {label} has no non-degenerate triangles.");
+        }
+
+        public HashSet<uint> ValidateTaggedNodesAndCollectBoxes(string shipId,
+            Dictionary<int, string> validParentTargets, HashSet<int> declaredPartNodes, string hullColliderId)
+        {
+            var boxes = new HashSet<uint>();
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null) return boxes;
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                if (nodes[i] is not JObject node) continue;
+                var role = node["extras"]?["aetheria.role"]?.Type == JTokenType.String ? (string)node["extras"]["aetheria.role"] : null;
+                var id = node["extras"]?["aetheria.id"]?.Type == JTokenType.String ? (string)node["extras"]["aetheria.id"] : null;
+                var name = node["name"]?.Type == JTokenType.String ? (string)node["name"] : null;
+
+                if (string.Equals(role, "hull-part", StringComparison.Ordinal))
+                {
+                    if (!declaredPartNodes.Contains(i))
+                        throw new InvalidOperationException($"{shipId}: GLB node '{id ?? name ?? i.ToString()}' is tagged aetheria.role=hull-part but matches no declared HullPartData.");
+                }
+
+                var isSchematicBox = string.Equals(role, "schematic-box", StringComparison.Ordinal) ||
+                                     (id != null && id.StartsWith("schematic:", StringComparison.Ordinal)) ||
+                                     (name != null && name.StartsWith("schematic:", StringComparison.Ordinal));
+                if (!isSchematicBox) continue;
+
+                var parentIdx = ParentOf(i);
+                if (!validParentTargets.TryGetValue(parentIdx, out var parentTarget))
+                    throw new InvalidOperationException($"{shipId}: schematic-box GLB node '{id ?? name ?? i.ToString()}' is orphaned or misparented (must be a direct child of core or a declared hull-part).");
+
+                string explicitTarget = null;
+                if (id != null && id.StartsWith("schematic:", StringComparison.Ordinal))
+                    explicitTarget = id.Substring("schematic:".Length);
+                else if (name != null && name.StartsWith("schematic:", StringComparison.Ordinal))
+                    explicitTarget = name.Substring("schematic:".Length);
+
+                if (explicitTarget != null)
+                {
+                    var matchesParent = string.Equals(explicitTarget, parentTarget, StringComparison.Ordinal) ||
+                                        (string.Equals(parentTarget, "core", StringComparison.Ordinal) &&
+                                         !string.IsNullOrEmpty(hullColliderId) &&
+                                         string.Equals(explicitTarget, hullColliderId, StringComparison.Ordinal));
+                    if (!matchesParent)
+                        throw new InvalidOperationException($"{shipId}: schematic-box GLB node '{id ?? name}' targets '{explicitTarget}' and must be a direct child of '{explicitTarget}', not '{parentTarget}'.");
+                }
+
+                boxes.Add((uint)i);
+            }
+            return boxes;
         }
 
         // Unit normals in the model frame: each triangle's face normal (its winding, flipped when the node's world transform
@@ -573,16 +788,20 @@ public static class ShipModCatalog
         {
             var world = World(node);
             var mirrored = world.GetDeterminant() < 0f;
-            var meshIndex = (int?)_json["nodes"][node]["mesh"];
-            if (meshIndex == null) yield break;
-            foreach (var primitive in (JArray)_json["meshes"][meshIndex.Value]["primitives"])
+            var primitives = PrimitivesOf(node, out var meshIndex);
+            if (primitives == null) yield break;
+            foreach (var primTok in primitives)
             {
+                var primitive = (JObject)primTok;
                 var attributes = (JObject)primitive["attributes"];
                 if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
                     throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
                 var normalMatrix = Matrix4x4.Invert(world, out var inverse) ? Matrix4x4.Transpose(inverse) : throw Unreadable($"node {node} has a transform that cannot be inverted");
                 var positions = Vectors((int)attributes["POSITION"]).Select(point => Vector3.Transform(point, world)).ToArray();
                 var indices = primitive["indices"] == null ? Enumerable.Range(0, positions.Length).ToArray() : Indices((int)primitive["indices"]);
+                for (var i = 0; i < indices.Length; i++)
+                    if (indices[i] < 0 || indices[i] >= positions.Length)
+                        throw Unreadable($"mesh {meshIndex} has out-of-range vertex index {indices[i]}");
                 for (var i = 0; i + 2 < indices.Length; i += 3)
                 {
                     var face = Vector3.Cross(positions[indices[i + 1]] - positions[indices[i]], positions[indices[i + 2]] - positions[indices[i]]);
@@ -598,16 +817,20 @@ public static class ShipModCatalog
         // Local-space triangles of a GLB node converted to Sim space (X-mirrored via GlbFrame).
         public MeshBvh.Triangle[] LocalTrianglesSim(int node)
         {
-            var meshIndex = (int?)_json["nodes"][node]["mesh"];
-            if (meshIndex == null) return Array.Empty<MeshBvh.Triangle>();
+            var primitives = PrimitivesOf(node, out var meshIndex);
+            if (primitives == null) return Array.Empty<MeshBvh.Triangle>();
             var list = new List<MeshBvh.Triangle>();
-            foreach (var primitive in (JArray)_json["meshes"][meshIndex.Value]["primitives"])
+            foreach (var primTok in primitives)
             {
+                var primitive = (JObject)primTok;
                 var attributes = (JObject)primitive["attributes"];
                 if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
                     throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
                 var positions = Vectors((int)attributes["POSITION"]);
                 var indices = primitive["indices"] == null ? Enumerable.Range(0, positions.Length).ToArray() : Indices((int)primitive["indices"]);
+                for (var i = 0; i < indices.Length; i++)
+                    if (indices[i] < 0 || indices[i] >= positions.Length)
+                        throw Unreadable($"mesh {meshIndex} has out-of-range vertex index {indices[i]}");
                 for (var i = 0; i + 2 < indices.Length; i += 3)
                 {
                     var v0 = GlbFrame.ToSimPoint(positions[indices[i]]);
@@ -630,7 +853,11 @@ public static class ShipModCatalog
                 var children = nodes[parent]["children"] as JArray;
                 if (children == null) continue;
                 for (var c = 0; c < children.Count; c++)
+                {
+                    if (children[c].Type != JTokenType.Integer)
+                        throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
                     if ((int)children[c] == node) return parent;
+                }
             }
             return -1;
         }
@@ -642,7 +869,12 @@ public static class ShipModCatalog
             var children = nodes[node]["children"] as JArray;
             if (children == null || children.Count == 0) return Array.Empty<int>();
             var result = new int[children.Count];
-            for (var i = 0; i < children.Count; i++) result[i] = (int)children[i];
+            for (var i = 0; i < children.Count; i++)
+            {
+                if (children[i].Type != JTokenType.Integer)
+                    throw new InvalidOperationException($"GLB node {node} children[{i}] must be an integer.");
+                result[i] = (int)children[i];
+            }
             return result;
         }
 
@@ -652,15 +884,18 @@ public static class ShipModCatalog
         {
             minSim = float3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
             maxSim = float3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-            var meshIndex = (int?)_json["nodes"][node]["mesh"];
-            if (meshIndex == null) return false;
+            var primitives = PrimitivesOf(node, out var meshIndex);
+            if (primitives == null) return false;
             var found = false;
-            foreach (var primitive in (JArray)_json["meshes"][meshIndex.Value]["primitives"])
+            foreach (var primTok in primitives)
             {
-                var attributes = (JObject)primitive["attributes"];
+                if (primTok is not JObject primitive)
+                    throw Unreadable($"mesh {meshIndex} contains a non-object primitive");
                 if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
                     throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
-                if (attributes["POSITION"] == null) continue;
+                var attributes = primitive["attributes"] as JObject ?? throw Unreadable($"mesh {meshIndex} primitive has no attributes");
+                if (attributes["POSITION"] == null || attributes["POSITION"].Type != JTokenType.Integer)
+                    throw Unreadable($"mesh {meshIndex} primitive has no POSITION accessor");
                 var positions = Vectors((int)attributes["POSITION"]);
                 for (var i = 0; i < positions.Length; i++)
                 {
@@ -670,7 +905,9 @@ public static class ShipModCatalog
                     found = true;
                 }
             }
-            return found;
+            if (!found)
+                throw Unreadable($"mesh {meshIndex} has no vertices");
+            return true;
         }
 
         public int FindSchematicBoxNode(int parentNode, string targetKey, string hullColliderId, string shipId)
@@ -705,7 +942,24 @@ public static class ShipModCatalog
 
         public PartSchematicBasis DerivePartSchematicBasis(int boxNode, Shape shape, string shipId, string targetLabel)
         {
+            var boxObj = (JObject)_json["nodes"][boxNode];
+            if (boxObj["scale"] is JArray scaleArr)
+            {
+                if (scaleArr.Count != 3)
+                    throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} has invalid scale array.");
+                for (var s = 0; s < 3; s++)
+                {
+                    var sc = (float)scaleArr[s];
+                    if (!float.IsFinite(sc) || !(sc > 0f))
+                        throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} must have finite strictly positive scale.");
+                }
+            }
+
             var mSim = GlbFrame.ToSimMatrix(LocalTransformGlb(boxNode));
+            var det = mSim.GetDeterminant();
+            if (!float.IsFinite(det) || !(det > 0f))
+                throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} has negative or degenerate determinant ({det:F4}).");
+
             var vecX = float3(mSim.M11, mSim.M12, mSim.M13);
             var vecY = float3(mSim.M21, mSim.M22, mSim.M23);
             var vecZ = float3(mSim.M31, mSim.M32, mSim.M33);
@@ -770,7 +1024,18 @@ public static class ShipModCatalog
             var parents = new Dictionary<int, int>();
             var nodes = (JArray)_json["nodes"];
             for (var parent = 0; parent < nodes.Count; parent++)
-                foreach (var child in nodes[parent]["children"]?.Select(token => (int)token) ?? Enumerable.Empty<int>()) parents[child] = parent;
+            {
+                var childrenTok = nodes[parent]["children"];
+                if (childrenTok == null || childrenTok.Type == JTokenType.Null) continue;
+                if (childrenTok is not JArray childrenArray)
+                    throw new InvalidOperationException($"GLB node {parent} children must be a JSON array.");
+                for (var c = 0; c < childrenArray.Count; c++)
+                {
+                    if (childrenArray[c].Type != JTokenType.Integer)
+                        throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
+                    parents[(int)childrenArray[c]] = parent;
+                }
+            }
             var world = Matrix4x4.Identity;
             for (int at = node, steps = 0; steps <= nodes.Count; steps++)
             {
@@ -799,19 +1064,91 @@ public static class ShipModCatalog
         // The bytes an accessor reads from: its view's slice of the BIN chunk, at the view's stride.
         private (int Offset, int Stride, int Count, int Component, string Type) Locate(int accessor)
         {
-            var a = (JObject)_json["accessors"][accessor];
-            if (a["sparse"] != null || a["bufferView"] == null) throw Unreadable($"accessor {accessor} is sparse or has no buffer view");
-            var view = (JObject)_json["bufferViews"][(int)a["bufferView"]];
+            var accessors = _json["accessors"] as JArray;
+            if (accessors == null || accessor < 0 || accessor >= accessors.Count || accessors[accessor] is not JObject a)
+                throw Unreadable($"accessor {accessor} is out of range");
+            if (a["sparse"] != null || a["bufferView"] == null || a["bufferView"].Type != JTokenType.Integer)
+                throw Unreadable($"accessor {accessor} is sparse or has no buffer view");
+            var viewIdx = (int)a["bufferView"];
+            var bufferViews = _json["bufferViews"] as JArray;
+            if (bufferViews == null || viewIdx < 0 || viewIdx >= bufferViews.Count || bufferViews[viewIdx] is not JObject view)
+                throw Unreadable($"accessor {accessor} references out-of-range bufferView {viewIdx}");
+            if (view["buffer"] != null)
+            {
+                if (view["buffer"].Type != JTokenType.Integer)
+                    throw Unreadable($"bufferView {viewIdx} has invalid buffer index");
+                var bufIdx = (int)view["buffer"];
+                var buffers = _json["buffers"] as JArray;
+                if (bufIdx != 0 || (buffers != null && (bufIdx < 0 || bufIdx >= buffers.Count)))
+                    throw Unreadable($"bufferView {viewIdx} references unsupported buffer {bufIdx}");
+            }
             if (view["extensions"] is JObject viewExtensions && viewExtensions.Properties().Any(p => HidesGeometry(p.Name)))
                 throw Unreadable($"accessor {accessor} is compressed by {viewExtensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
+            if (a["componentType"] == null || a["componentType"].Type != JTokenType.Integer ||
+                a["type"] == null || a["type"].Type != JTokenType.String ||
+                a["count"] == null || a["count"].Type != JTokenType.Integer)
+                throw Unreadable($"accessor {accessor} is missing componentType, type, or count");
             var component = (int)a["componentType"];
             var type = (string)a["type"];
-            var width = (component == 5126 || component == 5125 ? 4 : component == 5123 ? 2 : 1) * (type == "VEC3" ? 3 : 1);
-            var offset = ((int?)view["byteOffset"] ?? 0) + ((int?)a["byteOffset"] ?? 0);
-            var stride = (int?)view["byteStride"] ?? width;
+            int compBytes;
+            switch (component)
+            {
+                case 5120:
+                case 5121: compBytes = 1; break;
+                case 5122:
+                case 5123: compBytes = 2; break;
+                case 5125:
+                case 5126: compBytes = 4; break;
+                default: throw Unreadable($"accessor {accessor} has unsupported componentType {component}");
+            }
+            int compCount;
+            switch (type)
+            {
+                case "SCALAR": compCount = 1; break;
+                case "VEC2": compCount = 2; break;
+                case "VEC3": compCount = 3; break;
+                case "VEC4":
+                case "MAT2": compCount = 4; break;
+                case "MAT3": compCount = 9; break;
+                case "MAT4": compCount = 16; break;
+                default: throw Unreadable($"accessor {accessor} has unsupported type {type}");
+            }
+            var width = compBytes * compCount;
+            var viewOffset = (long)((int?)view["byteOffset"] ?? 0);
+            var accOffset = (long)((int?)a["byteOffset"] ?? 0);
+            if (viewOffset < 0 || accOffset < 0)
+                throw Unreadable($"accessor {accessor} has negative byteOffset");
+            var offsetLong = viewOffset + accOffset;
+            if (offsetLong > int.MaxValue)
+                throw Unreadable($"accessor {accessor} byteOffset overflows");
+            int stride;
+            if (view["byteStride"] != null)
+            {
+                if (view["byteStride"].Type != JTokenType.Integer)
+                    throw Unreadable($"bufferView {viewIdx} has non-integer byteStride");
+                stride = (int)view["byteStride"];
+                if (stride < width)
+                    throw Unreadable($"bufferView {viewIdx} byteStride {stride} is smaller than element width {width}");
+            }
+            else
+            {
+                stride = width;
+            }
             var count = (int)a["count"];
-            if (offset < 0 || count < 0 || (count > 0 && offset + (long)(count - 1) * stride + width > _bin.Length)) throw Unreadable($"accessor {accessor} reaches past the BIN chunk");
-            return (offset, stride, count, component, type);
+            if (count < 0) throw Unreadable($"accessor {accessor} has negative count");
+            if (view["byteLength"] != null)
+            {
+                if (view["byteLength"].Type != JTokenType.Integer)
+                    throw Unreadable($"bufferView {viewIdx} has invalid byteLength");
+                var viewLen = (long)(int)view["byteLength"];
+                if (viewLen < 0 || viewOffset + viewLen > _bin.Length)
+                    throw Unreadable($"bufferView {viewIdx} reaches past the BIN chunk");
+                if (count > 0 && accOffset + (long)(count - 1) * stride + width > viewLen)
+                    throw Unreadable($"accessor {accessor} reaches past bufferView {viewIdx}");
+            }
+            if (count > 0 && offsetLong + (long)(count - 1) * stride + width > _bin.Length)
+                throw Unreadable($"accessor {accessor} reaches past the BIN chunk");
+            return ((int)offsetLong, stride, count, component, type);
         }
 
         private Vector3[] Vectors(int accessor)
@@ -822,7 +1159,12 @@ public static class ShipModCatalog
             for (var i = 0; i < count; i++)
             {
                 var at = offset + i * stride;
-                result[i] = new Vector3(BitConverter.ToSingle(_bin, at), BitConverter.ToSingle(_bin, at + 4), BitConverter.ToSingle(_bin, at + 8));
+                var x = BitConverter.ToSingle(_bin, at);
+                var y = BitConverter.ToSingle(_bin, at + 4);
+                var z = BitConverter.ToSingle(_bin, at + 8);
+                if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+                    throw Unreadable($"accessor {accessor} contains non-finite vertex coordinate");
+                result[i] = new Vector3(x, y, z);
             }
             return result;
         }
@@ -835,7 +1177,21 @@ public static class ShipModCatalog
             for (var i = 0; i < count; i++)
             {
                 var at = offset + i * stride;
-                result[i] = component == 5121 ? _bin[at] : component == 5123 ? BitConverter.ToUInt16(_bin, at) : (int)BitConverter.ToUInt32(_bin, at);
+                if (component == 5121)
+                {
+                    result[i] = _bin[at];
+                }
+                else if (component == 5123)
+                {
+                    result[i] = BitConverter.ToUInt16(_bin, at);
+                }
+                else
+                {
+                    var raw = BitConverter.ToUInt32(_bin, at);
+                    if (raw > int.MaxValue)
+                        throw Unreadable($"accessor {accessor} contains out-of-range 32-bit index {raw}");
+                    result[i] = (int)raw;
+                }
             }
             return result;
         }
@@ -915,15 +1271,49 @@ public static class ShipModCatalog
             throw new InvalidOperationException($"{path}: missing GLB JSON chunk.");
         var json = JObject.Parse(Encoding.UTF8.GetString(reader.ReadBytes((int)chunkLength)));
         var ids = new Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)>(StringComparer.Ordinal);
-        var nodes = (json["nodes"]?.OfType<JObject>() ?? Enumerable.Empty<JObject>()).ToArray();
+        JObject[] nodes;
+        if (json["nodes"] == null)
+        {
+            nodes = Array.Empty<JObject>();
+        }
+        else if (json["nodes"] is JArray nodeArray)
+        {
+            nodes = new JObject[nodeArray.Count];
+            for (var n = 0; n < nodeArray.Count; n++)
+            {
+                if (nodeArray[n] is not JObject obj)
+                    throw new InvalidOperationException($"{path}: GLB nodes[{n}] is not a JSON object.");
+                nodes[n] = obj;
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException($"{path}: GLB nodes must be a JSON array.");
+        }
         var parents = Enumerable.Repeat(-1, nodes.Length).ToArray();
         for (var parent = 0; parent < nodes.Length; parent++)
-            foreach (var child in nodes[parent]["children"]?.Select(token => (int)token) ?? Enumerable.Empty<int>())
+        {
+            var childrenTok = nodes[parent]["children"];
+            if (childrenTok == null || childrenTok.Type == JTokenType.Null) continue;
+            if (childrenTok is not JArray childrenArray)
+                throw new InvalidOperationException($"{path}: GLB node {parent} children must be a JSON array.");
+            for (var c = 0; c < childrenArray.Count; c++)
+            {
+                var token = childrenArray[c];
+                if (token.Type != JTokenType.Integer)
+                    throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] must be an integer.");
+                var child = (int)token;
                 if (child >= 0 && child < nodes.Length) parents[child] = parent;
+            }
+        }
         uint index = 0;
         foreach (var node in nodes)
         {
-            var id = (string)node["extras"]?["aetheria.id"];
+            var idTok = node["extras"]?["aetheria.id"];
+            if (idTok == null || idTok.Type == JTokenType.Null) { index++; continue; }
+            if (idTok.Type != JTokenType.String)
+                throw new InvalidOperationException($"{path}: GLB node {index} has non-string extras['aetheria.id'].");
+            var id = (string)idTok;
             if (string.IsNullOrEmpty(id)) { index++; continue; }
             if (!ids.TryAdd(id, (index, BuildsMesh(json, node), IdentifiedAncestor(parents, nodes, (int)index), PositiveScale(node))))
                 throw new InvalidOperationException($"{path}: duplicate GLB node aetheria.id={id}.");

@@ -765,18 +765,42 @@ public sealed class HullHitModel
         }
     }
 
+    public sealed class WeaponJointNode
+    {
+        public readonly string JointId;
+        public readonly int PartIndex;
+        public readonly string HardpointTransform;
+        public readonly string[] HardpointTransforms;
+        public readonly ItemRotation Rotation;
+        public readonly float FiringArc;
+
+        public WeaponJointNode(string jointId, int partIndex,
+            string hardpointTransform, string[] hardpointTransforms, ItemRotation rotation, float firingArc)
+        {
+            JointId = jointId;
+            PartIndex = partIndex;
+            HardpointTransform = hardpointTransform;
+            HardpointTransforms = hardpointTransforms ?? Array.Empty<string>();
+            Rotation = rotation;
+            FiringArc = firingArc;
+        }
+    }
+
     public bool Is3DPosed { get; }
     public PartVolume[] Parts { get; }
     public MountVolume[] Mounts { get; }
     public JointNode[] Joints { get; }
+    public WeaponJointNode[] WeaponJoints { get; }
     public Dictionary<string, int> JointIndexById { get; }
 
-    public HullHitModel(bool is3DPosed, PartVolume[] parts, MountVolume[] mounts, JointNode[] joints)
+    public HullHitModel(bool is3DPosed, PartVolume[] parts, MountVolume[] mounts, JointNode[] joints,
+        WeaponJointNode[] weaponJoints = null)
     {
         Is3DPosed = is3DPosed;
         Parts = parts ?? Array.Empty<PartVolume>();
         Mounts = mounts ?? Array.Empty<MountVolume>();
         Joints = joints ?? Array.Empty<JointNode>();
+        WeaponJoints = weaponJoints ?? Array.Empty<WeaponJointNode>();
         JointIndexById = new Dictionary<string, int>(Joints.Length, StringComparer.Ordinal);
         for (var i = 0; i < Joints.Length; i++)
             JointIndexById[Joints[i].Id] = i;

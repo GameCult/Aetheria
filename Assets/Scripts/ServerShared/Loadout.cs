@@ -31,6 +31,7 @@ public class LoadoutSlot
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(4)] [CultElementId] public string Id = "";
+    [Key(5)] public string PartId;                 // hull part id; null/empty = Core (partIndex 0)
 }
 
 // Why a faction has no boss Loadout to build; see Loadouts.BossOf.
@@ -61,7 +62,8 @@ public static class Loadouts
                 Position = item.Position,
                 Rotation = item.EquippableItem.Rotation,
                 Design = cache.RefOf(itemManager.GetData(item.EquippableItem)),
-                Product = ProductRef(itemManager, item.EquippableItem)
+                Product = ProductRef(itemManager, item.EquippableItem),
+                PartId = item.PartIndex > 0 && item.PartIndex < entity.Parts.Length ? entity.Parts[item.PartIndex].Id : null
             }).ToList(),
             WeaponGroups = entity.WeaponGroups
                 .Select(group => group.items.Select(item => items.IndexOf(item)).ToArray())
@@ -242,9 +244,27 @@ public static class Loadouts
         for (var i = 0; i < loadout.Slots.Count; i++)
         {
             var slot = loadout.Slots[i];
+            var partIndex = 0;
+            if (!string.IsNullOrEmpty(slot.PartId))
+            {
+                partIndex = -1;
+                for (var p = 0; p < entity.Parts.Length; p++)
+                {
+                    if (string.Equals(entity.Parts[p].Id, slot.PartId, StringComparison.Ordinal))
+                    {
+                        partIndex = p;
+                        break;
+                    }
+                }
+                if (partIndex < 0)
+                {
+                    failures.Add($"{Cell(slot)}: unknown hull part '{slot.PartId}'");
+                    continue;
+                }
+            }
             var unit = (EquippableItem) slotBuilds[i]();
             unit.Rotation = slot.Rotation;
-            if (!entity.TryEquip(unit, slot.Position))
+            if (!entity.TryEquip(unit, partIndex, slot.Position))
             {
                 failures.Add($"{Cell(slot)}: {cache.Get(slot.Design).Name} does not fit");
                 continue;
@@ -344,5 +364,8 @@ public static class Loadouts
         List<string> failures, float? quality = null) where T : CraftedItemData =>
         Build(itemManager, Settle(itemManager, design, product, where, failures), choose, quality, failures);
 
-    private static string Cell(LoadoutSlot slot) => $"slot {slot.Position.x},{slot.Position.y}";
+    private static string Cell(LoadoutSlot slot) =>
+        string.IsNullOrEmpty(slot.PartId)
+            ? $"slot {slot.Position.x},{slot.Position.y}"
+            : $"slot {slot.PartId}:{slot.Position.x},{slot.Position.y}";
 }

@@ -122,6 +122,213 @@ public sealed class LoadoutTests : IDisposable
         Assert.True(!File.Exists(Player) || !SchemaNames(Player).Contains("aetheria.loadout"));
     }
 
+    [Fact]
+    public void LoadoutSlotPartIdRoundTripsRefusesUnknownPartAndLoadoutGeneratorEquipsPartHardpoints()
+    {
+        var partShape = new Shape(2, 2);
+        foreach (var cell in partShape.AllCoordinates) partShape[cell] = true;
+        var partBasis = new PartSchematicBasis
+        {
+            Origin = new float3(0f, 0f, 0f),
+            AxisU = new float3(1f, 0f, 0f),
+            AxisV = new float3(0f, 0f, 1f),
+            Normal = new float3(0f, 1f, 0f),
+            CellSize = 1f
+        };
+
+        using (var writeCache = AetheriaStores.Open(Catalog, catalogWritable: true))
+        {
+            var maker = writeCache.RefOf(writeCache.GetByName<Faction>("Maker"));
+            var coreShape = new Shape(4, 4);
+            foreach (var cell in coreShape.AllCoordinates) coreShape[cell] = true;
+            var hull = writeCache.Upsert(new HullData
+            {
+                Name = "WingedSkiff",
+                HullType = HullType.Ship,
+                Shape = coreShape,
+                Price = 150,
+                Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape(), Transform = "core.sensor" } },
+                Parts =
+                {
+                    new HullPartData
+                    {
+                        Id = "wing.port",
+                        Shape = partShape,
+                        Armor = 20f,
+                        Slew = 45f,
+                        SchematicBasis = partBasis,
+                        Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = new int2(1, 1), Shape = new Shape(), Transform = "wing.sensor" } }
+                    }
+                }
+            });
+            writeCache.Upsert(new FactionProductData { Name = "WingedSkiff by Maker", Design = new CultRecordRef<CraftedItemData>(hull.Key), Manufacturer = maker });
+            var cap = writeCache.Upsert(new GearData { Name = "Cell", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 5, Behaviors = { new CapacitorData() } });
+            writeCache.Upsert(new FactionProductData { Name = "Cell by Maker", Design = new CultRecordRef<CraftedItemData>(cap.Key), Manufacturer = maker });
+            var tractor = writeCache.Upsert(new GearData { Name = "Grab", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 5, Behaviors = { new PickupData() } });
+            writeCache.Upsert(new FactionProductData { Name = "Grab by Maker", Design = new CultRecordRef<CraftedItemData>(tractor.Key), Manufacturer = maker });
+            writeCache.FlushAsync().Wait();
+        }
+
+        // 1. Capture -> Commit -> Reopen -> Materialize preserves PartId on articulated part slots.
+        using (var cache = Open())
+        {
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+            var hullDesign = cache.GetByName<HullData>("WingedSkiff");
+            var lampDesign = cache.GetByName<GearData>("Lamp");
+            var loadout = new Loadout
+            {
+                Name = "Winged preset",
+                Hull = cache.RefOf(hullDesign),
+                Slots =
+                {
+                    new LoadoutSlot { Position = new int2(0, 0), Design = cache.RefOf<EquippableItemData>(lampDesign), PartId = null },
+                    new LoadoutSlot { Position = new int2(1, 1), Design = cache.RefOf<EquippableItemData>(lampDesign), PartId = "wing.port" }
+                }
+            };
+            var failures = new List<string>();
+            var ship = Build(items, loadout, failures);
+            Assert.Empty(failures);
+            Assert.NotNull(ship);
+            Assert.Contains(ship.Equipment, eq => eq.PartIndex == 1 && eq.Position.Equals(new int2(1, 1)));
+
+            var captured = Loadouts.Capture(items, ship, "Winged captured");
+            Assert.Contains(captured.Slots, s => s.PartId == "wing.port" && s.Position.Equals(new int2(1, 1)));
+            Assert.Contains(captured.Slots, s => s.PartId == null && s.Position.Equals(new int2(0, 0)));
+            Assert.True(Loadouts.Commit(Catalog, captured, replace: false));
+        }
+
+        using (var cache = Open())
+        {
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+            var loaded = cache.Get<Loadout>(Loadouts.KeyOf("Winged captured"));
+            Assert.NotNull(loaded);
+            Assert.Contains(loaded.Slots, s => s.PartId == "wing.port");
+            var failures = new List<string>();
+            var rebuilt = Build(items, loaded, failures);
+            Assert.Empty(failures);
+            Assert.Contains(rebuilt.Equipment, eq => eq.PartIndex == 1 && eq.Position.Equals(new int2(1, 1)));
+
+            // 2. Unknown PartId is explicitly refused.
+            loaded.Slots.First(s => s.PartId == "wing.port").PartId = "wing.ghost";
+            var badFailures = new List<string>();
+            Assert.Null(Build(items, loaded, badFailures));
+            Assert.Contains(badFailures, f => f.Contains("wing.ghost"));
+
+            // 3. LoadoutGenerator.EquipHardpoints equips both Core and HullPartData hardpoints.
+            var random = new Random(1);
+            var gen = new LoadoutGenerator(ref random, items, null, null, null, .5f);
+            var pack = gen.GenerateShipLoadout(candidate => candidate.Name == "WingedSkiff");
+            Assert.NotNull(pack);
+            var coreSensors = pack.Equipment
+                .Where(eq => (cache.Get(eq.item.Data) as GearData)?.Hardpoint == HardpointType.Sensors)
+                .ToArray();
+            Assert.Contains(coreSensors, eq => eq.position.Equals(new int2(0, 0)));
+            var wingPack = Assert.Single(pack.PartStates, p => p.Id == "wing.port");
+            Assert.Contains(wingPack.Equipment, eq => eq.position.Equals(new int2(1, 1)) && (cache.Get(eq.item.Data) as GearData)?.Hardpoint == HardpointType.Sensors);
+        }
+    }
+
+    [Fact]
+    public void HasHomeAndGenerateShipLoadoutEquipPartOnlyHardpoints()
+    {
+        var partOnlyCatalog = Path.Combine(_root, "part-only-loadout.cc");
+        File.Copy(Catalog, partOnlyCatalog, overwrite: true);
+        var coreShape = new Shape(4, 4);
+        foreach (var cell in coreShape.AllCoordinates) coreShape[cell] = true;
+        var partShape = new Shape(2, 2);
+        foreach (var cell in partShape.AllCoordinates) partShape[cell] = true;
+        var partBasis = new PartSchematicBasis
+        {
+            Origin = new float3(0f, 0f, 0f),
+            AxisU = new float3(1f, 0f, 0f),
+            AxisV = new float3(0f, 0f, 1f),
+            Normal = new float3(0f, 1f, 0f),
+            CellSize = 1f
+        };
+
+        using (var writeCache = AetheriaStores.Open(partOnlyCatalog, catalogWritable: true))
+        {
+            foreach (var existingHull in writeCache.GetAll<HullData>())
+            {
+                existingHull.Hardpoints.Clear();
+                writeCache.Upsert(existingHull);
+            }
+            var maker = writeCache.RefOf(writeCache.GetByName<Faction>("Maker"));
+            var dish = writeCache.Upsert(new GearData
+            {
+                Name = "PartOnlyDish",
+                Hardpoint = HardpointType.Sensors,
+                Shape = new Shape(),
+                Price = 100
+            });
+            writeCache.Upsert(new FactionProductData
+            {
+                Name = "PartOnlyDish by Maker",
+                Manufacturer = maker,
+                Design = new CultRecordRef<CraftedItemData>(dish.Key)
+            });
+            var cap = writeCache.Upsert(new GearData { Name = "Cell", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 5, Behaviors = { new CapacitorData() } });
+            writeCache.Upsert(new FactionProductData { Name = "Cell by Maker", Design = new CultRecordRef<CraftedItemData>(cap.Key), Manufacturer = maker });
+            var tractor = writeCache.Upsert(new GearData { Name = "Grab", Hardpoint = HardpointType.Tool, Shape = new Shape(), Price = 5, Behaviors = { new PickupData() } });
+            writeCache.Upsert(new FactionProductData { Name = "Grab by Maker", Design = new CultRecordRef<CraftedItemData>(tractor.Key), Manufacturer = maker });
+
+            var wingCarrier = writeCache.Upsert(new HullData
+            {
+                Name = "WingCarrier",
+                HullType = HullType.Ship,
+                Shape = coreShape,
+                Armor = 100f,
+                Durability = 100f,
+                Mass = 10f,
+                Price = 1000,
+                Parts =
+                {
+                    new HullPartData
+                    {
+                        Id = "wing.port",
+                        Shape = partShape,
+                        Armor = 50f,
+                        Slew = 45f,
+                        SchematicBasis = partBasis,
+                        Hardpoints =
+                        {
+                            new HardpointData
+                            {
+                                Type = HardpointType.Sensors,
+                                Transform = "wing.dish",
+                                Position = new int2(0, 0),
+                                Shape = new Shape(),
+                                Armor = 10f
+                            }
+                        }
+                    }
+                }
+            });
+            writeCache.Upsert(new FactionProductData
+            {
+                Name = "WingCarrier by Maker",
+                Manufacturer = maker,
+                Design = new CultRecordRef<CraftedItemData>(wingCarrier.Key)
+            });
+            writeCache.FlushAsync().Wait();
+        }
+
+        using (var cache = AetheriaStores.Open(partOnlyCatalog))
+        {
+            var dish = cache.GetByName<GearData>("PartOnlyDish");
+            var wingCarrier = cache.GetByName<HullData>("WingCarrier");
+            Assert.True(LoadoutGenerator.HasHome(dish, new[] { wingCarrier }));
+
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+            var random = new Random(7);
+            var gen = new LoadoutGenerator(ref random, items, null, null, null, .5f);
+            var pack = gen.GenerateShipLoadout(candidate => candidate.Name == "WingCarrier");
+            Assert.NotNull(pack);
+            var wingPack = Assert.Single(pack.PartStates, p => p.Id == "wing.port");
+            Assert.Contains(wingPack.Equipment, eq => eq.position.Equals(new int2(0, 0)) && (cache.Get(eq.item.Data) as GearData)?.Hardpoint == HardpointType.Sensors);
+        }
+    }
+
     // The catalog is a stack of packages (ruling catalog-is-a-package-stack): a preset may name a package's design, hull or
     // slot, and the only writer commits it under the package's key. Whether the design resolves is decided where the preset is
     // built, not here.
