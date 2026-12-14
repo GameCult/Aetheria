@@ -74,6 +74,41 @@ class ManifestTests(unittest.TestCase):
     def test_a_missing_hull_is_named(self):
         self.refused(lambda m: m.update(hull="absent.scad"), "absent.scad")
 
+    def test_t6_optional_manifest_keys_load_and_malformed_are_refused(self):
+        def add_t6(m):
+            m["core_two_sided"] = True
+            m["core_box"] = {"scale": [3.0, 5.0, 1.0], "position": [0.0, 0.0, 0.0]}
+            m["joints"] = [{"id": "joint.wing", "parent": None, "axes": [0.0, 0.0, 1.0], "min": [-45.0], "max": [45.0]}]
+            m["rows"][0]["face"] = "Inner"
+            m["rows"][0]["joint"] = "joint.wing"
+            m["parts"] = [{
+                "id": "wing.port",
+                "grid": "##/##",
+                "armor": 80,
+                "is_two_sided": True,
+                "slew": 45,
+                "joint": "joint.wing",
+                "box": {"scale": [1.2, 2.5, 0.2]},
+                "rows": [{
+                    "id": "wing.port.sensor", "kind": "Sensors", "cell": [0, 0],
+                    "footprint": "#", "rotation": 0, "armor": 10, "arc": 0, "face": "Outer"
+                }]
+            }]
+
+        manifest = self.load(add_t6)
+        self.assertTrue(manifest["core_two_sided"])
+        self.assertEqual(manifest["parts"][0]["id"], "wing.port")
+        self.assertEqual(manifest["joints"][0]["id"], "joint.wing")
+
+        # Malformed refusals:
+        self.refused(lambda m: m.update(core_two_sided="yes"), "core_two_sided")
+        self.refused(lambda m: m.update(core_box={"scale": [-1.0, 2.0, 1.0]}), "core_box", "scale")
+        self.refused(lambda m: m["rows"][0].update(face="Sideways"), "face")
+        self.refused(lambda m: (add_t6(m), m["parts"][0].update(id="Core")), "core")
+        self.refused(lambda m: (add_t6(m), m["parts"][0].update(joint="joint.missing")), "joint.missing")
+        self.refused(lambda m: (add_t6(m), m["joints"][0].update(min=[50.0], max=[10.0])), "limits")
+        self.refused(lambda m: (add_t6(m), m["joints"][0].update(parent="joint.ghost")), "joint.ghost")
+
 
 class PlaceTests(unittest.TestCase):
     ROW = ("Gun.D", "Ballistic", (2, 2), "##/##", 0, 20, 90)

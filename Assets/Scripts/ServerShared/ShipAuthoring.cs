@@ -460,11 +460,15 @@ public static class ShipAuthoringStore
             throw new InvalidOperationException($"{ship.Id}: core schematic basis is invalid: {coreBasisError}.");
 
         var parts = hull.Parts ?? new List<HullPartData>();
+        var coreAnchorId = anchors.FirstOrDefault(a => a.Role == "hull-collider")?.Id;
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var part in parts)
         {
             if (part == null || string.IsNullOrWhiteSpace(part.Id) || !ids.Add(part.Id))
                 throw new InvalidOperationException($"{ship.Id}: hull part IDs must be present and unique.");
+            if (string.Equals(part.Id, "core", StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(coreAnchorId) && string.Equals(part.Id, coreAnchorId, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"{ship.Id}: hull part ID '{part.Id}' collides with the hull core.");
             if (part.Shape?.Cells == null || !part.Shape.Cells.Cast<bool>().Any(occupied => occupied))
                 throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} has no cells.");
             if (!float.IsFinite(part.Armor) || part.Armor < 0f)

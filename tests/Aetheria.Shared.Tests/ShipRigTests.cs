@@ -903,4 +903,79 @@ public sealed class ShipRigTests : IDisposable
         Assert.Equal(new[] { "r", "r", null }, hull.Hardpoints.Select(hardpoint => hardpoint.Row));
         Assert.Equal(new[] { 90f, 90f, 0f }, hull.Hardpoints.Select(hardpoint => hardpoint.FiringArc));
     }
+
+    [Fact]
+    public void EntityUpdateSlewsWeaponYawJointsTowardAimWithoutTouchingNonWeaponHullPartJoints()
+    {
+        var hullShape = new Shape(3, 3);
+        foreach (var c in hullShape.AllCoordinates) hullShape[c] = true;
+        var partShape = new Shape(2, 2);
+        foreach (var c in partShape.AllCoordinates) partShape[c] = true;
+        var partBasis = new PartSchematicBasis
+        {
+            Origin = new CultMath.float3(0f, 0f, 0f),
+            AxisU = new CultMath.float3(1f, 0f, 0f),
+            AxisV = new CultMath.float3(0f, 0f, 1f),
+            Normal = new CultMath.float3(0f, 1f, 0f),
+            CellSize = 1f
+        };
+
+        var hullData = new HullData
+        {
+            Name = "TurretSlewHull",
+            HullType = HullType.Ship,
+            Shape = hullShape,
+            Mass = 100f,
+            Durability = 500f,
+            Armor = 20f,
+            Hardpoints = { new HardpointData { Type = HardpointType.Energy, Position = new CultMath.int2(1, 1), Shape = new Shape(), Transform = "gun.bow", Rotation = ItemRotation.None, FiringArc = 90f } },
+            Parts = { new HullPartData { Id = "wing.port", Shape = partShape, Armor = 20f, Slew = 30f, SchematicBasis = partBasis } }
+        };
+
+        var catalogPath = Path.Combine(_directory.Path, "slew-test.cc");
+        using var cache = AetheriaStores.Open(catalogPath, catalogWritable: true);
+        cache.Upsert(hullData);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "RigTest", Owner = null }, null);
+
+        var turretJoint = new ShipJoint { Id = "joint.gun", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } };
+        var wingJoint = new ShipJoint { Id = "joint.wing", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -60f }, Max = new[] { 60f } };
+        var coreFrame = PartSchematicFrame.DefaultCore(hullShape, 1f);
+        var hitModel = new HullHitModel(
+            is3DPosed: true,
+            parts: new[]
+            {
+                new HullHitModel.PartVolume(0, "core", MeshBvh.FromShapeSlab(hullShape, coreFrame, 0.25f), coreFrame, hullShape, null, -1, System.Numerics.Matrix4x4.Identity, System.Numerics.Matrix4x4.Identity, false),
+                new HullHitModel.PartVolume(1, "wing.port", MeshBvh.FromShapeSlab(partShape, PartSchematicFrame.FromBasis(partBasis), 0.25f), PartSchematicFrame.FromBasis(partBasis), partShape, "joint.wing", 1, System.Numerics.Matrix4x4.Identity, System.Numerics.Matrix4x4.Identity, false)
+            },
+            mounts: Array.Empty<HullHitModel.MountVolume>(),
+            joints: new[]
+            {
+                new HullHitModel.JointNode("joint.gun", -1, System.Numerics.Matrix4x4.Identity, turretJoint),
+                new HullHitModel.JointNode("joint.wing", -1, System.Numerics.Matrix4x4.Identity, wingJoint)
+            },
+            weaponJoints: new[]
+            {
+                new HullHitModel.WeaponJointNode("joint.gun", new[] { "joint.gun" }, 0, "gun.bow", new[] { "gun.bow" }, ItemRotation.None, 90f)
+            });
+
+        items.RegisterHitModel(hullData, hitModel);
+        var hullItem = (EquippableItem)items.CreateInstance(items.CreateLot(hullData, default, 1f));
+        var ship = new Ship(items, zone, hullItem, TestCatalog.TestSettings().DefaultEntitySettings);
+        zone.Admit(ship, piloted: false);
+        ship.Direction = new CultMath.float2(0f, 1f); // facing +Z
+        ship.SetJointPose("joint.wing", 25f); // explicit wing pose must NEVER be overwritten by Entity.Update
+
+        // Aim 90 deg port (-X): clamped to half FiringArc (45 deg) and joint Max (+45 deg).
+        ship.Aim = new CultMath.float3(-1f, 0f, 0f);
+        for (var i = 0; i < 60; i++) ship.Update(0.1f);
+        Assert.Equal(45f, ship.GetJointPose("joint.gun")[0], 2);
+        Assert.Equal(25f, ship.GetJointPose("joint.wing")[0], 2);
+
+        // Zero Aim returns weapon yaw joint to 0 while wing joint stays untouched at 25 deg.
+        ship.Aim = CultMath.float3.zero;
+        for (var i = 0; i < 60; i++) ship.Update(0.1f);
+        Assert.Equal(0f, ship.GetJointPose("joint.gun")[0], 2);
+        Assert.Equal(25f, ship.GetJointPose("joint.wing")[0], 2);
+    }
 }

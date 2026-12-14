@@ -812,6 +812,116 @@ public sealed class ShipModCatalogTests : IDisposable
             ShipModCatalog.ReadNodeIds(Write("dup.glb", ShipFixture.Glb(@"{""nodes"":[{""extras"":{""aetheria.id"":""a""}},{""extras"":{""aetheria.id"":""a""}}]}")))).Message);
 
     [Fact]
+    public void GlbValidationRefusesCompressionBoundsNaNAndZeroTriangleMeshesEvenWithoutParts()
+    {
+        var like = new HullData { Name = "Like", HullType = HullType.Ship, Mass = 1000, Behaviors = { new VelocityLimitData() } };
+        var starterMods = Path.Combine(_directory.Path, "ModsVal");
+        var validPath = ShipStarterCommand.Write(starterMods, "mod.valbase", "Val Base", like);
+        var validDir = Path.GetDirectoryName(validPath);
+        var validGlb = File.ReadAllBytes(Path.Combine(validDir, "ship.glb"));
+
+        // Helper: clone valid starter package and mutate its ship.glb JSON+BIN.
+        string CloneAndMutate(string id, Func<Newtonsoft.Json.Linq.JObject, byte[], (Newtonsoft.Json.Linq.JObject, byte[])> mutate)
+        {
+            var dir = Path.Combine(starterMods, id);
+            var cc = ShipStarterCommand.Write(starterMods, id, "Mut " + id, like);
+            var glbPath = Path.Combine(dir, "ship.glb");
+            var bytes = File.ReadAllBytes(glbPath);
+            var jsonLen = (int)BitConverter.ToUInt32(bytes, 12);
+            var json = Newtonsoft.Json.Linq.JObject.Parse(Encoding.UTF8.GetString(bytes, 20, jsonLen));
+            var at = 20 + jsonLen;
+            var binLen = (int)BitConverter.ToUInt32(bytes, at);
+            var bin = bytes.Skip(at + 8).Take(binLen).ToArray();
+            var (newJson, newBin) = mutate(json, bin);
+            var jsonBytes = Encoding.UTF8.GetBytes(newJson.ToString(Newtonsoft.Json.Formatting.None));
+            var padJson = new byte[(jsonBytes.Length + 3) / 4 * 4];
+            Array.Fill(padJson, (byte)' ');
+            jsonBytes.CopyTo(padJson, 0);
+            var padBin = new byte[(newBin.Length + 3) / 4 * 4];
+            newBin.CopyTo(padBin, 0);
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write(0x46546C67u);
+            bw.Write(2u);
+            bw.Write((uint)(28 + padJson.Length + padBin.Length));
+            bw.Write((uint)padJson.Length);
+            bw.Write(0x4E4F534Au);
+            bw.Write(padJson);
+            bw.Write((uint)padBin.Length);
+            bw.Write(0x004E4942u);
+            bw.Write(padBin);
+            File.WriteAllBytes(glbPath, ms.ToArray());
+            return cc;
+        }
+
+        // 1. KHR_draco_mesh_compression refused:
+        var draco = CloneAndMutate("mod.valdraco", (j, b) =>
+        {
+            j["meshes"][0]["primitives"][0]["extensions"] = new Newtonsoft.Json.Linq.JObject { ["KHR_draco_mesh_compression"] = new Newtonsoft.Json.Linq.JObject() };
+            return (j, b);
+        });
+        Assert.Contains("KHR_draco_mesh_compression", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(draco)).Message);
+
+        // 2. EXT_meshopt_compression refused:
+        var meshopt = CloneAndMutate("mod.valmeshopt", (j, b) =>
+        {
+            j["bufferViews"][0]["extensions"] = new Newtonsoft.Json.Linq.JObject { ["EXT_meshopt_compression"] = new Newtonsoft.Json.Linq.JObject() };
+            return (j, b);
+        });
+        Assert.Contains("EXT_meshopt_compression", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(meshopt)).Message);
+
+        // 3. Out-of-bounds BIN/accessor refused:
+        var oobBin = CloneAndMutate("mod.valoobbin", (j, b) =>
+        {
+            j["accessors"][0]["count"] = 999999;
+            return (j, b);
+        });
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(oobBin));
+
+        // 4. Out-of-range vertex index refused:
+        var oobIdx = CloneAndMutate("mod.valoobidx", (j, b) =>
+        {
+            var idxAcc = (int)j["meshes"][0]["primitives"][0]["indices"];
+            var bv = (int)j["accessors"][idxAcc]["bufferView"];
+            var off = (int)(j["bufferViews"][bv]["byteOffset"] ?? 0) + (int)(j["accessors"][idxAcc]["byteOffset"] ?? 0);
+            BitConverter.GetBytes((ushort)9999).CopyTo(b, off);
+            return (j, b);
+        });
+        Assert.Contains("out-of-range vertex index", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(oobIdx)).Message);
+
+        // 5. NaN vertex refused:
+        var nanVert = CloneAndMutate("mod.valnan", (j, b) =>
+        {
+            var posAcc = (int)j["meshes"][0]["primitives"][0]["attributes"]["POSITION"];
+            var bv = (int)j["accessors"][posAcc]["bufferView"];
+            var off = (int)(j["bufferViews"][bv]["byteOffset"] ?? 0) + (int)(j["accessors"][posAcc]["byteOffset"] ?? 0);
+            BitConverter.GetBytes(float.NaN).CopyTo(b, off);
+            return (j, b);
+        });
+        Assert.Contains("non-finite", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(nanVert)).Message);
+
+        // 6. All-degenerate (0-triangle area) mesh refused even when Parts.Count == 0:
+        var degen = CloneAndMutate("mod.valdegen", (j, b) =>
+        {
+            var posAcc = (int)j["meshes"][0]["primitives"][0]["attributes"]["POSITION"];
+            var bv = (int)j["accessors"][posAcc]["bufferView"];
+            var off = (int)(j["bufferViews"][bv]["byteOffset"] ?? 0);
+            var len = (int)j["bufferViews"][bv]["byteLength"];
+            Array.Clear(b, off, len);
+            return (j, b);
+        });
+        Assert.Contains("no non-degenerate triangles", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(degen)).Message);
+
+        // 7. ship-authoring starter --articulated writes a valid articulated package with SchematicBoxNodeIndices:
+        var artPath = ShipStarterCommand.Write(starterMods, "mod.valart", "Val Art", like, articulated: true);
+        var artPkg = ShipModCatalog.ReadPackage(artPath);
+        Assert.Single(artPkg.Hull.Parts);
+        Assert.Single(artPkg.Visual.Joints);
+        Assert.Single(artPkg.SchematicBoxNodeIndices);
+        Assert.True(artPkg.Hull.Parts[0].IsTwoSided);
+    }
+
+    [Fact]
     public void AMalformedGlbHeaderIsRefused()
     {
         var good = ShipFixture.Glb(@"{""nodes"":[]}");
