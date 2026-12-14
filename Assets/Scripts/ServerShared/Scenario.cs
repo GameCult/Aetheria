@@ -34,6 +34,24 @@ public abstract class Scenario
     // given orders are exactly its ambient stations, its story stations staying. Empty: its dealt stations (StationDeck).
     public virtual IReadOnlyList<EntranceStationOrder> EntranceStations => EntranceStationOrder.Any;
 
+    // Whether the entrance station buys the player's sorties (ruling entrance-tooling-by-sortie-yield): its ingredient bays are fitted to hold
+    // StationWants.EntranceSorties sorties of the ore its ground yields, not only the cycles its tooling runs.
+    public virtual bool BuysSorties(OrbitalEntity station) => false;
+
+    // Whether RunStart.GenerateArena should probe EntranceCandidates for a qualifying opening zone before locking galaxy.Entrance.
+    // False keeps galaxy.Entrance as generated and draws the arena from ArenaStep directly.
+    public virtual bool HasEntrancePreference => false;
+
+    // Ordered candidate zones to probe when HasEntrancePreference is true.
+    public virtual IEnumerable<GalaxyZone> EntranceCandidates(Galaxy galaxy) => new[] { galaxy.Entrance };
+
+    // Whether a candidate zone's generated bodies/belts/lighting qualify as the scenario's opening entrance.
+    public virtual bool QualifiesEntrance(Galaxy galaxy, Zone zone, ItemManager itemManager) => true;
+
+    // Declarative fallback run when no candidate in EntranceCandidates qualified: repairs the chosen entrance pack
+    // (for example placing a sun-lit belt) without distorting procgen odds across the galaxy.
+    public virtual void EnsureEntrance(Galaxy galaxy, ZonePack pack, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings, ItemManager itemManager) { }
+
     // Which galaxy the run is in: stage.Main() or stage.Cast(cast).
     public abstract Galaxy Generate(GalaxyStage stage);
 

@@ -87,6 +87,21 @@ public sealed class RegionClockTests : RegionFixture
         }
     }
 
+    // A good the station's refinery consumes (the first by key): the entrance refinery is tooled for one recipe and takes only its goods.
+    private static CultRecordKey Consumed(OrbitalEntity station) => StationWants.Consumed(station).OrderBy(good => good.Value, StringComparer.Ordinal).First();
+
+    // That good, as stacks of the design's size, wherever the bays have room.
+    private new void Fill(OrbitalEntity station, int units)
+    {
+        var good = Consumed(station);
+        for (var left = units; left > 0;)
+        {
+            var stack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 };
+            stack.Quantity = Math.Min(left, _items.MaxStack(stack));
+            Assert.True(station.CargoBays.Any(bay => bay.TryStore(stack)), $"no room for {left} more units");
+            left -= stack.Quantity;
+        }
+    }
     // The player goes to `to`: the traveller leaves first, so the sighting holds no player, as ActionGameManager does.
     private static Zone Leave(Galaxy galaxy, RunStart.Staged staged, Zone from, GalaxyZone to)
     {
@@ -147,7 +162,7 @@ public sealed class RegionClockTests : RegionFixture
     public void StepsAndSpansAgree()
     {
         var window = 2 * RegionClock.Span + 30;
-        (string held, double progress) Run(double leaveAt)
+        (string held, double progress, CultRecordKey good) Run(double leaveAt)
         {
             var (galaxy, arena, staged) = RegionRun(1);
             Park(arena);
@@ -160,11 +175,11 @@ public sealed class RegionClockTests : RegionFixture
                 StepFor(elsewhere, window - leaveAt);
                 Assert.Same(arena, RegionClock.Enter(galaxy, elsewhere, galaxy.Entrance));
             }
-            return (Held(station), Progress(station));
+            return (Held(station), Progress(station), Consumed(station));
         }
 
         var stayed = Run(window);
-        Assert.Contains("commodity:native-gold", stayed.held);
+        Assert.Contains(stayed.good.Value, stayed.held);
         Assert.InRange(stayed.progress, 1, 2 * window);
         var drifts = new List<double>();
         foreach (var leaveAt in new[] { 0, window / 2 })
@@ -198,11 +213,12 @@ public sealed class RegionClockTests : RegionFixture
         Park(arena);
         var station = ProcessingStation(arena);
         Fill(station, 30);
+        var good = Consumed(station);
         var stationIndex = arena.Entities.IndexOf(station);
         var neighbour = Leave(galaxy, staged, arena, galaxy.Entrance.AdjacentZones[0]);
         StepFor(neighbour, 3 * RegionClock.Span);
 
-        int Gold(IEnumerable<ItemInstance> items) => items.OfType<SimpleCommodity>().Where(stack => stack.Data.Key.Equals(GoldOre)).Sum(stack => stack.Quantity);
+        int Gold(IEnumerable<ItemInstance> items) => items.OfType<SimpleCommodity>().Where(stack => stack.Data.Key.Equals(good)).Sum(stack => stack.Quantity);
         var seen = RegionClock.Seen(galaxy.Entrance, neighbour);
         var seenStation = (OrbitalEntityPack) seen.Entities[stationIndex];
         Assert.Equal(30, Gold(seenStation.CargoContents.SelectMany(bay => bay).Select(c => c.item)));

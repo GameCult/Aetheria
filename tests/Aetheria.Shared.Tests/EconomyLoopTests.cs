@@ -262,7 +262,8 @@ public sealed class EconomyLoopTests
         // The station pays for the units its bays took: what it would pay for all of them, less what it refused for want of room.
         Assert.Equal(ore, sample.OfferedValue);
         Assert.True(sample.SellValue <= sample.OfferedValue);
-        Assert.Equal(sample.Units, sample.UnitsSold + sample.UnitsRefused);
+        // Only the ores the refinery's one tooled recipe takes are offered (ruling demo-refinery-entrance-ore); the rest stay aboard unasked.
+        Assert.True(sample.UnitsSold + sample.UnitsRefused > 0 && sample.UnitsSold + sample.UnitsRefused <= sample.Units);
         if (sample.UnitsRefused == 0) Assert.Equal(sample.OfferedValue, sample.SellValue);
         Assert.True(sample.Repair > 0);
         Assert.Equal(repair, sample.Repair);
@@ -315,9 +316,8 @@ public sealed class EconomyLoopTests
         Assert.True(sample.SimSeconds < 150);
     }
 
-    // The demo's own starter, flown on the seeds a player meets first (1 2 3 69 97), mines with its lasers and never runs dry. Seed 2's second belt
-    // is unlit (a zone cause, follow_up demo-entrance-holds-no-lit-belt), a RigFault. Kills: the base Generated starter, whose Cell Blasters
-    // spent their 3 crates in 11-13 s on seeds 2 3 69 97 (AmmoOut).
+    // The demo's own starter, flown on the seeds a player meets first (1 2 3 69 97), mines with its lasers, never runs dry,
+    // hits 0 RigFaults (scenario entrance selection avoids pitch-dark belts), and nets positive credits on metallic/stony loops.
     [Fact]
     public void EveryDemoSeedStarterCompletesASortie()
     {
@@ -325,23 +325,39 @@ public sealed class EconomyLoopTests
         {
             var samples = EconomyLoop.Sorties(Root, seed, 150);
             Assert.DoesNotContain(samples, x => x.Outcome == LoopOutcome.AmmoOut);
+            Assert.DoesNotContain(samples, x => x.Outcome == LoopOutcome.RigFault);
             Assert.Contains(samples, x => x.Outcome == LoopOutcome.Full || x.Outcome == LoopOutcome.Capped);
-            Assert.All(samples, x => Assert.True(x.Outcome != LoopOutcome.RigFault || seed == 2 && x.Belt == 1, $"seed {seed} belt {x.Belt}: {x.Outcome} {x.Note}"));
-            Assert.All(samples.Where(x => x.Outcome != LoopOutcome.RigFault), x => Assert.Equal(0, x.AmmoSpent));
+            Assert.All(samples, x => Assert.Equal(0, x.AmmoSpent));
+            Assert.All(samples.Where(x => x.BeltKind == "Metallic" || x.BeltKind == "Stony"),
+                x => Assert.True(x.Net > 0, $"seed {seed} belt {x.Belt} ({x.BeltKind}): net {x.Net} (sell {x.SellValue}, repair {x.Repair})"));
         }
+    }
+
+    private sealed class RawEntranceDemo : Scenario
+    {
+        private readonly DemoTerminus _inner = new DemoTerminus();
+        public override string Name => _inner.Name;
+        public override string Id => _inner.Id;
+        public override string Brief => _inner.Brief;
+        public override IReadOnlyList<EntranceStationOrder> EntranceStations => _inner.EntranceStations;
+        public override bool BuysSorties(OrbitalEntity station) => _inner.BuysSorties(station);
+        public override bool HasEntrancePreference => false;
+        public override Galaxy Generate(GalaxyStage stage) => _inner.Generate(stage);
+        public override void Stage(ScenarioStage stage) => _inner.Stage(stage);
     }
 
     [Fact]
     public void EveryBeltOfTheZoneIsItsOwnSampleAndAnUnlitOneIsARigFault()
     {
-        var samples = EconomyLoop.Sorties(Root, 2, 5);
-        Assert.Equal(2, samples.Count);
-        Assert.All(samples, x => Assert.Equal(2, x.Belts));
-        Assert.Equal(new[] { 0, 1 }, samples.Select(x => x.Belt).ToArray());
-        Assert.NotEqual(samples[0].BeltKind, samples[1].BeltKind);
-        // Seed 2's second belt is in darkness: no rock can be targeted, and that is not income.
-        Assert.Equal(LoopOutcome.RigFault, samples[1].Outcome);
-        Assert.Equal(0, samples[1].Units);
+        var samples = EconomyLoop.Sorties(Root, 3, 5);
+        Assert.Equal(3, samples.Count);
+        Assert.All(samples, x => Assert.Equal(3, x.Belts));
+        Assert.Equal(new[] { 0, 1, 2 }, samples.Select(x => x.Belt).ToArray());
+        Assert.True(samples.Select(x => x.BeltKind).Distinct().Count() > 1);
+        // An unlit belt (seed 2's raw initial entrance belt 1 without entrance selection) is in darkness: no rock can be targeted, and that is not income.
+        var dark = EconomyLoop.Sortie(Root, 2, 1, 5, scenario: new RawEntranceDemo());
+        Assert.Equal(LoopOutcome.RigFault, dark.Outcome);
+        Assert.Equal(0, dark.Units);
     }
 
     [Fact]

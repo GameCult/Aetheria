@@ -27,8 +27,20 @@ public class Galaxy
     public SectorBackgroundSettings Background { get; }
     public Faction[] Factions { get; }
     public GalaxyZone[] Zones { get; }
-    public GalaxyZone Entrance { get; }
+    public GalaxyZone Entrance { get; private set; }
     public GalaxyZone Exit { get; private set; }
+
+    // Commits a scenario-selected entrance before Materialize runs: updates Entrance, invalidates any cached exit path,
+    // and resets DiscoveredZones to the new entrance and its jump-1 ring.
+    internal void SetEntrance(GalaxyZone zone)
+    {
+        if (zone == null) throw new ArgumentNullException(nameof(zone));
+        Entrance = zone;
+        _exitPath = null;
+        DiscoveredZones.Clear();
+        DiscoveredZones.Add(Entrance);
+        foreach (var adjacent in Entrance.AdjacentZones) DiscoveredZones.Add(adjacent);
+    }
     public Dictionary<Faction, FactionRelationship> FactionRelationships { get; } = new Dictionary<Faction, FactionRelationship>();
     private Action<string> Log { get; }
 

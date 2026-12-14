@@ -23,7 +23,8 @@ public class FacilityData : BehaviorData
 
 // The installed facility (ruling demand-consumed-inputs-processed-by-facilities). It ticks once per zone step, from EquippedItem.Update
 // while the item is active, on screen; off screen RegionClock.AdvanceInstalled calls Span with the span the zone missed. Its recipes are
-// the run list of its design, fixed for a run because the catalog is.
+// Tooling.RunList's (ruling facilities-tooled-retooling-is-investment): a processing unit runs the one recipe it is tooled for, a rig
+// what its ground holds. The list is derived again whenever the unit's tooling or the host's zone is not the one it was derived for.
 //
 // Two paths, by where the zone is (ruling auto-mining-is-off-screen-only). Off screen every facility advances by Production.Advance:
 // an ore rig's raw recipes start by Production.Pick. On screen the raw ore entries of the list work the zone's rocks instead (Work),
@@ -34,6 +35,11 @@ public class FacilityData : BehaviorData
 public class Facility : Behavior
 {
     private IReadOnlyList<RecipeData> _runList;
+    // What _runList was derived for: the unit's tooling key (null untooled) and the host's zone.
+    private string _toolKey;
+    private Zone _zone;
+    // Whether the unit's design runs raw recipes only (a rig or skimmer): with nothing in its list the ground holds none of them, Barren.
+    private bool _rawBook;
     private IReadOnlyList<RecipeData> _ores;
     private IReadOnlyList<RecipeData> _others;
     private EntityHold _hold;
@@ -58,14 +64,17 @@ public class Facility : Behavior
 
     public Facility(FacilityData data, EquippedItem item) : base(data, item)
     {
-        SetRunList();
     }
 
-    // The run list as the catalog holds it, split into the raw ore entries that work rocks on screen and the rest.
+    // The run list Tooling gives the unit, split into the raw ore entries that work rocks on screen and the rest. Derived again when the
+    // unit's tooling or the host's zone differs from the pair it was derived for (the constructor has no zone yet).
     private void SetRunList()
     {
         var catalog = ItemManager.ItemData;
-        _runList = Production.RunList(catalog, Item.EquippableItem.Data.Key);
+        _toolKey = Item.EquippableItem.Tooling.IsSet() ? Item.EquippableItem.Tooling.Key.Value : null;
+        _zone = Entity.Zone;
+        _runList = Tooling.RunList(Entity, Item.EquippableItem);
+        _rawBook = Tooling.IsRawDesign(catalog, Item.EquippableItem.Data.Key);
         bool Ore(RecipeData recipe) => Recipes.IsRaw(catalog, recipe) && catalog.Get(recipe.Output) is SimpleCommodityData output && FieldKinds.IsOre(catalog, output);
         _ores = _runList.Where(Ore).ToArray();
         _others = _runList.Where(recipe => !Ore(recipe)).ToArray();
@@ -74,13 +83,25 @@ public class Facility : Behavior
     // The on-screen step: one zone step.
     public override bool Execute(float dt)
     {
+        Tooled();
         if (_ores.Count > 0) Work(dt);
         if (_others.Count > 0 || _ores.Count == 0) Advance(dt, _others);
         return true;
     }
 
     // The off-screen step: the span the zone missed, always the recipe rule.
-    public void Span(double seconds) => Advance(seconds, _runList);
+    public void Span(double seconds)
+    {
+        Tooled();
+        Advance(seconds, _runList);
+    }
+
+    // The run list for the unit's tooling and zone now.
+    private void Tooled()
+    {
+        var tooling = Item.EquippableItem.Tooling.IsSet() ? Item.EquippableItem.Tooling.Key.Value : null;
+        if (_runList == null || tooling != _toolKey || !ReferenceEquals(Entity.Zone, _zone)) SetRunList();
+    }
 
     // Whether the station's output bays have a cell for one unit of the good and its share of the silo has room: the landing Advance's
     // put takes, asked before any rock is worn.
@@ -144,6 +165,7 @@ public class Facility : Behavior
 
     private void Advance(double seconds, IReadOnlyList<RecipeData> list)
     {
+        if (list.Count == 0 && _rawBook && (Item.EquippableItem.Run == null || Item.EquippableItem.Run.Progress <= 0)) { Stall = Stall.Barren; return; }
         _hold ??= new EntityHold(Entity);
         var idle = Item.EquippableItem.Run == null || Item.EquippableItem.Run.Progress <= 0;
         if (idle && Stall == Stall.Inputs && _hold.Revision == _failedAt) return;

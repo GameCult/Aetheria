@@ -41,17 +41,28 @@ public static class ZoneGenerator
 	// cards like any other's: every zone, the entrance included, seats what StationDeck.Deal gives it.
 	// ambient: false keeps the planets, orbits and stations but generates no ship and no turret, so nothing wanders
 	// into a scenario's authored conditions (docs/scenarios-cut.md, 2.1). The rule is applied here, not by pruning.
-	public static ZonePack GenerateZone(
-		ItemManager itemManager,
+	// Generates only the zone's deterministic bodies, orbits, belts, trojan swarms, and laned belts (no stations, ships, or turrets).
+	// Shared by GenerateZone and RunStart's scenario entrance probe so probed belts/lighting match the committed arena bit-for-bit.
+	internal static ZonePack GenerateZoneBodies(
+		CultCache cache,
 		ZoneGenerationSettings zoneSettings,
 		PlanetSettings planetSettings,
 		Galaxy galaxy,
-		GalaxyZone galaxyZone,
-		IReadOnlyList<EntranceStationOrder> entranceStations = null,
-		bool ambient = true)
+		GalaxyZone galaxyZone)
+	{
+		var (pack, _, _, _, _, _) = GenerateBodies(cache, zoneSettings, planetSettings, galaxy, galaxyZone);
+		return pack;
+	}
+
+	private static (ZonePack pack, List<GeneratorPlanet> planets, Dictionary<GeneratorPlanet, OrbitData> orbitMap,
+		Dictionary<GeneratorPlanet, AsteroidBeltData> beltOf, uint seed, Random random) GenerateBodies(
+		CultCache cache,
+		ZoneGenerationSettings zoneSettings,
+		PlanetSettings planetSettings,
+		Galaxy galaxy,
+		GalaxyZone galaxyZone)
 	{
 		var pack = new ZonePack();
-		var cache = itemManager.ItemData;
 
 		var seed = galaxyZone.Name.StableHash() ^ (uint) pcg3d(galaxyZone.Position).x;
 		var random = new Random(seed);
@@ -274,6 +285,114 @@ public static class ZoneGenerator
             pack.Planets.Add(cache.Upsert(lanedBody));
             FieldKinds.Ensure(laned.Site, laned, cache, galaxyZone.Province?.Type ?? default);
         }
+
+        return (pack, planets, orbitMap, beltOf, seed, random);
+	}
+
+	// Places a declarative sun-lit fallback belt inside a Sun's LightRadius (creating a fallback Sun if the zone has none),
+	// reusing ZoneGenerator's belt rock construction and FieldKinds.Ensure so Scenario.EnsureEntrance never distorts procgen odds.
+	private const uint FallbackBeltStream = 0xC2B2AE35u;
+
+	internal static AsteroidBeltData PlaceSunLitBelt(
+		CultCache cache,
+		ZonePack pack,
+		GalaxyZone galaxyZone,
+		ZoneGenerationSettings zoneSettings,
+		PlanetSettings planetSettings,
+		CultRecordRef<FieldKindData> kind = default)
+	{
+		var seed = galaxyZone.Name.StableHash() ^ (uint) pcg3d(galaxyZone.Position).x;
+		var random = new Random(seed ^ FallbackBeltStream);
+
+		SunData sun = null;
+		float bestLight = 0f;
+		foreach (var bodyRef in pack.Planets)
+		{
+			if (cache.Get(bodyRef) is SunData candidate)
+			{
+				var light = planetSettings.LightRadius.Evaluate(candidate.Mass) * candidate.LightRadiusMultiplier;
+				if (sun == null || light > bestLight)
+				{
+					sun = candidate;
+					bestLight = light;
+				}
+			}
+		}
+
+		if (sun == null)
+		{
+			var sunOrbit = new OrbitData { FixedPosition = float2.zero, Distance = 0f, Phase = 0f };
+			pack.Orbits.Add(cache.Upsert(sunOrbit));
+			var hueDraw = random.NextFloat();
+			float primary = ColorMath.HueOutsideBand(hueDraw, zoneSettings.SunHueExcludedStart, zoneSettings.SunHueExcludedEnd);
+			float secondary = ColorMath.SecondaryHueOutsideBand(hueDraw, random.NextFloat() > .5f, zoneSettings.SunSecondaryColorDistance,
+				zoneSettings.SunHueExcludedStart, zoneSettings.SunHueExcludedEnd);
+			sun = new SunData
+			{
+				Mass = zoneSettings.SunMass * 1.5f,
+				Orbit = cache.RefOf(sunOrbit),
+				Colors = new[]
+				{
+					float4(ColorMath.HsvToRgb(float3(primary, zoneSettings.SunColorSaturation, .5f)), 0),
+					float4(ColorMath.HsvToRgb(float3(secondary, zoneSettings.SunColorSaturation, 1)), 1)
+				},
+				FogTintColor = ColorMath.HsvToRgb(float3(primary, zoneSettings.SunFogTintSaturation, 1)),
+				LightColor = ColorMath.HsvToRgb(float3(primary, zoneSettings.SunLightSaturation, 1)),
+				AlbedoRotationSpeed = -3,
+				FirstOffsetRotationSpeed = 5,
+				FirstOffsetDomainRotationSpeed = 5,
+				SecondOffsetRotationSpeed = 10,
+				SecondOffsetDomainRotationSpeed = -25,
+				Site = $"{seed}:fallback-sun:1"
+			};
+			sun.Name = BodyData.NameOf(sun.Site);
+			BodyData sunBody = sun;
+			pack.Planets.Add(cache.Upsert(sunBody));
+			bestLight = planetSettings.LightRadius.Evaluate(sun.Mass) * sun.LightRadiusMultiplier;
+		}
+
+		var sunRadius = planetSettings.BodyRadius.Evaluate(sun.Mass);
+		var distance = clamp(bestLight * 0.12f, sunRadius * 2.5f, max(sunRadius * 3f, bestLight * 0.25f));
+		var halfWidth = clamp(distance * 0.08f, 20f, distance * 0.2f);
+		var rail = new OrbitData { Parent = sun.Orbit, Distance = distance, Phase = random.NextFloat() };
+		pack.Orbits.Add(cache.Upsert(rail));
+
+		var beltMass = max(zoneSettings.PlanetMass * 0.5f, 1f);
+		var rockCount = max(24, (int) zoneSettings.AsteroidCount.Evaluate(beltMass * distance));
+		var belt = new AsteroidBeltData
+		{
+			Mass = beltMass,
+			Orbit = cache.RefOf(rail),
+			Kind = kind,
+			Site = $"{seed}:fallback-belt:1",
+			Asteroids = Enumerable.Range(0, rockCount)
+				.Select(_ => new Asteroid
+				{
+					Distance = distance + random.NextFloat() * (random.NextFloat() - .5f) * 2f * halfWidth,
+					Phase = random.NextFloat(),
+					Size = random.NextFloat(),
+					RotationSpeed = zoneSettings.AsteroidRotationSpeed.Evaluate(random.NextFloat())
+				})
+				.ToArray()
+		};
+		belt.Name = BodyData.NameOf(belt.Site);
+		BodyData beltBody = belt;
+		pack.Planets.Add(cache.Upsert(beltBody));
+		FieldKinds.Ensure(belt.Site, belt, cache, galaxyZone.Province?.Type ?? default);
+		return belt;
+	}
+
+	public static ZonePack GenerateZone(
+		ItemManager itemManager,
+		ZoneGenerationSettings zoneSettings,
+		PlanetSettings planetSettings,
+		Galaxy galaxy,
+		GalaxyZone galaxyZone,
+		IReadOnlyList<EntranceStationOrder> entranceStations = null,
+		bool ambient = true)
+	{
+		var cache = itemManager.ItemData;
+		var (pack, planets, orbitMap, beltOf, seed, random) = GenerateBodies(cache, zoneSettings, planetSettings, galaxy, galaxyZone);
 
         // The generator's own well tree, for clearance only (the Zone builds its own): what a rail must stay out of is the body's
         // support, or its Roche margin if more. A belt's extent is the rule Zone reads (AsteroidBelt.Extent). Swarm and lane rails
