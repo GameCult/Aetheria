@@ -278,10 +278,15 @@ public class ActionGameManager : MonoBehaviour
     public DragObject DragObject { get; private set; }
     private Func<DragObject, bool> _endDragCallback;
 
+    private bool IsLaunching => MainMenu != null && MainMenu.Launching;
+
     private void OnApplicationQuit()
     {
-        SaveRun();
-        DiscardSimulation();
+        if (!IsLaunching)
+        {
+            SaveRun();
+            DiscardSimulation();
+        }
         SavePlayerSettings();
     }
 
@@ -290,10 +295,38 @@ public class ActionGameManager : MonoBehaviour
     public static RunSave.Simulation Simulation { get; private set; }
 
     // Removes what the simulation wrote to the run store, so the saved run and the next run never see it.
-    public static void DiscardLiveSimulation()
+    // Returns true if a live simulation was discarded.
+    public static bool DiscardLiveSimulation()
     {
-        Simulation?.Discard(CultCache);
+        if (Simulation == null) return false;
+        Simulation.Discard(CultCache);
         Simulation = null;
+        return true;
+    }
+
+    // Detaches a live simulation whose run-store records were already discarded, leaving Main Menu cleanly in control
+    // if the launch that replaced it later aborts.
+    public void DetachDiscardedSimulation()
+    {
+        _paused = true;
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
+        if (CurrentEntity != null)
+        {
+            UnbindEntity();
+            CurrentEntity = null;
+        }
+        else
+        {
+            DisablePlayerInput();
+        }
+        DockedEntity = null;
+        Zone = null;
+        CurrentGalaxy = null;
+        if (Menu != null) Menu.gameObject.SetActive(false);
+        if (UiRoot != null) UiRoot.SetActive(false);
+        if (MainMenu != null) MainMenu.gameObject.SetActive(true);
     }
 
     private void DiscardSimulation() => DiscardLiveSimulation();
@@ -301,6 +334,7 @@ public class ActionGameManager : MonoBehaviour
     // Wormhole arrival and quit save the run; a dead run has no galaxy, so it is not saved, and a simulation never is.
     public void SaveRun()
     {
+        if (IsLaunching) return;
         if (Simulation == null && CurrentGalaxy != null && Zone != null && (DockedEntity ?? CurrentEntity) != null)
         {
             var (game, zones) = RunSave.Capture(CultCache, CurrentGalaxy, Zone, DockedEntity ?? CurrentEntity,
@@ -866,9 +900,12 @@ public class ActionGameManager : MonoBehaviour
         };
     }
 
-    // The one way out of a simulation: starts the Terminus run. AL7 puts the pilot pick in front of this call.
+    // The one way out of a simulation: freezes the live simulation and starts the Terminus run. AL7 puts the pilot pick in front of this call.
     public void LeaveSimulation()
     {
+        _paused = true;
+        DisablePlayerInput();
+        if (UiRoot != null) UiRoot.SetActive(false);
         MainMenu.gameObject.SetActive(true); // Launch starts a coroutine on it
         MainMenu.Launch(Scenarios.Terminus);
     }
@@ -912,6 +949,7 @@ public class ActionGameManager : MonoBehaviour
 
     private void ToggleFullscreenMenu(GameObject menu)
     {
+        if (IsLaunching) return;
         if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null && EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null) return;
         if (CurrentEntity == null) return;
         if (menu.activeSelf)
@@ -1424,6 +1462,7 @@ public class ActionGameManager : MonoBehaviour
     // The one way a run ends, won or lost: the run is cleared and the main menu returns.
     private void EndRun()
     {
+        if (IsLaunching) return;
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
         SfxHooks.UpdateFlight(default);
@@ -1565,7 +1604,8 @@ public class ActionGameManager : MonoBehaviour
         var blend = TacticalBlend();
         ShowTactical(blend);
         if (!RunLive) return;
-        if(!_paused)
+        var paused = _paused || IsLaunching;
+        if (!paused)
         {
             _time += Time.deltaTime;
             _hitMarkerTime -= Time.deltaTime;
@@ -1632,7 +1672,7 @@ public class ActionGameManager : MonoBehaviour
         EnterNewZone();
         var steppedZone = Zone;
         Clock.Rate = _tactical.TimeRate(blend);
-        Clock.Advance(_paused ? 0f : Time.deltaTime, delta =>
+        Clock.Advance(paused ? 0f : Time.deltaTime, delta =>
         {
             if (Zone != steppedZone) return;
             RegionClock.Step(steppedZone, delta);

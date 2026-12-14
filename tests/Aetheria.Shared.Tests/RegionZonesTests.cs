@@ -304,6 +304,7 @@ public sealed class RegionZonesTests : RegionFixture
             Assert.Equal(counts.Hauls, reopenedCounts.Hauls);
             Assert.NotNull(reopened.Get<HaulOrderData>(demoOreKey));
 
+            RunSave.RequireDesigns(reopened, saved);
             var restored = new Galaxy(reopened, saved, _ => { });
             var continueItems = new ItemManager(RunStart.ItemSeed(restored, RunStart.ContinueStep), reopened, RunSave.Lots(reopened),
                 TestCatalog.PinnedFlight(Authored.Read<GameplaySettings>("GameplaySettings")), _ => { });
@@ -318,14 +319,37 @@ public sealed class RegionZonesTests : RegionFixture
         Assert.NotNull(_cache.Get<HaulOrderData>(demoOreKey));
         var (game2, zones2) = RunSave.Capture(_cache, galaxy2, galaxy2.Entrance.Contents, staged2.Player, new SavedActionBarBinding[0], staged2.Credits);
         RunSave.Commit(_cache, game2, zones2, _items.Lots);
+        string playerHullName;
+        CultRecordKey playerHullKey;
         using (var reopened2 = ReopenRunStore())
         {
+            var saved2 = reopened2.GetGlobal<SavedGame>();
+            Assert.NotNull(saved2);
             Assert.NotNull(reopened2.Get<HaulOrderData>(demoOreKey));
-            var restored2 = new Galaxy(reopened2, reopened2.GetGlobal<SavedGame>(), _ => { });
+            RunSave.RequireDesigns(reopened2, saved2);
+            var playerPack = reopened2.Get(saved2.Zones[saved2.CurrentZone]).Contents.Entities[saved2.CurrentZoneEntity];
+            playerHullKey = playerPack.Hull.Data.Key;
+            playerHullName = ((HullData) reopened2.Get<ItemData>(playerHullKey)).Name;
+            var restored2 = new Galaxy(reopened2, saved2, _ => { });
             var continueItems2 = new ItemManager(RunStart.ItemSeed(restored2, RunStart.ContinueStep), reopened2, RunSave.Lots(reopened2),
                 TestCatalog.PinnedFlight(Authored.Read<GameplaySettings>("GameplaySettings")), _ => { });
             RunStart.Materialize(continueItems2, _zoneSettings, _planetSettings, restored2);
             Assert.True(restored2.Zones.All(z => z.Contents != null));
+        }
+
+        // Shrinking a hull layout in the catalog under a real saved DemoTerminus must still be rejected by RequireDesigns.
+        using (var writableCatalog = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true))
+        {
+            var hull = (HullData) writableCatalog.Get<ItemData>(playerHullKey);
+            hull.Shape = new Shape(1, 1);
+            hull.Hardpoints = new List<HardpointData>();
+            writableCatalog.UpsertAsync(typeof(HullData), hull, playerHullKey).GetAwaiter().GetResult();
+            writableCatalog.FlushAsync().Wait();
+        }
+        using (var shrunk = ReopenRunStore())
+        {
+            var refusal = Assert.Throws<InvalidOperationException>(() => RunSave.RequireDesigns(shrunk, shrunk.GetGlobal<SavedGame>()));
+            Assert.Contains($"changed hulls: {playerHullName}", refusal.Message);
         }
     }
 

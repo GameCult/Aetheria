@@ -56,12 +56,12 @@ public class ConfirmationDialog : PropertiesPanel
     
     public void End(bool success = false)
     {
+        var callback = success ? _onConfirm : _onCancel;
         _shown = false;
-        if(success) _onConfirm?.Invoke();
-        else _onCancel?.Invoke();
         CancelClickCatcher?.gameObject.SetActive(false);
         gameObject.SetActive(false);
         ActionGameManager.Instance?.Input.Global.Enable();
+        callback?.Invoke();
     }
 
     public void MoveToCursor()

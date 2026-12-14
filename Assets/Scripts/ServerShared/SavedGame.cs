@@ -200,18 +200,68 @@ public static class RunSave
     private static void RequireLayouts(CultCache cache, SavedGame game)
     {
         var moved = new SortedSet<string>(StringComparer.Ordinal);
+        bool Fits(Shape interiorCells, IReadOnlyList<HardpointData> hardpoints, int2 position, EquippableItem item)
+        {
+            if (item == null || !item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData design))
+                return true;
+            if (design.HardpointType == HardpointType.Hull) return true;
+            return design.HardpointType == HardpointType.Tool
+                ? design.Shape.Coordinates.All(cell => interiorCells[position + design.Shape.Rotate(cell, item.Rotation)])
+                : hardpoints != null && hardpoints.Any(hardpoint => hardpoint.TakesAt(design, position - hardpoint.Position));
+        }
         void Check(EntityPack pack)
         {
-            if (pack.Hull.Data.Key.IsSet() && cache.Get<ItemData>(pack.Hull.Data.Key) is HullData hull)
-                foreach (var (position, item) in pack.Equipment.Concat(pack.CargoBays).Concat(pack.DockingBays))
+            if (pack.Hull != null && pack.Hull.Data.Key.IsSet() && cache.Get<ItemData>(pack.Hull.Data.Key) is HullData hull)
+            {
+                HullPartData FindPart(string partId) =>
+                    hull.Parts?.FirstOrDefault(p => p != null && string.Equals(p.Id, partId, StringComparison.Ordinal));
+                bool CheckBays((int2 position, EquippableItem item)[] bays, string[] partIds)
                 {
-                    if (!item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData design)) continue;
-                    var fits = design.HardpointType == HardpointType.Tool
-                        ? design.Shape.Coordinates.All(cell => hull.InteriorCells[position + design.Shape.Rotate(cell, item.Rotation)])
-                        : hull.Hardpoints.Any(hardpoint => hardpoint.TakesAt(design, position - hardpoint.Position));
-                    if (!fits) moved.Add(hull.Name);
+                    if (bays == null) return true;
+                    for (var i = 0; i < bays.Length; i++)
+                    {
+                        var (position, item) = bays[i];
+                        if (item == null || !item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData))
+                            continue;
+                        var partId = partIds != null && i < partIds.Length ? partIds[i] : null;
+                        if (string.IsNullOrEmpty(partId))
+                        {
+                            if (!Fits(hull.InteriorCells, hull.Hardpoints, position, item)) return false;
+                        }
+                        else
+                        {
+                            var part = FindPart(partId);
+                            if (part == null) return false;
+                            if (!Fits((part.Shape ?? new Shape()).Shrink(), part.Hardpoints, position, item)) return false;
+                        }
+                    }
+                    return true;
                 }
-            foreach (var child in pack.Children) Check(child);
+
+                if (pack.Equipment != null)
+                    foreach (var (position, item) in pack.Equipment)
+                        if (!Fits(hull.InteriorCells, hull.Hardpoints, position, item)) moved.Add(hull.Name);
+                if (pack.PartStates != null)
+                    foreach (var partPack in pack.PartStates)
+                    {
+                        if (partPack == null || partPack.Equipment == null || partPack.Equipment.Length == 0) continue;
+                        var part = FindPart(partPack.Id);
+                        if (part == null)
+                        {
+                            if (partPack.Equipment.Any(e => e.item != null && e.item.Data.Key.IsSet() &&
+                                cache.Get<ItemData>(e.item.Data.Key) is EquippableItemData d && d.HardpointType != HardpointType.Hull))
+                                moved.Add(hull.Name);
+                            continue;
+                        }
+                        var partInterior = (part.Shape ?? new Shape()).Shrink();
+                        foreach (var (position, item) in partPack.Equipment)
+                            if (!Fits(partInterior, part.Hardpoints, position, item)) moved.Add(hull.Name);
+                    }
+                if (!CheckBays(pack.CargoBays, pack.CargoBayParts) || !CheckBays(pack.DockingBays, pack.DockingBayParts))
+                    moved.Add(hull.Name);
+            }
+            if (pack.Children != null)
+                foreach (var child in pack.Children) Check(child);
         }
         foreach (var zoneRef in game.Zones ?? Array.Empty<CultRecordRef<SavedZone>>())
             foreach (var pack in cache.Get(zoneRef).Contents?.Entities ?? new List<EntityPack>())

@@ -400,7 +400,8 @@ public class MainMenu : MonoBehaviour
                 yield break;
             }
 
-            ActionGameManager.DiscardLiveSimulation();
+            if (ActionGameManager.DiscardLiveSimulation())
+                ActionGameManager.Instance?.DetachDiscardedSimulation();
 
             var cache = ActionGameManager.CultCache;
             var zoneSettings = Settings.ZoneSettings;
@@ -505,7 +506,8 @@ public class MainMenu : MonoBehaviour
                 yield break;
             }
 
-            ActionGameManager.DiscardLiveSimulation();
+            if (ActionGameManager.DiscardLiveSimulation())
+                ActionGameManager.Instance?.DetachDiscardedSimulation();
 
             var cache = ActionGameManager.CultCache;
             var zoneSettings = Settings.ZoneSettings;
