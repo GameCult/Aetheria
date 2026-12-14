@@ -193,7 +193,10 @@ public sealed class LeviathanPresenter : IDisposable
         {
             var rig = _tracks[i].Rig;
             if (rig != null)
+            {
+                rig.Release();
                 DestroyObject(rig.gameObject);
+            }
         }
         _tracks.Clear();
 

@@ -17,6 +17,11 @@ public sealed class FlowFieldBurstStructTests
         new float3(-2501f, -15f, -3333f)
     };
 
+    private static void AssertFinite(float3 v)
+    {
+        Assert.True(float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z), $"Expected finite float3, got {v}");
+    }
+
     [Fact]
     public void FlowParametersIsUnmanagedAndBitExactWithFlowSettings()
     {
@@ -41,11 +46,77 @@ public sealed class FlowFieldBurstStructTests
 
             foreach (var pos in Probes)
             {
-                Assert.Equal(FlowField.Global(settings, pos, scrollFromClass), FlowField.Global(parameters, pos, scrollFromStruct));
+                var gClass = FlowField.Global(settings, pos, scrollFromClass);
+                var gStruct = FlowField.Global(parameters, pos, scrollFromStruct);
+                AssertFinite(gClass);
+                AssertFinite(gStruct);
+                Assert.Equal(gClass, gStruct);
+
                 var downhill = new float2(-pos.x, -pos.z);
-                Assert.Equal(FlowField.Slope(settings, downhill), FlowField.Slope(parameters, downhill));
-                Assert.Equal(FlowField.At(settings, pos, scrollFromClass, downhill), FlowField.At(parameters, pos, scrollFromStruct, downhill));
+                var sClass = FlowField.Slope(settings, downhill);
+                var sStruct = FlowField.Slope(parameters, downhill);
+                AssertFinite(sClass);
+                AssertFinite(sStruct);
+                Assert.Equal(sClass, sStruct);
+
+                var aClass = FlowField.At(settings, pos, scrollFromClass, downhill);
+                var aStruct = FlowField.At(parameters, pos, scrollFromStruct, downhill);
+                AssertFinite(aClass);
+                AssertFinite(aStruct);
+                Assert.Equal(aClass, aStruct);
             }
+        }
+    }
+
+    [Fact]
+    public void GlobalZeroLatticePointsAndZeroScaleReturnFiniteZero()
+    {
+        var parameters = new FlowField.FlowParameters(
+            globalScale: 512f,
+            globalAmplitude: 15f,
+            globalScrollSpeed: 0.025f,
+            period: 8f,
+            slopeAmplitude: 0f,
+            swirlAmplitude: 0f);
+
+        var t0Scroll = FlowField.Scroll(parameters, 0.0);
+        var atOrigin = FlowField.Global(parameters, new float3(0f, 0f, 0f), t0Scroll);
+        AssertFinite(atOrigin);
+        Assert.Equal(float3.zero, atOrigin);
+
+        var atScaleX = FlowField.Global(parameters, new float3(512f, 0f, 0f), t0Scroll);
+        AssertFinite(atScaleX);
+        Assert.Equal(float3.zero, atScaleX);
+
+        var t5Scroll = FlowField.Scroll(parameters, 5.0);
+        var atScrolledZero = FlowField.Global(parameters, new float3(0f, 64f, 0f), t5Scroll);
+        AssertFinite(atScrolledZero);
+        Assert.Equal(float3.zero, atScrolledZero);
+
+        var zeroScale = new FlowField.FlowParameters(
+            globalScale: 0f,
+            globalAmplitude: 15f,
+            globalScrollSpeed: 0.025f,
+            period: 8f,
+            slopeAmplitude: 0f,
+            swirlAmplitude: 0f);
+        var negScale = new FlowField.FlowParameters(
+            globalScale: -10f,
+            globalAmplitude: 15f,
+            globalScrollSpeed: 0.025f,
+            period: 8f,
+            slopeAmplitude: 0f,
+            swirlAmplitude: 0f);
+
+        foreach (var pos in Probes)
+        {
+            var gZero = FlowField.Global(zeroScale, pos, new float2(0.25f, 0.75f));
+            AssertFinite(gZero);
+            Assert.Equal(float3.zero, gZero);
+
+            var gNeg = FlowField.Global(negScale, pos, new float2(0.25f, 0.75f));
+            AssertFinite(gNeg);
+            Assert.Equal(float3.zero, gNeg);
         }
     }
 

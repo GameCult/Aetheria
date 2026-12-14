@@ -1,3 +1,4 @@
+using System;
 using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
@@ -80,14 +81,18 @@ public static class FlowField
     public static float Cycle(double zoneTime, float period) => period == 0f ? 0f : Phase(zoneTime / period);
 
     // The procedural term (Volumetric.cginc globalFlow): a Tri3D field of position / scale, scrolled along y.
-    // Skipped when its amplitude is zero, as the shader's FLOW_GLOBAL keyword skips it.
+    // Skipped when its amplitude is zero or scale is non-positive, as the shader's FLOW_GLOBAL keyword skips it.
+    // Uses System.Math.Floor/Sqrt rather than CultMath's System.MathF so Burst jobs can call Global directly.
     public static float3 Global(FlowParameters settings, float3 position, float2 scroll)
     {
-        if (settings.GlobalAmplitude == 0f) return default;
-        var field = position / settings.GlobalScale;
-        var sample = Tri3D(field - float3(0f, scroll.x, 0f), field * Golden - float3(0f, scroll.y, 0f)) * settings.GlobalAmplitude;
-        sample.y *= .5f;
-        return sample;
+        if (settings.GlobalAmplitude == 0f || settings.GlobalScale <= 0f) return default;
+        var scale = settings.GlobalScale;
+        var field = new float3(position.x / scale, position.y / scale, position.z / scale);
+        var sample = Tri3D(
+            new float3(field.x, field.y - scroll.x, field.z),
+            new float3(field.x * Golden, field.y * Golden - scroll.y, field.z * Golden));
+        var amp = settings.GlobalAmplitude;
+        return new float3(sample.x * amp, sample.y * amp * .5f, sample.z * amp);
     }
 
     public static float3 Global(FlowSettings settings, float3 position, float2 scroll) =>
@@ -115,17 +120,39 @@ public static class FlowField
     public static float3 At(FlowSettings settings, float3 position, float2 scroll, float2 downhill) =>
         At(FlowParameters.From(settings), position, scroll, downhill);
 
-    // Volumetric.cginc tri / tri3 / Tri3D, term for term.
-    static float Tri(float x) => abs(frac(x) - .5f);
+    // Volumetric.cginc tri / tri3 / Tri3D, term for term (Burst-safe: no System.MathF externs, zero-length guarded).
+    static float Frac(float x) => (float)(x - Math.Floor(x));
+
+    static float Tri(float x)
+    {
+        var d = Frac(x) - .5f;
+        return d < 0f ? -d : d;
+    }
 
     static float3 Tri3(float3 p) =>
-        float3(Tri(p.z + Tri(p.y)), Tri(p.z + Tri(p.x)), Tri(p.y + Tri(p.x)));
+        new float3(Tri(p.z + Tri(p.y)), Tri(p.z + Tri(p.x)), Tri(p.y + Tri(p.x)));
+
+    static bool TryNormalize(float3 v, out float3 normalized)
+    {
+        var lenSq = v.x * v.x + v.y * v.y + v.z * v.z;
+        if (lenSq <= 1e-12f)
+        {
+            normalized = default;
+            return false;
+        }
+        var invLen = (float)(1.0 / Math.Sqrt(lenSq));
+        normalized = new float3(v.x * invLen, v.y * invLen, v.z * invLen);
+        return true;
+    }
 
     // The two octaves' positions are given already scrolled (see Scroll).
     static float3 Tri3D(float3 p, float3 pGolden)
     {
-        var t1 = normalize(Tri3(p));
-        var t2 = normalize(Tri3(pGolden));
-        return cross(t1, t2);
+        if (!TryNormalize(Tri3(p), out var t1) || !TryNormalize(Tri3(pGolden), out var t2))
+            return default;
+        return new float3(
+            t1.y * t2.z - t1.z * t2.y,
+            t1.z * t2.x - t1.x * t2.z,
+            t1.x * t2.y - t1.y * t2.x);
     }
 }

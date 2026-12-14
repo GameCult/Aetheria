@@ -75,7 +75,7 @@ namespace Aetheria.FaunaDisplay
             int root = chainBone[start];
             float3 headPos0 = bonePos[root];
             quaternion headRest0 = boneRot[root];
-            bool applyFlow = flowDrag > 0f && flow.GlobalAmplitude != 0f;
+            bool applyFlow = flowDrag > 0f && flow.GlobalAmplitude != 0f && flow.GlobalScale > 0f;
             var scroll = new CultMath.float2(flowScroll.x, flowScroll.y);
 
             // The fixed steps: the VRM SpringBone step per joint, head to tip, against the body as posed this frame.
@@ -96,7 +96,9 @@ namespace Aetheria.FaunaDisplay
                     if (applyFlow)
                     {
                         var sampled = FlowField.Global(flow, new CultMath.float3(p.x, p.y, p.z), scroll);
-                        flowPush = new float3(sampled.x, sampled.y, sampled.z) * (flowDrag * step);
+                        var candidate = new float3(sampled.x, sampled.y, sampled.z) * (flowDrag * step);
+                        if (math.all(math.isfinite(candidate)))
+                            flowPush = candidate;
                     }
                     float3 np = p + (p - simPrev[bone]) * (1f - jp.DragForce)               // inertia
                                 + (target - p) * math.saturate(jp.Stiffness * step)         // pull to the rest direction from the parent's current rotation

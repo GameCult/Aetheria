@@ -49,7 +49,10 @@ namespace Aetheria.EditorTools
 
             ctx.DependsOnSourceAsset("Assets/Scripts/Editor/SpringRigImporter.cs");
             ctx.DependsOnSourceAsset("Assets/Shaders/FaunaSkinned.shader");   // the material needs the shader imported first, and reimports with it
-            var material = new Material(Shader.Find("Aetheria/FaunaSkinned")) { name = "material" };
+            var shader = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/FaunaSkinned.shader")
+                ?? Shader.Find("Aetheria/FaunaSkinned");
+            if (shader == null) { ctx.LogImportError($"{ctx.assetPath}: shader Aetheria/FaunaSkinned not found"); return; }
+            var material = new Material(shader) { name = "material" };
             var materialIndex = json["meshes"]?[0]?["primitives"]?[0]?["material"];
             var pbr = materialIndex == null ? null : json["materials"]?[(int)materialIndex]?["pbrMetallicRoughness"];
             material.SetFloat("_Glossiness", 1f - ((float?)pbr?["roughnessFactor"] ?? 1f));

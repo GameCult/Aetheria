@@ -211,12 +211,13 @@ namespace Aetheria.FaunaDisplay
             return height >= FrozenAbove * (Level != SpringLod.Hidden ? stay : 1f) ? SpringLod.Frozen : SpringLod.Hidden;
         }
 
-        void Release()
+        public void Release()
         {
             foreach (var a in _owned) a.Dispose();
             _owned.Clear();
             SkinBuffer?.Release();
             SkinBuffer = null;
+            Data = null;
         }
 
         // From the serialized Rig and this object's mesh. Awake calls it in play; an editor tool that instantiates the asset outside play
