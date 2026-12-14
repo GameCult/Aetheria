@@ -77,6 +77,17 @@ public static class StationServices
                         max += maxArmor[x, y];
                         worn += Math.Max(0, maxArmor[x, y] - armor[x, y]);
                     }
+                if (parts[p].IsTwoSided && parts[p].InnerArmor != null && parts[p].MaxInnerArmor != null)
+                {
+                    var maxInner = parts[p].MaxInnerArmor;
+                    var inner = parts[p].InnerArmor;
+                    for (var x = 0; x < maxInner.GetLength(0); x++)
+                        for (var y = 0; y < maxInner.GetLength(1); y++)
+                        {
+                            max += maxInner[x, y];
+                            worn += Math.Max(0, maxInner[x, y] - inner[x, y]);
+                        }
+                }
             }
         }
         return max > 0 ? worn / max : 0;
@@ -260,7 +271,11 @@ public static class StationServices
                 gear.Durability = design.Durability;
         if (entity.Parts != null)
             for (var p = 0; p < entity.Parts.Length; p++)
+            {
                 Array.Copy(entity.Parts[p].MaxArmor, entity.Parts[p].Armor, entity.Parts[p].MaxArmor.Length);
+                if (entity.Parts[p].IsTwoSided && entity.Parts[p].InnerArmor != null && entity.Parts[p].MaxInnerArmor != null)
+                    Array.Copy(entity.Parts[p].MaxInnerArmor, entity.Parts[p].InnerArmor, entity.Parts[p].MaxInnerArmor.Length);
+            }
         credits -= cost;
         return true;
     }

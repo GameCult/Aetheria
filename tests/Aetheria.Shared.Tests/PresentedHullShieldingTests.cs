@@ -31,10 +31,13 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         {
             public string Name;
             public string Id;
+            public string Role;
             public int MeshIndex = -1;
             public int ParentIndex = -1;
             public float3 Translation;
             public float3? Scale;
+            public float[] Rotation;
+            public float[] Matrix;
         }
 
         // Adds a closed 12-triangle box defined in Sim space (+X starboard, +Y up, +Z bow), mirrored to glTF (+X port).
@@ -84,17 +87,21 @@ public sealed class PresentedHullShieldingTests : CombatFixture
             return idx;
         }
 
-        public int AddNode(string name, string aetheriaId, int meshIndex = -1, int parentIndex = -1, float3 simTranslation = default, float3? scale = null)
+        public int AddNode(string name, string aetheriaId, int meshIndex = -1, int parentIndex = -1, float3 simTranslation = default, float3? scale = null,
+            string aetheriaRole = null, float[] rotation = null, float[] matrix = null)
         {
             var idx = _nodes.Count;
             _nodes.Add(new GlbNode
             {
                 Name = name,
                 Id = aetheriaId,
+                Role = aetheriaRole,
                 MeshIndex = meshIndex,
                 ParentIndex = parentIndex,
                 Translation = float3(-simTranslation.x, simTranslation.y, simTranslation.z),
-                Scale = scale
+                Scale = scale,
+                Rotation = rotation,
+                Matrix = matrix
             });
             return idx;
         }
@@ -136,13 +143,28 @@ public sealed class PresentedHullShieldingTests : CombatFixture
                 var n = _nodes[i];
                 sb.Append($@"{{""name"":""{n.Name}""");
                 if (n.MeshIndex >= 0) sb.Append($@",""mesh"":{n.MeshIndex}");
-                if (n.Translation.x != 0f || n.Translation.y != 0f || n.Translation.z != 0f)
-                    sb.Append(string.Format(ic, @",""translation"":[{0},{1},{2}]", n.Translation.x, n.Translation.y, n.Translation.z));
-                if (n.Scale.HasValue)
-                    sb.Append(string.Format(ic, @",""scale"":[{0},{1},{2}]", n.Scale.Value.x, n.Scale.Value.y, n.Scale.Value.z));
+                if (n.Matrix != null)
+                {
+                    sb.Append(@",""matrix"":[" + string.Join(",", n.Matrix.Select(v => v.ToString(ic))) + "]");
+                }
+                else
+                {
+                    if (n.Translation.x != 0f || n.Translation.y != 0f || n.Translation.z != 0f)
+                        sb.Append(string.Format(ic, @",""translation"":[{0},{1},{2}]", n.Translation.x, n.Translation.y, n.Translation.z));
+                    if (n.Rotation != null)
+                        sb.Append(@",""rotation"":[" + string.Join(",", n.Rotation.Select(v => v.ToString(ic))) + "]");
+                    if (n.Scale.HasValue)
+                        sb.Append(string.Format(ic, @",""scale"":[{0},{1},{2}]", n.Scale.Value.x, n.Scale.Value.y, n.Scale.Value.z));
+                }
                 var kids = Enumerable.Range(0, _nodes.Count).Where(c => _nodes[c].ParentIndex == i).ToArray();
                 if (kids.Length > 0) sb.Append(@",""children"":[" + string.Join(",", kids) + "]");
-                if (!string.IsNullOrEmpty(n.Id)) sb.Append($@",""extras"":{{""aetheria.id"":""{n.Id}""}}");
+                if (!string.IsNullOrEmpty(n.Id) || !string.IsNullOrEmpty(n.Role))
+                {
+                    var extras = new List<string>();
+                    if (!string.IsNullOrEmpty(n.Id)) extras.Add($@"""aetheria.id"":""{n.Id}""");
+                    if (!string.IsNullOrEmpty(n.Role)) extras.Add($@"""aetheria.role"":""{n.Role}""");
+                    sb.Append(@",""extras"":{" + string.Join(",", extras) + "}");
+                }
                 sb.Append('}');
             }
             sb.Append("]}");
@@ -1792,5 +1814,533 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         var pElevated = FireControl.HitProbability(gun, shooter, target, AimTarget.OfItem(upperGear));
         Assert.True(pElevated >= 0.70f,
             $"Aiming at elevated Part 1 (Y=+2m) must use Part 1's vertical reference band instead of snapping vRefNorm=1 (got P={pElevated:F4})");
+    }
+
+    // ---- cut-t6c: opt-in IsTwoSided part schematics & wireframe-box GLB projection authoring ----
+
+    [Fact]
+    public void TwoSidedPartSelectsOuterVsInnerArmorByRayDotNormalAndSingleSidedKeepsInnerNull()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-twosided-{Guid.NewGuid():N}");
+        const string shipId = "mod.twosided";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        var glb = new GlbBuilder();
+        var coreBox = glb.AddSimBox(float3(-0.5f, -0.5f, -0.5f), float3(0.5f, 0.5f, 0.5f));
+        // Tall vertical petal plate at X = 0m: Outer normal points +X (starboard), Inner normal points -X (port).
+        var petalBox = glb.AddSimBox(float3(-0.2f, -1.5f, -1.5f), float3(0.2f, 1.5f, 1.5f));
+        var quad = glb.AddExhaustQuad();
+
+        glb.AddNode("map", "map", coreBox);
+        glb.AddNode("collider", "collider", coreBox, -1, float3(-10f, 0f, 0f));
+        glb.AddNode("shield", "shield", -1, -1, default, float3(12f, 4f, 4f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+        var hinge = glb.AddNode("hinge.plate", "hinge.plate", -1, -1, float3.zero);
+        glb.AddNode("plate-mesh", "plate-mesh", petalBox, hinge, float3.zero);
+
+        File.WriteAllBytes(Path.Combine(pkgDir, "plate.glb"), glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "TwoSided Plate Hull",
+            Shape = SolidShape(1, 1),
+            Armor = 20f,
+            CoreTwoSided = false,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 1000,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "plate.starboard",
+                    IsTwoSided = true,
+                    Shape = SolidShape(3, 3),
+                    Armor = 100f,
+                    SchematicBasis = new PartSchematicBasis
+                    {
+                        Origin = float3(0f, -1f, -1f),
+                        AxisU = float3(0f, 0f, 1f),
+                        AxisV = float3(0f, 1f, 0f),
+                        Normal = float3(1f, 0f, 0f), // +X is Outer face
+                        CellSize = 1f
+                    },
+                    UiOffset = new int2(3, 0)
+                }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "plate.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
+                new ShipAnchor { Id = "plate.starboard", Role = "hull-part", ModelNodeId = "plate-mesh", Joint = "hinge.plate" }
+            },
+            Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "hinge.plate", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+        var pkg = ShipModCatalog.ReadPackage(packagePath);
+
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.UpsertAsync(typeof(ShipAuthoring), pkg.Visual, ShipModCatalog.AuthoringKey(shipId)).GetAwaiter().GetResult();
+        cache.UpsertAsync(typeof(HullData), pkg.Hull, ShipModCatalog.HullKey(shipId)).GetAwaiter().GetResult();
+
+        var shooterHull = new HullData
+        {
+            Name = "Shooter",
+            Shape = SolidShape(3, 3),
+            Armor = 10f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 360f }
+            }
+        };
+        var gunData = new WeaponItemData
+        {
+            Name = "Test Laser",
+            Hardpoint = HardpointType.Energy,
+            Shape = new Shape(),
+            Durability = 100f,
+            Mass = 5f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Behaviors = new List<BehaviorData>
+            {
+                WeaponBehavior(35f, 100f, null, 0f, 1f, false, true, spread: 0f, damageSpread: 0f)
+            }
+        };
+        cache.Upsert(shooterHull);
+        cache.Upsert(gunData);
+        cache.FlushAsync().Wait();
+
+        var settings = TestSettings(commitHorizon: 0.5f, cellSize: 1f, unaidedPrecision: 100f, unaidedAccuracy: 1f, unaidedTracking: 100000f);
+        var (items, zone) = MakeTestWorld(cache, settings, modsRoot);
+        var lot = 1;
+        var target = new Ship(items, zone, new EquippableItem { Data = new CultRecordRef<ItemData>(ShipModCatalog.HullKey(shipId)), Durability = 10000f, Lot = lot++ }, new EntitySettings());
+        var shooter = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Shooter"), 10000f, ref lot), new EntitySettings());
+        Assert.True(shooter.TryEquip(MakeUnit(items, items.ItemData.GetByName<WeaponItemData>("Test Laser"), 100f, ref lot), new int2(0, 0)));
+
+        // Single-sided Core keeps InnerArmor null; two-sided part allocates both.
+        Assert.False(target.Parts[0].IsTwoSided);
+        Assert.Null(target.Parts[0].InnerArmor);
+        Assert.True(target.Parts[1].IsTwoSided);
+        Assert.NotNull(target.Parts[1].InnerArmor);
+        Assert.Same(target.Parts[1].OuterArmor, target.Parts[1].Armor);
+        var layout = UnfoldedSchematicLayout.Build(pkg.Hull);
+        Assert.True(layout.HasTwoSidedParts);
+        Assert.False(layout.Placements[0].IsTwoSided);
+        Assert.True(layout.Placements[1].IsTwoSided);
+
+        zone.Admit(target, piloted: false);
+        zone.Admit(shooter, piloted: false);
+        target.Position = float3.zero;
+        target.Direction = float2(0f, 1f);
+        shooter.SetTarget(target);
+        shooter.EntityInfoGathered[target] = 1f;
+        shooter.SetIff(target, true);
+
+        var faceEvents = new List<(int partIndex, int2 pos, PartFace face, float damage)>();
+        using var sub = target.PartArmorFaceDamage.Subscribe(e => faceEvents.Add(e));
+        var gun = (InstantWeapon)shooter.Weapons.Single();
+
+        // 1. Fire from starboard (+X = +10m) toward the plate at X=0m -> rayDir = -X, dot(-X, +X) < 0 -> PartFace.Outer!
+        shooter.Position = float3(10f, 0f, 0f);
+        shooter.Direction = float2(-1f, 0f);
+        shooter.Aim = float3.zero;
+        zone.Update(0.05f);
+        FireControl.Fire(gun, gun.Item, shooter);
+        for (var i = 0; i < 10 && faceEvents.Count == 0; i++) zone.Update(0.05f);
+
+        Assert.Contains(faceEvents, e => e.partIndex == 1 && e.face == PartFace.Outer);
+        var outerSumAfterOuterShot = SumGrid(target.Parts[1].OuterArmor);
+        var innerSumAfterOuterShot = SumGrid(target.Parts[1].InnerArmor);
+        Assert.True(outerSumAfterOuterShot < 900f, "Outer armor should absorb the starboard shot");
+        Assert.Equal(900f, innerSumAfterOuterShot, 2);
+
+        // 2. Fire from between Core (-10) and plate (0) at X=-4m toward +X -> rayDir = +X, dot(+X, +X) > 0 -> PartFace.Inner!
+        faceEvents.Clear();
+        shooter.Position = float3(-4f, 0f, 0f);
+        shooter.Direction = float2(1f, 0f);
+        shooter.Aim = float3.zero;
+        zone.Update(1.1f); // clear weapon cooldown
+        FireControl.Fire(gun, gun.Item, shooter);
+        for (var i = 0; i < 10 && faceEvents.Count == 0; i++) zone.Update(0.05f);
+
+        Assert.Contains(faceEvents, e => e.partIndex == 1 && e.face == PartFace.Inner);
+        Assert.Equal(outerSumAfterOuterShot, SumGrid(target.Parts[1].OuterArmor), 2);
+        Assert.True(SumGrid(target.Parts[1].InnerArmor) < 900f, "Inner armor should absorb the port-side shot");
+    }
+
+    [Fact]
+    public void HardpointFaceAddsArmorOnlyToOwnFaceAndMountHitsRouteToHardpointFace()
+    {
+        var modsRoot = Path.Combine(Temp.Path, $"mods-hpface-{Guid.NewGuid():N}");
+        const string shipId = "mod.hpface";
+        var pkgDir = Path.Combine(modsRoot, shipId);
+        Directory.CreateDirectory(pkgDir);
+
+        var glb = new GlbBuilder();
+        var coreBox = glb.AddSimBox(float3(-0.5f, -0.5f, -0.5f), float3(0.5f, 0.5f, 0.5f));
+        var plateBox = glb.AddSimBox(float3(-0.1f, -1f, -1f), float3(0.1f, 1f, 1f));
+        // Radiator mesh sits cleanly on the Inner (-X) side of the plate so a shot from -X hits the mount sub-BVH first.
+        var radBox = glb.AddSimBox(float3(-0.6f, -0.4f, -0.4f), float3(-0.2f, 0.4f, 0.4f));
+        var quad = glb.AddExhaustQuad();
+
+        glb.AddNode("map", "map", coreBox);
+        glb.AddNode("collider", "collider", coreBox, -1, float3(-8f, 0f, 0f));
+        glb.AddNode("shield", "shield", -1, -1, default, float3(10f, 4f, 4f));
+        glb.AddNode("tractor", "tractor");
+        glb.AddNode("thruster-port", "thruster-port", quad);
+        var hinge = glb.AddNode("hinge.plate", "hinge.plate", -1, -1, float3(4f, 0f, 0f));
+        glb.AddNode("plate-mesh", "plate-mesh", plateBox, hinge, float3.zero);
+        // Radiator sits at world X=4 - 0.4 = 3.6 (not under joint per BindRig radiator rule).
+        glb.AddNode("rad-inner", "rad-inner", radBox, -1, float3(4f, 0f, 0f));
+
+        File.WriteAllBytes(Path.Combine(pkgDir, "hpface.glb"), glb.Build());
+
+        var hull = new HullData
+        {
+            Name = "Hardpoint Face Hull",
+            Shape = SolidShape(1, 1),
+            Armor = 20f,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 1000,
+            Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+            },
+            Parts = new List<HullPartData>
+            {
+                new HullPartData
+                {
+                    Id = "plate",
+                    IsTwoSided = true,
+                    Shape = SolidShape(2, 2),
+                    Armor = 40f,
+                    Hardpoints = new List<HardpointData>
+                    {
+                        new HardpointData { Type = HardpointType.Tool, Position = new int2(0, 0), Shape = new Shape(), Transform = "tool.outer", Armor = 30f, Face = PartFace.Outer },
+                        new HardpointData { Type = HardpointType.Radiator, Position = new int2(1, 0), Shape = new Shape(), Transform = "rad.inner", Armor = 50f, Face = PartFace.Inner }
+                    },
+                    SchematicBasis = new PartSchematicBasis
+                    {
+                        Origin = float3(0f, -0.5f, -0.5f),
+                        AxisU = float3(0f, 0f, 1f),
+                        AxisV = float3(0f, 1f, 0f),
+                        Normal = float3(1f, 0f, 0f),
+                        CellSize = 1f
+                    },
+                    UiOffset = new int2(3, 0)
+                }
+            },
+            Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+        };
+
+        var visual = new ShipAuthoring
+        {
+            Id = shipId,
+            ModelAsset = "hpface.glb",
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
+                new ShipAnchor { Id = "plate", Role = "hull-part", ModelNodeId = "plate-mesh", Joint = "hinge.plate" },
+                new ShipAnchor { Id = "rad.inner", Role = "radiator-mesh", ModelNodeId = "rad-inner" }
+            },
+            Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "hinge.plate", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } }
+            }
+        };
+
+        var packagePath = Path.Combine(pkgDir, "ship.cc");
+        using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+        {
+            ShipAuthoringStore.Write(store, hull, visual);
+            store.FlushAsync().Wait();
+        }
+        var pkg = ShipModCatalog.ReadPackage(packagePath);
+
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.UpsertAsync(typeof(ShipAuthoring), pkg.Visual, ShipModCatalog.AuthoringKey(shipId)).GetAwaiter().GetResult();
+        cache.UpsertAsync(typeof(HullData), pkg.Hull, ShipModCatalog.HullKey(shipId)).GetAwaiter().GetResult();
+        cache.FlushAsync().Wait();
+
+        var (items, zone) = MakeTestWorld(cache, TestSettings(), modsRoot);
+        var lot = 1;
+        var ship = new Ship(items, zone, new EquippableItem { Data = new CultRecordRef<ItemData>(ShipModCatalog.HullKey(shipId)), Durability = 10000f, Lot = lot++ }, new EntitySettings());
+
+        var plate = ship.Parts[1];
+        // Outer hardpoint (+30) at (0,0) adds ONLY to OuterArmor (40+30=70), leaving InnerArmor at base (40).
+        Assert.Equal(70f, plate.MaxOuterArmor[0, 0], 2);
+        Assert.Equal(40f, plate.MaxInnerArmor[0, 0], 2);
+        // Inner hardpoint (+50) at (1,0) adds ONLY to InnerArmor (40+50=90), leaving OuterArmor at base (40).
+        Assert.Equal(40f, plate.MaxOuterArmor[1, 0], 2);
+        Assert.Equal(90f, plate.MaxInnerArmor[1, 0], 2);
+
+        // MountVolume carries PartFace.Inner.
+        var radMount = Assert.Single(ship.HitModel.Mounts, m => m.HardpointTransform == "rad.inner");
+        Assert.Equal(PartFace.Inner, radMount.Face);
+    }
+
+    [Fact]
+    public void CoreTwoSidedEnables3DHitModelHandlesBlastFacesAndRoundTripsPackAndRepair()
+    {
+        var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var hull = new HullData
+        {
+            Name = "Coronal Core Hull",
+            Shape = SolidShape(2, 2),
+            Armor = 50f,
+            CoreTwoSided = true,
+            Durability = 10000f,
+            Mass = 100f,
+            SpecificHeat = 1f,
+            Conductivity = 1f,
+            HullType = HullType.Ship,
+            Price = 2000
+        };
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var repairSettings = TestSettings();
+        repairSettings.RepairFraction = 0.5f;
+        repairSettings.SellFraction = 0.5f;
+        repairSettings.QualityPriceModifier = new ExponentialLerp { Minimum = 1f, Maximum = 1f, Exponent = 1f };
+        var (items, zone) = MakeTestWorld(cache, repairSettings);
+        var lot = 1;
+        var ship = new Ship(items, zone, MakeUnit(items, items.ItemData.GetByName<HullData>("Coronal Core Hull"), 10000f, ref lot), new EntitySettings());
+
+        Assert.True(ship.HitModel.Is3DPosed);
+        Assert.True(ship.HitModel.Parts[0].IsTwoSided);
+        Assert.True(ship.Parts[0].IsTwoSided);
+        Assert.NotNull(ship.Parts[0].InnerArmor);
+
+        // Core ArmorDamage mirrors ONLY Core Outer face, never Core Inner face.
+        var coreOuterEvents = 0;
+        var faceEvents = new List<PartFace>();
+        using var sub1 = ship.ArmorDamage.Subscribe(_ => coreOuterEvents++);
+        using var sub2 = ship.PartArmorFaceDamage.Subscribe(e => faceEvents.Add(e.face));
+
+        ship.ArmorAbsorb(0, new int2(0, 0), 20f, PartFace.Inner);
+        Assert.Equal(0, coreOuterEvents);
+        Assert.Equal(new[] { PartFace.Inner }, faceEvents);
+        Assert.Equal(50f, ship.Parts[0].OuterArmor[0, 0], 2);
+        Assert.Equal(30f, ship.Parts[0].InnerArmor[0, 0], 2);
+
+        // ShipPack round-trips CoreInnerArmor cleanly.
+        var packed = EntitySerializer.Copy(EntitySerializer.Pack(ship));
+        var unpacked = EntitySerializer.Unpack(items, zone, packed);
+        Assert.Equal(50f, unpacked.Parts[0].OuterArmor[0, 0], 2);
+        Assert.Equal(30f, unpacked.Parts[0].InnerArmor[0, 0], 2);
+
+        // StationServices prices and restores InnerArmor-only wear.
+        var cost = StationServices.RepairCost(items, unpacked);
+        Assert.True(cost > 0, "Core InnerArmor damage must produce a positive repair cost");
+        var credits = cost + 100;
+        Assert.True(StationServices.TryRepair(unpacked, ref credits));
+        Assert.Equal(100, credits);
+        Assert.Equal(50f, unpacked.Parts[0].InnerArmor[0, 0], 2);
+        Assert.Equal(0, StationServices.RepairCost(items, unpacked));
+    }
+
+    [Fact]
+    public void WireframeBoxGlbProjectionDerivesBasisForEmptyAndMeshCubeAndRefusesMisparentAndSkew()
+    {
+        // Helper to build a package with a configurable child box under petal-mesh (4x3 shape, span 4m x 3m).
+        ShipModCatalog.Package BuildBoxPackage(string tag, Action<GlbBuilder, int, int, List<ShipAnchor>> configureBox, PartSchematicBasis explicitBasis = null)
+        {
+            var modsRoot = Path.Combine(Temp.Path, $"mods-box-{tag}-{Guid.NewGuid():N}");
+            var shipId = $"mod.box{tag}";
+            var pkgDir = Path.Combine(modsRoot, shipId);
+            Directory.CreateDirectory(pkgDir);
+
+            var glb = new GlbBuilder();
+            var coreBox = glb.AddSimBox(float3(-1f, -0.5f, -1f), float3(1f, 0.5f, 1f));
+            var petalBox = glb.AddSimBox(float3(-2f, -0.25f, -1.5f), float3(2f, 0.25f, 1.5f));
+            var quad = glb.AddExhaustQuad();
+
+            glb.AddNode("map", "map", coreBox);
+            var coreNode = glb.AddNode("collider", "collider", coreBox);
+            glb.AddNode("shield", "shield", -1, -1, default, float3(4f, 2f, 4f));
+            glb.AddNode("tractor", "tractor");
+            glb.AddNode("thruster-port", "thruster-port", quad);
+            var hinge = glb.AddNode("hinge.wing", "hinge.wing", -1, -1, float3(3f, 0f, 0f));
+            var petalNode = glb.AddNode("wing-mesh", "wing-mesh", petalBox, hinge);
+
+            var anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "map", Role = "map-icon", ModelNodeId = "map" },
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "shield", Role = "shield", ModelNodeId = "shield" },
+                new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
+                new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
+                new ShipAnchor { Id = "wing.a", Role = "hull-part", ModelNodeId = "wing-mesh", Joint = "hinge.wing" }
+            };
+
+            configureBox(glb, coreNode, petalNode, anchors);
+            File.WriteAllBytes(Path.Combine(pkgDir, "box.glb"), glb.Build());
+
+            var hull = new HullData
+            {
+                Name = $"Box Hull {tag}",
+                Shape = SolidShape(2, 2),
+                Armor = 20f,
+                Durability = 1000f,
+                Mass = 100f,
+                SpecificHeat = 1f,
+                Conductivity = 1f,
+                HullType = HullType.Ship,
+                Price = 1000,
+                Visual = new CultRecordRef<ShipAuthoring>(ShipModCatalog.AuthoringKey(shipId)),
+                Hardpoints = new List<HardpointData>
+                {
+                    new HardpointData { Type = HardpointType.Thruster, Position = new int2(0, 0), Shape = new Shape(), Transform = "thruster.port" }
+                },
+                Parts = new List<HullPartData>
+                {
+                    new HullPartData
+                    {
+                        Id = "wing.a",
+                        Shape = SolidShape(4, 3),
+                        Armor = 20f,
+                        SchematicBasis = explicitBasis,
+                        UiOffset = new int2(4, 0)
+                    }
+                },
+                Behaviors = new List<BehaviorData> { new VelocityLimitData { TopSpeed = Constant(100f) } }
+            };
+
+            var visual = new ShipAuthoring
+            {
+                Id = shipId,
+                ModelAsset = "box.glb",
+                Anchors = anchors,
+                Joints = new List<ShipJoint>
+                {
+                    new ShipJoint { Id = "hinge.wing", Axes = new[] { 0f, 0f, 1f }, Min = new[] { -45f }, Max = new[] { 45f } }
+                }
+            };
+
+            var packagePath = Path.Combine(pkgDir, "ship.cc");
+            using (var store = ShipAuthoringStore.Open(packagePath, writable: true))
+            {
+                ShipAuthoringStore.Write(store, hull, visual);
+                store.FlushAsync().Wait();
+            }
+            return ShipModCatalog.ReadPackage(packagePath);
+        }
+
+        // 1. Anchored meshless Empty cube (half-extents 1 * scale (2, 0.25, 1.5) = 4m x 3m -> CellSize=1, Origin=(-1.5,0,-1)) with null SchematicBasis.
+        var emptyPkg = BuildBoxPackage("empty", (glb, _, petalNode, anchors) =>
+        {
+            glb.AddNode("schematic:wing.a", "schematic:wing.a", -1, petalNode, float3.zero, float3(2f, 0.25f, 1.5f), aetheriaRole: "schematic-box");
+            anchors.Add(new ShipAnchor { Id = "schematic:wing.a", Role = "schematic-box", ModelNodeId = "schematic:wing.a", ParentId = "wing.a" });
+        }, explicitBasis: null);
+        var emptyModel = ShipModCatalog.BuildHitModel(emptyPkg.Hull, emptyPkg.Visual, emptyPkg.ModelPath, emptyPkg.NodeIndices);
+        var emptyFrame = emptyModel.Parts[1].Frame;
+        Assert.Equal(1f, emptyFrame.CellSize, 3);
+        Assert.Equal(-1.5f, emptyFrame.Origin.x, 3);
+        Assert.Equal(0f, emptyFrame.Origin.y, 3);
+        Assert.Equal(-1.0f, emptyFrame.Origin.z, 3);
+        Assert.Equal(float3(1f, 0f, 0f), emptyFrame.AxisU);
+        Assert.Equal(float3(0f, 0f, 1f), emptyFrame.AxisV);
+        Assert.Equal(float3(0f, 1f, 0f), emptyFrame.Normal);
+        Assert.Single(ShipModPlan.Build(emptyPkg.Hull, emptyPkg.Visual).SchematicBoxes, "schematic:wing.a");
+
+        // 2. Unanchored mesh cube (unit cube [-0.5,+0.5] scaled by (4,0.5,3)) named "schematic:wing.a" overrides explicit fallback basis.
+        var fallbackBasis = new PartSchematicBasis { Origin = float3(9f, 9f, 9f), AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 2.5f };
+        var meshPkg = BuildBoxPackage("mesh", (glb, _, petalNode, _) =>
+        {
+            var unitCube = glb.AddSimBox(float3(-0.5f, -0.5f, -0.5f), float3(0.5f, 0.5f, 0.5f));
+            glb.AddNode("schematic:wing.a", null, unitCube, petalNode, float3.zero, float3(4f, 0.5f, 3f));
+        }, explicitBasis: fallbackBasis);
+        var meshModel = ShipModCatalog.BuildHitModel(meshPkg.Hull, meshPkg.Visual, meshPkg.ModelPath, meshPkg.NodeIndices);
+        Assert.Equal(1f, meshModel.Parts[1].Frame.CellSize, 3);
+        Assert.Equal(-1.5f, meshModel.Parts[1].Frame.Origin.x, 3);
+        Assert.Equal(-1.0f, meshModel.Parts[1].Frame.Origin.z, 3);
+
+        // 3. Fallback: when no schematic-box child exists, explicit PartSchematicBasis is used cleanly.
+        var cleanFallback = new PartSchematicBasis { Origin = float3(-1.5f, 0f, -1f), AxisU = float3(1, 0, 0), AxisV = float3(0, 0, 1), Normal = float3(0, 1, 0), CellSize = 1.25f };
+        var fallbackPkg = BuildBoxPackage("fallback", (_, _, _, _) => { }, explicitBasis: cleanFallback);
+        var fallbackModel = ShipModCatalog.BuildHitModel(fallbackPkg.Hull, fallbackPkg.Visual, fallbackPkg.ModelPath, fallbackPkg.NodeIndices);
+        Assert.Equal(1.25f, fallbackModel.Parts[1].Frame.CellSize, 3);
+
+        // 4. Misparented schematic-box anchor (child of Core instead of wing.a) -> refused loudly at Bind.
+        var misparentEx = Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("misparent", (glb, coreNode, _, anchors) =>
+        {
+            glb.AddNode("schematic:wing.a", "schematic:wing.a", -1, coreNode, float3.zero, float3(2f, 0.25f, 1.5f));
+            anchors.Add(new ShipAnchor { Id = "schematic:wing.a", Role = "schematic-box", ModelNodeId = "schematic:wing.a", ParentId = "wing.a" });
+        }, explicitBasis: null));
+        Assert.Contains("direct child", misparentEx.Message);
+
+        // 5. Skewed/sheared schematic-box matrix -> refused loudly at Bind.
+        var skewEx = Assert.Throws<InvalidOperationException>(() => BuildBoxPackage("skew", (glb, _, petalNode, anchors) =>
+        {
+            // Sheared row-major matrix: X axis (2, 0.5, 0) not orthogonal to Y axis (0, 1, 0).
+            var sheared = new[]
+            {
+                2f, 0.5f, 0f, 0f,
+                0f, 1f,   0f, 0f,
+                0f, 0f,   1.5f, 0f,
+                0f, 0f,   0f, 1f
+            };
+            glb.AddNode("schematic:wing.a", "schematic:wing.a", -1, petalNode, matrix: sheared);
+            anchors.Add(new ShipAnchor { Id = "schematic:wing.a", Role = "schematic-box", ModelNodeId = "schematic:wing.a", ParentId = "wing.a" });
+        }, explicitBasis: null));
+        Assert.Contains("skewed", skewEx.Message);
+    }
+
+    private static float SumGrid(float[,] grid)
+    {
+        var sum = 0f;
+        for (var x = 0; x < grid.GetLength(0); x++)
+            for (var y = 0; y < grid.GetLength(1); y++)
+                sum += grid[x, y];
+        return sum;
     }
 }

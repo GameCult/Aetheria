@@ -57,6 +57,8 @@ public static class EntitySerializer
         pack.CargoContents = entity.CargoBays.Select(b => b.Cargo.Select(i => (i.Value, i.Key)).ToArray()).ToArray();
         pack.DockingBayContents = entity.DockingBays.Select(b => b.Cargo.Select(i => (i.Value, i.Key)).ToArray()).ToArray();
         pack.Armor = entity.Armor;
+        if (entity.Parts != null && entity.Parts.Length > 0 && entity.Parts[0].IsTwoSided)
+            pack.CoreInnerArmor = entity.Parts[0].InnerArmor;
         pack.Temperature = entity.Temperature;
         pack.Conductivity = entity.HullConductivity;
         if (entity.JointPoses != null && entity.JointPoses.Count > 0)
@@ -77,6 +79,7 @@ public static class EntitySerializer
                 {
                     Id = part.Id,
                     Armor = part.Armor,
+                    InnerArmor = part.IsTwoSided ? part.InnerArmor : null,
                     Temperature = part.Temperature,
                     Conductivity = part.HullConductivity,
                     Equipment = partEquip.Select(e => (e.Position, e.EquippableItem)).ToArray()
@@ -244,6 +247,11 @@ public static class EntitySerializer
         entity.Temperature = pack.Temperature;
 
         entity.Armor = pack.Armor;
+        if (entity.Parts != null && entity.Parts.Length > 0 && entity.Parts[0].IsTwoSided &&
+            pack.CoreInnerArmor != null &&
+            pack.CoreInnerArmor.GetLength(0) == entity.Parts[0].Shape.Width &&
+            pack.CoreInnerArmor.GetLength(1) == entity.Parts[0].Shape.Height)
+            entity.Parts[0].InnerArmor = pack.CoreInnerArmor;
 
         var hullData = itemManager.GetData(entity.Hull);
 
@@ -273,6 +281,10 @@ public static class EntitySerializer
                     partPack.Armor.GetLength(0) == part.Shape.Width &&
                     partPack.Armor.GetLength(1) == part.Shape.Height)
                     part.Armor = partPack.Armor;
+                if (part.IsTwoSided && partPack.InnerArmor != null &&
+                    partPack.InnerArmor.GetLength(0) == part.Shape.Width &&
+                    partPack.InnerArmor.GetLength(1) == part.Shape.Height)
+                    part.InnerArmor = partPack.InnerArmor;
                 if (partPack.Conductivity != null &&
                     partPack.Conductivity.GetLength(0) == part.Shape.Width &&
                     partPack.Conductivity.GetLength(1) == part.Shape.Height)
@@ -321,6 +333,7 @@ public class HullPartPack
     [Key(3)] public bool2[,] Conductivity;
     [Key(4)] public (int2 position, EquippableItem item)[] Equipment;
     [Key(5)] [CultElementId(nameof(Id))] public string ElementId = "";
+    [Key(6)] public float[,] InnerArmor;
 }
 
 [MessagePackObject]
@@ -370,6 +383,7 @@ public abstract class EntityPack
     [Key(27)] public List<HullPartPack> PartStates;
     [Key(28)] public string[] CargoBayParts;
     [Key(29)] public string[] DockingBayParts;
+    [Key(30)] public float[,] CoreInnerArmor;
 
     private int _price;
 

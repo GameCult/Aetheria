@@ -33,6 +33,8 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     public Button EditName;
     public Button Current;
     public Button Thermal;
+    public Button FaceToggle;
+    public TextMeshProUGUI FaceLabel;
     // The grid on the panel's `Cells` object: it owns layout, pixels, point-to-cell and the hovered cell. Flip is its orientation.
     public InventoryGrid Grid;
     // Authored: whether the panel takes pointer input (the menu's panels do, the HUD and the enemy panel do not), and the grid that
@@ -84,11 +86,46 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     private Dictionary<int2, int> _cellAnimationSequence = new Dictionary<int2, int>();
     private int _hitSequence = 0;
     private bool _thermal = false;
+    private PartFace _face = PartFace.Outer;
     private int _clickCount;
     private int2? _clickCell;
     private float _clickTime;
 
     private bool _hud;
+
+    public PartFace DisplayedFace => _face;
+
+    public void SetFace(PartFace face)
+    {
+        if (_layout == null || !_layout.HasTwoSidedParts)
+            face = PartFace.Outer;
+        if (_face == face) return;
+        _face = face;
+        UpdateFaceVisuals();
+        if (_displayedEntity != null)
+            RefreshCells();
+    }
+
+    public void ToggleFace() => SetFace(_face == PartFace.Outer ? PartFace.Inner : PartFace.Outer);
+
+    private void UpdateFaceVisuals()
+    {
+        var showFace = _displayedEntity != null && _layout != null && _layout.HasTwoSidedParts;
+        var faceText = _face == PartFace.Outer ? "Front" : "Back";
+        if (FaceToggle)
+        {
+            FaceToggle.gameObject.SetActive(showFace);
+            if (showFace && FaceToggle.targetGraphic)
+                FaceToggle.targetGraphic.color = _face == PartFace.Inner ? ToggleEnabledColor : ToggleDisabledColor;
+        }
+        if (FaceLabel)
+        {
+            FaceLabel.gameObject.SetActive(showFace);
+            if (showFace) FaceLabel.text = faceText;
+        }
+        if (Title && _displayedEntity != null)
+            Title.text = showFace ? $"{_displayedEntity.Name} [{faceText}]" : _displayedEntity.Name;
+    }
     
     private int2[] _offsets = {
         int2(0, 1),
@@ -113,6 +150,11 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             {
                 Display(_displayedEntity, false, !_thermal);
             });
+        }
+
+        if (FaceToggle)
+        {
+            FaceToggle.onClick.AddListener(ToggleFace);
         }
 
         if (Current)
@@ -148,7 +190,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 Dialog.Show(() =>
                 {
                     _displayedEntity.Name = entityName;
-                    Title.text = _displayedEntity.Name;
+                    UpdateFaceVisuals();
                 });
                 Dialog.MoveToCursor();
             });
@@ -172,6 +214,9 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                     }
                     else if(entity != _displayedEntity) ContextMenu.AddOption(entity.Name, () => Display(entity));
                 }
+
+                if (_displayedEntity != null && _layout != null && _layout.HasTwoSidedParts)
+                    ContextMenu.AddOption(_face == PartFace.Outer ? "Show Back Face" : "Show Front Face", ToggleFace);
 
                 if(GameManager.DockingBay!=null && _displayedCargo!=GameManager.DockingBay)
                     ContextMenu.AddOption(GameManager.DockingBay.Name, () => Display(GameManager.DockingBay));
@@ -227,6 +272,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         _displayedCargo = null;
         _displayedEntity = null;
         _layout = null;
+        _face = PartFace.Outer;
         FakeItem = null;
         FakeOccupancy = null;
         IgnoreOccupancy = null;
@@ -244,6 +290,8 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         
         if (Current) Current.gameObject.SetActive(false);
         if (Thermal) Thermal.gameObject.SetActive(false);
+        if (FaceToggle) FaceToggle.gameObject.SetActive(false);
+        if (FaceLabel) FaceLabel.gameObject.SetActive(false);
         if (TemperatureRange) TemperatureRange.SetActive(false);
         if(TemperatureDisplay) TemperatureDisplay.gameObject.SetActive(false);
         if (EditName) EditName.gameObject.SetActive(false);
@@ -313,6 +361,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
     public void Display(Entity entity, bool hud = false, bool thermal = false)
     {
+        var preservedFace = entity == _displayedEntity ? _face : PartFace.Outer;
         Clear();
 
         _subscriptions.Add(entity.Equipment.ObserveAdd().Subscribe(_ => RefreshCells()));
@@ -327,9 +376,6 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         if (TemperatureRange)
             TemperatureRange.SetActive(true);
 
-        if(Title)
-            Title.text = entity.Name;
-
         if (EditName)
         {
             EditName.gameObject.SetActive(true);
@@ -337,6 +383,8 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
         var hullData = GameManager.ItemManager.GetData(entity.Hull) as HullData;
         _layout = UnfoldedSchematicLayout.Build(hullData);
+        _face = _layout.HasTwoSidedParts ? preservedFace : PartFace.Outer;
+        UpdateFaceVisuals();
 
         var cellSize = Grid.CellSize;
         if (FitToContent)
@@ -517,9 +565,11 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         }
         RefreshCells();
 
-        _subscriptions.Add(entity.PartArmorDamage.Subscribe(hit =>
+        _subscriptions.Add(entity.PartArmorFaceDamage.Subscribe(hit =>
         {
             if (_layout == null || hit.partIndex < 0 || hit.partIndex >= _layout.Placements.Length) return;
+            var hitPart = hit.partIndex < entity.Parts.Length ? entity.Parts[hit.partIndex] : null;
+            if (hitPart != null && hitPart.IsTwoSided && hit.face != _face) return;
             var hitCells = new[] { _layout.ToUnfolded(hit.partIndex, hit.pos) };
             if (gameObject.activeInHierarchy)
                 StartCoroutine(Pulse(hitCells, HitType.Armor, _hitSequence++));
@@ -848,8 +898,10 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
             if (_hud)
             {
-                if (part.Armor[local.x, local.y] > .01f)
-                    return Settings.ArmorGradient.Evaluate(part.Armor[local.x, local.y] / part.MaxArmor[local.x, local.y]);
+                var armorLayer = part.ArmorFor(_face);
+                var maxArmorLayer = part.MaxArmorFor(_face);
+                if (armorLayer[local.x, local.y] > .01f)
+                    return Settings.ArmorGradient.Evaluate(armorLayer[local.x, local.y] / maxArmorLayer[local.x, local.y]);
 
                 if (item != null) return Settings.DurabilityGradient.Evaluate(item.Durability / _displayedEntity.ItemManager.GetData(item).Durability);
                 return float3(.25f).ToColor();
@@ -873,7 +925,9 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
             var tint = hardpoint.TintColor;
             
-            if (!highlight || item == null)
+            if (part.IsTwoSided && hardpoint.Face != _face)
+                tint *= .35f;
+            else if (!highlight || item == null)
                 tint *= .7071f;
 
             return tint.ToColor();

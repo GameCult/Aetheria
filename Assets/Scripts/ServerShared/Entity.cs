@@ -368,6 +368,7 @@ public abstract class Entity
     public readonly CapabilityEvents Capabilities = new CapabilityEvents();
     public Subject<(int2 pos, float damage)> ArmorDamage = new Subject<(int2, float)>();
     public Subject<(int partIndex, int2 pos, float damage)> PartArmorDamage = new Subject<(int, int2, float)>();
+    public Subject<(int partIndex, int2 pos, PartFace face, float damage)> PartArmorFaceDamage = new Subject<(int, int2, PartFace, float)>();
     public Subject<(EquippedItem item, float damage)> ItemDamage = new Subject<(EquippedItem, float)>();
     // public Subject<EquippedItem> ItemOffline = new Subject<EquippedItem>();
     // public Subject<EquippedItem> ItemOnline = new Subject<EquippedItem>();
@@ -952,19 +953,24 @@ public abstract class Entity
     // ItemAbsorb's own pool for EVERY occupied cell, not only ones shared with another lane: a lane that turns
     // out to be an item's only contributor still pools through a list of one (ItemAbsorb's own degenerate
     // case), never a separate solo path. ArmorDamage fires only for incoming > 0.
-    public float ArmorAbsorb(int2 cell, float damage) => ArmorAbsorb(0, cell, damage);
+    public float ArmorAbsorb(int2 cell, float damage) => ArmorAbsorb(0, cell, damage, PartFace.Outer);
 
-    public float ArmorAbsorb(int partIndex, int2 cell, float damage)
+    public float ArmorAbsorb(int partIndex, int2 cell, float damage) => ArmorAbsorb(partIndex, cell, damage, PartFace.Outer);
+
+    public float ArmorAbsorb(int partIndex, int2 cell, float damage, PartFace face)
     {
         var d = damage;
 
         if (d > 0f)
         {
             var part = Parts[partIndex];
-            var prevArmor = part.Armor[cell.x, cell.y];
-            part.Armor[cell.x, cell.y] = max(prevArmor - d, 0);
+            var resolvedFace = part.IsTwoSided && face == PartFace.Inner ? PartFace.Inner : PartFace.Outer;
+            var layer = part.ArmorFor(resolvedFace);
+            var prevArmor = layer[cell.x, cell.y];
+            layer[cell.x, cell.y] = max(prevArmor - d, 0);
+            PartArmorFaceDamage.OnNext((partIndex, cell, resolvedFace, d));
             PartArmorDamage.OnNext((partIndex, cell, d));
-            if (partIndex == 0) ArmorDamage.OnNext((cell, d));
+            if (partIndex == 0 && resolvedFace == PartFace.Outer) ArmorDamage.OnNext((cell, d));
             d = max(d - prevArmor, 0);
         }
 
@@ -1542,7 +1548,7 @@ public abstract class Entity
         Parts = new HullPartState[1 + partDataList.Count];
 
         // Core (PartIndex 0)
-        var core = new HullPartState(0, "core", null, hullData.Shape, hullData.InteriorCells, hullData.Hardpoints ?? new List<HardpointData>());
+        var core = new HullPartState(0, "core", null, hullData.Shape, hullData.InteriorCells, hullData.Hardpoints ?? new List<HardpointData>(), hullData.CoreTwoSided);
         Parts[0] = core;
         InitPartState(core, hullData.Armor, hullData.Mass * hullData.SpecificHeat / max(1, hullData.Shape.Coordinates.Length));
 
@@ -1550,7 +1556,7 @@ public abstract class Entity
         {
             var pd = partDataList[i];
             var pShape = pd.Shape ?? new Shape();
-            var pState = new HullPartState(i + 1, pd.Id, pd, pShape, pShape.Shrink(), pd.Hardpoints ?? new List<HardpointData>());
+            var pState = new HullPartState(i + 1, pd.Id, pd, pShape, pShape.Shrink(), pd.Hardpoints ?? new List<HardpointData>(), pd.IsTwoSided);
             Parts[i + 1] = pState;
             var perCellMass = max(1e-3f, hullData.Mass * hullData.SpecificHeat / max(1, hullData.Shape.Coordinates.Length));
             InitPartState(pState, pd.Armor, perCellMass);
@@ -1590,8 +1596,18 @@ public abstract class Entity
         part.NewTemperature = new float[w, h];
         part.HullConductivity = new bool2[w, h];
         part.ThermalMass = new float[w, h];
-        part.Armor = new float[w, h];
-        part.MaxArmor = new float[w, h];
+        part.OuterArmor = new float[w, h];
+        part.MaxOuterArmor = new float[w, h];
+        if (part.IsTwoSided)
+        {
+            part.InnerArmor = new float[w, h];
+            part.MaxInnerArmor = new float[w, h];
+        }
+        else
+        {
+            part.InnerArmor = null;
+            part.MaxInnerArmor = null;
+        }
         part.Hardpoints = new HardpointData[w, h];
         foreach (var hardpoint in part.HardpointList)
         {
@@ -1606,12 +1622,19 @@ public abstract class Entity
         foreach (var v in part.Shape.Coordinates) part.HullConductivity[v.x, v.y] = true;
         foreach (var v in part.Shape.Coordinates)
         {
-            part.Armor[v.x, v.y] = baseArmor;
-            part.MaxArmor[v.x, v.y] = baseArmor;
-            if (part.Hardpoints[v.x, v.y] != null)
+            part.OuterArmor[v.x, v.y] = baseArmor;
+            part.MaxOuterArmor[v.x, v.y] = baseArmor;
+            if (part.IsTwoSided)
             {
-                part.Armor[v.x, v.y] += part.Hardpoints[v.x, v.y].Armor;
-                part.MaxArmor[v.x, v.y] += part.Hardpoints[v.x, v.y].Armor;
+                part.InnerArmor[v.x, v.y] = baseArmor;
+                part.MaxInnerArmor[v.x, v.y] = baseArmor;
+            }
+            var hp = part.Hardpoints[v.x, v.y];
+            if (hp != null)
+            {
+                var face = part.IsTwoSided && hp.Face == PartFace.Inner ? PartFace.Inner : PartFace.Outer;
+                part.ArmorFor(face)[v.x, v.y] += hp.Armor;
+                part.MaxArmorFor(face)[v.x, v.y] += hp.Armor;
             }
             part.Temperature[v.x, v.y] = StartingCellTemperature;
             part.ThermalMass[v.x, v.y] = cellThermalMass;
@@ -2298,17 +2321,28 @@ public sealed class HullPartState
     public readonly Shape Shape;
     public readonly Shape InteriorCells;
     public readonly List<HardpointData> HardpointList;
+    public readonly bool IsTwoSided;
 
     public EquippedItem[,] GearOccupancy;
     public HardpointData[,] Hardpoints;
-    public float[,] Armor;
-    public float[,] MaxArmor;
+    public float[,] OuterArmor;
+    public float[,] MaxOuterArmor;
+    public float[,] InnerArmor;
+    public float[,] MaxInnerArmor;
+    public float[,] Armor { get => OuterArmor; set => OuterArmor = value; }
+    public float[,] MaxArmor { get => MaxOuterArmor; set => MaxOuterArmor = value; }
     public float[,] Temperature;
     public float[,] NewTemperature;
     public bool2[,] HullConductivity;
     public float[,] ThermalMass;
 
-    public HullPartState(int index, string id, HullPartData partData, Shape shape, Shape interiorCells, List<HardpointData> hardpointList)
+    public float[,] ArmorFor(PartFace face) =>
+        IsTwoSided && face == PartFace.Inner && InnerArmor != null ? InnerArmor : OuterArmor;
+
+    public float[,] MaxArmorFor(PartFace face) =>
+        IsTwoSided && face == PartFace.Inner && MaxInnerArmor != null ? MaxInnerArmor : MaxOuterArmor;
+
+    public HullPartState(int index, string id, HullPartData partData, Shape shape, Shape interiorCells, List<HardpointData> hardpointList, bool isTwoSided = false)
     {
         Index = index;
         Id = id;
@@ -2316,6 +2350,7 @@ public sealed class HullPartState
         Shape = shape;
         InteriorCells = interiorCells;
         HardpointList = hardpointList;
+        IsTwoSided = isTwoSided;
     }
 }
 

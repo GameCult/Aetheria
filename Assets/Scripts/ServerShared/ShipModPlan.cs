@@ -24,6 +24,7 @@ public sealed class ShipModPlan
     // chain root-first. Shared by Unity presentation and headless sim so both follow the exact same rig plan.
     public (string Id, string Joint, string[] Chain)[] Parts;
     public ShipJoint[] Joints;
+    public string[] SchematicBoxes;
 
     // Maps a pair Validate accepts; every rule about which anchor may play which part is Validate's, so this refuses nothing.
     public static ShipModPlan Build(HullData hull, ShipAuthoring visual)
@@ -65,7 +66,8 @@ public sealed class ShipModPlan
                 var anchor = partAnchors[part.Id];
                 return (part.Id, anchor.Joint, RigChains.Chain(visual, anchor.Joint));
             }).ToArray(),
-            Joints = (visual.Joints ?? new List<ShipJoint>()).ToArray()
+            Joints = (visual.Joints ?? new List<ShipJoint>()).ToArray(),
+            SchematicBoxes = visual.Anchors.Where(anchor => anchor.Role == "schematic-box").Select(anchor => anchor.Id).ToArray()
         };
     }
 }

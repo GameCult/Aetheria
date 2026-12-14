@@ -706,9 +706,10 @@ public sealed class HullHitModel
         public readonly int JointIndex;
         public readonly Matrix4x4 RestPartToJointGlb;
         public readonly Matrix4x4 RestPartToShipSim;
+        public readonly bool IsTwoSided;
 
         public PartVolume(int partIndex, string id, MeshBvh bvh, PartSchematicFrame frame, Shape shape,
-            string jointId, int jointIndex, Matrix4x4 restPartToJointGlb, Matrix4x4 restPartToShipSim)
+            string jointId, int jointIndex, Matrix4x4 restPartToJointGlb, Matrix4x4 restPartToShipSim, bool isTwoSided = false)
         {
             PartIndex = partIndex;
             Id = id;
@@ -719,6 +720,7 @@ public sealed class HullHitModel
             JointIndex = jointIndex;
             RestPartToJointGlb = restPartToJointGlb;
             RestPartToShipSim = restPartToShipSim;
+            IsTwoSided = isTwoSided;
         }
     }
 
@@ -731,9 +733,10 @@ public sealed class HullHitModel
         public readonly int2[] HardpointCells;
         public readonly MeshBvh Bvh;
         public readonly Matrix4x4 RestMountToPartSim;
+        public readonly PartFace Face;
 
         public MountVolume(string anchorId, string role, int partIndex, string hardpointTransform, int2[] hardpointCells,
-            MeshBvh bvh, Matrix4x4 restMountToPartSim)
+            MeshBvh bvh, Matrix4x4 restMountToPartSim, PartFace face = PartFace.Outer)
         {
             AnchorId = anchorId;
             Role = role;
@@ -742,6 +745,7 @@ public sealed class HullHitModel
             HardpointCells = hardpointCells;
             Bvh = bvh;
             RestMountToPartSim = restMountToPartSim;
+            Face = face;
         }
     }
 
@@ -821,14 +825,14 @@ public sealed class HullHitModel
     public static HullHitModel BuildFallback(HullData hull, float defaultCellSize, bool force3DPosed = false)
     {
         var partList = hull.Parts ?? new List<HullPartData>();
-        var is3D = force3DPosed || partList.Count > 0;
+        var is3D = force3DPosed || partList.Count > 0 || hull.CoreTwoSided || hull.CoreBasis != null;
         var volumes = new PartVolume[1 + partList.Count];
 
         var coreFrame = hull.CoreBasis != null
             ? PartSchematicFrame.FromBasis(hull.CoreBasis)
             : PartSchematicFrame.DefaultCore(hull.Shape, defaultCellSize);
         var coreBvh = MeshBvh.FromShapeSlab(hull.Shape, coreFrame, defaultCellSize * 0.25f);
-        volumes[0] = new PartVolume(0, "core", coreBvh, coreFrame, hull.Shape, null, -1, Matrix4x4.Identity, Matrix4x4.Identity);
+        volumes[0] = new PartVolume(0, "core", coreBvh, coreFrame, hull.Shape, null, -1, Matrix4x4.Identity, Matrix4x4.Identity, hull.CoreTwoSided);
 
         for (var i = 0; i < partList.Count; i++)
         {
@@ -837,7 +841,7 @@ public sealed class HullHitModel
                 ? PartSchematicFrame.FromBasis(part.SchematicBasis)
                 : PartSchematicFrame.DefaultCore(part.Shape, defaultCellSize);
             var bvh = MeshBvh.FromShapeSlab(part.Shape, frame, frame.CellSize * 0.25f);
-            volumes[i + 1] = new PartVolume(i + 1, part.Id, bvh, frame, part.Shape, null, -1, Matrix4x4.Identity, Matrix4x4.Identity);
+            volumes[i + 1] = new PartVolume(i + 1, part.Id, bvh, frame, part.Shape, null, -1, Matrix4x4.Identity, Matrix4x4.Identity, part.IsTwoSided);
         }
 
         return new HullHitModel(is3D, volumes, Array.Empty<MountVolume>(), Array.Empty<JointNode>());
@@ -853,29 +857,33 @@ public sealed class UnfoldedSchematicLayout
         public readonly int2 Offset;
         public readonly int Width;
         public readonly int Height;
+        public readonly bool IsTwoSided;
 
-        public PartPlacement(int partIndex, string id, int2 offset, int width, int height)
+        public PartPlacement(int partIndex, string id, int2 offset, int width, int height, bool isTwoSided = false)
         {
             PartIndex = partIndex;
             Id = id;
             Offset = offset;
             Width = width;
             Height = height;
+            IsTwoSided = isTwoSided;
         }
     }
 
     public PartPlacement[] Placements { get; }
     public int Width { get; }
     public int Height { get; }
+    public bool HasTwoSidedParts { get; }
 
     private readonly Dictionary<int2, (int PartIndex, int2 LocalCell)> _reverse;
 
-    private UnfoldedSchematicLayout(PartPlacement[] placements, int width, int height,
+    private UnfoldedSchematicLayout(PartPlacement[] placements, int width, int height, bool hasTwoSidedParts,
         Dictionary<int2, (int PartIndex, int2 LocalCell)> reverse)
     {
         Placements = placements;
         Width = width;
         Height = height;
+        HasTwoSidedParts = hasTwoSidedParts;
         _reverse = reverse;
     }
 
@@ -886,7 +894,7 @@ public sealed class UnfoldedSchematicLayout
         var reverse = new Dictionary<int2, (int PartIndex, int2 LocalCell)>();
         var claimedRects = new List<(int MinX, int MinY, int MaxX, int MaxY)>();
 
-        void Place(int partIndex, string id, Shape shape, int2 preferredOffset)
+        void Place(int partIndex, string id, Shape shape, int2 preferredOffset, bool isTwoSided)
         {
             var w = Math.Max(1, shape?.Width ?? 1);
             var h = Math.Max(1, shape?.Height ?? 1);
@@ -916,7 +924,7 @@ public sealed class UnfoldedSchematicLayout
             }
 
             claimedRects.Add((offset.x, offset.y, offset.x + w - 1, offset.y + h - 1));
-            placements[partIndex] = new PartPlacement(partIndex, id, offset, w, h);
+            placements[partIndex] = new PartPlacement(partIndex, id, offset, w, h, isTwoSided);
 
             if (shape != null)
             {
@@ -925,20 +933,22 @@ public sealed class UnfoldedSchematicLayout
             }
         }
 
-        Place(0, "core", hull.Shape, int2.zero);
+        Place(0, "core", hull.Shape, int2.zero, hull.CoreTwoSided);
         for (var i = 0; i < parts.Count; i++)
-            Place(i + 1, parts[i].Id, parts[i].Shape, parts[i].UiOffset);
+            Place(i + 1, parts[i].Id, parts[i].Shape, parts[i].UiOffset, parts[i].IsTwoSided);
 
         var maxW = 0;
         var maxH = 0;
+        var hasTwoSided = false;
         for (var i = 0; i < placements.Length; i++)
         {
             var p = placements[i];
             if (p.Offset.x + p.Width > maxW) maxW = p.Offset.x + p.Width;
             if (p.Offset.y + p.Height > maxH) maxH = p.Offset.y + p.Height;
+            if (p.IsTwoSided) hasTwoSided = true;
         }
 
-        return new UnfoldedSchematicLayout(placements, maxW, maxH, reverse);
+        return new UnfoldedSchematicLayout(placements, maxW, maxH, hasTwoSided, reverse);
     }
 
     public int2 ToUnfolded(int partIndex, int2 localCell) => Placements[partIndex].Offset + localCell;

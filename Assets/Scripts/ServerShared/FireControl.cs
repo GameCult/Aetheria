@@ -1061,7 +1061,7 @@ public static class FireControl
                     throw new InvalidOperationException(
                         $"shot {shot.ShotId}: PresentedSilhouette3D found no hit bin after a hit passed its roll (R3).");
 
-                var picked = DrawHitBin3D(hitBins3d, sil.POnHull, random.NextFloat());
+                var picked = SampleHitBin3D(hitBins3d, sil.POnHull, random.NextFloat());
                 committedHits3D = TraceShot3D(shot.Target, picked.RayOriginWorld, picked.RayDirWorld, picked.RayMaxDist,
                     out hitPartIndex, out cell, out hitPointLocal, out committedHitShipLocal);
                 if (committedHits3D.Length == 0)
@@ -1848,21 +1848,54 @@ public static class FireControl
             var normaliser = PI * rCells * rCells;
 
             // Shares, computed once, across Core (part 0) and any articulated parts (parts 1..K).
-            List<(int PartIndex, int2 Cell, float Share)> covered = null;
+            List<(int PartIndex, int2 Cell, PartFace Face, float Share)> covered = null;
             var totalShare = 0f;
-            var coreDN = MathF.Abs(blastY - entity.Position.y);
-            if (radius > 0f && coreDN < radius)
+            if (radius > 0f)
             {
-                var coreEffRadius = coreDN > 0f ? MathF.Sqrt(radius * radius - coreDN * coreDN) : radius;
-                var coreEffRCells = coreEffRadius / cellSize;
-                var coords = shape.Coordinates;
-                for (var i = 0; i < coords.Length; i++)
+                var use3DCore = (hullData.CoreTwoSided || hullData.CoreBasis != null) &&
+                                entity.HitModel != null && entity.HitModel.Parts.Length > 0;
+                if (use3DCore)
                 {
-                    var overlap = CircleSquareOverlap(centre, coreEffRCells, coords[i]);
-                    if (overlap <= 0f) continue;
-                    var share = damage * overlap / normaliser;
-                    (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((0, coords[i], share));
-                    totalShare += share;
+                    var coreFrame = entity.HitModel.Parts[0].Frame;
+                    var coreLocal = GlbFrame.TransformPoint(blastWorld, entity.WorldToPart(0));
+                    var signedCoreDN = dot(coreLocal - coreFrame.Origin, coreFrame.Normal);
+                    var coreDN = MathF.Abs(signedCoreDN);
+                    if (coreDN < radius)
+                    {
+                        var coreFace = entity.Parts[0].IsTwoSided && signedCoreDN < 0f ? PartFace.Inner : PartFace.Outer;
+                        var coreEffRadius = coreDN > 0f ? MathF.Sqrt(radius * radius - coreDN * coreDN) : radius;
+                        var coreCentre = coreFrame.LocalPointToUV(coreLocal);
+                        var coreRCells = radius / coreFrame.CellSize;
+                        var coreEffRCells = coreEffRadius / coreFrame.CellSize;
+                        var coreNorm = PI * coreRCells * coreRCells;
+                        var coords = shape.Coordinates;
+                        for (var i = 0; i < coords.Length; i++)
+                        {
+                            var overlap = CircleSquareOverlap(coreCentre, coreEffRCells, coords[i]);
+                            if (overlap <= 0f) continue;
+                            var share = damage * overlap / coreNorm;
+                            (covered ??= new List<(int PartIndex, int2 Cell, PartFace Face, float Share)>()).Add((0, coords[i], coreFace, share));
+                            totalShare += share;
+                        }
+                    }
+                }
+                else
+                {
+                    var coreDN = MathF.Abs(blastY - entity.Position.y);
+                    if (coreDN < radius)
+                    {
+                        var coreEffRadius = coreDN > 0f ? MathF.Sqrt(radius * radius - coreDN * coreDN) : radius;
+                        var coreEffRCells = coreEffRadius / cellSize;
+                        var coords = shape.Coordinates;
+                        for (var i = 0; i < coords.Length; i++)
+                        {
+                            var overlap = CircleSquareOverlap(centre, coreEffRCells, coords[i]);
+                            if (overlap <= 0f) continue;
+                            var share = damage * overlap / normaliser;
+                            (covered ??= new List<(int PartIndex, int2 Cell, PartFace Face, float Share)>()).Add((0, coords[i], PartFace.Outer, share));
+                            totalShare += share;
+                        }
+                    }
                 }
             }
             if (radius > 0f && entity.Parts != null && entity.Parts.Length > 1 && entity.HitModel != null)
@@ -1874,8 +1907,10 @@ public static class FireControl
                     var pLocal = GlbFrame.TransformPoint(blastWorld, entity.WorldToPart(p));
                     // 3D normal distance from blast centre to this part's schematic plane: parts outside the
                     // blast sphere take zero damage, and off-plane parts intersect at the reduced sphere slice radius.
-                    var dN = MathF.Abs(dot(pLocal - frame.Origin, frame.Normal));
+                    var signedDN = dot(pLocal - frame.Origin, frame.Normal);
+                    var dN = MathF.Abs(signedDN);
                     if (dN >= radius) continue;
+                    var partFace = part.IsTwoSided && signedDN < 0f ? PartFace.Inner : PartFace.Outer;
                     var effRadius = MathF.Sqrt(radius * radius - dN * dN);
                     var pCentre = frame.LocalPointToUV(pLocal);
                     var pRCells = radius / frame.CellSize;
@@ -1887,7 +1922,7 @@ public static class FireControl
                         var overlap = CircleSquareOverlap(pCentre, pEffRCells, pCoords[i]);
                         if (overlap <= 0f) continue;
                         var share = damage * overlap / pNorm;
-                        (covered ??= new List<(int PartIndex, int2 Cell, float Share)>()).Add((p, pCoords[i], share));
+                        (covered ??= new List<(int PartIndex, int2 Cell, PartFace Face, float Share)>()).Add((p, pCoords[i], partFace, share));
                         totalShare += share;
                     }
                 }
@@ -1910,9 +1945,9 @@ public static class FireControl
 
             Dictionary<EquippedItem, List<float>> itemPools = null;
             var hullTotal = 0f;
-            foreach (var (partIndex, cell, share) in covered)
+            foreach (var (partIndex, cell, face, share) in covered)
             {
-                var postArmor = entity.ArmorAbsorb(partIndex, cell, share);
+                var postArmor = entity.ArmorAbsorb(partIndex, cell, share, face);
                 var item = entity.Parts[partIndex].GearOccupancy[cell.x, cell.y];
                 if (item == null) { hullTotal += postArmor; continue; }
                 itemPools ??= new Dictionary<EquippedItem, List<float>>();
@@ -2553,7 +2588,7 @@ public static class FireControl
         return count;
     }
 
-    private static PresentedHitBin3D DrawHitBin3D(List<PresentedHitBin3D> bins, float totalWeight, float u)
+    private static PresentedHitBin3D SampleHitBin3D(List<PresentedHitBin3D> bins, float totalWeight, float u)
     {
         var target = u * totalWeight;
         var cumulative = 0f;
@@ -2675,13 +2710,14 @@ public static class FireControl
             segCells.Clear();
             pv.Frame.WalkSegmentCells(entryHit.LocalPoint, exitHit.LocalPoint, target.Parts[p].Shape, segCells);
 
+            var face = pv.IsTwoSided && dot(localDir, pv.Frame.Normal) > 0f ? PartFace.Inner : PartFace.Outer;
             var spanT = max(0f, exitHit.T - entryHit.T);
             for (var i = 0; i < segCells.Count; i++)
             {
                 var sc = segCells[i];
                 var tEnter = entryHit.T + sc.TEntry * spanT;
                 var tExit = entryHit.T + sc.TExit * spanT;
-                rawEntries.Add(new CommittedHit3D(p, sc.Cell, tEnter, tExit, null));
+                rawEntries.Add(new CommittedHit3D(p, sc.Cell, tEnter, tExit, null, face));
             }
 
             if (entryHit.T < bestT && segCells.Count > 0)
@@ -2724,7 +2760,10 @@ public static class FireControl
                     break;
                 }
             }
-            rawEntries.Add(new CommittedHit3D(mv.PartIndex, hitCell, entryHit.T, exitHit.T, mountedItem));
+            var mountFace = mv.PartIndex >= 0 && mv.PartIndex < hitModel.Parts.Length && hitModel.Parts[mv.PartIndex].IsTwoSided
+                ? mv.Face
+                : PartFace.Outer;
+            rawEntries.Add(new CommittedHit3D(mv.PartIndex, hitCell, entryHit.T, exitHit.T, mountedItem, mountFace));
 
             if (entryHit.T < bestT)
             {
@@ -2760,7 +2799,7 @@ public static class FireControl
                 if (dedup[existingIdx].DirectItem == null && e.DirectItem != null)
                 {
                     var prev = dedup[existingIdx];
-                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem);
+                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem, e.Face);
                 }
                 continue;
             }
@@ -2788,7 +2827,7 @@ public static class FireControl
             if (i > 0 && (h.Entry - firstEntry) / cellSize >= penetration)
                 break;
 
-            rem = target.ArmorAbsorb(h.PartIndex, h.Cell, rem);
+            rem = target.ArmorAbsorb(h.PartIndex, h.Cell, rem, h.Face);
             if (rem <= 0f) break;
 
             var item = h.DirectItem ?? target.Parts[h.PartIndex].GearOccupancy[h.Cell.x, h.Cell.y];
@@ -2913,7 +2952,7 @@ public static class FireControl
                     break;
                 }
                 var h = lanes[li][pointer[li]];
-                rem[li] = target.ArmorAbsorb(h.PartIndex, h.Cell, rem[li]);
+                rem[li] = target.ArmorAbsorb(h.PartIndex, h.Cell, rem[li], h.Face);
                 moved = true;
                 if (rem[li] <= 0f)
                 {
@@ -3445,14 +3484,16 @@ internal readonly struct CommittedHit3D
     public readonly float Entry;
     public readonly float Exit;
     public readonly EquippedItem DirectItem;
+    public readonly PartFace Face;
 
-    public CommittedHit3D(int partIndex, int2 cell, float entry, float exit, EquippedItem directItem)
+    public CommittedHit3D(int partIndex, int2 cell, float entry, float exit, EquippedItem directItem, PartFace face = PartFace.Outer)
     {
         PartIndex = partIndex;
         Cell = cell;
         Entry = entry;
         Exit = exit;
         DirectItem = directItem;
+        Face = face;
     }
 }
 
