@@ -214,11 +214,11 @@ public class PlanetObject : MonoBehaviour
                     int c = a + stride + 1;
                     int d = a + stride;
                     indices[iOffset++] = a;
-                    indices[iOffset++] = c;
                     indices[iOffset++] = b;
-                    indices[iOffset++] = a;
-                    indices[iOffset++] = d;
                     indices[iOffset++] = c;
+                    indices[iOffset++] = a;
+                    indices[iOffset++] = c;
+                    indices[iOffset++] = d;
                 }
             }
         }
