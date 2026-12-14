@@ -92,6 +92,10 @@ public class Zone
     public Subject<ContactEvent> Contacted = new Subject<ContactEvent>();
     // Published by FireControl.Extract and TryPickUp once ore or an item enters (or is offered to) a hold; read by presentations only.
     public Subject<CargoGain> CargoGained = new Subject<CargoGain>();
+    // Published by FireControl.DetonateAt once per area blast (covering mine detonations and fused blasts).
+    public Subject<(float2 center, float radius, float damage, DamageType damageType)> BlastDetonated = new Subject<(float2, float, float, DamageType)>();
+    // Published by CargoTransfer when units move or a give order closes cleanly.
+    public Subject<(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)> CargoTransferred = new Subject<(Entity, Entity, ItemData, int, GiveEnd?)>();
     private int _nextShotId;
     public int NextShotId() => ++_nextShotId;
 

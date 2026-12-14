@@ -1826,6 +1826,8 @@ public static class FireControl
 
     private static void DetonateAt(Zone zone, float2 worldPlanar, float? worldY, float radius, float damage, DamageType damageType, PendingShot? shot = null)
     {
+        zone.BlastDetonated.OnNext((worldPlanar, radius, damage, damageType));
+
         // No distance prefilter: RectDiskOverlap is the one decider of whether the disc touches a hull. A
         // prefilter measured from Position (the centre of mass) with the bounding box's half-diagonal is not a
         // bound on how far a hull's cells reach from it -- it culled real overlap on an L-shaped hull and on the

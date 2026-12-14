@@ -44,11 +44,20 @@ public class LockWeapon : InstantWeapon
     private LockWeaponData _data;
     private float _lock;
     private bool _locking;
+    private bool _wasLocked;
     private Entity _target;
 
     public event Action OnLocked;
     public event Action OnBeginLocking;
     public event Action OnLockLost;
+
+    public override void ResetEvents()
+    {
+        base.ResetEvents();
+        OnLocked = null;
+        OnBeginLocking = null;
+        OnLockLost = null;
+    }
 
     public float LockSpeed { get; private set; }
     public float SensorImpact { get; private set; }
@@ -91,7 +100,17 @@ public class LockWeapon : InstantWeapon
         var target = Entity.Target.Value.Entity;
         if (_target != target)
         {
-            _lock = 0;
+            if (_locking || _wasLocked || _lock > 0f)
+            {
+                _lock = 0;
+                _locking = false;
+                _wasLocked = false;
+                OnLockLost?.Invoke();
+            }
+            else
+            {
+                _lock = 0;
+            }
             _target = target;
         }
 
@@ -110,8 +129,39 @@ public class LockWeapon : InstantWeapon
                 _lock = saturate(_lock + pow(lerp, DirectionImpact) * dt * LockSpeed * pow(Entity.EntityInfoGathered[target], SensorImpact));
                 target.ReceivePaint(Entity, Item, PaintMode.Track, Lock);
                 Entity.Emit(Item, Range / InterceptFactor);
+                if (!_locking && _lock > 0f)
+                {
+                    _locking = true;
+                    OnBeginLocking?.Invoke();
+                }
+                if (!_wasLocked && IsLocked)
+                {
+                    _wasLocked = true;
+                    OnLocked?.Invoke();
+                }
             }
-            else _lock = saturate(_lock - dt * Decay);
+            else
+            {
+                _lock = saturate(_lock - dt * Decay);
+                if (_wasLocked && !IsLocked)
+                {
+                    _wasLocked = false;
+                    _locking = false;
+                    OnLockLost?.Invoke();
+                }
+                else if (_locking && _lock <= 0f)
+                {
+                    _locking = false;
+                    OnLockLost?.Invoke();
+                }
+            }
+        }
+        else if (_locking || _wasLocked || _lock > 0f)
+        {
+            _lock = 0;
+            _locking = false;
+            _wasLocked = false;
+            OnLockLost?.Invoke();
         }
 
         return base.Execute(dt);

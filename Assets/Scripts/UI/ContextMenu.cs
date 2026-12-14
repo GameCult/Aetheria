@@ -72,6 +72,7 @@ public class ContextMenu : MonoBehaviour
     {
         var optionButton = Instantiate(OptionPrefab, ContentRoot);
         optionButton.Label.text = text;
+        UiSfxBinder.AttachControl(optionButton.Button, clickCue: SfxCue.UiContextSelect, hoverCue: SfxCue.UiHover, bindButtonClick: true);
         optionButton.Button.onClick.AddListener(() =>
         {
             if(Parent!=null)
@@ -95,6 +96,7 @@ public class ContextMenu : MonoBehaviour
         _hasDropdown = true;
         var optionButton = Instantiate(OptionPrefab, ContentRoot);
         optionButton.Label.text = text;
+        UiSfxBinder.AttachControl(optionButton.Button, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
         optionButton.Hover.OnEnter += data =>
         {
             if (_currentDropdown != optionButton)
@@ -119,6 +121,7 @@ public class ContextMenu : MonoBehaviour
     public void Show()
     {
         gameObject.SetActive(true);
+        SfxHooks.EmitUi(SfxCue.UiContextOpen);
         var rect = transform as RectTransform;
         var pivot = rect.pivot;
         var canvas = Parent != null ? Parent.Canvas : Canvas;

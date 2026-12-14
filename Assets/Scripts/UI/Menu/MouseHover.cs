@@ -15,6 +15,8 @@ public class MouseHover : MonoBehaviour, IPointerEnterHandler, IPointerExitHandl
 
     public void OnPointerEnter(PointerEventData eventData)
     {
+        if (GetComponent<UiControlSfx>() == null)
+            SfxHooks.EmitUi(SfxCue.UiHover);
         OnEnter?.Invoke(eventData);
     }
 

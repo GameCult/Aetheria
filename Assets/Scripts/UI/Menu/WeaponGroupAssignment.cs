@@ -31,6 +31,7 @@ public class WeaponGroupAssignment : MonoBehaviour
             Groups.Add(group);
             group.Label.text = $"G{i+1}";
             group.Label.color = groupContainsItem() ? ActiveColor : InactiveColor;
+            UiSfxBinder.AttachControl(group.Button, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
             group.Button.onClick.AddListener(() =>
             {
                 if (groupContainsItem())
@@ -45,6 +46,7 @@ public class WeaponGroupAssignment : MonoBehaviour
                     item.Entity.WeaponGroups[i1].weapons.Add(weapon);
                     group.Label.color = ActiveColor;
                 }
+                SfxHooks.EmitUi(SfxCue.InventoryWeaponGroupAssign);
             });
             
             group.BeginDragTrigger.OnBeginDragAsObservable()

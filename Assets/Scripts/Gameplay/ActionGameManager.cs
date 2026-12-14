@@ -295,8 +295,12 @@ public class ActionGameManager : MonoBehaviour
         }
     }
 
+    private ZoneSfxObserver _zoneSfxObserver;
+
     private void OnDisable()
     {
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
         Input.Dispose();
         ConsoleController.ClearCommands();
         EntityInstance.ClearWeaponManagers();
@@ -379,7 +383,11 @@ public class ActionGameManager : MonoBehaviour
             if (scroll == 0 || !Flying) return;
             var was = _tactical.Tactical;
             _tactical.Scroll(-Mathf.Sign(scroll));
-            if (_tactical.Tactical != was) EnablePlayerInput();
+            if (_tactical.Tactical != was)
+            {
+                EnablePlayerInput();
+                SfxHooks.EmitUi(_tactical.Tactical ? SfxCue.TacticalViewEnter : SfxCue.TacticalViewExit);
+            }
         });
 
         Bind(Input.Global.ZoneMap, context =>
@@ -398,7 +406,7 @@ public class ActionGameManager : MonoBehaviour
             if (MainMenu.gameObject.activeSelf) return;
             if (CurrentEntity == null)
             {
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.JumpGateInteractFail);
                 Dialog.Clear();
                 Dialog.Title.text = "Can't undock. You dont have a ship!";
                 Dialog.Show();
@@ -423,6 +431,7 @@ public class ActionGameManager : MonoBehaviour
                         // The exit gate leads nowhere: TryWin consults RunGoal and ends the run when the gate is open.
                         if (!TryWin())
                         {
+                            SfxHooks.EmitUi(SfxCue.JumpGateLocked);
                             Dialog.Clear();
                             Dialog.Title.text = $"The exit gate is sealed. {RunGoal.Boss(Zone)?.Name ?? "Its guardian"} holds it shut.";
                             Dialog.Show();
@@ -455,11 +464,10 @@ public class ActionGameManager : MonoBehaviour
         });
 
         // The switches and the ping are presses on the entity's command, flipped at the next step.
+        // Outcomes emit through ZoneSfxObserver so simulation remains the single authority.
         Bind(Input.Player.OverrideShutdown, context => CurrentEntity.Command.ToggleOverrideShutdown());
         Bind(Input.Player.Ping, context => CurrentEntity.Command.Ping());
-        // TODO: SFX: Success/Fail
         Bind(Input.Player.ToggleHeatsinks, context => CurrentEntity.Command.ToggleHeatsinks());
-        // TODO: SFX: Success/Fail
         Bind(Input.Player.ToggleShield, context => CurrentEntity.Command.ToggleShield());
 
         // Flips the player's own stance on the current target between hostile and neutral. Going
@@ -473,15 +481,15 @@ public class ActionGameManager : MonoBehaviour
         // The reticle, nearest, next and previous presses each command a verb; the applier chooses through Entity at the
         // next step (mining target-queries cut): the rule lives with the entity, so the player, the test agent and any
         // director pick alike.
-        Bind(Input.Player.TargetReticle, context => CurrentEntity.Command.Verb(TargetVerb.UnderReticle));
-        Bind(Input.Player.TargetNearest, context => CurrentEntity.Command.Verb(TargetVerb.NearestEnemy));
-        Bind(Input.Player.TargetNext, context => CurrentEntity.Command.Verb(TargetVerb.Next));
-        Bind(Input.Player.TargetPrevious, context => CurrentEntity.Command.Verb(TargetVerb.Previous));
+        Bind(Input.Player.TargetReticle, context => { CurrentEntity.Command.Verb(TargetVerb.UnderReticle); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetNearest, context => { CurrentEntity.Command.Verb(TargetVerb.NearestEnemy); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetNext, context => { CurrentEntity.Command.Verb(TargetVerb.Next); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetPrevious, context => { CurrentEntity.Command.Verb(TargetVerb.Previous); SfxHooks.EmitUi(SfxCue.UiClick); });
 
         // Cut 2 (docs/fire-control-cut.md): steps the aim through the target's schematic rows -- every mount this ship
         // has located, empty or not, minus the ones it saw destroyed. Decides nothing: the entity owns the cycle, applied at
         // the next step.
-        Bind(Input.Player.CycleTargetItem, context => CurrentEntity.Command.CycleAim());
+        Bind(Input.Player.CycleTargetItem, context => { CurrentEntity.Command.CycleAim(); SfxHooks.EmitUi(SfxCue.UiClick); });
 
         // The tractor is held while its key is: a press and a release each set it. It is not polled, so a key already down when the
         // flight view returns does nothing until it is pressed again, as with fire; Update releases it while the view is tactical.
@@ -865,6 +873,9 @@ public class ActionGameManager : MonoBehaviour
         }
         
         ZoneRenderer.LoadZone(Zone);
+
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = new ZoneSfxObserver(Zone, SfxHooks.Sink, () => CurrentEntity, entity => DrawsAt(entity) || entity == CurrentEntity);
         
         if (CurrentEntity != null)
         {
@@ -882,6 +893,7 @@ public class ActionGameManager : MonoBehaviour
             _paused = false;
             menu.SetActive(false);
             UiRoot.SetActive(true);
+            SfxHooks.EmitUi(SfxCue.UiMenuClose);
             if (!_menuShown)
             {
                 EnablePlayerInput();
@@ -894,6 +906,7 @@ public class ActionGameManager : MonoBehaviour
             _paused = true;
             menu.SetActive(true);
             UiRoot.SetActive(false);
+            SfxHooks.EmitUi(SfxCue.UiMenuOpen);
             _menuShown = Menu.gameObject.activeSelf;
             if (!_menuShown) DisablePlayerInput();
         }
@@ -988,6 +1001,7 @@ public class ActionGameManager : MonoBehaviour
         Credits = staged.Credits;
         SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
         BindToEntity(staged.Player);
+        SfxHooks.EmitAlert(SfxCue.RunStart);
     }
 
     public void Dock()
@@ -1005,12 +1019,11 @@ public class ActionGameManager : MonoBehaviour
                     {
                         UnbindEntity();
                         DoDock(entity, bay);
-                        // TODO: SFX: Docking
-                        //AkSoundEngine.PostEvent("Dock", gameObject);
                         return;
                     }
                 }
             }
+            SfxHooks.EmitUi(SfxCue.DockFail);
         }
     }
 
@@ -1054,7 +1067,7 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing cockpit component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.GetBehavior<Thruster>() == null)
             {
@@ -1062,7 +1075,7 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing thruster component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.GetBehavior<Reactor>() == null)
             {
@@ -1070,19 +1083,18 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing reactor component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.Parent.TryUndock(ship))
             {
                 BindToEntity(ship);
-                // TODO: SFX: Undock
             }
             else
             {
                 Dialog.Title.text = "Can't undock. Must empty docking bay!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
         }
     }
@@ -1416,6 +1428,8 @@ public class ActionGameManager : MonoBehaviour
     // The one way a run ends, won or lost: the run is cleared and the main menu returns.
     private void EndRun()
     {
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
         UnbindEntity();
         CurrentEntity = null;
         MainMenu.gameObject.SetActive(true);
@@ -1431,6 +1445,7 @@ public class ActionGameManager : MonoBehaviour
     private bool TryWin()
     {
         if (!RunGoal.ExitOpen(Zone)) return false;
+        SfxHooks.EmitAlert(SfxCue.RunVictory);
         EndRun();
         Dialog.Clear();
         Dialog.Title.text = "You have escaped the Terminus. This was the demo; the whole of it is yet to come.";
@@ -1442,6 +1457,7 @@ public class ActionGameManager : MonoBehaviour
     private void Die(CauseOfDeath cause)
     {
         var deathTime = Time.time;
+        SfxHooks.EmitAlert(SfxCue.RunDefeat);
         EndRun();
         Observable.EveryUpdate()
             .TakeWhile(_ => Time.time - deathTime < DeathPostTransitionTime)
@@ -1623,6 +1639,7 @@ public class ActionGameManager : MonoBehaviour
         {
             if (Zone != steppedZone) return;
             RegionClock.Step(steppedZone, delta);
+            _zoneSfxObserver?.SampleState();
             // A warning lives one tick, so sweeps are collected per tick, never read per frame.
             if (CurrentEntity != null && CurrentEntity.Zone == steppedZone)
                 foreach (var warning in CurrentEntity.IncomingPaints)

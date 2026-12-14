@@ -300,15 +300,17 @@ public class TradeMenu : MonoBehaviour
         // A commodity stack sells by what the station wants and as far as its bays hold (StationServices.TrySellPart).
         if (item is ICommodityStack stack)
         {
-            Report(StationServices.TrySellPart(_targetCargo, GameManager.DockedEntity, stack, ref GameManager.Credits), GameManager.ItemManager.Title(item));
+            Report(StationServices.TrySellPart(_targetCargo, GameManager.DockedEntity, stack, ref GameManager.Credits), GameManager.ItemManager.Title(item), SfxCue.StationSell);
             return;
         }
         if (StationServices.TrySell(_targetCargo, GameManager.DockedEntity, item, ref GameManager.Credits))
         {
+            SfxHooks.EmitUi(SfxCue.StationSell);
             UpdateCreditsLabel();
             Populate();
             return;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = "Unable to sell: Station Cargo Full!";
         Dialog.Show();
@@ -316,10 +318,12 @@ public class TradeMenu : MonoBehaviour
     }
 
     // Refreshes the menu after a commodity sale and says what happened when the station took less than was offered.
-    private void Report(SaleResult result, string good)
+    private void Report(SaleResult result, string good, SfxCue successCue)
     {
         UpdateCreditsLabel();
         Populate();
+        if (result.Sold > 0) SfxHooks.EmitUi(successCue);
+        else SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         if (result.Refusal == SaleRefusal.None) return;
         Dialog.Clear();
         Dialog.Title.text = result.Refusal == SaleRefusal.NotWanted
@@ -331,7 +335,7 @@ public class TradeMenu : MonoBehaviour
 
     // Sells every mined stack of the player's ships' bays the station wants in one step, as far as its bays hold them.
     private void SellOre() =>
-        Report(StationServices.TrySellOre(PlayerBays(), GameManager.DockedEntity, ref GameManager.Credits), "ore");
+        Report(StationServices.TrySellOre(PlayerBays(), GameManager.DockedEntity, ref GameManager.Credits), "ore", SfxCue.StationSellOre);
 
     private IEnumerable<EquippedCargoBay> PlayerBays() =>
         GameManager.CurrentEntity.Parent.Children.Where(e => e is Ship {IsPlayerShip: true}).SelectMany(s => s.CargoBays);
@@ -340,9 +344,11 @@ public class TradeMenu : MonoBehaviour
     {
         if (StationServices.TryRepair(GameManager.CurrentEntity, ref GameManager.Credits))
         {
+            SfxHooks.EmitUi(SfxCue.StationRepair);
             UpdateCreditsLabel();
             return;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = "Unable to repair: Insufficient Credits!";
         Dialog.Show();
@@ -376,9 +382,11 @@ public class TradeMenu : MonoBehaviour
     {
         if (result == BuyResult.Bought)
         {
+            SfxHooks.EmitUi(SfxCue.StationBuy);
             UpdateCreditsLabel();
             return true;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = result == BuyResult.NoRoom
             ? "Unable to buy: Insufficient Cargo Space!"
@@ -390,6 +398,7 @@ public class TradeMenu : MonoBehaviour
 
     void Start()
     {
+        UiSfxBinder.BindTree(this);
         FoldoutButton.onClick.AddListener(() =>
         {
             ContextMenu.Clear();

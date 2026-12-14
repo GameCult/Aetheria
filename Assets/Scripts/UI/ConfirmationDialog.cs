@@ -27,6 +27,8 @@ public class ConfirmationDialog : PropertiesPanel
 
     private void Start()
     {
+        UiSfxBinder.AttachControl(Cancel, clickCue: SfxCue.UiConfirmCancel, hoverCue: SfxCue.UiHover, bindButtonClick: true);
+        UiSfxBinder.AttachControl(Confirm, clickCue: SfxCue.UiConfirmAccept, hoverCue: SfxCue.UiHover, bindButtonClick: true);
         Cancel.onClick.AddListener(() => End());
         Confirm.onClick.AddListener(() => End(true));
         if (CancelClickCatcher != null)
@@ -60,6 +62,7 @@ public class ConfirmationDialog : PropertiesPanel
     public void Show(Action onConfirm = null, Action onCancel = null, string confirmText = "OK", string cancelText = "Cancel")
     {
         gameObject.SetActive(true);
+        SfxHooks.EmitUi(SfxCue.UiConfirmOpen);
         
         _onConfirm = onConfirm;
         Confirm.gameObject.SetActive(onConfirm!=null);

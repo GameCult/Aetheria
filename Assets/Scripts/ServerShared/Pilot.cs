@@ -4,6 +4,7 @@
 
 using System.Collections.Generic;
 using CultMath;
+using UniRx;
 
 // A turn demand as a pilot commands it: a rate, or a heading resolved against the hull's facing when it is applied, so a
 // held heading keeps steering as the hull turns.
@@ -161,6 +162,8 @@ public static class PilotApplier
         for (var i = 0; i < command.HeatsinkToggles; i++) entity.HeatsinksEnabled = !entity.HeatsinksEnabled;
         if (entity.Shield != null)
             for (var i = 0; i < command.ShieldToggles; i++) entity.Shield.Item.Enabled.Value = !entity.Shield.Item.Enabled.Value;
+        else if (command.ShieldToggles > 0)
+            entity.ShieldToggleFailed.OnNext(Unit.Default);
         for (var i = 0; i < command.Pings; i++) entity.Sensor?.Ping();
         foreach (var hail in command.Hails) entity.SetMessage(hail);
         foreach (var consumable in command.Uses) entity.TryActivateConsumable(consumable);

@@ -54,6 +54,7 @@ public class MainMenu : MonoBehaviour
 
         _currentMenu.panel.gameObject.SetActive(false);
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
+        UiSfxBinder.BindTree(this);
         
         ShowMain();
         Fade(true);
@@ -92,6 +93,7 @@ public class MainMenu : MonoBehaviour
         _fading = true;
         _fadeLerp = 0;
         _fadeFromRight = fromRight;
+        SfxHooks.EmitUi(SfxCue.UiTabSwitch);
     }
 
     private static bool _exclusionsShown;

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using MessagePack;
 using Newtonsoft.Json;
 using CultMath;
@@ -69,6 +70,9 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     // from near-empty. Zeroing it makes RestoreDuration mean the same thing every time a shield breaks,
     // regardless of how close to full it was when the hit that broke it landed.
     public bool Broken { get; private set; }
+
+    public event Action OnBroken;
+    public event Action OnRestored;
 
     private ShieldData _data;
 
@@ -148,7 +152,11 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         RefreshReserve();
         _reserve.AddCharge(_reserve.RequestedFill(dt) * Item.PowerSupply);
         // Restored to full on the restore duration: back up.
-        if (Broken && _reserve.Charge >= _reserve.Capacity - .01f) Broken = false;
+        if (Broken && _reserve.Charge >= _reserve.Capacity - .01f)
+        {
+            Broken = false;
+            OnRestored?.Invoke();
+        }
     }
 
     // Cut 4 (docs/stats-and-power-cut.md, Cut 4): a hit taken, not a chosen activation, drawing from the
@@ -181,6 +189,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         if (Item == null || Broken) return;
         Broken = true;
         _reserve.AddCharge(-_reserve.Charge); // emptied by the break, not left at its pre-hit charge
+        OnBroken?.Invoke();
     }
 
     public void TakeHit(DamageType type, float damage)

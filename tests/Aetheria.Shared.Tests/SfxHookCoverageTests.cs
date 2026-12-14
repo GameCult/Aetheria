@@ -1,0 +1,1035 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using CultMath;
+using GameCult.Caching;
+using UniRx;
+using Xunit;
+using static CultMath.math;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
+using int2 = CultMath.int2;
+
+public sealed class SfxHookCoverageTests : IDisposable
+{
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-sfx-");
+
+    public void Dispose() => _temp.Dispose();
+
+    private sealed class RecordingSink : ISfxSink
+    {
+        public readonly List<SfxEvent> Events = new List<SfxEvent>();
+        public FlightSfxState LastFlight { get; private set; }
+
+        public void Emit(in SfxEvent sfx) => Events.Add(sfx);
+        public void UpdateFlight(in FlightSfxState state) => LastFlight = state;
+
+        public bool Has(SfxCue cue) => Events.Any(e => e.Cue == cue);
+        public int Count(SfxCue cue) => Events.Count(e => e.Cue == cue);
+        public void Clear() => Events.Clear();
+    }
+
+    private static T Thermal<T>(T gear) where T : EquippableItemData
+    {
+        gear.MinimumTemperature = 0;
+        gear.MaximumTemperature = 1000;
+        gear.OptimalTemperature = 280;
+        gear.PlateauWidth = 400;
+        return gear;
+    }
+
+    private static PerformanceStat Const(float v) => new PerformanceStat { Min = v, Max = v };
+
+    private static Shape Solid(int w, int h)
+    {
+        var s = new Shape(w, h);
+        foreach (var c in s.AllCoordinates) s[c] = true;
+        return s;
+    }
+
+    private static EquippableItem Mint(CultCache cache, ItemManager items, EquippableItemData data) =>
+        new EquippableItem
+        {
+            Data = cache.RefOf<ItemData>(data),
+            Durability = data.Durability,
+            Lot = items.Lots.Add(new Lot
+            {
+                Design = cache.RefOf<ItemData>(data),
+                Origin = new Attributed(),
+                Quality = 0.5f,
+                Roles = new List<RoleFill>()
+            })
+        };
+
+    private CultCache OpenCatalog(string name, bool withRun = false)
+    {
+        var catalogPath = Path.Combine(_temp.Path, $"{name}.cc");
+        var cache = withRun
+            ? AetheriaStores.Open(catalogPath, runPath: Path.Combine(_temp.Path, $"{name}.run.cc"), catalogWritable: true)
+            : AetheriaStores.Open(catalogPath, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        return cache;
+    }
+
+    private static Ship CreateShip(CultCache cache, ItemManager items, Zone zone, HullData hull, bool isPlayer = true)
+    {
+        var ship = new Ship(items, zone, Mint(cache, items, hull), new EntitySettings()) { IsPlayerShip = isPlayer, Direction = float2(0, 1) };
+        return ship;
+    }
+
+    [Fact]
+    public void WeaponFireClassificationCoversEveryWeaponType()
+    {
+        Assert.Equal(SfxCue.WeaponFireLaserPulse, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.Laser));
+        Assert.Equal(SfxCue.WeaponFireRailgun, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.ElectromagneticallyPropelled));
+        Assert.Equal(SfxCue.WeaponFireAutocannon, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.ExplosivelyPropelled));
+        Assert.Equal(SfxCue.WeaponFireLightningArc, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.Electrostatic));
+        Assert.Equal(SfxCue.WeaponFireParticleJet, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.ParticleProjection));
+        Assert.Equal(SfxCue.WeaponFireParticleJet, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.Jet));
+        Assert.Equal(SfxCue.WeaponFireMissile, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.Missile));
+        Assert.Equal(SfxCue.WeaponFireMicroMissile, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.MicroMissile));
+        Assert.Equal(SfxCue.WeaponFireSplitMissile, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.SplitMissile));
+        Assert.Equal(SfxCue.WeaponLayMine, ZoneSfxObserver.ClassifyWeaponFire(null, WeaponType.Mine));
+    }
+
+    [Fact]
+    public void WeaponsReloadChargeBeamMineAndBlastsEmitTypedCues()
+    {
+        using var cache = OpenCatalog("weapons");
+        var hull = new HullData
+        {
+            Name = "Hull",
+            HullType = HullType.Ship,
+            Shape = Solid(7, 7),
+            Durability = 200,
+            Mass = 1000,
+            Armor = 50,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Ballistic, Position = int2(1, 1), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(2, 1), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(3, 1), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Launcher, Position = int2(4, 1), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(1, 3), Shape = Solid(1, 1) },
+            }
+        };
+        var ammo = new SimpleCommodityData { Name = "Shell", Shape = Solid(1, 1), MaxStack = 100, Price = 1 };
+        var cargoBay = new CargoBayData { Name = "Bay", Shape = Solid(1, 1), InteriorShape = Solid(3, 3), Durability = 10 };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(5000f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        cache.Upsert(ammo);
+        cache.Upsert(cargoBay);
+        cache.Upsert(reactor);
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var cannonData = Thermal(new WeaponItemData
+        {
+            Name = "Cannon",
+            Hardpoint = HardpointType.Ballistic,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ExplosivelyPropelled,
+            WeaponFireTypes = WeaponFireType.Direct,
+            Behaviors = new List<BehaviorData>
+            {
+                new InstantWeaponData
+                {
+                    DamageType = DamageType.Kinetic,
+                    Damage = Const(10f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    Cooldown = Const(0.15f),
+                    Count = Const(1f),
+                    BurstTime = Const(0.01f),
+                    Energy = Const(1f),
+                    Heat = Const(0f),
+                    Velocity = Const(100f),
+                    AmmoType = cache.RefOf<SimpleCommodityData>(ammo),
+                    MagazineSize = 2,
+                    ReloadTime = 0.2f
+                }
+            }
+        });
+        var chargedData = Thermal(new WeaponItemData
+        {
+            Name = "Rail",
+            Hardpoint = HardpointType.Energy,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ElectromagneticallyPropelled,
+            WeaponFireTypes = WeaponFireType.Charged,
+            Behaviors = new List<BehaviorData>
+            {
+                new ChargedWeaponData
+                {
+                    DamageType = DamageType.Kinetic,
+                    Damage = Const(20f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    Cooldown = Const(0.2f),
+                    Count = Const(1f),
+                    BurstTime = Const(0.01f),
+                    Energy = Const(1f),
+                    Heat = Const(0f),
+                    Velocity = Const(0f),
+                    ChargeTime = Const(0.2f),
+                    ChargeEnergy = Const(10f),
+                    ChargeHeat = Const(0f),
+                    CanFireEarly = false,
+                    FailureCharge = 1.5f,
+                    FailureDamage = 1f
+                }
+            }
+        });
+        var beamData = Thermal(new WeaponItemData
+        {
+            Name = "Beam",
+            Hardpoint = HardpointType.Energy,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.Laser,
+            WeaponFireTypes = WeaponFireType.Continuous,
+            Behaviors = new List<BehaviorData>
+            {
+                new ConstantWeaponData
+                {
+                    DamageType = DamageType.Optical,
+                    Damage = Const(10f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    Energy = Const(1f),
+                    Heat = Const(0f),
+                    Velocity = Const(0f)
+                }
+            }
+        });
+        var mineData = Thermal(new WeaponItemData
+        {
+            Name = "Miner",
+            Hardpoint = HardpointType.Launcher,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.Mine,
+            Fuse = WeaponFuse.Proximity,
+            BlastRadius = 15f,
+            Behaviors = new List<BehaviorData>
+            {
+                new MineLayerData
+                {
+                    DamageType = DamageType.Kinetic,
+                    Damage = Const(25f),
+                    Range = Const(200f),
+                    Cooldown = Const(0.2f),
+                    Count = Const(1f),
+                    BurstTime = Const(0.01f),
+                    Energy = Const(1f),
+                    Heat = Const(0f),
+                    ArmingDelay = 0.05f,
+                    FuseDelay = 0.05f,
+                    Lifetime = 0.15f
+                }
+            }
+        });
+        cache.Upsert(cannonData);
+        cache.Upsert(chargedData);
+        cache.Upsert(beamData);
+        cache.Upsert(mineData);
+        cache.FlushAsync().Wait();
+
+        var settings = TestCatalog.TestSettings(s => s.BeamResolveInterval = 0.05f);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Arena" }, null);
+
+        var shooter = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var target = CreateShip(cache, items, zone, hull, isPlayer: false);
+        target.Position = float3(0, 0, 20);
+        shooter.SetIff(target, true);
+
+        Assert.True(shooter.TryEquip(Mint(cache, items, reactor), 0, int2(1, 3)));
+        Assert.True(shooter.TryEquip(Mint(cache, items, cannonData), 0, int2(1, 1)));
+        Assert.True(shooter.TryEquip(Mint(cache, items, chargedData), 0, int2(2, 1)));
+        Assert.True(shooter.TryEquip(Mint(cache, items, beamData), 0, int2(3, 1)));
+        Assert.True(shooter.TryEquip(Mint(cache, items, mineData), 0, int2(4, 1)));
+        var bay = new EquippedCargoBay(items, Mint(cache, items, cargoBay), int2(5, 5), shooter, "b0");
+        bay.TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ammo), Quantity = 5 }, int2(0, 0));
+        shooter.CargoBays.Add(bay);
+
+        zone.Admit(shooter, piloted: false);
+        zone.Admit(target, piloted: false);
+        shooter.VisibleEntities.Add(target);
+        shooter.Aim = float3(0, 0, 1);
+        shooter.SetTarget(target);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => shooter, _ => true);
+
+        // Prime capacitors
+        for (var i = 0; i < 5; i++) { zone.Update(0.1f); observer.SampleState(); }
+
+        var cannon = shooter.Weapons.OfType<InstantWeapon>().First(w => w.Item.Data == cannonData);
+        var rail = shooter.Weapons.OfType<ChargedWeapon>().First();
+        var beam = shooter.Weapons.OfType<ConstantWeapon>().First();
+        var mineLayer = shooter.Weapons.OfType<InstantWeapon>().First(w => FireControl.IsMineLayer(w));
+
+        // 1. Autocannon fire -> cooldown ready (shot 1 of 2), then empty bay so shot 2 leaves mag at 0,
+        //    restock bay and pull trigger -> OnReloadBegin -> OnReloadComplete.
+        cannon.Activate();
+        zone.Update(0.05f);
+        cannon.Deactivate();
+        for (var i = 0; i < 6; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.WeaponFireAutocannon));
+        Assert.True(sink.Has(SfxCue.WeaponCooldownReady));
+
+        // Remove reserve ammo so shot 2's countdown cannot auto-reload; mag stays at 0.
+        var reserveStack = bay.Cargo.Keys.OfType<SimpleCommodity>().First();
+        bay.Remove(reserveStack, reserveStack.Quantity);
+        cannon.Activate();
+        zone.Update(0.05f);
+        cannon.Deactivate();
+        for (var i = 0; i < 8; i++) zone.Update(0.05f);
+        Assert.Equal(0, cannon.Ammo);
+
+        // Restock reserve ammo and pull trigger -> triggers UseAmmo's OnReloadBegin -> FinishCountdown's OnReloadComplete.
+        bay.TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ammo), Quantity = 5 }, int2(0, 0));
+        cannon.Activate();
+        zone.Update(0.05f);
+        cannon.Deactivate();
+        for (var i = 0; i < 10; i++) zone.Update(0.05f);
+
+        Assert.True(sink.Has(SfxCue.WeaponReloadStart));
+        Assert.True(sink.Has(SfxCue.WeaponReloadComplete));
+
+        // 2. Charged weapon: charge start -> ready -> stop -> fire (hitscan) and charge failure
+        rail.Activate();
+        for (var i = 0; i < 5; i++) zone.Update(0.05f); // charge > 1
+        rail.Deactivate();
+        zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.WeaponChargeStart));
+        Assert.True(sink.Has(SfxCue.WeaponChargeReady));
+        Assert.True(sink.Has(SfxCue.WeaponChargeStop));
+        Assert.True(sink.Has(SfxCue.WeaponFireRailgun));
+
+        // Let cooldown finish then overcharge to FailureCharge
+        for (var i = 0; i < 10; i++) zone.Update(0.05f);
+        rail.Activate();
+        for (var i = 0; i < 10; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.WeaponChargeFailed));
+
+        // 3. Beam weapon: start -> tick -> stop
+        beam.Activate();
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        beam.Deactivate();
+        zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.WeaponBeamStart));
+        Assert.True(sink.Has(SfxCue.WeaponBeamTick));
+        Assert.True(sink.Has(SfxCue.WeaponBeamStop));
+
+        // 4. Mine lay -> mine detonate
+        mineLayer.Activate();
+        zone.Update(0.05f);
+        mineLayer.Deactivate();
+        for (var i = 0; i < 10; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.WeaponLayMine));
+        Assert.True(sink.Has(SfxCue.MineDetonate));
+
+        // 5. General blast detonation (non-mine)
+        FireControl.Detonate(zone, float2(50, 50), 10f, 30f, DamageType.Thermal);
+        Assert.True(sink.Has(SfxCue.ImpactBlast));
+
+        // 6. Hitscan & Projectile impacts via ShotResolved
+        zone.ShotResolved.OnNext(new ShotOutcome { HitPartIndex = 0, Result = ShotResult.Hit, Target = target, ArrivalIn = 0f, DamageType = DamageType.Optical });
+        zone.ShotResolved.OnNext(new ShotOutcome { HitPartIndex = 0, Result = ShotResult.Hit, Target = target, ArrivalIn = 0.5f, DamageType = DamageType.Kinetic });
+        Assert.True(sink.Has(SfxCue.ImpactHitscan));
+        Assert.True(sink.Has(SfxCue.ImpactProjectile));
+    }
+
+    [Fact]
+    public void ShieldArmorItemWeaponAndShipDamageCuesFireFromRealPaths()
+    {
+        using var cache = OpenCatalog("defense");
+        var hull = new HullData
+        {
+            Name = "TwoSidedHull",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            CoreTwoSided = true,
+            Durability = 50,
+            Mass = 1000,
+            Armor = 5,
+            Parts = new List<HullPartData>
+            {
+                new HullPartData { Id = "petal_a", Shape = Solid(3, 3), Armor = 5, IsTwoSided = false }
+            },
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Shield, Position = int2(2, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Ballistic, Position = int2(3, 1), Shape = Solid(1, 1), FiringArc = 360 }
+            }
+        };
+        var reactor = new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        };
+        var shieldData = new GearData
+        {
+            Name = "Shield",
+            Hardpoint = HardpointType.Shield,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new ShieldData
+                {
+                    Efficiency = Const(10f),
+                    EnergyUsage = Const(1f),
+                    Capacity = Const(10f),
+                    RefillDuration = Const(0.2f),
+                    RestoreDuration = Const(0.2f)
+                }
+            }
+        };
+        var gunData = new WeaponItemData
+        {
+            Name = "Gun",
+            Hardpoint = HardpointType.Ballistic,
+            Shape = Solid(1, 1),
+            Durability = 5,
+            WeaponType = WeaponType.ExplosivelyPropelled,
+            Behaviors = new List<BehaviorData> { new InstantWeaponData { Damage = Const(5f), Cooldown = Const(0.5f), Count = Const(1f), BurstTime = Const(0.01f) } }
+        };
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(shieldData);
+        cache.Upsert(gunData);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(2u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test" }, null);
+
+        var ship = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(ship.TryEquip(Mint(cache, items, reactor), 0, int2(1, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, shieldData), 0, int2(2, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, gunData), 0, int2(3, 1)));
+        zone.Admit(ship, piloted: false);
+
+        var bareShip = CreateShip(cache, items, zone, hull, isPlayer: false);
+        zone.Admit(bareShip, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => ship, _ => true);
+
+        // Charge shield
+        for (var i = 0; i < 6; i++) zone.Update(0.05f);
+
+        // Shield toggle off & on
+        ship.Command.ToggleShield();
+        zone.Update(0.05f);
+        ship.Command.ToggleShield();
+        zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.ShieldToggleOff));
+        Assert.True(sink.Has(SfxCue.ShieldToggleOn));
+
+        // Shield toggle fail on ship without shield
+        using (var bareObs = new ZoneSfxObserver(zone, sink, () => bareShip, _ => true))
+        {
+            bareShip.Command.ToggleShield();
+            zone.Update(0.05f);
+        }
+        Assert.True(sink.Has(SfxCue.ShieldToggleFail));
+
+        // Shield absorb, break, restore
+        ship.Capabilities.PublishAbsorb(new AbsorbEvent(ship.Position, float3(0, 0, 1), 10f, DamageType.Optical, AbsorbLayer.Shield));
+        ship.Shield.Break();
+        for (var i = 0; i < 10; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.ShieldAbsorb));
+        Assert.True(sink.Has(SfxCue.ShieldBreak));
+        Assert.True(sink.Has(SfxCue.ShieldRestore));
+
+        // Outer, Inner, Petal armor hits + depletion
+        ship.ArmorAbsorb(0, int2(0, 0), 10f, PartFace.Outer);
+        ship.ArmorAbsorb(0, int2(0, 0), 10f, PartFace.Inner);
+        ship.ArmorAbsorb(1, int2(0, 0), 10f, PartFace.Outer);
+        Assert.True(sink.Has(SfxCue.ArmorHitOuter));
+        Assert.True(sink.Has(SfxCue.ArmorHitInner));
+        Assert.True(sink.Has(SfxCue.ArmorHitPetal));
+        Assert.True(sink.Has(SfxCue.ArmorDepleted));
+
+        // Item damage, item destroyed, weapon destroyed, ship destroyed
+        var gun = ship.Equipment.First(e => e.Data == gunData);
+        ship.ItemAbsorb(gun, new float[] { 2f });
+        ship.ItemAbsorb(gun, new float[] { 20f });
+        ship.DamageHull(500f);
+        Assert.True(sink.Has(SfxCue.ItemDamaged));
+        Assert.True(sink.Has(SfxCue.ItemDestroyed));
+        Assert.True(sink.Has(SfxCue.WeaponDestroyed));
+        Assert.True(sink.Has(SfxCue.ShipDestroyed));
+    }
+
+    [Fact]
+    public void FlightDockWormholeCargoMiningContactsAndTractorEmitCues()
+    {
+        using var cache = OpenCatalog("world");
+        var hull = new HullData
+        {
+            Name = "Skiff",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 50,
+            Mass = 1000
+        };
+        var stationHull = new HullData
+        {
+            Name = "Station",
+            HullType = HullType.Station,
+            Shape = Solid(5, 5),
+            Durability = 500,
+            Mass = 10000
+        };
+        var dockBayData = new DockingBayData { Name = "Dock", Shape = Solid(1, 1), InteriorShape = Solid(3, 3), MaxSize = int2(10, 10), Durability = 50 };
+        var cargoBayData = new CargoBayData { Name = "Bay", Shape = Solid(1, 1), InteriorShape = Solid(3, 3), Durability = 50 };
+        var oreData = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 100, Price = 5 };
+        cache.Upsert(hull);
+        cache.Upsert(stationHull);
+        cache.Upsert(dockBayData);
+        cache.Upsert(cargoBayData);
+        cache.Upsert(oreData);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(3u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "World" }, null);
+
+        var ship = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var peer = CreateShip(cache, items, zone, hull, isPlayer: false);
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull), default, new EntitySettings());
+        station.DockingBays.Add(new EquippedDockingBay(items, Mint(cache, items, dockBayData), int2(1, 1), station, "d0"));
+
+        var shipBay = new EquippedCargoBay(items, Mint(cache, items, cargoBayData), int2(1, 1), ship, "b0");
+        var peerBay = new EquippedCargoBay(items, Mint(cache, items, cargoBayData), int2(1, 1), peer, "b0");
+        var ore = new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 2 };
+        shipBay.TryStore(ore, int2(0, 0));
+        ship.CargoBays.Add(shipBay);
+        peer.CargoBays.Add(peerBay);
+
+        zone.Admit(ship, piloted: false);
+        zone.Admit(peer, piloted: false);
+        zone.Admit(station, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => ship, _ => true);
+
+        // Dock & Undock
+        var bay = station.TryDock(ship);
+        Assert.NotNull(bay);
+        Assert.True(station.TryUndock(ship));
+        Assert.True(sink.Has(SfxCue.DockSuccess));
+        Assert.True(sink.Has(SfxCue.UndockSuccess));
+
+        // Wormhole enter & exit
+        ship.EnterWormhole(float2(10, 0));
+        for (var i = 0; i < 5; i++) { zone.Update(0.5f); observer.SampleState(); }
+        ship.ExitWormhole(float2(10, 0), float2(1, 0));
+        for (var i = 0; i < 5; i++) { zone.Update(0.5f); observer.SampleState(); }
+        Assert.True(sink.Has(SfxCue.WormholeEnter));
+        Assert.True(sink.Has(SfxCue.WormholeExit));
+
+        // Tractor grab lifecycle
+        var bodyId = new FloatingBodyId(1);
+        ship.Capabilities.PublishGrab(new GrabEvent(bodyId, GrabPhase.Started, float3(1, 0, 0), 0.1f));
+        ship.Capabilities.PublishGrab(new GrabEvent(bodyId, GrabPhase.Pull, float3(1, 0, 0), 0.1f));
+        ship.Capabilities.PublishGrab(new GrabEvent(bodyId, GrabPhase.Completed, float3(1, 0, 0), 0f));
+        ship.Capabilities.PublishGrab(new GrabEvent(bodyId, GrabPhase.Cancelled, float3(1, 0, 0), 0f));
+        Assert.True(sink.Has(SfxCue.TractorGrabStart));
+        Assert.True(sink.Has(SfxCue.TractorGrabPull));
+        Assert.True(sink.Has(SfxCue.TractorGrabComplete));
+        Assert.True(sink.Has(SfxCue.TractorGrabCancel));
+
+        // Mining rock hit, ore extracted, pickup collected
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(float3(5, 0, 5), float3(0, 0, 1), 10f, DamageType.Optical, AbsorbLayer.Hull));
+        zone.CargoGained.OnNext(new CargoGain { Taker = ship, Design = cache.RefOf<ItemData>(oreData), Stored = 1, Kind = GainKind.Mined });
+        zone.CargoGained.OnNext(new CargoGain { Taker = ship, Design = cache.RefOf<ItemData>(oreData), Stored = 1, Kind = GainKind.Collected });
+        Assert.True(sink.Has(SfxCue.MiningRockHit));
+        Assert.True(sink.Has(SfxCue.OreExtracted));
+        Assert.True(sink.Has(SfxCue.PickupCollected));
+
+        // Cargo transfer complete
+        ship.Position = float3(0, 0, 0);
+        peer.Position = float3(1, 0, 0);
+        CargoTransfer.Begin(ship, new GiveOrder(peer, ore, 1));
+        CargoTransfer.Step(zone, 5f);
+        Assert.True(sink.Has(SfxCue.CargoTransferComplete));
+
+        // Hull collision
+        ship.Position = float3(0, 0, 0);
+        peer.Position = float3(1, 0, 0);
+        ship.Velocity = float2(5, 0);
+        peer.Velocity = float2(-5, 0);
+        Contacts.Step(zone);
+        Assert.True(sink.Has(SfxCue.HullCollision));
+
+        // FlightSfxState continuous sampling
+        ship.Command.Movement = float2(0, 1);
+        ship.Command.Turn = TurnCommand.OfRate(0.5f);
+        zone.Update(0.05f);
+        var flight = observer.SampleState();
+        Assert.True(flight.ThrustIntensity > 0.9f);
+        Assert.True(flight.RcsIntensity > 0.4f);
+    }
+
+    [Fact]
+    public void SensorsLockOnPaintsThermalPowerConsumablesAndObjectiveEmitCues()
+    {
+        using var cache = OpenCatalog("systems", withRun: true);
+        var hull = new HullData
+        {
+            Name = "Skiff",
+            HullType = HullType.Ship,
+            Shape = Solid(6, 6),
+            Durability = 100,
+            Mass = 1000,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Tool, Position = int2(2, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(3, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Launcher, Position = int2(4, 1), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.ControlModule, Position = int2(1, 2), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Tool, Position = int2(2, 2), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "SmallReactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(10f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var cap = Thermal(new GearData
+        {
+            Name = "Cap",
+            Hardpoint = HardpointType.Tool,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new CapacitorData { Capacity = Const(100f), Efficiency = Const(1f) } }
+        });
+        var drain = Thermal(new GearData
+        {
+            Name = "Drain",
+            Hardpoint = HardpointType.Tool,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new EnergyDrawData { EnergyDraw = Const(500f), PerSecond = true } }
+        });
+        var sensorData = Thermal(new GearData
+        {
+            Name = "Radar",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(10f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(10f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(200f),
+                    PingCooldown = Const(0.1f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        var lockLauncher = Thermal(new WeaponItemData
+        {
+            Name = "MissilePod",
+            Hardpoint = HardpointType.Launcher,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.Missile,
+            Behaviors = new List<BehaviorData>
+            {
+                new LockWeaponData
+                {
+                    Damage = Const(10f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    Cooldown = Const(0.5f),
+                    Count = Const(1f),
+                    BurstTime = Const(0.01f),
+                    LockSpeed = Const(5f),
+                    SensorImpact = Const(0f),
+                    LockAngle = Const(45f),
+                    DirectionImpact = Const(0f),
+                    Decay = Const(5f)
+                }
+            }
+        });
+        var cockpit = Thermal(new GearData
+        {
+            Name = "Cockpit",
+            Hardpoint = HardpointType.ControlModule,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new CockpitData() }
+        });
+        var cargoBayData = new CargoBayData { Name = "Bay", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), Durability = 50 };
+        var stim = new ConsumableItemData { Name = "Stim", Shape = Solid(1, 1), Duration = 0.1f, Stackable = false };
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(cap);
+        cache.Upsert(drain);
+        cache.Upsert(sensorData);
+        cache.Upsert(lockLauncher);
+        cache.Upsert(cockpit);
+        cache.Upsert(cargoBayData);
+        cache.Upsert(stim);
+        cache.FlushAsync().Wait();
+
+        var settings = TestCatalog.TestSettings(s =>
+        {
+            s.TargetDetectionInfoThreshold = 0.2f;
+            s.TargetInfoDecay = 0.1f;
+            s.SevereHeatstrokeRiskThreshold = 0.2f;
+            s.HypothermiaTemperature = 150f;
+            s.HypothermiaExponent = 1f;
+            s.HypothermiaMultiplier = 0.05f;
+            s.HeatstrokeTemperature = 400f;
+            s.HeatstrokeExponent = 1f;
+            s.HeatstrokeMultiplier = 0.05f;
+        });
+        var items = new ItemManager(4u, cache, new ProvenanceLedger(), settings, _ => { });
+        var savedZone = new SavedZone { Name = "Exit", AdjacentZones = new int[0], Factions = new int[0], Owner = -1 };
+        cache.Upsert(savedZone);
+        cache.FlushAsync().Wait();
+        var savedGame = new SavedGame
+        {
+            InfluenceScale = 1f,
+            Factions = new CultRecordRef<Faction>[0],
+            Relationships = new FactionRelationship[0],
+            Zones = new[] { cache.RefOf<SavedZone>(savedZone) },
+            DiscoveredZones = new[] { 0 },
+            VisitedZones = new[] { 0 },
+            HomeZones = new Dictionary<int, int>(),
+            BossZones = new Dictionary<int, int>(),
+            Entrance = 0,
+            Exit = 0
+        };
+        var galaxy = new Galaxy(cache, savedGame, _ => { });
+        var galaxyZone = galaxy.Exit;
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack { BossSpawned = true }, galaxyZone, galaxy);
+
+        var ship = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var enemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        enemy.IsBoss = true;
+        enemy.Position = float3(0, 0, 5000);
+
+        Assert.True(ship.TryEquip(Mint(cache, items, reactor), 0, int2(1, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, cap), 0, int2(2, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, sensorData), 0, int2(3, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, lockLauncher), 0, int2(4, 1)));
+        Assert.True(ship.TryEquip(Mint(cache, items, cockpit), 0, int2(1, 2)));
+        Assert.True(ship.TryEquip(Mint(cache, items, drain), 0, int2(2, 2)));
+
+        var bay = new EquippedCargoBay(items, Mint(cache, items, cargoBayData), int2(0, 3), ship, "b0");
+        bay.TryStore(new ConsumableItem
+        {
+            Data = cache.RefOf<ItemData>(stim),
+            Lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(stim), Origin = new Attributed(), Quality = 0.5f, Roles = new List<RoleFill>() })
+        }, int2(0, 0));
+        ship.CargoBays.Add(bay);
+
+        zone.Admit(ship, piloted: false);
+        zone.Admit(enemy, piloted: false);
+        ship.SetIff(enemy, true);
+        ship.Aim = float3(0, 0, 1);
+
+        // Start cockpit at comfortable temperature (300K) so the pilot stays alive until the thermal warning checks.
+        var initTemp = ship.Parts[0].Temperature;
+        for (var x = 0; x < initTemp.GetLength(0); x++)
+            for (var y = 0; y < initTemp.GetLength(1); y++)
+                initTemp[x, y] = 300f;
+
+        // Pre-charge capacitor above threshold before attaching observer so drain crosses CapacitorLow cleanly.
+        var drainItem = ship.Equipment.First(e => e.Data == drain);
+        drainItem.Enabled.Value = false;
+        zone.Update(0.05f);
+        ship.GetBehavior<Capacitor>().AddCharge(80f);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => ship, _ => true);
+
+        // Power brownout & Capacitor low (drain > reactor)
+        drainItem.Enabled.Value = true;
+        for (var i = 0; i < 6; i++) { zone.Update(0.1f); observer.SampleState(); }
+        Assert.True(sink.Has(SfxCue.PowerBrownout));
+        Assert.True(sink.Has(SfxCue.CapacitorLow));
+
+        // Turn off drain -> power restored
+        ship.Equipment.First(e => e.Data == drain).Enabled.Value = false;
+        zone.Update(0.1f);
+        observer.SampleState();
+        Assert.True(sink.Has(SfxCue.PowerRestored));
+
+        // Heatsinks & OverrideShutdown toggles
+        ship.Command.ToggleHeatsinks();
+        ship.Command.ToggleOverrideShutdown();
+        zone.Update(0.05f);
+        observer.SampleState();
+        ship.Command.ToggleHeatsinks();
+        ship.Command.ToggleOverrideShutdown();
+        zone.Update(0.05f);
+        observer.SampleState();
+        Assert.True(sink.Has(SfxCue.HeatsinksToggleOff));
+        Assert.True(sink.Has(SfxCue.HeatsinksToggleOn));
+        Assert.True(sink.Has(SfxCue.OverrideShutdownOn));
+        Assert.True(sink.Has(SfxCue.OverrideShutdownOff));
+
+        // Radar ping start & return + ContactDetected / ContactLost
+        enemy.Position = float3(0, 0, 30);
+        ship.Command.Ping();
+        for (var i = 0; i < 5; i++)
+        {
+            enemy.SetSignature(enemy, SignatureChannel.Reflection, 50f, null);
+            zone.Update(0.05f);
+            observer.SampleState();
+        }
+        Assert.True(sink.Has(SfxCue.RadarPingStart));
+        Assert.True(sink.Has(SfxCue.RadarPingReturn));
+        Assert.True(sink.Has(SfxCue.ContactDetected));
+
+        // LockOnBegin -> LockOnAcquired -> LockOnLost
+        ship.EntityInfoGathered[enemy] = 1f;
+        ship.SetTarget(enemy);
+        for (var i = 0; i < 8; i++) zone.Update(0.05f);
+        ship.Aim = float3(0, 0, -1); // aim away so lock decays / drops
+        for (var i = 0; i < 8; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.LockOnBegin));
+        Assert.True(sink.Has(SfxCue.LockOnAcquired));
+        Assert.True(sink.Has(SfxCue.LockOnLost));
+
+        // Incoming paints (Search, Track, Scan)
+        ship.ReceivePaint(enemy, ship.Equipment.First(), PaintMode.Search, 0f);
+        ship.ReceivePaint(enemy, ship.Equipment.First(), PaintMode.Track, 0.5f);
+        ship.ReceivePaint(enemy, ship.Equipment.First(), PaintMode.Scan, 0.5f);
+        ship.PublishInbox();
+        observer.SampleState();
+        Assert.True(sink.Has(SfxCue.IncomingSearchPaint));
+        Assert.True(sink.Has(SfxCue.IncomingLockWarning));
+        Assert.True(sink.Has(SfxCue.IncomingScanAlert));
+
+        // Consumable activated -> failed (empty cargo / non-stackable) -> expired
+        Assert.True(ship.TryActivateConsumable(stim));
+        Assert.False(ship.TryActivateConsumable(stim));
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.ConsumableActivated));
+        Assert.True(sink.Has(SfxCue.ConsumableFailed));
+        Assert.True(sink.Has(SfxCue.ConsumableExpired));
+
+        // Thermal shutdown & recovery on equipped item
+        var trackedItem = ship.Equipment.First(e => e.Data == reactor);
+        trackedItem.ThermalOnline.Value = false;
+        trackedItem.ThermalOnline.Value = true;
+        Assert.True(sink.Has(SfxCue.ItemOverheatShutdown));
+        Assert.True(sink.Has(SfxCue.ThermalRecovery));
+
+        // HypothermiaRisk bug pin: fires on cold cockpit temperature (Hypothermia, NOT Heatstroke!)
+        var coreTemp = ship.Parts[0].Temperature;
+        for (var x = 0; x < coreTemp.GetLength(0); x++)
+            for (var y = 0; y < coreTemp.GetLength(1); y++)
+                coreTemp[x, y] = 100f; // well below HypothermiaTemperature (250K)
+        Assert.Equal(0f, ship.Heatstroke);
+        for (var i = 0; i < 2; i++) zone.Update(0.05f);
+        Assert.True(ship.Hypothermia > settings.SevereHeatstrokeRiskThreshold);
+        Assert.True(sink.Has(SfxCue.HypothermiaWarning));
+
+        // HeatstrokeRisk
+        for (var x = 0; x < coreTemp.GetLength(0); x++)
+            for (var y = 0; y < coreTemp.GetLength(1); y++)
+                coreTemp[x, y] = 500f; // well above HeatstrokeTemperature (400K)
+        for (var i = 0; i < 2; i++) zone.Update(0.05f);
+        Assert.True(sink.Has(SfxCue.OverheatWarning));
+
+        // ContactLost & ObjectiveComplete when boss dies
+        enemy.DamageHull(500f);
+        zone.Remove(enemy);
+        observer.SampleState();
+        Assert.True(sink.Has(SfxCue.ContactLost));
+        Assert.True(sink.Has(SfxCue.ObjectiveComplete));
+    }
+
+    [Fact]
+    public void RefusedDiscreteAndChargedWeaponsEmitZeroSfxEvents()
+    {
+        using var cache = OpenCatalog("refused");
+        var hull = new HullData
+        {
+            Name = "Hull",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Ballistic, Position = int2(1, 0), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(2, 0), Shape = Solid(1, 1), FiringArc = 360 }
+            }
+        };
+        var reactor = new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(1000f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        };
+        // Fused weapons with BlastRadius > Range so FireControl.Refuses returns true (arming distance unreachable).
+        var refusedDiscrete = new WeaponItemData
+        {
+            Name = "RefusedGun",
+            Hardpoint = HardpointType.Ballistic,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ExplosivelyPropelled,
+            Fuse = WeaponFuse.Proximity,
+            BlastRadius = 100f,
+            Behaviors = new List<BehaviorData>
+            {
+                new InstantWeaponData { Damage = Const(10f), Range = Const(5f), Cooldown = Const(0.2f), Count = Const(1f), BurstTime = Const(0.01f), Energy = Const(1f) }
+            }
+        };
+        var refusedCharged = new WeaponItemData
+        {
+            Name = "RefusedRail",
+            Hardpoint = HardpointType.Energy,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ElectromagneticallyPropelled,
+            Fuse = WeaponFuse.Proximity,
+            BlastRadius = 100f,
+            Behaviors = new List<BehaviorData>
+            {
+                new ChargedWeaponData { Damage = Const(10f), Range = Const(5f), Cooldown = Const(0.2f), Count = Const(1f), BurstTime = Const(0.01f), Energy = Const(1f), ChargeTime = Const(0.2f), ChargeEnergy = Const(10f) }
+            }
+        };
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(refusedDiscrete);
+        cache.Upsert(refusedCharged);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(5u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Refused" }, null);
+
+        var ship = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(ship.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(ship.TryEquip(Mint(cache, items, refusedDiscrete), 0, int2(1, 0)));
+        Assert.True(ship.TryEquip(Mint(cache, items, refusedCharged), 0, int2(2, 0)));
+        zone.Admit(ship, piloted: false);
+        ship.Aim = float3(0, 0, 1);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => ship, _ => true);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        sink.Clear();
+
+        foreach (var w in ship.Weapons)
+        {
+            Assert.True(FireControl.Refuses(w, ship));
+            w.Activate();
+        }
+        for (var i = 0; i < 6; i++) zone.Update(0.05f);
+        foreach (var w in ship.Weapons) w.Deactivate();
+        zone.Update(0.05f);
+
+        Assert.Empty(sink.Events);
+    }
+
+    [Fact]
+    public void UnperceivedEnemyActionsAreFilteredOut()
+    {
+        using var cache = OpenCatalog("perception");
+        var hull = new HullData
+        {
+            Name = "Hull",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 50,
+            Mass = 1000,
+            Armor = 10,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Ballistic, Position = int2(1, 0), Shape = Solid(1, 1), FiringArc = 360 }
+            }
+        };
+        var reactor = new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        };
+        var gun = new WeaponItemData
+        {
+            Name = "Gun",
+            Hardpoint = HardpointType.Ballistic,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ExplosivelyPropelled,
+            Behaviors = new List<BehaviorData> { new InstantWeaponData { Damage = Const(5f), Range = Const(200f), Cooldown = Const(0.1f), Count = Const(1f), BurstTime = Const(0.01f), Energy = Const(1f) } }
+        };
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(gun);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(6u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Stealth" }, null);
+
+        var listener = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        unseenEnemy.Position = float3(500, 0, 500);
+        Assert.True(unseenEnemy.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(unseenEnemy.TryEquip(Mint(cache, items, gun), 0, int2(1, 0)));
+
+        zone.Admit(listener, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+
+        var sink = new RecordingSink();
+        // Default perception predicate: only listener + listener.VisibleEntities can be heard.
+        using var observer = new ZoneSfxObserver(zone, sink, () => listener);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        sink.Clear();
+
+        // Unseen enemy fires, takes armor damage, and dies -> listener must hear ZERO world cues.
+        unseenEnemy.Aim = float3(0, 0, 1);
+        unseenEnemy.Weapons.First().Activate();
+        zone.Update(0.05f);
+        unseenEnemy.ArmorAbsorb(0, int2(0, 0), 15f, PartFace.Outer);
+        unseenEnemy.DamageHull(500f);
+
+        Assert.Empty(sink.Events);
+    }
+}

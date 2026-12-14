@@ -51,11 +51,13 @@ public static class CargoTransfer
     }
 
     // Ends the giver's give, if it has one, for the reason.
-    internal static void End(Entity giver, GiveEnd reason)
+    internal static void End(Entity giver, GiveEnd reason, int moved = 0)
     {
-        if (giver.Giving == null) return;
+        var order = giver.Giving;
+        if (order == null) return;
         giver.Giving = null;
         giver.LastGiveEnd = reason;
+        giver.Zone?.CargoTransferred.OnNext((giver, order.Receiver, giver.ItemManager.GetData(order.Item), moved, reason));
     }
 
     // One step of every give in the zone: the receiver is still here and alongside, and the rate earns units, each moved
@@ -80,23 +82,29 @@ public static class CargoTransfer
             }
 
             order.Budget += (double) settings.TransferRate * deltaTime;
+            var moved = 0;
             while (order.Budget >= 1 && order.Remaining > 0)
             {
                 var source = Source(giver, order);
                 if (source.Bay == null)
                 {
-                    End(giver, GiveEnd.NothingLeft);
+                    End(giver, GiveEnd.NothingLeft, moved);
                     break;
                 }
                 if (!Move(source.Bay, source.Item, order.Receiver))
                 {
-                    End(giver, GiveEnd.ReceiverFull);
+                    End(giver, GiveEnd.ReceiverFull, moved);
                     break;
                 }
                 order.Budget -= 1;
                 order.Remaining--;
+                moved++;
             }
-            if (order.Remaining == 0) End(giver, GiveEnd.Done);
+            if (giver.Giving == order)
+            {
+                if (order.Remaining == 0) End(giver, GiveEnd.Done, moved);
+                else if (moved > 0) zone.CargoTransferred.OnNext((giver, order.Receiver, giver.ItemManager.GetData(order.Item), moved, null));
+            }
         }
     }
 

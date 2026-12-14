@@ -58,6 +58,7 @@ public class SectorRenderer : MonoBehaviour, IBeginDragHandler, IDragHandler, IS
         };
         Map.ZoneClicked.Subscribe(zone =>
         {
+            SfxHooks.EmitUi(SfxCue.SectorZoneSelect);
             Properties.gameObject.SetActive(true);
             Properties.Clear();
             Properties.Title.text = zone.Name;

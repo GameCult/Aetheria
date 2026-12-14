@@ -101,6 +101,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
             face = PartFace.Outer;
         if (_face == face) return;
         _face = face;
+        SfxHooks.EmitUi(_face == PartFace.Outer ? SfxCue.InventoryFaceToggleFront : SfxCue.InventoryFaceToggleBack);
         UpdateFaceVisuals();
         if (_displayedEntity != null)
             RefreshCells();
@@ -146,16 +147,21 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     {
         if (Thermal)
         {
+            UiSfxBinder.AttachControl(Thermal, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
             Thermal.onClick.AddListener(() =>
             {
+                SfxHooks.EmitUi(SfxCue.InventoryThermalToggle);
                 Display(_displayedEntity, false, !_thermal);
             });
         }
 
         if (FaceToggle)
         {
+            UiSfxBinder.AttachControl(FaceToggle, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
             FaceToggle.onClick.AddListener(ToggleFace);
         }
+
+        UiSfxBinder.BindTree(this);
 
         if (Current)
         {
@@ -191,6 +197,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 {
                     _displayedEntity.Name = entityName;
                     UpdateFaceVisuals();
+                    SfxHooks.EmitUi(SfxCue.InventoryRename);
                 });
                 Dialog.MoveToCursor();
             });
@@ -457,8 +464,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                             RefreshCells();
                             _originalRotation = item.EquippableItem.Rotation;
                             GameManager.BeginDrag(new EquippedItemDragObject(item, entity, item.Position - local));
-                            //AkSoundEngine.PostEvent("Pickup", gameObject);
-                            // TODO: SFX: Pickup Item
+                            SfxHooks.EmitUi(SfxCue.InventoryPickup);
                         }
                     }));
                 _subscriptions.Add(Grid.OnDragAsObservable().Subscribe(MoveGhost));
@@ -509,8 +515,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                             {
                                 if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
                                 {
-                                    // AkSoundEngine.PostEvent("UI_Fail", gameObject);
-                                    // TODO: SFX: Fail
+                                    SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
                                     Dialog.Clear();
                                     Dialog.Title.text = "Unable to move item!";
                                     Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
@@ -525,7 +530,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                             _fakePartIndex = -1;
                             var success = entity.TryEquip(equippableItem, partIndex, placementPosition);
                             RefreshCells();
-                            // TODO: SFX: Equip
+                            SfxHooks.EmitUi(success ? SfxCue.InventoryEquip : SfxCue.InventoryInvalidDrop);
                             return success;
                         });
                     }
@@ -666,7 +671,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                         RefreshCells();
                         _originalRotation = item.Rotation;
                         GameManager.BeginDrag(new ItemInstanceDragObject(item, cargo, cargo.Cargo[item] - v));
-                        // TODO: SFX: Pickup
+                        SfxHooks.EmitUi(SfxCue.InventoryPickup);
                     }
                 }));
             _subscriptions.Add(Grid.OnDragAsObservable().Subscribe(MoveGhost));
@@ -710,21 +715,23 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                         {
                             if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
                             {
-                                // TODO: SFX: Fail
+                                SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
                                 Dialog.Clear();
                                 Dialog.Title.text = "Unable to move item!";
                                 Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
                                 Dialog.Show();
                                 Dialog.MoveToCursor();
                             }
-                            //else
-                            // TODO: SFX: Unequip
+                            else
+                            {
+                                SfxHooks.EmitUi(SfxCue.InventoryUnequip);
+                            }
                         }
                         else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
                             itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
                         cargo.TryStore(item, placementPosition);
                         FakeOccupancy = null;
-                        // TODO: SFX: Drop
+                        SfxHooks.EmitUi(SfxCue.InventoryDrop);
                         return true;
                     });
                 }

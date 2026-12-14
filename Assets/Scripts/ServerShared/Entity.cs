@@ -374,6 +374,11 @@ public abstract class Entity
     // public Subject<EquippedItem> ItemOnline = new Subject<EquippedItem>();
     public Subject<float> HullDamage = new Subject<float>();
     public Subject<Entity> Docked = new Subject<Entity>();
+    public Subject<Entity> Undocked = new Subject<Entity>();
+    public Subject<ConsumableItemData> ConsumableActivated = new Subject<ConsumableItemData>();
+    public Subject<ConsumableItemData> ConsumableExpired = new Subject<ConsumableItemData>();
+    public Subject<ConsumableItemData> ConsumableFailed = new Subject<ConsumableItemData>();
+    public Subject<Unit> ShieldToggleFailed = new Subject<Unit>();
     public Subject<Unit> HeatstrokeRisk = new Subject<Unit>();
     public Subject<Unit> HeatstrokeDeath = new Subject<Unit>();
     public Subject<Unit> HypothermiaRisk = new Subject<Unit>();
@@ -423,6 +428,7 @@ public abstract class Entity
     
     public UniRx.IObservable<EquippedItem> ItemDestroyed;
     public UniRx.IObservable<int2> HullArmorDepleted;
+    public UniRx.IObservable<(int partIndex, int2 pos, PartFace face)> PartArmorDepleted;
     public UniRx.IObservable<HardpointData> HardpointArmorDepleted;
     public UniRx.IObservable<Weapon> WeaponDestroyed;
     public UniRx.IObservable<CauseOfDeath> Death;
@@ -1393,6 +1399,9 @@ public abstract class Entity
         ItemDestroyed = ItemDamage.Where(x => x.item.EquippableItem.IsDestroyed).Select(x=>x.item);
         WeaponDestroyed = ItemDestroyed.Select(x => x.Behaviors.FirstOrDefault(b => b is Weapon) as Weapon).Where(x => x != null);
         HullArmorDepleted = ArmorDamage.Where(x => Armor[x.pos.x, x.pos.y] < .01f).Select(x => x.pos);
+        PartArmorDepleted = PartArmorFaceDamage
+            .Where(x => Parts != null && x.partIndex >= 0 && x.partIndex < Parts.Length && Parts[x.partIndex].ArmorFor(x.face)[x.pos.x, x.pos.y] < .01f)
+            .Select(x => (x.partIndex, x.pos, x.face));
         Death = HullDamage.Where(_ => Hull.IsDestroyed).Select(_ => CauseOfDeath.HullDestroyed)
             .Merge(HeatstrokeDeath.Select(_ => CauseOfDeath.Heatstroke))
             .Merge(HypothermiaDeath.Select(_ => CauseOfDeath.Hypothermia))
@@ -1528,16 +1537,29 @@ public abstract class Entity
     internal bool TryActivateConsumable(ConsumableItemData data)
     {
         // Death and docking Remove and Deactivate the ship while its agent keeps ticking.
-        if (!_active) return false;
-        if (!CanActivateConsumable(data)) return false;
+        if (!_active)
+        {
+            ConsumableFailed.OnNext(data);
+            return false;
+        }
+        if (!CanActivateConsumable(data))
+        {
+            ConsumableFailed.OnNext(data);
+            return false;
+        }
         
         var key = ItemManager.ItemData.RefOf<ItemData>(data).Key;
         var bay = FindItemInCargo(key);
-        if (bay == null) return false;
+        if (bay == null)
+        {
+            ConsumableFailed.OnNext(data);
+            return false;
+        }
         
         var item = (ConsumableItem) bay.ItemsOfType[key].First();
         ActivateConsumable(item);
         bay.Remove(item);
+        ConsumableActivated.OnNext(data);
         return true;
     }
 
@@ -1994,6 +2016,7 @@ public abstract class Entity
         bay.DockedShip = null;
         ship.RemoveParent();
         Zone.Admit(ship, piloted);
+        ship.Undocked.OnNext(this);
 
         return true;
     }
@@ -2143,7 +2166,7 @@ public abstract class Entity
                         Hypothermia +
                         pow(ItemManager.GameplaySettings.HypothermiaTemperature - cockpitTemp, ItemManager.GameplaySettings.HypothermiaExponent) *
                         ItemManager.GameplaySettings.HypothermiaMultiplier * delta);
-                    if(previous < ItemManager.GameplaySettings.SevereHeatstrokeRiskThreshold && Heatstroke > ItemManager.GameplaySettings.SevereHeatstrokeRiskThreshold)
+                    if(previous < ItemManager.GameplaySettings.SevereHeatstrokeRiskThreshold && Hypothermia > ItemManager.GameplaySettings.SevereHeatstrokeRiskThreshold)
                         HypothermiaRisk.OnNext(Unit.Default);
                     if(Hypothermia > .99)
                     {
@@ -2167,11 +2190,13 @@ public abstract class Entity
                     // reachable (keyed by this ConsumableItemEffect instance) for the rest of the process.
                     // A StatModifier's attachments are keyed by its target items, not by the effect, so Forget alone
                     // leaves a boost attached to its targets: dispose each behaviour first.
+                    var expiredData = _activeConsumables[i].Data;
                     foreach (var behavior in _activeConsumables[i].Behaviors)
                         if (behavior is IDisposable disposable)
                             disposable.Dispose();
                     Resolver.Forget(_activeConsumables[i]);
                     _activeConsumables.RemoveAt(i--);
+                    ConsumableExpired.OnNext(expiredData);
                 }
             }
 
