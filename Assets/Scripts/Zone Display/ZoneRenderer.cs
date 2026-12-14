@@ -95,6 +95,7 @@ public class ZoneRenderer : MonoBehaviour
     private IDisposable[] _perspectiveSubscriptions = new IDisposable[2];
     private List<IDisposable> _zoneSubscriptions = new List<IDisposable>();
     private PlanetObject[] _suns;
+    private DioramaPlanetBaker _planetBaker;
 
     public Dictionary<Wormhole, (GameObject gravity, CompassIcon icon)> WormholeInstances = new Dictionary<Wormhole, (GameObject, CompassIcon)>();
     private Dictionary<FloatingItem, ItemPickup> _floatingItems = new Dictionary<FloatingItem, ItemPickup>();
@@ -178,6 +179,8 @@ public class ZoneRenderer : MonoBehaviour
 
     void Awake()
     {
+        if (LODHandler != null)
+            LODHandler.enabled = false;
         Map = new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
             AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
     }
@@ -346,6 +349,8 @@ public class ZoneRenderer : MonoBehaviour
     {
         _gravityWells?.Release();
         _gravityWells = null;
+        _planetBaker?.Dispose();
+        _planetBaker = null;
     }
 
     public void ClearZone()
@@ -386,6 +391,8 @@ public class ZoneRenderer : MonoBehaviour
         {
             foreach (var planet in Planets.Values)
             {
+                if (planet == null) continue;
+                planet.ReleaseResources();
                 DestroyImmediate(planet.gameObject);
             }
 
@@ -489,12 +496,11 @@ public class ZoneRenderer : MonoBehaviour
             else
             {
                 planet = Instantiate(Planet, ZoneRoot);
-                var possibleSettings = Settings.BodySettingsCollections
-                    .Where(p => p.MinimumMass < planetData.Mass)
-                    .MaxBy(p => p.MinimumMass).BodySettings;
-                planet.Generator.body = possibleSettings[Random.Range(0, possibleSettings.Length)];
-                //Debug.Log($"Generating planet with {planetData.Mass} mass! Choosing {planet.Generator.body.name} settings!");
-                //planet.Icon.material.mainTexture = planetData.Mass > Context.GlobalData.PlanetMass ? PlanetIcon : PlanetoidIcon;
+                var site = planetData.SiteOr(key);
+                var isPlanetoid = planetData.Mass <= 100f;
+                if (_planetBaker == null)
+                    _planetBaker = new DioramaPlanetBaker();
+                _planetBaker.BakeAndApply(planet, site, planetData.Mass, isPlanetoid);
             }
 
             var planetInstance = Zone.PlanetInstances[key];
@@ -509,8 +515,6 @@ public class ZoneRenderer : MonoBehaviour
                 _root = planet;
             }
         }
-
-        LODHandler.FindPlanets();
     }
 
     void LateUpdate()

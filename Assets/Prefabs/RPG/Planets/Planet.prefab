@@ -93,7 +93,6 @@ GameObject:
   m_Component:
   - component: {fileID: 8859079004937162792}
   - component: {fileID: 8287217960984982033}
-  - component: {fileID: -7153121627769399805}
   m_Layer: 0
   m_Name: Planet
   m_TagString: Untagged
@@ -132,27 +131,10 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   Body: {fileID: 8859079005270853338}
   Icon: {fileID: 8859079003226229098}
-  Generator: {fileID: -7153121627769399805}
---- !u!114 &-7153121627769399805
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 8859079004937162791}
-  m_Enabled: 0
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: bbe3bd5182f0f47d6a8a90fe1aaadc52, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  resolutionSettings:
-    lod0: 300
-    lod1: 100
-    lod2: 50
-    collider: 25
-  previewMode: 0
-  logTimers: 0
-  body: {fileID: 0}
+  BakeShader: {fileID: 4800000, guid: ed7578e189f24add8a200eb6ff7b722a, type: 3}
+  TerrainBrush: {fileID: 2800000, guid: f5c8f5ca9c4e64acd865c37e279ec79a, type: 3}
+  CraterBrush: {fileID: 2800000, guid: 2c0981800f96945c8838dc6057c25d4b, type: 3}
+  RockNormalBrush: {fileID: 2800000, guid: 8a3e8acfd7e3b4a528160cc9ec108fd8, type: 3}
 --- !u!1 &8859079005270853335
 GameObject:
   m_ObjectHideFlags: 0
@@ -194,7 +176,7 @@ MeshFilter:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 8859079005270853335}
-  m_Mesh: {fileID: 289301614986012343, guid: bce53b531ceb1f14aa1a674cf91556d1, type: 3}
+  m_Mesh: {fileID: -5495902117074765545, guid: 03b06c3c49e593f4ea7bd33e1e8632f7, type: 3}
 --- !u!23 &8859079005270853338
 MeshRenderer:
   m_ObjectHideFlags: 0
@@ -215,7 +197,7 @@ MeshRenderer:
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
-  - {fileID: 2100000, guid: 163d487d727cb684fa07886b0b5a00af, type: 2}
+  - {fileID: 2100000, guid: c1b68aca20c04538b98faa422f15078b, type: 2}
   m_StaticBatchInfo:
     firstSubMesh: 0
     subMeshCount: 0

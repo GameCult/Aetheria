@@ -33,7 +33,11 @@ public class LODHandler : MonoBehaviour {
 	}
 
 	void HandleLODs () {
+		if (generators == null || generators.Length == 0) {
+			return;
+		}
 		for (int i = 0; i < generators.Length; i++) {
+			if (generators[i] == null) continue;
 			float screenHeight = CalculateScreenHeight (generators[i]);
 			int lodIndex = CalculateLODIndex (screenHeight);
 			generators[i].SetLOD (lodIndex);
