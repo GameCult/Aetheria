@@ -94,6 +94,9 @@ public class ZoneRenderer : MonoBehaviour
     private Entity _perspectiveEntity;
     private IDisposable[] _perspectiveSubscriptions = new IDisposable[2];
     private List<IDisposable> _zoneSubscriptions = new List<IDisposable>();
+    private GameObject _chunkImpactRoot;
+    private ImpactPresenter _chunkImpacts;
+    private CapabilityPresentationBinder _chunkBinder;
     private PlanetObject[] _suns;
     private DioramaPlanetBaker _planetBaker;
 
@@ -258,6 +261,18 @@ public class ZoneRenderer : MonoBehaviour
             UnloadEntity(e.Value);
         }));
 
+        // Dedicated leaf host for zone rock impacts so CapabilityPresentationBinder only binds this single
+        // ImpactPresenter and never captures EntityInstance children under ZoneRoot.
+        _chunkImpactRoot = new GameObject("ChunkImpactPresenter");
+        _chunkImpactRoot.transform.SetParent(ZoneRoot != null ? ZoneRoot : transform, false);
+        _chunkImpacts = _chunkImpactRoot.AddComponent<ImpactPresenter>();
+        _chunkImpacts.Entity = null;
+        _chunkImpacts.Zone = zone;
+        _chunkImpacts.ZoneRenderer = this;
+        _chunkBinder = _chunkImpactRoot.AddComponent<CapabilityPresentationBinder>();
+        _chunkBinder.Bind(zone.ChunkCapabilities);
+        _zoneSubscriptions.Add(Disposable.Create(ClearChunkImpacts));
+
         // Every mine, whoever laid it, is drawn through this one subscription. A mine leaves Zone.Mines only by
         // its blast, so a removal plays the blast; ClearZone below destroys the rest without one.
         foreach (var mine in zone.Mines) LoadMine(zone, mine);
@@ -345,8 +360,24 @@ public class ZoneRenderer : MonoBehaviour
         WormholeInstances.Add(wormhole, (instance.gameObject, icon));
     }
 
+    private void ClearChunkImpacts()
+    {
+        if (_chunkBinder != null) _chunkBinder.Unbind();
+        if (_chunkImpacts != null)
+        {
+            _chunkImpacts.ClearEffects();
+            _chunkImpacts.Zone = null;
+            _chunkImpacts.ZoneRenderer = null;
+        }
+        if (_chunkImpactRoot != null) Destroy(_chunkImpactRoot);
+        _chunkBinder = null;
+        _chunkImpacts = null;
+        _chunkImpactRoot = null;
+    }
+
     void OnDestroy()
     {
+        ClearChunkImpacts();
         _gravityWells?.Release();
         _gravityWells = null;
         _planetBaker?.Dispose();
