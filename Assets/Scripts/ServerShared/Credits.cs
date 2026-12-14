@@ -25,7 +25,6 @@ public static class Credits
     public const string MontserratLicenceFile = "Assets/Fonts/Ubuntu/Montserrat-OFL-1.1.txt";
     public const string UniRxFile = "Assets/Plugins/UniRx/ReadMe.txt";
     public const string AmbientCgFile = "Assets/Materials/PBR/SOURCES.md";
-    public const string KdTreeFile = "Assets/Scripts/ServerShared/NIH/KDTree/KDTree.cs";
     public const string SimplexNoiseFile = "Assets/Plugins/GPU Noise/SimplexNoise2D.cginc";
     // Works whose notice is only a source-file header; each answers through the file whose header states it.
     public const string UnityShaderFile = "Assets/Shaders/Particle Standard Unlit.shader";
@@ -88,13 +87,6 @@ public static class Credits
                 Licence = "MIT",
                 Notice = "Created by Yoshifumi Kawai (neuecc)",
                 LicenceFile = UniRxFile
-            },
-            new Credit
-            {
-                Name = "KDTree",
-                Licence = "MIT",
-                Notice = "Copyright (c) 2018 Vili Volčini / viliwonka",
-                LicenceFile = KdTreeFile
             },
             new Credit
             {

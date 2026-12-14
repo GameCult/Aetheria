@@ -31,15 +31,11 @@ public sealed class RestoredHullsTests
     // (tools/AetherDb/AuthoredSettings.cs) is the same headless YAML reader tools/AetherDb already uses to
     // inspect Settings.asset outside Unity; this loads the real GameplaySettings the same way instead of
     // hand-copying its fields a second time.
-    internal static GameplaySettings Settings() => PinnedFlight(AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"));
+    internal static GameplaySettings Settings() => TestCatalog.Settings();
 
     // The authored settings with the global thrust tuning at 1 (GameplaySettings.ThrustScale, 0.1 in play): tests that pin
     // what a thruster, a hull or a brain does read the gear's own thrust, so a retune of the knob does not move them.
-    internal static GameplaySettings PinnedFlight(GameplaySettings settings)
-    {
-        settings.ThrustScale = 1f;
-        return settings;
-    }
+    internal static GameplaySettings PinnedFlight(GameplaySettings settings) => TestCatalog.PinnedFlight(settings);
 
     // Same composition TestCatalog.OpenReadOnly uses: a registry scoped to the shipped
     // assembly's own [CultDocument] types, so this test's own process-wide type registration never pollutes the
@@ -52,13 +48,7 @@ public sealed class RestoredHullsTests
         return cache;
     }
 
-    internal static string FindRepoRoot()
-    {
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj")))
-                return dir.FullName;
-        throw new DirectoryNotFoundException("Run from inside the Aetheria repository.");
-    }
+    internal static string FindRepoRoot() => TestCatalog.FindRepoRoot();
 
     internal static CultCache OpenCatalog() => OpenReadOnlyRealCatalog(TestCatalog.Repo);
     internal static CultCache OpenCatalogWithFixtures() => OpenReadOnlyRealCatalog(TestCatalog.RepoWithFixtures);
@@ -66,27 +56,9 @@ public sealed class RestoredHullsTests
     // Shared cast-galaxy construction settings (Assets/Resources/Settings.asset's own values), factored out
     // so every test that needs a real cast Galaxy -- not just EntranceZoneAlwaysGetsADockedStationAcrossSeeds
     // -- builds it the same way instead of re-inlining the same ~20 fields.
-    internal static PlanetSettings AuthoredPlanetSettings() => AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
+    internal static PlanetSettings AuthoredPlanetSettings() => TestCatalog.AuthoredPlanetSettings();
 
-    internal static ZoneGenerationSettings TutorialZoneSettings() => new ZoneGenerationSettings
-    {
-        MassFloor = 1, SunMass = 5000, GasGiantMass = 1000, PlanetMass = 100,
-        SatellitePasses = 5, SatelliteCreationMassFloor = 100, SatelliteCreationProbability = .25f,
-        BinaryCreationProbability = .1f, RosetteProbability = .1f,
-        ZoneRadius = new ExponentialLerp { Exponent = 1.5f, Minimum = 1000, Maximum = 10000 },
-        ZoneMass = new ExponentialLerp { Exponent = 1.5f, Minimum = 10000, Maximum = 500000 },
-        SubZoneCount = new ExponentialLerp { Exponent = 1.5f, Minimum = 0, Maximum = 8 },
-        ZoneBoundaryRadius = .9f, BeltProbability = .25f, BeltMassCeiling = 500,
-        AsteroidBeltWidth = new ExponentialCurve { Exponent = .666f, Multiplier = 5, Constant = 50 },
-        AsteroidCount = new ExponentialCurve { Exponent = .5f, Multiplier = 1, Constant = 11 },
-        AsteroidRotationSpeed = new ExponentialLerp { Exponent = 2, Minimum = .1f, Maximum = .5f },
-        SunColorSaturation = .85f, SunSecondaryColorDistance = .33f, SunLightSaturation = .5f, SunFogTintSaturation = .55f,
-        GasGiantBandCount = new ExponentialLerp { Exponent = 2, Minimum = 5, Maximum = 8 },
-        GasGiantBandColorSeparation = .25f, GasGiantBandAltColorChance = .25f,
-        GasGiantBandSaturation = new ExponentialLerp { Exponent = .5f, Minimum = 0, Maximum = .8f },
-        GasGiantBandBrightness = new ExponentialLerp { Exponent = .25f, Minimum = .25f, Maximum = 1 },
-        NameData = new string[0],
-    };
+    internal static ZoneGenerationSettings TutorialZoneSettings() => TestCatalog.TutorialZoneSettings();
 
     // A station's orbit is a copy of its source planet's own (Parent, Distance) (ZoneGenerator.CreateLagrangeOrbit),
     // so it always matches that one planet. It matches MORE than one planet only when the source planet shares its

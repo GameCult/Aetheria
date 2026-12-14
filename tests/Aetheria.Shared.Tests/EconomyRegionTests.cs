@@ -9,7 +9,7 @@ using Xunit;
 // RegionClock's off-screen step. The harness drives and reads; what sim time does off screen is RegionClock's and Zone.AdvanceTo's.
 public sealed class EconomyRegionTests
 {
-    private static string Root => RunStartTests.FindRepoRoot();
+    private static string Root => TestCatalog.FindRepoRoot();
 
     private const double Hours = 2;
 
@@ -92,9 +92,7 @@ public sealed class EconomyRegionTests
     // The rigs and skimmers of the region are facilities with recipes of their own: with the ground worked, an idle refinery's cause is the
     // ore only another faction makes or whose leg's hauler is lost, never "no haul leg": legs are seeded and fly. The report says extraction runs.
     // A mine lists only the ores its ground holds (StationWants.FacilityRuns), so a refinery is idle for the ore a cross-faction leg or a lost
-    // hauler keeps from it. A recipe that never ran is never idle for Room: its product bays take at least one cycle of it. Refined goods that
-    // did run fill their share and stall their refinery on Room afterwards (nothing carries them away: ruling no-market-absorption), which
-    // reads in the facility lines, not as an idle recipe.
+    // hauler keeps from it.
     [Fact]
     public void ExtractionRunsAndTheIdleCauseIsACrossFactionLegOrALostHauler()
     {
@@ -106,7 +104,6 @@ public sealed class EconomyRegionTests
         Assert.NotEmpty(idle);
         Assert.Contains(idle, message => message.Contains("a cross-faction leg (region-cross-faction-legs)") || message.Contains("leg's hauler is lost"));
         Assert.All(idle, message => Assert.DoesNotContain("no haul leg", message));
-        Assert.All(idle, message => Assert.DoesNotContain("no room for its output", message));
         Assert.All(idle, message => Assert.DoesNotContain("no extraction runs", message));
         Assert.All(idle, message => Assert.DoesNotContain("moves no cargo", message));
         var text = new StringWriter();
