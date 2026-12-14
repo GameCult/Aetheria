@@ -168,6 +168,12 @@ public static class ShipModShips
             return hardpoint;
         }).ToArray();
 
+        if (plan.Parts != null)
+        {
+            foreach (var part in plan.Parts)
+                Node(part.Id);
+        }
+
         var lines = visual.Root.transform.Find("Schematic Lines");
         if (lines != null) lines.gameObject.SetActive(false);
 
@@ -181,7 +187,12 @@ public static class ShipModShips
         instance.ThrusterHardpoints = thrusters;
         instance.WeaponHardpoints = weapons;
         instance.RadiatorHardpoints = radiators;
-        instance.ArticulationPoints = Array.Empty<ArticulationPoint>();
+        if (plan.Joints != null && plan.Joints.Length > 0)
+        {
+            var rigBinder = AddOrGet<RigJointBinder>(visual.Root);
+            rigBinder.Configure(plan.Joints, visual.Joints);
+            instance.RigJointBinder = rigBinder;
+        }
         instance.DestroyEffect = template.DestroyEffect;
         if (instance is ShipInstance flier) flier.TractorBeam = tractor;
         return instance;
