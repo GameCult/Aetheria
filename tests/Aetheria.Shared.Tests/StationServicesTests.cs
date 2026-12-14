@@ -673,4 +673,70 @@ public sealed class StationServicesTests : IDisposable
         Assert.Equal(100, credits);
         Assert.Equal(held, bay.Cargo.Count);
     }
+
+    [Fact]
+    public void OfferedListsProductsAndStockExcludesIngredientsAndTransfersFromOfferBay()
+    {
+        var bayShape = new Shape(4, 4);
+        foreach (var cell in bayShape.AllCoordinates) bayShape[cell] = true;
+        var podShape = new Shape(2, 2);
+        foreach (var cell in podShape.AllCoordinates) podShape[cell] = true;
+        _cache.Upsert(new HullData { Name = "Pod", HullType = HullType.Ship, Shape = podShape, Price = 500, Durability = 10, Armor = 10 });
+        var siloData = new SiloData { Name = "Silo", Shape = new Shape(), InteriorShape = bayShape, Price = 20, Durability = 4 };
+        _cache.Upsert(siloData);
+        var tonicData = new ConsumableItemData { Name = "Tonic", Shape = new Shape(), Price = 50, Duration = 5f };
+        var tonicRef = _cache.Upsert(tonicData);
+        _cache.FlushAsync().Wait();
+
+        // Bay 0 is SiloData (Products), followed by CargoBayData (Stock) and IngredientBayData (Ingredients).
+        var station = new OrbitalEntity(_items, _zone, Mint("Hub"), default, new EntitySettings());
+        Assert.True(station.TryEquip(Mint("Silo"), new int2(0, 0)));
+        Assert.True(station.TryEquip(Mint("Crate")));
+        Assert.True(station.TryEquip(Mint("Pantry")));
+        Assert.Equal(BayRole.Products, station.CargoBays[0].Data.Role);
+
+        var siloBay = station.CargoBays[0];
+        var stockBay = station.CargoBays[1];
+        var pantryBay = station.CargoBays[2];
+
+        var productBar = new SimpleCommodity { Data = _cache.RefOf<ItemData>(_cache.GetByName<SimpleCommodityData>("Bar")), Quantity = 10 };
+        var stockGun = Mint("Gun");
+        var stockHull = Mint("Pod");
+        var tonicLot = _items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(tonicRef.Key), Origin = new Attributed(), Quality = .5f });
+        var stockConsumable = new ConsumableItem { Data = new CultRecordRef<ItemData>(tonicRef.Key), Lot = tonicLot };
+        var pantryOre = Ore(25);
+
+        Assert.True(siloBay.TryStore(productBar));
+        Assert.True(stockBay.TryStore(stockGun));
+        Assert.True(stockBay.TryStore(stockHull));
+        Assert.True(stockBay.TryStore(stockConsumable));
+        Assert.True(pantryBay.TryStore(pantryOre));
+
+        var offers = StationServices.Offered(station).ToArray();
+        Assert.Contains(offers, o => ReferenceEquals(o.Bay, siloBay) && ReferenceEquals(o.Item, productBar));
+        Assert.Contains(offers, o => ReferenceEquals(o.Bay, stockBay) && ReferenceEquals(o.Item, stockGun));
+        Assert.Contains(offers, o => ReferenceEquals(o.Bay, stockBay) && ReferenceEquals(o.Item, stockHull));
+        Assert.Contains(offers, o => ReferenceEquals(o.Bay, stockBay) && ReferenceEquals(o.Item, stockConsumable));
+        Assert.DoesNotContain(offers, o => ReferenceEquals(o.Bay, pantryBay) || ReferenceEquals(o.Item, pantryOre));
+
+        // Buying an offered stock item transfers directly from its offer.Bay into the buyer's hold.
+        var buyer = Ship();
+        var buyerHold = buyer.CargoBays.Single();
+        var gunOffer = offers.Single(o => ReferenceEquals(o.Item, stockGun));
+        var credits = StationServices.BuyPrice(_items, gunOffer.Item);
+        Assert.Equal(BuyResult.Bought, StationServices.TryBuy(_items, gunOffer.Item, 1, ref credits,
+            () => gunOffer.Bay.TryTransferItem(buyerHold, gunOffer.Item, 1)));
+        Assert.Equal(0, credits);
+        Assert.Contains(stockGun, buyerHold.Cargo.Keys);
+        Assert.DoesNotContain(stockGun, stockBay.Cargo.Keys);
+    }
+
+    [Fact]
+    public void OfferedReturnsEmptyForNullOrZeroBayStation()
+    {
+        Assert.Empty(StationServices.Offered(null));
+        var bareStation = Station(withBay: false, wants: false);
+        Assert.Empty(bareStation.CargoBays);
+        Assert.Empty(StationServices.Offered(bareStation));
+    }
 }

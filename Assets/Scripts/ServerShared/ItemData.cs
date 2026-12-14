@@ -384,7 +384,10 @@ public class ConsumableItemData : CraftedItemData
     public string Icon;
 
     [Inspectable, JsonProperty("effectiveness"), Key(14)]
-    public BezierCurve Effectiveness;
+    public BezierCurve Effectiveness = new BezierCurve
+    {
+        Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) }
+    };
 }
 
 [JsonObject(MemberSerialization.OptIn)]
@@ -908,6 +911,96 @@ public static class StatValidation
                 $"{data.Name}: plateau [{plateauLow}, {plateauHigh}] pokes past its bounds " +
                 $"[{data.MinimumTemperature}, {data.MaximumTemperature}] -- the plateau must clamp to the bounds, " +
                 "not exceed them");
+    }
+
+    // Reject NaN PerformanceStat bounds on any behavior while allowing descending cost stats (Min > Max)
+    // and +PositiveInfinity unauthored fields (e.g. EffectiveRange / Tracking).
+    public static void ValidateStatsFinite(string ownerName, IEnumerable<BehaviorData> behaviors)
+    {
+        foreach (var behavior in behaviors ?? Enumerable.Empty<BehaviorData>())
+        {
+            if (behavior == null) continue;
+            foreach (var field in behavior.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (field.FieldType != typeof(PerformanceStat)) continue;
+                if (!(field.GetValue(behavior) is PerformanceStat stat)) continue;
+                if (float.IsNaN(stat.Min) || float.IsNaN(stat.Max))
+                    throw new InvalidOperationException(
+                        $"{ownerName}: {behavior.GetType().Name}.{field.Name} carries NaN (min {stat.Min}, max {stat.Max})");
+            }
+        }
+    }
+
+    // Weapon MinRange and Range must be non-negative and never invert (MinRange <= Range at both Min and Max).
+    // Descending cost stats such as Guided Missile Launcher MinRange 500..50 <= Range 1650..3500 remain valid.
+    public static void ValidateWeaponRanges(string ownerName, IEnumerable<BehaviorData> behaviors)
+    {
+        foreach (var weapon in (behaviors ?? Enumerable.Empty<BehaviorData>()).OfType<WeaponData>())
+        {
+            if (weapon.MinRange == null || weapon.Range == null) continue;
+            if (weapon.MinRange.Min < 0f || weapon.MinRange.Max < 0f ||
+                weapon.Range.Min < 0f || weapon.Range.Max < 0f)
+                throw new InvalidOperationException(
+                    $"{ownerName}: {weapon.GetType().Name} has negative range bounds " +
+                    $"(MinRange [{weapon.MinRange.Min}, {weapon.MinRange.Max}], Range [{weapon.Range.Min}, {weapon.Range.Max}])");
+            if (weapon.MinRange.Min > weapon.Range.Min || weapon.MinRange.Max > weapon.Range.Max)
+                throw new InvalidOperationException(
+                    $"{ownerName}: {weapon.GetType().Name} MinRange [{weapon.MinRange.Min}, {weapon.MinRange.Max}] " +
+                    $"exceeds Range [{weapon.Range.Min}, {weapon.Range.Max}]");
+        }
+    }
+
+    // Validate ConsumableItemData Effectiveness curve shape when present, and require finite Duration > 0 and
+    // a valid Effectiveness curve whenever any behavior stat declares StatSource.ConsumableProgress.
+    public static void ValidateConsumable(ConsumableItemData consumable)
+    {
+        if (consumable == null) return;
+        if (consumable.Effectiveness != null)
+        {
+            var keys = consumable.Effectiveness.Keys;
+            if (keys == null || keys.Length == 0)
+                throw new InvalidOperationException($"{consumable.Name}: Effectiveness curve has no keys");
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var k = keys[i];
+                if (float.IsNaN(k.x) || float.IsInfinity(k.x) || float.IsNaN(k.y) || float.IsInfinity(k.y))
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} has non-finite position ({k.x}, {k.y})");
+                if (float.IsNaN(k.z) || float.IsNaN(k.w))
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} has NaN tangent ({k.z}, {k.w})");
+                if (i > 0 && k.x < keys[i - 1].x)
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} x={k.x} precedes previous key x={keys[i - 1].x}");
+            }
+        }
+
+        var usesProgress = false;
+        foreach (var behavior in consumable.Behaviors ?? Enumerable.Empty<BehaviorData>())
+        {
+            if (behavior == null) continue;
+            foreach (var field in behavior.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (field.FieldType != typeof(PerformanceStat)) continue;
+                if (!(field.GetValue(behavior) is PerformanceStat stat) || stat.Terms == null) continue;
+                if (stat.Terms.Any(t => t.Source == StatSource.ConsumableProgress))
+                {
+                    usesProgress = true;
+                    break;
+                }
+            }
+            if (usesProgress) break;
+        }
+
+        if (usesProgress)
+        {
+            if (float.IsNaN(consumable.Duration) || float.IsInfinity(consumable.Duration) || consumable.Duration <= 0f)
+                throw new InvalidOperationException(
+                    $"{consumable.Name}: declares ConsumableProgress but Duration is {consumable.Duration}");
+            if (consumable.Effectiveness == null)
+                throw new InvalidOperationException(
+                    $"{consumable.Name}: declares ConsumableProgress but Effectiveness curve is null");
+        }
     }
 
     // Cut 2 (docs/stats-and-power-cut.md): a StatReference names its target by (type name, field name) so a

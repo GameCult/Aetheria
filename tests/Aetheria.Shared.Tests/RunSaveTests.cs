@@ -245,6 +245,30 @@ public sealed class RunSaveTests : IDisposable
         using (var cache = Open())
             Assert.Equal(0xC0FFEE42u, cache.GetGlobal<SavedGame>().Seed);
 
+        // An odd, high-bit run seed pins both bit 0 and bit 31 through Zone.DropSeed and RunSave.Capture.
+        using (var cache = Open())
+        {
+            var game = Game(cache);
+            game.Seed = 0x80000001u;
+            RunSave.Commit(cache, game, Zones(2, StageZoneContents(cache), 0), new ProvenanceLedger());
+        }
+
+        using (var cache = Open())
+        {
+            var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
+            Assert.Equal(0x80000001u, galaxy.Seed);
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+            galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
+            Assert.Equal("Zone 0".StableHash() ^ SimulationDice.Mix(0x80000001u), galaxy.Zones[0].Contents.DropSeed);
+            LiveRegion.Fill(itemManager, galaxy);
+            var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
+            Assert.Equal(0x80000001u, game.Seed);
+            RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
+        }
+
+        using (var cache = Open())
+            Assert.Equal(0x80000001u, cache.GetGlobal<SavedGame>().Seed);
+
         // A save written before run-seed holds no seed, and continues on name-only drops.
         using (var cache = Open())
             RunSave.Commit(cache, Game(cache), Zones(2, StageZoneContents(cache), 0), new ProvenanceLedger());

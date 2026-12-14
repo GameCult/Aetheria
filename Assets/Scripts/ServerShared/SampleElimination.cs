@@ -70,25 +70,37 @@ public static class WeightedSampleElimination
 
 	public static float2[] GeneratePoints(int count, ref Random random, Func<float2, float> density = null, Func<float2, float> envelope = null, Action<string> progressCallback = null)
 	{
+		if (count <= 0) return Array.Empty<float2>();
 		if (density == null) density = v => .5f;
 		if (envelope == null) envelope = v => 1;
 		var inputSamples = new float2[count * 8];
 		var sample = 0;
 		var accumulator = 0f;
+		const int maxMissesPerSample = 10_000;
+		var misses = 0;
 		while (sample < inputSamples.Length)
 		{
 			var v = random.NextFloat2();
-			accumulator += pow(saturate(density(v)), 2f) * saturate(envelope(v));
+			var delta = pow(saturate(density(v)), 2f) * saturate(envelope(v));
+			if (delta > 0f && !float.IsInfinity(delta))
+				accumulator += delta;
 			if (accumulator > .5f)
 			{
 				accumulator = 0;
+				misses = 0;
 				inputSamples[sample++] = v;
 				progressCallback?.Invoke($"Generating Samples: {sample} / {inputSamples.Length}");
 			}
+			else if (++misses >= maxMissesPerSample)
+			{
+				break;
+			}
 		}
+		if (sample < count) return Array.Empty<float2>();
+		var candidates = sample == inputSamples.Length ? inputSamples : inputSamples.Take(sample).ToArray();
 		var outputSamples = new float2[count];
 		progressCallback?.Invoke("Eliminating Samples");
-		Eliminate(inputSamples, outputSamples, density);
+		Eliminate(candidates, outputSamples, density);
 		return outputSamples;
 	}
 

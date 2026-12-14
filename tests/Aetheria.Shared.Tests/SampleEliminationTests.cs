@@ -82,4 +82,15 @@ public sealed class SampleEliminationTests
             Assert.Equal(expected, seenByPoint[p]);
         }
     }
+
+    [Fact]
+    public void GeneratePointsReturnsEmptyInBoundedTimeOnZeroOrNanDensityEnvelopeOrNonPositiveCount()
+    {
+        var rng = new Random(42u);
+        Assert.Empty(WeightedSampleElimination.GeneratePoints(10, ref rng, density: _ => 0f));
+        Assert.Empty(WeightedSampleElimination.GeneratePoints(10, ref rng, density: _ => float.NaN));
+        Assert.Empty(WeightedSampleElimination.GeneratePoints(10, ref rng, envelope: _ => 0f));
+        Assert.Empty(WeightedSampleElimination.GeneratePoints(0, ref rng));
+        Assert.Empty(WeightedSampleElimination.GeneratePoints(-5, ref rng));
+    }
 }

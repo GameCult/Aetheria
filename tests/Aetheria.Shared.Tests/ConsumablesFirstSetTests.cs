@@ -148,4 +148,174 @@ public sealed class ConsumablesFirstSetTests
         Assert.Equal(entries, run.Ship.Resolver.ModifierEntryCount);
         Assert.InRange(run.Read<RadiatorData>(radiatorItem, r => r.Emissivity) / baseEmissivity, .97f, 1.03f);
     }
+
+    [Fact]
+    public void ConsumableProgressFactorGuardsNullEmptyCurveAndNonPositiveDurationWhileEvaluatingAuthoredCurves()
+    {
+        using var run = new Run();
+        foreach (var name in new[] { VentName, OverdriveName })
+        {
+            var shipped = Design(run.Cache, name);
+            run.Activate(shipped, 1f, 1f);
+            var active = run.Ship.FindActiveConsumable(shipped);
+            Assert.NotNull(active);
+            Assert.Equal(1f, active.ConsumableProgressFactor(1f));
+            Assert.Equal(1f, active.ConsumableProgressFactor(2f));
+        }
+
+        // Empty Keys and Duration <= 0 fall back to 1f without throwing or producing NaN.
+        using var temp = new TempDirectory("aetheria-consumable-progress-");
+        var catalogPath = System.IO.Path.Combine(temp.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalogPath, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var emptyKeysDesign = new ConsumableItemData
+        {
+            Name = "EmptyCurve",
+            Duration = 4f,
+            Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+        };
+        var zeroDurationDesign = new ConsumableItemData
+        {
+            Name = "ZeroDuration",
+            Duration = 0f,
+            Effectiveness = new BezierCurve { Keys = new[] { new float4(0f, 0.5f, 0f, 0f), new float4(1f, 0.5f, 0f, 0f) } }
+        };
+        var rampingStat = new PerformanceStat
+        {
+            Min = 0f,
+            Max = 10f,
+            Terms = { new StatTerm { Source = StatSource.ConsumableProgress, Exponent = 1f } }
+        };
+        var rampingDesign = new ConsumableItemData
+        {
+            Name = "RampingBoost",
+            Duration = 4f,
+            Effectiveness = new BezierCurve
+            {
+                Keys = new[]
+                {
+                    new float4(0f, 1f, 0f, -0.5f),
+                    new float4(1f, 0.5f, -0.5f, 0f)
+                }
+            },
+            Behaviors = { new VapourDumpData { Radius = rampingStat } }
+        };
+        var emptyKey = new CultRecordKey("consumable:empty-curve");
+        var zeroKey = new CultRecordKey("consumable:zero-duration");
+        // Write malformed curves directly via raw batch to simulate legacy/corrupt deserialized records at runtime.
+        cache.Commit(batch =>
+        {
+            batch.Upsert(typeof(ConsumableItemData), emptyKeysDesign, emptyKey);
+            batch.Upsert(typeof(ConsumableItemData), zeroDurationDesign, zeroKey);
+        });
+        var rampingRef = cache.Upsert(rampingDesign);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Progress" }, null);
+        var hull = new HullData { Name = "TestHull", HullType = HullType.Ship, Shape = new Shape(), Durability = 10, Armor = 10 };
+        var hullRef = cache.Upsert(hull);
+        var hullLot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(hullRef.Key), Origin = new Attributed(), Quality = 1f });
+        var ship = new Ship(items, zone, new EquippableItem { Data = new CultRecordRef<ItemData>(hullRef.Key), Durability = 10, Lot = hullLot }, new EntitySettings());
+
+        ConsumableItemEffect ActivateLocal(CultRecordKey key)
+        {
+            var lot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(key), Origin = new Attributed(), Quality = 1f });
+            return new ConsumableItemEffect(new ConsumableItem { Data = new CultRecordRef<ItemData>(key), Lot = lot }, ship);
+        }
+
+        var emptyEffect = ActivateLocal(emptyKey);
+        Assert.Equal(1f, emptyEffect.ConsumableProgressFactor(1f));
+
+        var zeroEffect = ActivateLocal(zeroKey);
+        Assert.Equal(1f, zeroEffect.ConsumableProgressFactor(1f));
+
+        var rampingEffect = ActivateLocal(rampingRef.Key);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 9.9f, 10.1f);
+        rampingEffect.Update(2f);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 7.4f, 7.6f);
+        rampingEffect.Update(2f);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 4.9f, 5.1f);
+    }
+
+    [Fact]
+    public void StoreRefusesMalformedConsumableEffectivenessAndMissingProgressCurve()
+    {
+        using var temp = new TempDirectory("aetheria-consumable-validate-");
+        var catalogPath = System.IO.Path.Combine(temp.Path, "Aetheria.cc");
+        using (var cache = AetheriaStores.Open(catalogPath, catalogWritable: true))
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+
+            // Default-constructed ConsumableItemData has a valid flat-1 curve.
+            var defaultConsumable = new ConsumableItemData { Name = "DefaultValid", Duration = 5f };
+            Assert.NotNull(defaultConsumable.Effectiveness);
+            Assert.Equal(1f, defaultConsumable.Effectiveness.Evaluate(0.5f), 4);
+            cache.Upsert(defaultConsumable);
+
+            // Empty Keys
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "EmptyKeys",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+            }));
+
+            // NaN key coordinate
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "NaNKey",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = new[] { new float4(0f, float.NaN, 0f, 0f) } }
+            }));
+
+            // Descending x
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "DescendingX",
+                Duration = 5f,
+                Effectiveness = new BezierCurve
+                {
+                    Keys = new[] { new float4(1f, 1f, 0f, 0f), new float4(0f, 1f, 0f, 0f) }
+                }
+            }));
+
+            // Declares ConsumableProgress with null Effectiveness
+            var progressBehavior = new VapourDumpData
+            {
+                Radius = new PerformanceStat
+                {
+                    Min = 1f, Max = 2f,
+                    Terms = { new StatTerm { Source = StatSource.ConsumableProgress, Exponent = 1f } }
+                }
+            };
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "ProgressNullCurve",
+                Duration = 5f,
+                Effectiveness = null,
+                Behaviors = { progressBehavior }
+            }));
+
+            // Declares ConsumableProgress with Duration <= 0
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "ProgressZeroDuration",
+                Duration = 0f,
+                Behaviors = { progressBehavior }
+            }));
+
+            // Write a bad curve bypassing Upsert to verify AetheriaStores.Open rejects it on reload.
+            var bad = new ConsumableItemData
+            {
+                Name = "CorruptOnDisk",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+            };
+            cache.Commit(batch => batch.Upsert(typeof(ConsumableItemData), bad, new CultRecordKey("consumable:corrupt")));
+            cache.FlushAsync().Wait();
+        }
+
+        Assert.Throws<InvalidOperationException>(() => AetheriaStores.Open(catalogPath));
+    }
 }

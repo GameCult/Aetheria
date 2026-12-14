@@ -2434,8 +2434,13 @@ public class ConsumableItemEffect : IStatContext
     // does not gets the identity (1), same as any other context reading a term it has no source for.
     public float HeatFactor(float exponent) => 1f;
     public float DurabilityFactor(float exponent) => 1f;
-    public float ConsumableProgressFactor(float exponent) =>
-        pow(Data.Effectiveness.Evaluate((Data.Duration - RemainingDuration) / Data.Duration), exponent);
+    public float ConsumableProgressFactor(float exponent)
+    {
+        if (Data.Effectiveness?.Keys == null || Data.Effectiveness.Keys.Length == 0 ||
+            Data.Duration <= 0f || float.IsNaN(Data.Duration) || float.IsInfinity(Data.Duration))
+            return 1f;
+        return pow(Data.Effectiveness.Evaluate((Data.Duration - RemainingDuration) / Data.Duration), exponent);
+    }
     public float PowerSupplyFactor(float exponent) => 1f;
     // No modifiers: there is no entity's worth of equipment to modify against (comment above, unchanged by Cut 2).
     public float ScaleModifier(PerformanceStat stat) => 1f;

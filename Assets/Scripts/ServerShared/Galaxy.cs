@@ -346,11 +346,19 @@ public class Galaxy
 
     private GalaxyZone[] GenerateZones(int zoneCount, ref Random random, Action<string> progressCallback = null)
     {
+        if (Background == null)
+            throw new InvalidOperationException("Galaxy.GenerateZones: Background settings are null.");
+        if (zoneCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(zoneCount), zoneCount, "Zone count must be positive.");
         var outputSamples = WeightedSampleElimination.GeneratePoints(zoneCount,
             ref random,
             Background.CloudDensity,
             v => (.2f - lengthsq(v - float2(.5f))) * 4,
             progressCallback);
+        if (outputSamples.Length < zoneCount)
+            throw new InvalidOperationException(
+                $"Galaxy.GenerateZones: unable to place {zoneCount} zones " +
+                $"(CloudAmplitude={Background.CloudAmplitude}, placed={outputSamples.Length}).");
         return outputSamples.Select(v => new GalaxyZone {Position = v}).ToArray();
     }
 

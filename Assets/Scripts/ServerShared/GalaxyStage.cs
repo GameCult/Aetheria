@@ -60,12 +60,21 @@ public sealed class GalaxyStage
     {
         var background = Copy(_castBackground);
         var random = new Random(Seed);
-        var iteration = 1;
+        const int maxAttempts = 10_000;
+        var attempts = 0;
+        float centerDensity;
         do
         {
             background.NoisePosition = random.NextFloat() * 1000;
-            _progress?.Invoke($"Finding Galaxy Position: iteration {iteration++}");
-        } while (background.CloudDensity(float2(.5f)) < .5f);
+            attempts++;
+            _progress?.Invoke($"Finding Galaxy Position: iteration {attempts}");
+            centerDensity = background.CloudDensity(float2(.5f));
+            if (background.CloudAmplitude <= 0f || float.IsNaN(centerDensity) || float.IsInfinity(centerDensity) ||
+                (centerDensity < .5f && attempts >= maxAttempts))
+                throw new InvalidOperationException(
+                    $"GalaxyStage.Cast({cast?.ProtagonistFaction ?? "null"}, ZoneCount={cast?.ZoneCount}): unable to find center cloud density >= 0.5 " +
+                    $"(CloudAmplitude={background.CloudAmplitude}, centerDensity={centerDensity}, attempts={attempts}).");
+        } while (centerDensity < .5f);
         return new Galaxy(cast, background, _cache, _log, _progress, Seed);
     }
 
