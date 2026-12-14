@@ -8,7 +8,6 @@ using System.Linq;
 using System.Reflection;
 using CultMath;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using Xunit;
 
 // The Aya Collective, Megiddo and Orbital Forge (aetheria-release, cut minor-power-factions; ruling no-territory-ban): three
@@ -28,10 +27,7 @@ public sealed class MinorPowersTests : IDisposable
     // registry scoped to the shipped assembly (as PiratesFactionCommandTests does), so the command has all of it to author.
     private void StripTheMinorPowers()
     {
-        Directory.CreateDirectory(Path.Combine(_root, "GameData"));
-        File.Copy(Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"), CatalogPath);
-        using var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(CatalogPath), AetheriaStores.CatalogTypes);
+        using var cache = TestCatalog.OpenCopy(Path.Combine(_root, "GameData"), withRunStore: false, sourceCatalog: Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"));
         var gone = cache.GetAll<Faction>().Where(f => Minor.Contains(f.ShortName)).Select(f => cache.RefOf(f)).ToArray();
         Assert.Equal(3, gone.Length);
         foreach (var product in cache.GetAll<FactionProductData>().Where(p => gone.Any(g => g.Key.Equals(p.Manufacturer.Key))).ToArray())
@@ -51,7 +47,7 @@ public sealed class MinorPowersTests : IDisposable
     [Fact]
     public void TheMinorPowersAreOrdinaryFactions()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var factions = cache.GetAll<Faction>().ToArray();
         foreach (var shortName in Minor)
         {

@@ -81,7 +81,7 @@ public sealed class ShipAuthoringPushTests : IDisposable
     {
         var copy = Path.Combine(_root.Path, "nakovalnya");
         Directory.CreateDirectory(copy);
-        foreach (var file in Directory.GetFiles(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Mods", "aetheria.nakovalnya")))
+        foreach (var file in Directory.GetFiles(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Mods", "aetheria.nakovalnya")))
             File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
         foreach (var path in new[] { Package(), Path.Combine(copy, "ship.cc") })
         {

@@ -20,7 +20,7 @@ public sealed class InspectionScannerCatalogTests
     // (the mean is what the product's distribution is centred on; the roll's noise is not under test).
     private sealed class Rig : IDisposable
     {
-        public readonly CultCache Cache = RestoredHullsTests.OpenCatalog();
+        public readonly CultCache Cache = TestCatalog.OpenReadOnly();
         public readonly EquippedItem Scanner;
 
         public Rig(string maker)
@@ -29,7 +29,7 @@ public sealed class InspectionScannerCatalogTests
             var key = Cache.RefOf(design).Key;
             var product = Cache.GetAll<FactionProductData>().Single(p => p.Design.Key.Equals(key) && Cache.Get(p.Manufacturer).ShortName == maker);
             var hull = Cache.GetByName<HullData>("Longinus");
-            var settings = RestoredHullsTests.Settings();
+            var settings = TestCatalog.Settings();
             var ledger = new ProvenanceLedger();
             ledger.Lots[1] = new Lot { Origin = new Attributed(), Quality = .5f };
             ledger.Lots[2] = new Lot

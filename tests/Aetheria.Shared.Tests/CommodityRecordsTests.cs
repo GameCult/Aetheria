@@ -12,7 +12,7 @@ public sealed class CommodityRecordsTests
     [Fact]
     public void ShippedCatalogOpensWithTheRetiredKeysGone()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         Assert.Contains(cache.GetAll<SimpleCommodityData>(), c => c.Name == "Ammo");
         Assert.All(cache.GetAll<CompoundCommodityData>(), c => Assert.False(string.IsNullOrEmpty(c.Name)));
     }

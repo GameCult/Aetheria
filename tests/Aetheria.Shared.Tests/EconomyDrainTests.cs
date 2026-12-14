@@ -9,10 +9,10 @@ using Xunit;
 // the window by steps agrees with the window by spans.
 public sealed class EconomyDrainTests
 {
-    private static string Root => RunStartTests.FindRepoRoot();
+    private static string Root => TestCatalog.FindRepoRoot();
 
     // The base loop's sorties of seed 1, mined once: the one belt of the seed, capped, 131 units of mixed ore.
-    private static readonly Lazy<LoopSample[]> Seed1 = new Lazy<LoopSample[]>(() => EconomyLoop.Sorties(RunStartTests.FindRepoRoot(), 1, 150).ToArray());
+    private static readonly Lazy<LoopSample[]> Seed1 = new Lazy<LoopSample[]>(() => EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), 1, 150).ToArray());
 
     private static string Printed(DrainSample sample)
     {

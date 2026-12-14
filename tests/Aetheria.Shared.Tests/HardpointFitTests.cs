@@ -10,7 +10,7 @@ public sealed class HardpointFitTests
     [Fact]
     public void EveryHardpointTheGameBootsTakesASoldDesign()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         Assert.Empty(Program.UnfillableHardpoints(cache));
     }
 
@@ -19,7 +19,7 @@ public sealed class HardpointFitTests
     [Fact]
     public void TheCensusNamesAMountNoSoldDesignTakes()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var mount = Assert.Single(Assert.Single(cache.GetAll<HullData>(), h => h.Name == "Zenith").Hardpoints,
             h => h.Position.x == 11 && h.Position.y == 6);
         Assert.Equal(ItemRotation.Clockwise, mount.Rotation);
@@ -31,7 +31,7 @@ public sealed class HardpointFitTests
     [Fact]
     public void TheCensusReadsThePackagesTheGameBoots()
     {
-        var root = RunStartTests.FindRepoRoot();
+        var root = TestCatalog.FindRepoRoot();
         using (var db = AetherDb.OpenBooted(root: root))
             Assert.Contains(db.Cache.GetAll<HullData>(), hull => hull.Name == "Nakovalnya");
     }

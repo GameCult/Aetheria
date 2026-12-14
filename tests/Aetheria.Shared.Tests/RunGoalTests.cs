@@ -545,7 +545,7 @@ public sealed class RunGoalTests : RegionFixture
     [Fact]
     public void Exit_gate_shares_no_point_with_a_wormhole()
     {
-        var gameplay = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var gameplay = TestCatalog.AuthoredGameplaySettings();
         var ratio = gameplay.WormholeDistanceRatio;
         var reach = gameplay.WormholeExitRadius;
         foreach (var seed in DemoSeeds)
@@ -563,7 +563,7 @@ public sealed class RunGoalTests : RegionFixture
     [Fact]
     public void WormholesAreTheZones()
     {
-        var ratio = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings").WormholeDistanceRatio;
+        var ratio = TestCatalog.AuthoredGameplaySettings().WormholeDistanceRatio;
         Assert.Equal(.75f, ratio);
         foreach (var seed in DemoSeeds)
         {
@@ -792,7 +792,7 @@ public sealed class RunGoalTests : RegionFixture
         var shipped = Path.Combine(work, "GameData", "Aetheria.cc");
         var mods = Path.Combine(work, "GameData", "Mods");
         Directory.CreateDirectory(mods);
-        File.Copy(Path.Combine(FindRepoRoot(), "GameData", "Aetheria.cc"), shipped);
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), shipped);
         ShipFixture.WritePackage(mods, id, "Removed Boss Hull");
         var installed = TestCatalog.Resolve(shipped, mods, Directory.CreateDirectory(Path.Combine(work, "installed")).FullName);
         Assert.NotEqual(shipped, installed);

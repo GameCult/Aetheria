@@ -6,7 +6,8 @@ using Xunit;
 // A player directory's GameData is exactly the catalog, Narrative/** and (when the repo has them) Mods/**.
 public sealed class PlayerStagingTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-staging-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-staging-");
+    private string _root => _temp.Path;
     private string Repo => Path.Combine(_root, "repo");
     private string Player => Path.Combine(_root, "player");
     private string Source(string relative) => Path.Combine(Repo, "GameData", relative);
@@ -23,7 +24,7 @@ public sealed class PlayerStagingTests : IDisposable
         Directory.CreateDirectory(Player);
     }
 
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     [Fact]
     public void StagesTheCatalogAndNarrativeFileForFile()

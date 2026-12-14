@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using Xunit;
 
 // Fire mode is a design property (ruling fire-mode-is-the-design): a plain InstantWeapon is semi-automatic, and its cycle
@@ -17,13 +16,12 @@ public sealed class SemiAutoCatalogTests
     [Fact]
     public void TheShippedCatalogAndItsPackagesHoldNoFasterPlainGun()
     {
-        var root = RunStartTests.FindRepoRoot();
+        var root = TestCatalog.FindRepoRoot();
         using var work = new TempDirectory();
         var (catalog, excluded) = ShipModCatalog.ResolveCatalog(Path.Combine(root, "GameData", "Aetheria.cc"), Path.Combine(work.Path, "derived.cc"),
             Path.Combine(root, "GameData", "Mods"), TestCatalog.Registry());
         Assert.Empty(excluded);
-        using var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog, true), AetheriaStores.CatalogTypes);
+        using var cache = TestCatalog.OpenReadOnly(catalog);
         var gear = cache.GetAll<GearData>().ToArray();
         Assert.Empty(InstantWeaponData.SemiAutoFaults(cache.GetAll<ItemData>()));
         // The check reads a catalog that holds guns, and the two automatic ones are AutoWeapons.

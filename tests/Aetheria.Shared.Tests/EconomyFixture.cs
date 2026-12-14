@@ -8,8 +8,8 @@ using GameCult.Caching;
 // gear, hulls, recipes and the outside market. Keys are readable: commodity:<id>, gear:<id>, hull:<id>.
 public sealed class EconomyFixture : IDisposable
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), "aetheria-economy-" + Guid.NewGuid().ToString("N"));
-    public string CatalogPath => Path.Combine(_dir, "Aetheria.cc");
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-economy-");
+    public string CatalogPath => Path.Combine(_temp.Path, "Aetheria.cc");
     public CultCache Cache { get; private set; }
     public CultRecordRef<Faction> Maker { get; private set; }
     public CultRecordRef<StationKindData> Mill { get; private set; }
@@ -18,7 +18,6 @@ public sealed class EconomyFixture : IDisposable
 
     public EconomyFixture()
     {
-        Directory.CreateDirectory(_dir);
         Cache = AetheriaStores.Open(CatalogPath, catalogWritable: true, registry: TestCatalog.Registry());
         Cache.Upsert(new VerseGrammar { Revision = 1 });
         Cache.Upsert(new InputLayout { Rows = new InputLayoutRow[] { new InputLayoutRowSpacer { Height = 1 } } });
@@ -34,7 +33,7 @@ public sealed class EconomyFixture : IDisposable
     public void Dispose()
     {
         Cache.Dispose();
-        try { Directory.Delete(_dir, true); } catch (IOException) { }
+        _temp.Dispose();
     }
 
     // Closes the catalog and opens the file again, as the game does.

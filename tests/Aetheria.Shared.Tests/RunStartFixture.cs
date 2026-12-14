@@ -76,8 +76,6 @@ public abstract class RunStartFixture : IDisposable
         _temp.Dispose();
     }
 
-    internal static string FindRepoRoot() => TestCatalog.FindRepoRoot();
-
     // A test's own scenario: a script given inline, staged into the fixture's arena or launched whole.
     protected sealed class Scripted : Scenario
     {

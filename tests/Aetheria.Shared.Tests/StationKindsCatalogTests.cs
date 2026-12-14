@@ -7,11 +7,10 @@ using Xunit;
 
 public sealed class StationKindsCatalogTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationkindscmd-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-stationkindscmd-");
+    private string _root => _temp.Path;
 
-    public StationKindsCatalogTests() => Directory.CreateDirectory(_root);
-
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private static readonly string[] Ids =
     {

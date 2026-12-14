@@ -242,15 +242,9 @@ public sealed class OrbitsFromFieldTests : IDisposable
         var binaries = 0;
         for (uint seed = 1; seed <= 12; seed++)
         {
-            var dir = Path.Combine(_worlds.Root, $"galaxy{seed}");
-            Directory.CreateDirectory(dir);
-            var catalog = Path.Combine(dir, "Aetheria.cc");
-            File.Copy(TestCatalog.Repo, catalog);
-            var cache = new CultCache(TestCatalog.Registry());
+            var cache = TestCatalog.OpenCopy(Path.Combine(_worlds.Root, $"galaxy{seed}"));
             _worlds.Caches.Add(cache);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
-            cache.AddBackingStore(new GameCult.Caching.MessagePack.SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+            var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
             var tutorial = TestCasts.Wide;
             var galaxy = new Galaxy(tutorial, authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
                 cache, _ => { }, null, seed);

@@ -14,28 +14,23 @@ public sealed class ShipAuthoringTests
     [Fact]
     public async Task StandaloneShipRoundTripsWithoutTouchingTheCatalog()
     {
-        var root = Path.Combine(Path.GetTempPath(), "aetheria-ship-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        var path = Path.Combine(root, "skiff.cc");
-        try
+        using var dir = new TempDirectory("aetheria-ship-");
+        var path = Path.Combine(dir.Path, "skiff.cc");
+        var ship = Fixture();
+        ship.Validate();
+        using (var cache = ShipAuthoringStore.Open(path, writable: true))
         {
-            var ship = Fixture();
-            ship.Validate();
-            using (var cache = ShipAuthoringStore.Open(path, writable: true))
-            {
-                ShipAuthoringStore.Write(cache, ship.Hull, ship.Visual);
-                await cache.FlushAsync();
-            }
-            var (hull, visual, _) = ShipAuthoringStore.Read(path);
-            Assert.Equal("mod.skiff", visual.Id);
-            Assert.Equal("Skiff", hull.Name);
-            Assert.True(hull.Shape.Cells[1, 0]);
-            Assert.Equal("thruster.port", hull.Hardpoints[0].Transform);
-            Assert.Equal(ShipModCatalog.AuthoringKey("mod.skiff"), hull.Visual.Key);
-            Assert.Equal("skiff.glb", visual.ModelAsset);
-            Assert.Equal(2, visual.SchematicLines[0].Points.Length / 3);
+            ShipAuthoringStore.Write(cache, ship.Hull, ship.Visual);
+            await cache.FlushAsync();
         }
-        finally { Directory.Delete(root, true); }
+        var (hull, visual, _) = ShipAuthoringStore.Read(path);
+        Assert.Equal("mod.skiff", visual.Id);
+        Assert.Equal("Skiff", hull.Name);
+        Assert.True(hull.Shape.Cells[1, 0]);
+        Assert.Equal("thruster.port", hull.Hardpoints[0].Transform);
+        Assert.Equal(ShipModCatalog.AuthoringKey("mod.skiff"), hull.Visual.Key);
+        Assert.Equal("skiff.glb", visual.ModelAsset);
+        Assert.Equal(2, visual.SchematicLines[0].Points.Length / 3);
     }
 
     [Fact]

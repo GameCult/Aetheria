@@ -179,7 +179,7 @@ public sealed class DerivedPriceTests
     [Fact]
     public void ShippedCatalogHasNoPriceFault()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         Assert.Empty(EconomyChecks.PriceCheck(cache));
         var prices = EconomyBalance.Prices(cache, out _);
         Assert.NotEmpty(prices);
