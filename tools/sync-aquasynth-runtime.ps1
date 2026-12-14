@@ -138,6 +138,9 @@ foreach ($dll in @("AquaSynth.Core.dll", "AquaSynth.Faust.dll")) {
 $patchCount = Copy-TreeFiltered -Source (Join-Path $AquaSynthRoot "patches") -Destination $patchesDest -Extensions @(".aqua", ".dsp") -PreserveSubdirs @("continuous")
 $libCount = Copy-TreeFiltered -Source (Join-Path $FaustHome "share\faust") -Destination $faustLibDest -Extensions @(".lib")
 
+$faustLicense = Join-Path $streamingRoot "FAUST-LICENSE.txt"
+if (-not (Test-Path $faustLicense)) { throw "FAUST-LICENSE.txt is missing at $faustLicense; shipped libfaust/stdlib requires its legal notice." }
+
 $faustDll = Join-Path $FaustHome "lib\faust.dll"
 if (-not (Test-Path $faustDll)) { throw "faust.dll not found at $faustDll" }
 Copy-Item -Path $faustDll -Destination (Join-Path $nativeDir "faust.dll") -Force

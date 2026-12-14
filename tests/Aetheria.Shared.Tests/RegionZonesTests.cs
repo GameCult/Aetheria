@@ -184,4 +184,53 @@ public sealed class RegionZonesTests : RegionFixture
         Assert.Null(RunStart.Begin(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, new List<string>(), () => { }));
         Assert.DoesNotContain(heard, line => line.StartsWith("Materializing") || line == "Done!");
     }
+
+    [Fact]
+    public void PrepareRunAndCompleteRunLegsMatchBeginDeterminismAndProgress()
+    {
+        var scenario = new DemoTerminus();
+        var beginHeard = new List<string>();
+        var beginGalaxy = RunStart.Generate(scenario, Inputs(() => 1, beginHeard.Add));
+        var beginFailures = new List<string>();
+        var beginStaged = RunStart.Begin(_items, _zoneSettings, _planetSettings, beginGalaxy, scenario, _startingHull, beginFailures,
+            () => RegionClock.Enter(beginGalaxy, null, beginGalaxy.Entrance));
+        Assert.NotNull(beginStaged);
+        Assert.Empty(beginFailures);
+
+        var prepHeard = new List<string>();
+        var prepGalaxy = RunStart.Generate(scenario, Inputs(() => 1, prepHeard.Add));
+        var prepFailures = new List<string>();
+        var prepStaged = RunStart.PrepareRun(_items, _zoneSettings, _planetSettings, prepGalaxy, scenario, _startingHull, prepFailures);
+        Assert.NotNull(prepStaged);
+        Assert.Empty(prepFailures);
+        Assert.DoesNotContain("Done!", prepHeard);
+        RunStart.CompleteRunLegs(_items, prepGalaxy);
+
+        Assert.Equal(beginHeard, prepHeard);
+        Assert.Equal(beginStaged.Credits, prepStaged.Credits);
+        Assert.Equal(beginGalaxy.Zones.Length, prepGalaxy.Zones.Length);
+        for (var i = 0; i < beginGalaxy.Zones.Length; i++)
+        {
+            Assert.NotNull(prepGalaxy.Zones[i].Contents);
+            Assert.Null(prepGalaxy.Zones[i].PackedContents);
+            Assert.Equal(Drawn(beginGalaxy.Zones[i]), Drawn(prepGalaxy.Zones[i]));
+        }
+    }
+
+    [Fact]
+    public void PrepareRunAbortsBeforeMaterializeWhenStagingFails()
+    {
+        var heard = new List<string>();
+        var scenario = new Scripted(true, _ => { }, generate: stage => new DemoTerminus().Generate(stage));
+        var galaxy = RunStart.Generate(scenario, Inputs(() => 1, heard.Add));
+        var failures = new List<string>();
+        var staged = RunStart.PrepareRun(_items, _zoneSettings, _planetSettings, galaxy, scenario, _startingHull, failures);
+
+        Assert.Null(staged);
+        Assert.NotEmpty(failures);
+        Assert.DoesNotContain(heard, line => line.StartsWith("Materializing") || line == "Done!");
+        for (var i = 0; i < galaxy.Zones.Length; i++)
+            if (galaxy.Zones[i] != galaxy.Entrance)
+                Assert.True(galaxy.Zones[i].Contents == null && galaxy.Zones[i].PackedContents == null, $"aborted PrepareRun generated zone {i}");
+    }
 }

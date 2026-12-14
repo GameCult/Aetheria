@@ -1,0 +1,40 @@
+FAUST (Functional Audio Stream) — Third-Party Legal Notice
+==========================================================
+
+This application ships the dynamically linked Faust compiler library (libfaust /
+faust.dll, GRAME Faust 2.85.5) and the Faust standard library (*.lib files under
+faust/share/faust) for real-time audio synthesis via AquaSynth.
+
+1. libfaust (faust.dll)
+-----------------------
+Copyright (C) 2003-2026 GRAME, Centre National de Creation Musicale (CNCM).
+Licensed under the GNU Lesser General Public License v2.1 or later
+(LGPL-2.1-or-later).
+
+Source code is available at:
+  https://github.com/grame-cncm/faust
+
+Because libfaust is dynamically linked as a standalone shared library
+(faust.dll), users may replace it with a compatible version built from source
+in accordance with LGPL-2.1 section 6.
+
+2. Embedded LLVM Backend (linked into faust.dll)
+------------------------------------------------
+The LLVM Project is copyright (c) 2003-2026 LLVM Project contributors.
+Licensed under the Apache License v2.0 with LLVM Exceptions
+(Apache-2.0 WITH LLVM-exception).
+  https://llvm.org/LICENSE.txt
+
+3. Faust Standard Libraries (faust/share/faust/*.lib)
+-----------------------------------------------------
+The shipped Faust standard library files are distributed under their respective
+permissive and LGPL-with-exception licenses as declared in each library header:
+
+- GRAME Faust standard libraries: LGPL-2.1-or-later with the GRAME Faust
+  Library Exception (permitting compiled DSP output to be distributed under
+  any license chosen by the author).
+- Synthesis ToolKit (STK) libraries (stdfaust / physmodels / instrument):
+  STK-4.3 license, Copyright (c) 1995-2021 Perry R. Cook and Gary P. Scavone.
+- Community-contributed modules (filters, reverbs, oscillators, envelopes,
+  spatializers, etc.): MIT / BSD-style licenses as noted in individual .lib
+  file headers.

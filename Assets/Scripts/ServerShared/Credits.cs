@@ -17,6 +17,7 @@ public class Credit
 public static class Credits
 {
     public const string TwemojiFile = "Assets/Fonts/Emoji/LICENSE.txt";
+    public const string FaustFile = "Assets/StreamingAssets/AquaSynth/FAUST-LICENSE.txt";
     public const string PlaydeadFile = "Assets/Plugins/Playdead/LICENSE.txt";
     public const string NounProjectFile = "Assets/Resources/Sprites/Attribution.txt";
     public const string LiberationFile = "Assets/TextMesh Pro/Fonts/LiberationSans - OFL.txt";
@@ -51,6 +52,16 @@ public static class Credits
                          "Graphics licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). " +
                          "Converted to a colour font; the artwork itself is not edited.",
                 LicenceFile = TwemojiFile
+            },
+            new Credit
+            {
+                Name = "Faust (libfaust & standard libraries)",
+                Licence = "LGPL-2.1-or-later (GRAME library exception); embedded LLVM Apache-2.0 WITH LLVM-exception; stdlibs STK-4.3 / MIT / BSD",
+                Notice = "Copyright (C) 2003-2026 GRAME, Centre National de Creation Musicale (CNCM). " +
+                         "Ships dynamically linked libfaust (faust.dll, GRAME Faust 2.85.5, LGPL-2.1-or-later), " +
+                         "embedded LLVM (Apache-2.0 WITH LLVM-exception), and Faust standard libraries (GRAME LGPL-2.1 with library exception, STK-4.3, MIT/BSD). " +
+                         "Source: https://github.com/grame-cncm/faust",
+                LicenceFile = FaustFile
             },
             new Credit
             {

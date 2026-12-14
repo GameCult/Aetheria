@@ -41,6 +41,15 @@ public static class AetheriaBuild
             var target = Target(Argument("-aetheriaTarget", "win64"));
             var repoRoot = Directory.GetParent(UnityEngine.Application.dataPath).FullName;
 
+            step = "preflight";
+            PlayerStaging.Validate(repoRoot);
+            var assetFailures = EngineAssetCheck.RunCheck(out var checkedCount);
+            if (assetFailures.Count > 0)
+            {
+                foreach (var failure in assetFailures) Debug.LogError(failure);
+                throw new InvalidOperationException($"EngineAssetCheck failed with {assetFailures.Count} failure(s) of {checkedCount} checked.");
+            }
+
             step = "version";
             UnityEditor.PlayerSettings.bundleVersion = version; // the game has its own global PlayerSettings
 
@@ -87,7 +96,7 @@ public static class AetheriaBuild
     {
         var info = new ProcessStartInfo("dotnet")
         {
-            Arguments = $"publish tools/AetherDb -c Release -r {runtime} --self-contained -p:PublishSingleFile=true -o \"{modTools}\"",
+            Arguments = $"publish tools/AetherDb -c Release -r {runtime} --self-contained -p:PublishSingleFile=true -p:ErrorOnDuplicatePublishOutputFiles=false -o \"{modTools}\"",
             WorkingDirectory = repoRoot,
             UseShellExecute = false,
             RedirectStandardOutput = true,

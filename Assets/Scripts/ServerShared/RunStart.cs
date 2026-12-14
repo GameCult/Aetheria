@@ -78,6 +78,28 @@ public static class RunStart
         return zone.Contents;
     }
 
+    // Pure off-main-thread preparation of a new run: generates and builds the arena, stages the scenario, and
+    // materializes the region when staging succeeds. Writes no RunSave documents and touches no Unity scene object;
+    // the caller finishes with CompleteRunLegs inside RunSave.Replace/Beside on the main thread.
+    public static Staged PrepareRun(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings,
+        Galaxy galaxy, Scenario scenario, string startingHull, List<string> failures)
+    {
+        GenerateArena(itemManager, zoneSettings, planetSettings, galaxy, scenario);
+        var arena = BuildArena(itemManager, planetSettings, galaxy);
+        var staged = Stage(itemManager, arena, scenario, startingHull, failures);
+        if (staged == null) return null;
+        Materialize(itemManager, zoneSettings, planetSettings, galaxy, galaxy.Progress);
+        return staged;
+    }
+
+    // Main-thread completion of a prepared run: seeds standing haul legs (writing their run documents to the store)
+    // and emits generation's final "Done!" progress mark.
+    public static void CompleteRunLegs(ItemManager itemManager, Galaxy galaxy)
+    {
+        SeedLegs(itemManager, galaxy);
+        galaxy.Progress?.Invoke("Done!");
+    }
+
     // What a new run does, in order, for the game and for tests alike: the arena is generated and given its Zone, `enter`
     // makes it the player's zone, the scenario stages, and only a staged scenario has the rest of the region materialized,
     // so a refused start leaves no zone but the arena. Returns null, with the failures listed, when staging fails.

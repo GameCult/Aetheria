@@ -108,8 +108,19 @@ public class ActionGameManager : MonoBehaviour
     // Whether a run is live: a failed start and a finished run both clear the galaxy, and the scene's update paths (this
     // manager's, the renderer's) step and draw nothing without one.
     public static bool RunLive => CurrentGalaxy != null;
-    // The scenario a new run starts from: MainMenu.Launch sets it, and StartGame's new-run branch consumes it once.
-    public static Scenario PendingScenario;
+
+    // Prepared run handoff built off-main-thread by MainMenu before SceneManager.LoadScene("ARPG") and consumed once
+    // by ActionGameManager.Start(). Either Staged (new run) or Saved (Continue) is set, never both.
+    public sealed class PreparedRun
+    {
+        public Galaxy Galaxy;
+        public ItemManager ItemManager;
+        public RunStart.Staged Staged;
+        public SavedGame Saved;
+        public RunSave.Simulation Simulation;
+    }
+
+    public static PreparedRun PendingRun;
 
     public GameSettings Settings;
     //public string StarterShipTemplate = "Longinus";
@@ -275,20 +286,22 @@ public class ActionGameManager : MonoBehaviour
     }
 
     // The live simulation (Scenario.Saved false), or null while a saved run or nothing is live. Whether the session is
-    // saved is derived from it alone: StartScenario is the only setter and DiscardSimulation the only clearer.
+    // saved is derived from it alone: StartGame consumes the prepared handoff and DiscardLiveSimulation clears it.
     public static RunSave.Simulation Simulation { get; private set; }
 
     // Removes what the simulation wrote to the run store, so the saved run and the next run never see it.
-    private void DiscardSimulation()
+    public static void DiscardLiveSimulation()
     {
         Simulation?.Discard(CultCache);
         Simulation = null;
     }
 
+    private void DiscardSimulation() => DiscardLiveSimulation();
+
     // Wormhole arrival and quit save the run; a dead run has no galaxy, so it is not saved, and a simulation never is.
     public void SaveRun()
     {
-        if (Simulation == null && CurrentGalaxy != null)
+        if (Simulation == null && CurrentGalaxy != null && Zone != null && (DockedEntity ?? CurrentEntity) != null)
         {
             var (game, zones) = RunSave.Capture(CultCache, CurrentGalaxy, Zone, DockedEntity ?? CurrentEntity,
                 _actionBarSlots.Select(s => s.Save()).ToArray(), Credits);
@@ -315,13 +328,22 @@ public class ActionGameManager : MonoBehaviour
         EntityInstance.EffectManagerParent = EffectManagerParent;
         ConsoleController.MessageReceiver = this;
         
-        // A new run mints into an empty ledger; the saved run's stays in the store until the new run has started.
-        // A new run is reseeded by RunStart; Continue's item draws come from the saved run's seed.
-        ItemManager = new ItemManager(
-            CurrentGalaxy == null ? RunStart.NoRunSeed
-                : RunStart.ItemSeed(CurrentGalaxy, PendingScenario != null ? RunStart.ArenaStep : RunStart.ContinueStep),
-            CultCache, PendingScenario != null ? new ProvenanceLedger() : RunSave.Lots(CultCache),
-            Settings.GameplaySettings, Debug.Log, modsRoot: ModsPath);
+        // Adopt the pre-built ItemManager from MainMenu's prepared handoff; keep the NoRunSeed fallback when ARPG.unity
+        // opens directly in Editor with no prepared galaxy.
+        var prepared = PendingRun;
+        PendingRun = null;
+        if (prepared != null)
+        {
+            CurrentGalaxy = prepared.Galaxy;
+            ItemManager = prepared.ItemManager;
+        }
+        else
+        {
+            ItemManager = new ItemManager(
+                RunStart.NoRunSeed,
+                CultCache, RunSave.Lots(CultCache),
+                Settings.GameplaySettings, Debug.Log, modsRoot: ModsPath);
+        }
         ZoneRenderer.ItemManager = ItemManager;
 
         #region Input Handling
@@ -568,7 +590,7 @@ public class ActionGameManager : MonoBehaviour
 
         #endregion
         
-        StartGame();
+        StartGame(prepared);
         
         ConsoleController.AddCommand("revealzones",
             _ =>
@@ -938,74 +960,45 @@ public class ActionGameManager : MonoBehaviour
         GameplayUI.gameObject.SetActive(false);
     }
 
-    private void StartGame()
+    // Enters a run prepared off-main-thread by MainMenu: binds scene state, populates the entry zone, queues map reveal,
+    // restores action bar on Continue, and emits RunStart. Heavy generation and Materialize never run here.
+    private void StartGame(PreparedRun prepared)
     {
-        DiscardSimulation(); // a run's Replace never sees simulation records
-        if (CurrentGalaxy != null)
+        if (prepared == null) return;
+        Simulation = prepared.Simulation;
+        if (prepared.Staged != null)
         {
-            if (PendingScenario != null) StartScenario();
+            Credits = prepared.Staged.Credits;
+            PopulateLevel(CurrentGalaxy.Entrance);
+            SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
+            BindToEntity(prepared.Staged.Player);
+            SfxHooks.EmitAlert(SfxCue.RunStart);
+        }
+        else if (prepared.Saved != null)
+        {
+            var saved = prepared.Saved;
+            Credits = saved.Credits;
+            foreach (var group in CurrentGalaxy.DiscoveredZones
+                .GroupBy(dz => dz.Distance[CurrentGalaxy.Entrance]))
+                SectorMap.QueueZoneReveal(group);
+            PopulateLevel(CurrentGalaxy.Zones[saved.CurrentZone]);
+            var targetEntity = Zone.Entities[saved.CurrentZoneEntity];
+            if (targetEntity is OrbitalEntity orbitalEntity)
+            {
+                CurrentEntity = targetEntity.Children.First(c => c is Ship { IsPlayerShip: true });
+                DoDock(orbitalEntity, orbitalEntity.DockingBays.First());
+            }
             else
             {
-                var saved = CultCache.GetGlobal<SavedGame>();
-                Credits = saved.Credits;
-                foreach(var group in CurrentGalaxy.DiscoveredZones
-                    .GroupBy(dz=>dz.Distance[CurrentGalaxy.Entrance]))
-                    SectorMap.QueueZoneReveal(group);
-                RunStart.Materialize(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy);
-                PopulateLevel(CurrentGalaxy.Zones[saved.CurrentZone]);
-                var targetEntity = Zone.Entities[saved.CurrentZoneEntity];
-                if (targetEntity is OrbitalEntity orbitalEntity)
-                {
-                    CurrentEntity = targetEntity.Children.First(c => c is Ship {IsPlayerShip: true});
-                    DoDock(orbitalEntity, orbitalEntity.DockingBays.First());
-                }
-                else
-                {
-                    BindToEntity(targetEntity);
-                }
-        
-                for (var i = 0; i < _actionBarSlots.Count; i++)
-                {
-                    _actionBarSlots[i].Restore(saved.ActionBarBindings[i], CurrentEntity);
-                }
+                BindToEntity(targetEntity);
             }
-        }
-    }
 
-    // RunStart owns what a new run starts with (docs/scenarios-cut.md, R.4); this enters and binds. The saved run is
-    // replaced only once the scenario has staged; a simulation starts beside it and never replaces it. A start that fails leaves the saved run as it was and says why on
-    // the main menu, where Continue still resumes the saved run.
-    private void StartScenario()
-    {
-        var scenario = PendingScenario;
-        PendingScenario = null;
-        var failures = new List<string>();
-        RunSave.Simulation simulation = null;
-        Func<RunStart.Staged> start = () =>
-        {
-            return RunStart.Begin(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy, scenario,
-                Settings.StartingHullName, failures, () => PopulateLevel(CurrentGalaxy.Entrance));
-        };
-        var staged = RunStart.Launch(() =>
-        {
-            if (scenario.Saved) return RunSave.Replace(CultCache, start);
-            var (started, begun) = RunSave.Beside(CultCache, start);
-            simulation = begun;
-            return started;
-        }, failures, Debug.LogException);
-
-        if (staged == null)
-        {
-            CurrentGalaxy = null;
-            MainMenu.gameObject.SetActive(true);
-            MainMenu.Refuse($"{scenario.Name} could not start", string.Join("\n", failures));
-            return;
+            for (var i = 0; i < _actionBarSlots.Count; i++)
+            {
+                _actionBarSlots[i].Restore(saved.ActionBarBindings[i], CurrentEntity);
+            }
+            SfxHooks.EmitAlert(SfxCue.RunStart);
         }
-        Simulation = simulation;
-        Credits = staged.Credits;
-        SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
-        BindToEntity(staged.Player);
-        SfxHooks.EmitAlert(SfxCue.RunStart);
     }
 
     public void Dock()
