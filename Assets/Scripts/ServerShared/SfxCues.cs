@@ -20,6 +20,7 @@ using float3 = CultMath.float3;
 // Explicit codebase gaps (no phantom cues invented):
 // - Aetheria has no fuel/refuel mechanic (StationServices owns only Buy, Sell, and Repair).
 // - Aetheria has no pilot eject mechanic (Entity.Death is terminal).
+// - Aetheria has no interactive sector route-plotting UI (SectorMap only highlights Galaxy.ExitPath).
 
 public enum SfxChannel
 {
@@ -153,7 +154,6 @@ public enum SfxCue
     InventoryWeaponGroupAssign,
     InventoryRename,
     SectorZoneSelect,
-    SectorRoutePlot,
     StationBuy,
     StationSell,
     StationSellOre,
@@ -250,10 +250,25 @@ public sealed class CountingNullSfxSink : ISfxSink
     }
 }
 
+// Forwarding sink that delegates dynamically to whichever ISfxSink is currently active.
+public sealed class DelegatingSfxSink : ISfxSink
+{
+    private readonly Func<ISfxSink> _getSink;
+
+    public DelegatingSfxSink(Func<ISfxSink> getSink)
+    {
+        _getSink = getSink ?? throw new ArgumentNullException(nameof(getSink));
+    }
+
+    public void Emit(in SfxEvent sfx) => _getSink()?.Emit(in sfx);
+    public void UpdateFlight(in FlightSfxState state) => _getSink()?.UpdateFlight(in state);
+}
+
 public sealed class ZoneSfxObserver : IDisposable
 {
     private const float CapacitorLowThreshold = 0.2f;
     private const float CapacitorRecoveryThreshold = 0.3f;
+    private const float WorldAudibleRadius = 200f;
 
     private readonly Zone _zone;
     private readonly ISfxSink _sink;
@@ -261,10 +276,11 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly Func<Entity, bool> _canHearWorldEntity;
     private readonly CompositeDisposable _zoneSubs = new CompositeDisposable();
     private readonly Dictionary<Entity, List<Action>> _entityDetachActions = new Dictionary<Entity, List<Action>>();
-    private readonly HashSet<Entity> _dockTracked = new HashSet<Entity>();
+    private readonly Dictionary<Entity, IDisposable> _dockSubs = new Dictionary<Entity, IDisposable>();
 
     private bool _disposed;
-    private bool _nextBlastIsMine;
+    private Entity _lastLostVisibleEntity;
+    private double _lastLostVisibleTime;
 
     // Listener edge-tracking state (derived from existing owners on SampleState).
     private Entity _trackedListener;
@@ -280,6 +296,7 @@ public sealed class ZoneSfxObserver : IDisposable
     private bool _prevWormholeExiting;
     private bool _pingActive;
     private bool _pingReturnEmitted;
+    private double _pingEndTime = double.NegativeInfinity;
     private int _prevPingReturnCount;
 
     public FlightSfxState CurrentFlightState { get; private set; }
@@ -304,8 +321,6 @@ public sealed class ZoneSfxObserver : IDisposable
         _zone.Entities.ObserveAdd().Subscribe(add => AttachEntity(add.Value)).AddTo(_zoneSubs);
         _zone.Entities.ObserveRemove().Subscribe(remove => DetachEntity(remove.Value)).AddTo(_zoneSubs);
 
-        _zone.Mines.ObserveRemove().Subscribe(_ => _nextBlastIsMine = true).AddTo(_zoneSubs);
-
         _zone.ShotResolved.Subscribe(OnShotResolved).AddTo(_zoneSubs);
         _zone.ChunkCapabilities.Absorb.Subscribe(OnChunkAbsorb).AddTo(_zoneSubs);
         _zone.BlastDetonated.Subscribe(OnBlastDetonated).AddTo(_zoneSubs);
@@ -329,6 +344,15 @@ public sealed class ZoneSfxObserver : IDisposable
         var listener = Listener;
         if (listener != null && ReferenceEquals(entity, listener)) return true;
         return _canHearWorldEntity(entity);
+    }
+
+    private bool CanHearPosition(float3 position, float extraRadius = 0f, Entity source = null, Entity target = null)
+    {
+        var listener = Listener;
+        if (listener == null) return true;
+        if (source != null && CanHear(source)) return true;
+        if (target != null && CanHear(target)) return true;
+        return length(listener.Position.xz - position.xz) <= WorldAudibleRadius + extraRadius;
     }
 
     private bool IsListener(Entity entity)
@@ -644,6 +668,13 @@ public sealed class ZoneSfxObserver : IDisposable
 
         AddSub(detach, entity.Death.Subscribe(_ =>
         {
+            if (_dockSubs.TryGetValue(entity, out var dockSub))
+            {
+                dockSub.Dispose();
+                _dockSubs.Remove(entity);
+            }
+            if (ReferenceEquals(_lastLostVisibleEntity, entity))
+                _lastLostVisibleEntity = null;
             if (!CanHear(entity)) return;
             Emit(SfxCue.ShipDestroyed, SfxChannel.Effects, entity.Position, 1f, subject: entity);
         }));
@@ -673,14 +704,16 @@ public sealed class ZoneSfxObserver : IDisposable
 
         // Dock / Undock / Wormhole
         // Entity.TryDock calls Zone.Remove(ship) before ship.Docked.OnNext(this), so keep one Docked
-        // subscription per entity at zone lifetime instead of detaching it on Zone.Entities removal.
-        if (_dockTracked.Add(entity))
+        // subscription per ship until death/dispose instead of detaching it on Zone.Entities removal.
+        if (entity is Ship && !_dockSubs.ContainsKey(entity))
         {
-            entity.Docked.Subscribe(_ =>
+            _dockSubs[entity] = entity.Docked.Subscribe(station =>
             {
-                if (!CanHear(entity)) return;
+                var wasJustVisible = ReferenceEquals(_lastLostVisibleEntity, entity) && _lastLostVisibleTime == _zone.ExactTime;
+                if (wasJustVisible) _lastLostVisibleEntity = null;
+                if (!CanHear(entity) && !wasJustVisible && (station == null || !CanHear(station))) return;
                 Emit(SfxCue.DockSuccess, SfxChannel.Effects, entity.Position, 1f, subject: entity);
-            }).AddTo(_zoneSubs);
+            });
         }
 
         AddSub(detach, entity.Undocked.Subscribe(_ =>
@@ -732,12 +765,8 @@ public sealed class ZoneSfxObserver : IDisposable
             {
                 if (IsListener(entity))
                 {
-                    if (_pingActive && !_pingReturnEmitted && entity.VisibleEntities.Count > 0)
-                    {
-                        _pingReturnEmitted = true;
-                        Emit(SfxCue.RadarPingReturn, SfxChannel.Alerts, entity.Position, 1f, subject: entity);
-                    }
                     _pingActive = false;
+                    _pingEndTime = _zone.ExactTime;
                 }
             };
             sensor.OnPingStart += onPingStart;
@@ -754,7 +783,7 @@ public sealed class ZoneSfxObserver : IDisposable
         {
             if (!IsListener(entity)) return;
             Emit(SfxCue.ContactDetected, SfxChannel.Alerts, add.Value.Position, 1f, subject: add.Value);
-            if (_pingActive && !_pingReturnEmitted)
+            if ((_pingActive || _pingEndTime == _zone.ExactTime) && !_pingReturnEmitted)
             {
                 _pingReturnEmitted = true;
                 Emit(SfxCue.RadarPingReturn, SfxChannel.Alerts, add.Value.Position, 1f, subject: add.Value);
@@ -764,6 +793,8 @@ public sealed class ZoneSfxObserver : IDisposable
         AddSub(detach, entity.VisibleEntities.ObserveRemove().Subscribe(remove =>
         {
             if (!IsListener(entity)) return;
+            _lastLostVisibleEntity = remove.Value;
+            _lastLostVisibleTime = _zone.ExactTime;
             Emit(SfxCue.ContactLost, SfxChannel.Alerts, remove.Value.Position, 1f, subject: remove.Value);
         }));
 
@@ -811,15 +842,16 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private void OnChunkAbsorb(AbsorbEvent absorb)
     {
+        if (!CanHearPosition(absorb.Position)) return;
         Emit(SfxCue.MiningRockHit, SfxChannel.Effects, absorb.Position, saturate(absorb.Magnitude / 20f), absorb.DamageType);
     }
 
-    private void OnBlastDetonated((float2 center, float radius, float damage, DamageType damageType) blast)
+    private void OnBlastDetonated((float2 center, float radius, float damage, DamageType damageType, bool isMine, Entity source, Entity target) blast)
     {
-        var isMine = _nextBlastIsMine;
-        _nextBlastIsMine = false;
-        var cue = isMine ? SfxCue.MineDetonate : SfxCue.ImpactBlast;
-        Emit(cue, SfxChannel.Effects, float3(blast.center.x, 0f, blast.center.y), saturate(blast.damage / 50f), blast.damageType);
+        var pos = float3(blast.center.x, 0f, blast.center.y);
+        if (!CanHearPosition(pos, blast.radius, blast.source, blast.target)) return;
+        var cue = blast.isMine ? SfxCue.MineDetonate : SfxCue.ImpactBlast;
+        Emit(cue, SfxChannel.Effects, pos, saturate(blast.damage / 50f), blast.damageType, subject: blast.source);
     }
 
     private void OnContacted(ContactEvent contact)
@@ -1029,6 +1061,9 @@ public sealed class ZoneSfxObserver : IDisposable
             foreach (var action in actions)
                 action();
         _entityDetachActions.Clear();
-        _dockTracked.Clear();
+        foreach (var dockSub in _dockSubs.Values)
+            dockSub.Dispose();
+        _dockSubs.Clear();
+        _lastLostVisibleEntity = null;
     }
 }

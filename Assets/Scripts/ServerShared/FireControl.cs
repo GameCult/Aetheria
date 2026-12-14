@@ -1821,12 +1821,12 @@ public static class FireControl
     // call: doing so would buy no behaviour, per ProbeC in the cut doc). Leftovers -- unoccupied-cell shares,
     // and whatever an item's pool does not absorb -- join one entity-wide hull total, applied through one
     // DamageHull call.
-    public static void Detonate(Zone zone, float2 worldPlanar, float radius, float damage, DamageType damageType, PendingShot? shot = null) =>
-        DetonateAt(zone, worldPlanar, null, radius, damage, damageType, shot);
+    public static void Detonate(Zone zone, float2 worldPlanar, float radius, float damage, DamageType damageType, PendingShot? shot = null, bool isMine = false, Entity source = null) =>
+        DetonateAt(zone, worldPlanar, null, radius, damage, damageType, shot, isMine, source);
 
-    private static void DetonateAt(Zone zone, float2 worldPlanar, float? worldY, float radius, float damage, DamageType damageType, PendingShot? shot = null)
+    private static void DetonateAt(Zone zone, float2 worldPlanar, float? worldY, float radius, float damage, DamageType damageType, PendingShot? shot = null, bool isMine = false, Entity source = null)
     {
-        zone.BlastDetonated.OnNext((worldPlanar, radius, damage, damageType));
+        zone.BlastDetonated.OnNext((worldPlanar, radius, damage, damageType, isMine, source ?? shot?.Source, shot?.Target));
 
         // No distance prefilter: RectDiskOverlap is the one decider of whether the disc touches a hull. A
         // prefilter measured from Position (the centre of mass) with the bounding box's half-diagonal is not a

@@ -440,6 +440,7 @@ public class ActionGameManager : MonoBehaviour
                         return;
                     }
                     EnterWormhole(wormhole);
+                    return;
                 }
                 Dock();
             }
@@ -875,7 +876,7 @@ public class ActionGameManager : MonoBehaviour
         ZoneRenderer.LoadZone(Zone);
 
         _zoneSfxObserver?.Dispose();
-        _zoneSfxObserver = new ZoneSfxObserver(Zone, SfxHooks.Sink, () => CurrentEntity, entity => DrawsAt(entity) || entity == CurrentEntity);
+        _zoneSfxObserver = new ZoneSfxObserver(Zone, SfxHooks.LiveSink, () => CurrentEntity, entity => DrawsAt(entity) || entity == CurrentEntity);
         
         if (CurrentEntity != null)
         {

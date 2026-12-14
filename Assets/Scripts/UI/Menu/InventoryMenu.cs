@@ -125,6 +125,10 @@ public class InventoryMenu : MonoBehaviour
                                     SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
                                 }
                             }
+                            else
+                            {
+                                SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
+                            }
                         }
                         else
                         {

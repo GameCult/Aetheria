@@ -59,6 +59,14 @@ public class LockWeapon : InstantWeapon
         OnLockLost = null;
     }
 
+    internal void ResetLock()
+    {
+        _lock = 0f;
+        _locking = false;
+        _wasLocked = false;
+        _target = null;
+    }
+
     public float LockSpeed { get; private set; }
     public float SensorImpact { get; private set; }
     public float LockAngle { get; private set; }

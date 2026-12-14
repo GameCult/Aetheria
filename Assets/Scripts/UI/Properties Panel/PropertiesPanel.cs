@@ -166,7 +166,7 @@ public class PropertiesPanel : MonoBehaviour
         attributeInstance.Title.text = attribute.Name;
         attributeInstance.HighLabel.text = attribute.HighName;
         attributeInstance.LowLabel.text = attribute.LowName;
-        RefreshPropertyValues += () => attributeInstance.Slider.value = read();
+        RefreshPropertyValues += () => attributeInstance.Slider.SetValueWithoutNotify(read());
         Properties.Add(attributeInstance.gameObject);
         OnPropertyAdded?.Invoke(attributeInstance.gameObject);
         return attributeInstance;
@@ -300,7 +300,7 @@ public class PropertiesPanel : MonoBehaviour
 		field.Slider.maxValue = max;
 		field.Slider.onValueChanged.AddListener(val => write(val));
 		UiSfxBinder.AttachControl(field.Slider, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false, bindToggle: false, sliderCue: SfxCue.UiSliderTick);
-		RefreshPropertyValues += () => field.Slider.value = read();
+		RefreshPropertyValues += () => field.Slider.SetValueWithoutNotify(read());
 		Properties.Add(field.gameObject);
 		OnPropertyAdded?.Invoke(field.gameObject);
 	}
@@ -313,7 +313,7 @@ public class PropertiesPanel : MonoBehaviour
 		field.Slider.minValue = 0;
 		field.Slider.maxValue = 1;
 		//field.Slider.onValueChanged.AddListener(val => write(val));
-		RefreshPropertyValues += () => field.Slider.value = read();
+		RefreshPropertyValues += () => field.Slider.SetValueWithoutNotify(read());
 		Properties.Add(field.gameObject);
 		OnPropertyAdded?.Invoke(field.gameObject);
 	}
@@ -327,7 +327,7 @@ public class PropertiesPanel : MonoBehaviour
 		field.Slider.maxValue = max;
 		field.Slider.onValueChanged.AddListener(val => write(Mathf.RoundToInt(val)));
 		UiSfxBinder.AttachControl(field.Slider, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false, bindToggle: false, sliderCue: SfxCue.UiSliderTick);
-		RefreshPropertyValues += () => field.Slider.value = read();
+		RefreshPropertyValues += () => field.Slider.SetValueWithoutNotify(read());
 		Properties.Add(field.gameObject);
 		OnPropertyAdded?.Invoke(field.gameObject);
 	}
@@ -338,7 +338,7 @@ public class PropertiesPanel : MonoBehaviour
 		field.Label.text = name;
 		field.Toggle.onValueChanged.AddListener(val => write(val));
 		UiSfxBinder.AttachControl(field.Toggle, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false, bindToggle: true);
-		RefreshPropertyValues += () => field.Toggle.isOn = read();
+		RefreshPropertyValues += () => field.Toggle.SetIsOnWithoutNotify(read());
 		Properties.Add(field.gameObject);
 		OnPropertyAdded?.Invoke(field.gameObject);
 	}

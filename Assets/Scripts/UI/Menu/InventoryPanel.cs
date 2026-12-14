@@ -521,6 +521,10 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                                     Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
                                     Dialog.Show();
                                     Dialog.MoveToCursor();
+                                    FakeOccupancy = null;
+                                    _fakePartIndex = -1;
+                                    RefreshCells();
+                                    return false;
                                 }
                             }
                             else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
@@ -711,6 +715,7 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                     GameManager.RegisterDragTarget(drag =>
                     {
                         //Debug.Log("Inventory Drag Callback");
+                        var unequipped = false;
                         if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
                         {
                             if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
@@ -721,17 +726,17 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                                 Dialog.AddProperty("Verify that cargo bays are empty before un-equipping them.");
                                 Dialog.Show();
                                 Dialog.MoveToCursor();
+                                FakeOccupancy = null;
+                                RefreshCells();
+                                return false;
                             }
-                            else
-                            {
-                                SfxHooks.EmitUi(SfxCue.InventoryUnequip);
-                            }
+                            unequipped = true;
                         }
                         else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
                             itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
                         cargo.TryStore(item, placementPosition);
                         FakeOccupancy = null;
-                        SfxHooks.EmitUi(SfxCue.InventoryDrop);
+                        SfxHooks.EmitUi(unequipped ? SfxCue.InventoryUnequip : SfxCue.InventoryDrop);
                         return true;
                     });
                 }

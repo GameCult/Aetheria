@@ -428,6 +428,7 @@ public abstract class Entity
     
     public UniRx.IObservable<EquippedItem> ItemDestroyed;
     public UniRx.IObservable<int2> HullArmorDepleted;
+    private readonly Subject<(int partIndex, int2 pos, PartFace face)> _partArmorDepleted = new Subject<(int, int2, PartFace)>();
     public UniRx.IObservable<(int partIndex, int2 pos, PartFace face)> PartArmorDepleted;
     public UniRx.IObservable<HardpointData> HardpointArmorDepleted;
     public UniRx.IObservable<Weapon> WeaponDestroyed;
@@ -973,10 +974,12 @@ public abstract class Entity
             var resolvedFace = part.IsTwoSided && face == PartFace.Inner ? PartFace.Inner : PartFace.Outer;
             var layer = part.ArmorFor(resolvedFace);
             var prevArmor = layer[cell.x, cell.y];
-            layer[cell.x, cell.y] = max(prevArmor - d, 0);
+            var nextArmor = max(prevArmor - d, 0);
+            layer[cell.x, cell.y] = nextArmor;
             PartArmorFaceDamage.OnNext((partIndex, cell, resolvedFace, d));
             PartArmorDamage.OnNext((partIndex, cell, d));
             if (partIndex == 0 && resolvedFace == PartFace.Outer) ArmorDamage.OnNext((cell, d));
+            if (prevArmor >= .01f && nextArmor < .01f) _partArmorDepleted.OnNext((partIndex, cell, resolvedFace));
             d = max(d - prevArmor, 0);
         }
 
@@ -1095,6 +1098,8 @@ public abstract class Entity
         _seenDestroyed.Clear();
         _itemClaims.Clear();
         _telemetry.Clear();
+        foreach (var lockWeapon in GetBehaviors<LockWeapon>())
+            lockWeapon.ResetLock();
     }
 
     // Zone.Update runs this on every entity before any entity updates, so a paint made during tick N is published
@@ -1399,9 +1404,7 @@ public abstract class Entity
         ItemDestroyed = ItemDamage.Where(x => x.item.EquippableItem.IsDestroyed).Select(x=>x.item);
         WeaponDestroyed = ItemDestroyed.Select(x => x.Behaviors.FirstOrDefault(b => b is Weapon) as Weapon).Where(x => x != null);
         HullArmorDepleted = ArmorDamage.Where(x => Armor[x.pos.x, x.pos.y] < .01f).Select(x => x.pos);
-        PartArmorDepleted = PartArmorFaceDamage
-            .Where(x => Parts != null && x.partIndex >= 0 && x.partIndex < Parts.Length && Parts[x.partIndex].ArmorFor(x.face)[x.pos.x, x.pos.y] < .01f)
-            .Select(x => (x.partIndex, x.pos, x.face));
+        PartArmorDepleted = _partArmorDepleted;
         Death = HullDamage.Where(_ => Hull.IsDestroyed).Select(_ => CauseOfDeath.HullDestroyed)
             .Merge(HeatstrokeDeath.Select(_ => CauseOfDeath.Heatstroke))
             .Merge(HypothermiaDeath.Select(_ => CauseOfDeath.Hypothermia))

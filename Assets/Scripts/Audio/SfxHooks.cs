@@ -13,8 +13,10 @@ public static class SfxHooks
 {
     private static readonly CountingNullSfxSink _defaultSink = new CountingNullSfxSink();
     private static ISfxSink _sink = _defaultSink;
+    private static readonly DelegatingSfxSink _liveSink = new DelegatingSfxSink(() => _sink);
 
     public static ISfxSink Sink => _sink;
+    public static ISfxSink LiveSink => _liveSink;
 
     public static IReadOnlyDictionary<SfxCue, int> UnauthoredCounts => _defaultSink.Counts;
 
