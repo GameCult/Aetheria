@@ -9,6 +9,15 @@ using GameCult.Caching;
 // durabilities exactly as they were.
 public static class StationServices
 {
+    // Every item the station offers for sale paired with the bay that holds it: gear, hulls and consumables in
+    // Stock bays plus manufactured goods in Products bays. Ingredients bays are excluded.
+    public static IEnumerable<(EquippedCargoBay Bay, ItemInstance Item)> Offered(Entity station) =>
+        station == null
+            ? Enumerable.Empty<(EquippedCargoBay, ItemInstance)>()
+            : StationWants.RoleBays(station, BayRole.Stock)
+                .Concat(StationWants.RoleBays(station, BayRole.Products))
+                .SelectMany(bay => bay.Cargo.Keys.Select(item => (Bay: bay, Item: item)));
+
     // What the station charges for the item, or for `quantity` units of a commodity, simple or compound (a crafted item
     // is one unit). The number TradeMenu shows, checks against the run's credits and charges.
     public static int BuyPrice(ItemManager items, ItemInstance item, int quantity = 1)

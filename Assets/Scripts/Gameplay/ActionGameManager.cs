@@ -1039,7 +1039,6 @@ public class ActionGameManager : MonoBehaviour
 
     private void DoDock(Entity entity, EquippedDockingBay dockingBay)
     {
-        TradeMenu.Inventory = entity.CargoBays.First();
         DockedEntity = entity;
         ZoneRenderer.PerspectiveEntity = DockedEntity;
         DockingBay = dockingBay;

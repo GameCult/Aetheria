@@ -30,8 +30,6 @@ public class TradeMenu : MonoBehaviour
     private (ItemFilter filter, HardpointType type) _hardpointFilter;
     private List<(ItemFilter filter, Type type)> _behaviorFilters = new List<(ItemFilter filter, Type type)>();
     
-    public EquippedCargoBay Inventory { get; set; }
-    
     private void OnEnable()
     {
         if (GameManager.DockedEntity == null) return;
@@ -113,7 +111,7 @@ public class TradeMenu : MonoBehaviour
 
     void Populate()
     {
-        var columns = new List<(string name, int size, Func<(ItemInstance item, ItemData data), Func<string>> output, Func<(ItemInstance item, ItemData data), IComparable> sortKey)>();
+        var columns = new List<(string name, int size, Func<(EquippedCargoBay bay, ItemInstance item, ItemData data), Func<string>> output, Func<(EquippedCargoBay bay, ItemInstance item, ItemData data), IComparable> sortKey)>();
         
         columns.Add(("Name", 3,
             x => () => x.item is CraftedItemInstance craftedItemInstance ? 
@@ -145,8 +143,11 @@ public class TradeMenu : MonoBehaviour
             x => () => $"{x.data.Shape.Width}x{x.data.Shape.Height}", 
             x => x.data.Shape.Width*x.data.Shape.Height));
         
-        var items = (_selling ? _targetCargo : Inventory).Cargo.Keys
-            .Select<ItemInstance, (ItemInstance item, ItemData data)>(ii=>(ii, GameManager.ItemManager.GetData(ii)));
+        var offers = _selling
+            ? _targetCargo.Cargo.Keys.Select(item => (Bay: _targetCargo, Item: item))
+            : StationServices.Offered(GameManager.DockedEntity);
+        var items = offers
+            .Select(entry => (bay: entry.Bay, item: entry.Item, data: GameManager.ItemManager.GetData(entry.Item)));
         
         if (MinimumSizeFilter.gameObject.activeSelf)
             items = items.Where(i =>
@@ -238,10 +239,10 @@ public class TradeMenu : MonoBehaviour
                     switch (i.item)
                     {
                         case ICommodityStack _:
-                            Buy(i.item, 1);
+                            Buy(i.bay, i.item, 1);
                             break;
                         case CraftedItemInstance c:
-                            Buy(c);
+                            Buy(i.bay, c);
                             break;
                     }
 
@@ -270,7 +271,7 @@ public class TradeMenu : MonoBehaviour
                                     q => quantity = StationServices.BuyableQuantity(GameManager.ItemManager, i.item, q, GameManager.Credits));
                                 Dialog.Show(() =>
                                 {
-                                    Buy(i.item, quantity);
+                                    Buy(i.bay, i.item, quantity);
 
                                     Populate();
                                 });
@@ -355,7 +356,7 @@ public class TradeMenu : MonoBehaviour
         Dialog.MoveToCursor();
     }
 
-    private void Buy(CraftedItemInstance item)
+    private void Buy(EquippedCargoBay bay, CraftedItemInstance item)
     {
         var data = GameManager.ItemManager.GetData(item);
         if (data is HullData hullData && hullData.HullType != HullType.Ship)
@@ -364,17 +365,18 @@ public class TradeMenu : MonoBehaviour
         {
             if (data is HullData)
             {
+                if (bay.Remove(item, 1) == null) return false;
                 GameManager.CommissionShip(item as EquippableItem);
                 return true;
             }
-            return Inventory.TryTransferItem(_targetCargo, item, 1);
+            return bay.TryTransferItem(_targetCargo, item, 1);
         }));
     }
 
-    private void Buy(ItemInstance stock, int quantity)
+    private void Buy(EquippedCargoBay bay, ItemInstance stock, int quantity)
     {
         Bought(StationServices.TryBuyLots(GameManager.ItemManager, stock, quantity, ref GameManager.Credits,
-            lot => Inventory.TryTransferItem(_targetCargo, stock, lot)));
+            lot => bay.TryTransferItem(_targetCargo, stock, lot)));
     }
 
     // Refreshes the credits after a purchase, or tells the player why the station refused it.

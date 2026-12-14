@@ -56,6 +56,24 @@ public sealed class RunStartTests : RunStartFixture
         }
     }
 
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(float.NaN)]
+    public void GalaxyGenerationRefusesZeroOrNanCloudAmplitudeWithoutHanging(float amplitude)
+    {
+        var sector = Authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
+        sector.ZoneCount = 8;
+        var badBackground = Authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
+        badBackground.CloudAmplitude = amplitude;
+
+        Assert.Throws<InvalidOperationException>(() => new Galaxy(sector, badBackground, _cache, _ => { }, null, 42u));
+        Assert.Throws<InvalidOperationException>(() => new Galaxy(TestCasts.Wide, badBackground, _cache, _ => { }, null, 42u));
+
+        var stage = new GalaxyStage(sector, badBackground, badBackground, _cache, _ => { }, null, () => 42u);
+        stage.SeedFrom(new DemoTerminus());
+        Assert.Throws<InvalidOperationException>(() => stage.Cast(TestCasts.Wide));
+    }
+
     // Every item a station carries, equipped or stocked, with the product it was made as.
     private IEnumerable<(string item, FactionProductData product)> Made(Entity station) =>
         station.Equipment.Select(item => item.EquippableItem).Cast<CraftedItemInstance>()

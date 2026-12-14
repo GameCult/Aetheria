@@ -103,7 +103,9 @@ public sealed class DemoLoopTests : RegionFixture
         // Zenith's smallest piece may need an empty hold: the player jettisons what the hold still carries, then buys it.
         var hold = player.CargoBays[0];
         foreach (var leftover in hold.Cargo.Keys.ToArray()) hold.Remove(leftover);
-        var stock = zenith.CargoBays.SelectMany(bay => bay.Cargo.Keys.OfType<CraftedItemInstance>().Select(piece => (bay, piece)))
+        var stock = StationServices.Offered(zenith)
+            .Where(offer => offer.Item is CraftedItemInstance)
+            .Select(offer => (bay: offer.Bay, piece: (CraftedItemInstance) offer.Item))
             .MinBy(held => _items.GetData(held.piece).Shape.Cells.Cast<bool>().Count(occupied => occupied));
         credits = StationServices.BuyPrice(_items, stock.piece);
         Assert.Equal(BuyResult.Bought, StationServices.TryBuy(_items, stock.piece, 1, ref credits,
@@ -141,7 +143,10 @@ public sealed class DemoLoopTests : RegionFixture
                 player.Armor[x, y] = 0;
         var repair = StationServices.RepairCost(_items, player);
         var zenith = StationOfKind(arena, "trade-hub");
-        var cheapest = zenith.CargoBays.SelectMany(bay => bay.Cargo.Keys.OfType<CraftedItemInstance>()).Min(piece => _items.GetData(piece).Price);
+        var cheapest = StationServices.Offered(zenith)
+            .Select(offer => offer.Item)
+            .OfType<CraftedItemInstance>()
+            .Min(piece => _items.GetData(piece).Price);
         Assert.True(repair > 0 && cheapest > 0);
 
         var measured = $"belt {kind.Name}: V {value:0.###} per cell, repair {repair}, cheapest authored price {cheapest}, V/repair {value / repair:0.######}, V/buy {value / cheapest:0.######}";

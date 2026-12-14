@@ -83,6 +83,114 @@ public sealed class AetheriaStoresTests : IDisposable
     }
 
     [Fact]
+    public void StatValidationAcceptsCostStatsAndUnauthoredInfinityAndRefusesNanAndInvalidWeaponRanges()
+    {
+        using (var cache = AetheriaStores.Open(Catalog, catalogWritable: true))
+        {
+            // Valid descending cost stat (Min > Max) and unauthored +PositiveInfinity EffectiveRange/Tracking are accepted.
+            var validWeapon = new WeaponItemData
+            {
+                Name = "ValidCostStatWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData
+                    {
+                        MinRange = new PerformanceStat { Min = 500f, Max = 50f },
+                        Range = new PerformanceStat { Min = 1650f, Max = 3500f },
+                        EffectiveRange = new PerformanceStat { Min = float.PositiveInfinity, Max = float.PositiveInfinity },
+                        Tracking = new PerformanceStat { Min = float.PositiveInfinity, Max = float.PositiveInfinity }
+                    }
+                }
+            };
+            cache.Upsert(validWeapon);
+
+            // NaN PerformanceStat is refused at Upsert.
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new WeaponItemData
+            {
+                Name = "NanStatWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData { Damage = new PerformanceStat { Min = float.NaN, Max = 10f } }
+                }
+            }));
+
+            // Negative weapon range is refused at Upsert.
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new WeaponItemData
+            {
+                Name = "NegativeRangeWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData
+                    {
+                        MinRange = new PerformanceStat { Min = -1f, Max = 0f },
+                        Range = new PerformanceStat { Min = 100f, Max = 200f }
+                    }
+                }
+            }));
+
+            // Inverted weapon span (MinRange > Range) is refused at Upsert.
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new WeaponItemData
+            {
+                Name = "InvertedRangeWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData
+                    {
+                        MinRange = new PerformanceStat { Min = 500f, Max = 600f },
+                        Range = new PerformanceStat { Min = 400f, Max = 500f }
+                    }
+                }
+            }));
+
+            cache.FlushAsync().Wait();
+        }
+
+        // Verify reopened AetheriaStores.Open rejects each invalid class written directly to disk.
+        foreach (var (label, bad) in new (string, WeaponItemData)[]
+        {
+            ("nan", new WeaponItemData
+            {
+                Name = "DiskNanWeapon",
+                Behaviors = { new InstantWeaponData { Damage = new PerformanceStat { Min = 1f, Max = float.NaN } } }
+            }),
+            ("negative", new WeaponItemData
+            {
+                Name = "DiskNegWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData
+                    {
+                        MinRange = new PerformanceStat { Min = 0f, Max = 0f },
+                        Range = new PerformanceStat { Min = -5f, Max = 10f }
+                    }
+                }
+            }),
+            ("inverted", new WeaponItemData
+            {
+                Name = "DiskInvertedWeapon",
+                Behaviors =
+                {
+                    new InstantWeaponData
+                    {
+                        MinRange = new PerformanceStat { Min = 100f, Max = 300f },
+                        Range = new PerformanceStat { Min = 200f, Max = 250f }
+                    }
+                }
+            })
+        })
+        {
+            var path = Path.Combine(_root, $"bad-{label}.cc");
+            using (var cache = AetheriaStores.Open(path, catalogWritable: true))
+            {
+                cache.Upsert(new VerseGrammar { Revision = 1 });
+                cache.Commit(batch => batch.Upsert(typeof(WeaponItemData), bad, new CultRecordKey($"weapon:{label}")));
+                cache.FlushAsync().Wait();
+            }
+            Assert.Throws<InvalidOperationException>(() => AetheriaStores.Open(path));
+        }
+    }
+
+    [Fact]
     public void SavedZoneNeverLandsInCatalog()
     {
         using (var cache = AetheriaStores.Open(Catalog, catalogWritable: true))
