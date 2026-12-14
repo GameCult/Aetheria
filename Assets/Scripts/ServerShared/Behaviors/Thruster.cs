@@ -79,6 +79,16 @@ public class Thruster : Behavior, IPowerConsumer
     private readonly float2 _hullCenter;
     private readonly float2 _itemCenter;
 
+    // Scales yaw authority down for heavy hulls above TorqueMassReference (approximating moment-of-inertia growth
+    // I ~ M * R^2 vs linear thrust ~ M) so heavy haulers turn noticeably heavier than light fighters while keeping
+    // crisp kinematic aiming. Shared by Column (allocator/envelope) and Execute (rotation step).
+    public static float HullTorqueScale(Entity entity)
+    {
+        var refMass = entity?.ItemManager?.GameplaySettings?.TorqueMassReference ?? 0f;
+        if (refMass <= 0f || entity.Mass <= refMass) return 1f;
+        return pow(refMass / entity.Mass, 0.75f);
+    }
+
     // This thruster's effect per unit throttle at the given thrust, in the body frame: xy is the push (x starboard, y
     // forward), z the clockwise yaw rate in rad/s. Zero when the item is absent or offline. The one geometry owner for
     // the allocator and the envelope.
@@ -86,7 +96,8 @@ public class Thruster : Behavior, IPowerConsumer
     {
         if (Item == null || !Item.Active.Value) return default;
         var push = -Item.Orient(float2(0, 1)) * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass;
-        return float3(push.x, push.y, Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier / Entity.Mass);
+        var yaw = Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier * HullTorqueScale(Entity) / Entity.Mass;
+        return float3(push.x, push.y, yaw);
     }
 
     public float Axis
@@ -145,7 +156,7 @@ public class Thruster : Behavior, IPowerConsumer
         {
             var thrust = Thrust;
             Entity.Velocity -= Direction.xz * _input * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass * dt;
-            var turnRate = _input * Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier / Entity.Mass;
+            var turnRate = _input * Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier * HullTorqueScale(Entity) / Entity.Mass;
             Entity.Direction = mul(Entity.Direction, CultMath.float2x2.Rotate(turnRate * dt));
             Entity.TurnRate += turnRate;
             AddHeat(_input * Evaluate(_data.Heat) * dt);

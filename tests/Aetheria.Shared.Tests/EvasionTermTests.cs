@@ -278,8 +278,9 @@ public sealed class EvasionTermTests : EvasionFixture
         Assert.Equal(0f, maimed.Right);
         Assert.InRange(maimed.Left, whole.Left * .99f, whole.Left * 1.01f);
         var live = djinni.GetBehaviors<Thruster>().Where(t => t.Item.Active.Value).ToList();
-        var clockwise = live.Where(t => t.Torque > 0f).Sum(t => t.Torque * t.Thrust) * settings.TorqueMultiplier / djinni.Mass;
-        var counterClockwise = live.Where(t => t.Torque < 0f).Sum(t => -t.Torque * t.Thrust) * settings.TorqueMultiplier / djinni.Mass;
+        var torqueScale = Thruster.HullTorqueScale(djinni);
+        var clockwise = live.Where(t => t.Torque > 0f).Sum(t => t.Torque * t.Thrust) * settings.TorqueMultiplier * torqueScale / djinni.Mass;
+        var counterClockwise = live.Where(t => t.Torque < 0f).Sum(t => -t.Torque * t.Thrust) * settings.TorqueMultiplier * torqueScale / djinni.Mass;
         Assert.True(Math.Abs(clockwise - counterClockwise) > .05f * clockwise, "fixture: the surviving thrusters turn the two ways unequally");
         Assert.InRange(maimed.Clockwise, clockwise * .99f, clockwise * 1.01f);
         Assert.InRange(maimed.CounterClockwise, counterClockwise * .99f, counterClockwise * 1.01f);

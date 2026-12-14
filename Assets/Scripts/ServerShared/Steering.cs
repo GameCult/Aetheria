@@ -7,18 +7,31 @@ using static CultMath.math;
 public static class Steering
 {
     const float Deadband = .01f;
+    // Horizon (s) used to clamp proportional turn demand near alignment against the hull's live yaw rate
+    // (Envelope.Clockwise / CounterClockwise), preventing single-step overshoot oscillation at standard
+    // sim tick rates (50-60 Hz) while preserving the sqrt(|d|) curve at larger bearings.
+    const float ClampHorizon = .02f;
 
-    // Positive is clockwise. Lateral component of the heading with sqrt shaping and a deadband; a heading
-    // behind the hull turns at full demand (its lateral component alone would vanish at exactly astern).
-    // A zero or non-finite heading holds course.
+    // Positive is clockwise. Lateral component of the heading with sqrt shaping, a deadband, and a step-rate
+    // clamp against the hull's live turn authority near alignment; a heading behind the hull turns at full
+    // demand (its lateral component alone would vanish at exactly astern). A zero or non-finite heading holds course.
     public static float Toward(Ship ship, float2 heading)
     {
         if (!float.IsFinite(heading.x) || !float.IsFinite(heading.y) || lengthsq(heading) < 1e-12f) return 0f;
         var dir = normalize(ship.Direction);
         var wanted = normalize(heading);
         var d = dot(wanted, dir.Rotate(ItemRotation.Clockwise));
-        if (dot(wanted, dir) < 0f) return d < 0f ? -1f : 1f;
+        var f = dot(wanted, dir);
+        if (f < 0f) return d < 0f ? -1f : 1f;
         if (abs(d) < Deadband) return 0f;
-        return sqrt(abs(d)) * sign(d);
+        var demand = sqrt(abs(d));
+        var maxRate = d > 0f ? ship.Envelope.Clockwise : ship.Envelope.CounterClockwise;
+        if (maxRate > 0f)
+        {
+            var angle = atan2(abs(d), f);
+            var maxDemand = angle / (maxRate * ClampHorizon);
+            if (maxDemand < demand) demand = maxDemand;
+        }
+        return demand * sign(d);
     }
 }
