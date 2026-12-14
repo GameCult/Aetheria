@@ -10,20 +10,8 @@ using float3 = CultMath.float3;
 // range times the listener's Multiple, bearing only. The pinger is the fixture's "Eye" (PingRange 300, intercept
 // factor absent so 1), so a sensor hears it at 300 and the "Listener" (Multiple 3) at 900. Every fixture drives the
 // production path: Sensor.Execute posts through Entity.Emit and Sense hears, ticking inside Zone.Update.
-public sealed partial class ContactRevealTests
+public sealed class ListenerTests : ContactRevealFixture
 {
-    private static GearData Listener(string name, float multiple)
-    {
-        var cell = new Shape(1, 1);
-        cell[new int2(0, 0)] = true;
-        return new GearData
-        {
-            Name = name, Hardpoint = HardpointType.Tool, Shape = cell, Durability = 10,
-            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
-            Behaviors = { new ListenerData { Multiple = Const(multiple) } }
-        };
-    }
-
     // ---- AListenerHearsAtItsMultiple ----
 
     [Theory]
@@ -104,12 +92,6 @@ public sealed partial class ContactRevealTests
     // ---- Stacking: HearingMultiple is the largest of 1 (an active sensor) and each ACTIVE listener's Multiple ----
     // The pinger's range is 300, so a hearer at 300 x M - 1 hears and one at 300 x M + 1 does not. The largest listener
     // is never first or last, so a sum, a first-wins and a last-wins each hear at the wrong distance.
-
-    private void Activate(Ship ship, string consumable)
-    {
-        var data = _openCache.GetByName<ConsumableItemData>(consumable);
-        ship.ActivateConsumable(Assert.IsType<ConsumableItem>(_items.CreateInstance(_items.CreateLot(data, _maker, .5f))));
-    }
 
     [Theory]
     [InlineData(1499f, true)]

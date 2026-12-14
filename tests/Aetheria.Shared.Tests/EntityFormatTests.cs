@@ -6,7 +6,7 @@ using static CultMath.math;
 // follow-up entity-formats-safely: a failing assertion over an Entity reports it by name. xunit formats an object by walking
 // its graph unless the object has a ToString, and an Entity's graph is the whole zone, which overflowed the test host on
 // every failing Assert over an Entity.
-public sealed partial class ContactRevealTests
+public sealed class EntityFormatTests : ContactRevealFixture
 {
     [Fact]
     public void EntityFormatsByName()
