@@ -265,12 +265,7 @@ public sealed class FireControlTargetingTests : CombatFixture
         var hull = cache.GetByName<HullData>("Longinus");
         Assert.NotNull(hull);
 
-        var settings = new GameplaySettings
-        {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp()
-        };
+        var settings = TestCatalog.TestSettings();
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         var random = new Random(1u);
         var generator = new LoadoutGenerator(ref random, items, null, null, null, .5f);

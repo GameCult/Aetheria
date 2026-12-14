@@ -20,15 +20,14 @@ using int2 = CultMath.int2;
 // 2.5 * sqrt(2) * 2 = 7.07 and two such hulls ten apart touch.
 public sealed class ContactTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-contacts-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-contacts-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public ContactTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static Shape Solid(int w, int h)
@@ -47,11 +46,8 @@ public sealed class ContactTests : IDisposable
 
     private static Shape ShippedLonginus()
     {
-        var cache = new CultCache(TestCatalog.Registry());
-        var store = new SingleFileMessagePackBackingStore(TestCatalog.Repo, true);
-        cache.AddBackingStore(store, AetheriaStores.CatalogTypes);
-        try { return cache.GetByName<HullData>("Longinus").Shape; }
-        finally { cache.Dispose(); }
+        using var cache = TestCatalog.OpenReadOnly();
+        return cache.GetByName<HullData>("Longinus").Shape;
     }
 
     private sealed class Lab
@@ -87,14 +83,15 @@ public sealed class ContactTests : IDisposable
 
     private Lab Build(float restitution = .5f)
     {
-        var settings = new GameplaySettings
+        var settings = TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f, TargetGearInfoThreshold = .8f,
-            FiringArc = 170, CommitHorizon = .5f, SchematicCellSize = 2f, ContactRestitution = restitution
-        };
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 2f;
+            s.ContactRestitution = restitution;
+        });
         var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), catalogWritable: true);
         _caches.Add(cache);
         cache.Upsert(new VerseGrammar { Revision = 1 });

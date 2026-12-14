@@ -61,7 +61,7 @@ public sealed class StationKindTests : IDisposable
             // The shipped catalog stands every faction in on mining (batch OresAndProvinces); these worlds hold only the stand-ins a test adds.
             foreach (var kind in cache.GetAll<StationKindData>().Where(k => k.StandIns.Count > 0).ToArray()) { kind.StandIns.Clear(); cache.Upsert(kind); }
             var world = new World { Cache = cache };
-            world.Items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), world.Log.Add);
+            world.Items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), world.Log.Add);
             world.Zh = cache.GetAll<Faction>().Single(f => f.Name == "Zhestokost");
             world.Au = cache.GetAll<Faction>().Single(f => f.ShortName == "AU");
             world.Lucent = cache.GetAll<Faction>().Single(f => f.ShortName == "Lucent");
@@ -298,7 +298,7 @@ public sealed class StationKindTests : IDisposable
     }
 
     private Galaxy GalaxyOf(World w, uint seed) =>
-        new Galaxy(TestCasts.Wide, AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, seed);
+        new Galaxy(TestCasts.Wide, AuthoredSettings.Load(TestCatalog.FindRepoRoot()).Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, seed);
 
     // The kinds the deal gives a faction outside the entrance, in the region of the first non-entrance zone it holds.
     private string[] DealtOutsideTheEntrance(World w, Faction faction)
@@ -411,7 +411,7 @@ public sealed class StationKindTests : IDisposable
         world.Sell(world.Au, "mining");
         world.Sell(world.Au, "shipyard");
         world.Sell(world.Au, "depot");
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         string[][] Kinds() => StationDeck.Deal(GalaxyOf(world, 3), world.Cache).Select(cards => cards.Select(card => card.Kind.Key.Value).ToArray()).ToArray();
         Assert.Equal(Kinds(), Kinds());
 
@@ -439,7 +439,7 @@ public sealed class StationKindTests : IDisposable
             var w = World.Make(this, zenithOffered: true);
             foreach (var faction in new[] { w.Au, w.Zh, w.Lucent })
                 foreach (var kind in new[] { "mining", "shipyard", "depot", "power" }) w.Sell(faction, kind);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+            var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
             var galaxy = new Galaxy(TestCasts.Wide,
                 authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, 3);
             return galaxy.Zones.Take(8).SelectMany(zone => ZoneGenerator.GenerateZone(w.Items, authored.Read<ZoneGenerationSettings>("ZoneSettings"),
@@ -459,7 +459,7 @@ public sealed class StationKindTests : IDisposable
         w.Sell(w.Au, "shipyard");
         w.StandIn("depot", w.Lucent, "power");
         w.StandIn("depot", w.Zh, "power");
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         var galaxy = new Galaxy(TestCasts.Wide,
             authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, 5);
         var stations = 0;
@@ -533,7 +533,7 @@ public sealed class StationKindTests : IDisposable
             Assert.NotNull(world.Generator(faction).GenerateStationLoadout(kind));
         }
 
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         var galaxy = new Galaxy(TestCasts.Wide,
             authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), world.Cache, _ => { }, null, 5);
         var entrance = ZoneGenerator.GenerateZone(world.Items, authored.Read<ZoneGenerationSettings>("ZoneSettings"),
@@ -590,7 +590,7 @@ public sealed class StationKindTests : IDisposable
     [Fact]
     public void ShippedCatalogHoldsOneKindList()
     {
-        using var cache = AetheriaStores.Open(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"));
+        using var cache = AetheriaStores.Open(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"));
         var ids = new[]
         {
             "mining", "volatiles", "agriculture", "processing", "fabrication", "shipyard", "depot", "trade-hub", "residential",

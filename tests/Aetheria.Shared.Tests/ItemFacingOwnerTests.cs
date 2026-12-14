@@ -13,11 +13,11 @@ using static CultMath.math;
 // passes unchanged against the base commit, which is how the before/after equality was taken.
 public sealed class ItemFacingOwnerTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-itemfacing-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-itemfacing-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public ItemFacingOwnerTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 
@@ -43,13 +43,12 @@ public sealed class ItemFacingOwnerTests : IDisposable
     private Ship Build(CultCache cache, out ItemManager items, out HullData hullData)
     {
         items = new ItemManager(1u, cache, new ProvenanceLedger(),
-            new GameplaySettings
+            TestCatalog.TestSettings(s =>
             {
-                DefaultEntitySettings = new EntitySettings(),
-                Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-                QualityPriceModifier = new ExponentialLerp(),
-                ThrustScale = 1.3f, TorqueMultiplier = 1.7f, FiringArc = 110
-            }, _ => { });
+                s.ThrustScale = 1.3f;
+                s.TorqueMultiplier = 1.7f;
+                s.FiringArc = 110;
+            }), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         hullData = cache.GetByName<HullData>("Skiff");
         var ship = new Ship(items, zone, Mint(cache, items, hullData), new EntitySettings());

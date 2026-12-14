@@ -13,19 +13,14 @@ public sealed class NakovalnyaPackageTests
 {
     private const string Id = "aetheria.nakovalnya";
 
-    private static CultCache Catalog()
-    {
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(TestCatalog.Repo, true), AetheriaStores.CatalogTypes);
-        return cache;
-    }
+    private static CultCache Catalog() => TestCatalog.OpenReadOnly();
 
     private static HullData Hull(CultCache cache) => cache.Get(new CultRecordRef<HullData>(ShipModCatalog.HullKey(Id)));
 
     [Fact]
     public void ComposeExcludesNothing()
     {
-        var root = RunStartTests.FindRepoRoot();
+        var root = TestCatalog.FindRepoRoot();
         using var work = new TempDirectory();
         var shipped = Path.Combine(root, "GameData", "Aetheria.cc");
         var (catalog, excluded) = ShipModCatalog.ResolveCatalog(shipped, Path.Combine(work.Path, "derived.cc"),
@@ -54,7 +49,7 @@ public sealed class NakovalnyaPackageTests
         Assert.True(hull.Price > 0);
 
         Assert.DoesNotContain(hull, LoadoutGenerator.SoldHulls(cache));
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         foreach (var faction in cache.GetAll<Faction>().Append(null))
         {
             var random = new CultMath.Random(7u);

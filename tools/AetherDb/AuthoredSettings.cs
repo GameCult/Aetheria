@@ -19,9 +19,18 @@ using YamlDotNet.RepresentationModel;
 public sealed class AuthoredSettings
 {
     private readonly YamlMappingNode _root;
+    private readonly object _unplacedGate = new object();
     public List<string> Unplaced { get; } = new List<string>();
 
     private AuthoredSettings(YamlMappingNode root) => _root = root;
+
+    private void RecordUnplaced(string entry)
+    {
+        lock (_unplacedGate)
+        {
+            if (!Unplaced.Contains(entry)) Unplaced.Add(entry);
+        }
+    }
 
     public static AuthoredSettings Load(string repositoryRoot)
     {
@@ -114,7 +123,7 @@ public sealed class AuthoredSettings
             var field = target.GetType().GetField(key.Value, BindingFlags.Public | BindingFlags.Instance);
             if (field == null)
             {
-                Unplaced.Add($"{path}.{key.Value}");
+                RecordUnplaced($"{path}.{key.Value}");
                 continue;
             }
 
@@ -132,7 +141,7 @@ public sealed class AuthoredSettings
             if (type == typeof(uint)) return uint.TryParse(scalar.Value, out var u) ? u : 0u;
             if (type == typeof(bool)) return scalar.Value == "1" || string.Equals(scalar.Value, "true", StringComparison.OrdinalIgnoreCase);
             if (type == typeof(string)) return scalar.Value;
-            Unplaced.Add($"{path} (scalar into {type.Name})");
+            RecordUnplaced($"{path} (scalar into {type.Name})");
             return null;
         }
 
@@ -161,7 +170,7 @@ public sealed class AuthoredSettings
             }
         }
 
-        Unplaced.Add($"{path} (unsupported {node.NodeType} into {type.Name})");
+        RecordUnplaced($"{path} (unsupported {node.NodeType} into {type.Name})");
         return null;
     }
 

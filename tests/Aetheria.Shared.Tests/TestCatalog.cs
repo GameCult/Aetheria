@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using CultMath;
 using GameCult.Caching;
 using GameCult.Caching.MessagePack;
 
@@ -43,11 +44,11 @@ internal static class TestCatalog
         return cache;
     }
 
-    public static CultCache OpenCopy(string dir, bool withRunStore = true)
+    public static CultCache OpenCopy(string dir, bool withRunStore = true, string sourceCatalog = null)
     {
         Directory.CreateDirectory(dir);
         var catalog = Path.Combine(dir, "Aetheria.cc");
-        File.Copy(Repo, catalog, true);
+        File.Copy(sourceCatalog ?? Repo, catalog, true);
         var cache = new CultCache(Registry());
         cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
         if (withRunStore)
@@ -55,7 +56,21 @@ internal static class TestCatalog
         return cache;
     }
 
-    public static GameplaySettings Settings() => PinnedFlight(AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"));
+    public static GameplaySettings AuthoredGameplaySettings() => AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+
+    public static GameplaySettings Settings() => PinnedFlight(AuthoredGameplaySettings());
+
+    public static GameplaySettings TestSettings(Action<GameplaySettings> configure = null)
+    {
+        var settings = new GameplaySettings
+        {
+            DefaultEntitySettings = new EntitySettings(),
+            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
+            QualityPriceModifier = new ExponentialLerp()
+        };
+        configure?.Invoke(settings);
+        return settings;
+    }
 
     public static GameplaySettings PinnedFlight(GameplaySettings settings)
     {

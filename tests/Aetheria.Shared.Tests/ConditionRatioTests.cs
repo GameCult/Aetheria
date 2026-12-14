@@ -18,19 +18,13 @@ using static CultMath.math;
 // Each rule here has a matching mutation in tests/mutation_tests_condition_ratio_cut8.py.
 public sealed class ConditionRatioTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-conditionratio-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-conditionratio-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public ConditionRatioTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        ThrustScale = 1f // these pin a thruster's authored push, not the global flight tuning
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings(s => s.ThrustScale = 1f); // these pin a thruster's authored push, not the global flight tuning
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 
@@ -45,13 +39,6 @@ public sealed class ConditionRatioTests : IDisposable
         Durability = design is EquippableItemData equippable ? equippable.Durability : 0,
         Lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(design), Origin = new Attributed(), Quality = .5f, Roles = new List<RoleFill>() })
     };
-
-    private static string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "aetheria-conditionratio-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        return root;
-    }
 
     // Hull, a Reactor (BrownoutTests' own shape: no capacitor, so a tick's grant ratio is a clean
     // min(1, generation/demand)), and one Consumer carrying the given ThrusterData. Defaults to this instance's
@@ -188,19 +175,15 @@ public sealed class ConditionRatioTests : IDisposable
         fullShip.Update(1f);
         var full = fullShip.GetBehavior<Thruster>().Condition;
 
-        var secondRoot = NewRoot();
-        try
-        {
-            using var cache2 = OpenCatalog(new ThrusterData { Thrust = thrust, Visibility = Constant(0), Heat = Constant(0), EnergyUsage = Constant(100) }, catalogPath: Path.Combine(secondRoot, "Aetheria.cc"));
-            var halfShip = BuildShip(cache2, reactorCharge: 50, out _); // demand 100, generation 50 -> ratio .5
-            halfShip.MovementDirection = float2(0, -1);
-            halfShip.Update(1f);
-            var half = halfShip.GetBehavior<Thruster>().Condition;
+        using var second = new TempDirectory("aetheria-conditionratio-");
+        using var cache2 = OpenCatalog(new ThrusterData { Thrust = thrust, Visibility = Constant(0), Heat = Constant(0), EnergyUsage = Constant(100) }, catalogPath: Path.Combine(second.Path, "Aetheria.cc"));
+        var halfShip = BuildShip(cache2, reactorCharge: 50, out _); // demand 100, generation 50 -> ratio .5
+        halfShip.MovementDirection = float2(0, -1);
+        halfShip.Update(1f);
+        var half = halfShip.GetBehavior<Thruster>().Condition;
 
-            Assert.Equal(1f, full, 4);
-            Assert.True(half > 0f && half < full, $"half={half} should sit strictly between 0 and full={full}");
-        }
-        finally { Directory.Delete(secondRoot, true); }
+        Assert.Equal(1f, full, 4);
+        Assert.True(half > 0f && half < full, $"half={half} should sit strictly between 0 and full={full}");
     }
 
     // --- 5: dead ends at 0, not some small positive residue -- a fully destroyed item on a stat with Min=0

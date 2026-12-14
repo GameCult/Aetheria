@@ -32,17 +32,14 @@ public abstract class MiningFixture : IDisposable
 
     internal static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 
-    protected static GameplaySettings GameSettings() => new GameplaySettings
+    protected static GameplaySettings GameSettings() => TestCatalog.TestSettings(s =>
     {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        VisibilityDecay = .5f,
-        TargetInfoDecay = .5f,
-        TargetDetectionInfoThreshold = .1f,
-        SchematicCellSize = 2f,
-        FiringArc = 90f
-    };
+        s.VisibilityDecay = .5f;
+        s.TargetInfoDecay = .5f;
+        s.TargetDetectionInfoThreshold = .1f;
+        s.SchematicCellSize = 2f;
+        s.FiringArc = 90f;
+    });
 
     public static PlanetSettings PlanetSettings(float lightRadius = 1000f) => new PlanetSettings
     {

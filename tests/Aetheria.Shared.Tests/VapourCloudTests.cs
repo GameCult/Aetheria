@@ -23,16 +23,15 @@ public sealed class VapourCloudTests : IDisposable
 {
     private const float Dt = .05f;
     private const float Threshold = .1f;
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-vapour-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-vapour-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private static readonly object Glow = new object();
-
-    public VapourCloudTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
@@ -58,15 +57,16 @@ public sealed class VapourCloudTests : IDisposable
 
     private Lab Build(float distance, float radius = 20f, float opacity = .9f, float lifetime = 1000f)
     {
-        var settings = new GameplaySettings
+        var settings = TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = Threshold, TargetGearInfoThreshold = .8f,
-            TargetInfoDecay = .5f, VisibilityDecay = 0f,
-            FiringArc = 170, CommitHorizon = .5f, SchematicCellSize = 1f
-        };
+            s.TargetDetectionInfoThreshold = Threshold;
+            s.TargetGearInfoThreshold = .8f;
+            s.TargetInfoDecay = .5f;
+            s.VisibilityDecay = 0f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 1f;
+        });
         var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), catalogWritable: true);
         _caches.Add(cache);
         cache.Upsert(new VerseGrammar { Revision = 1 });

@@ -45,22 +45,19 @@ public abstract class CombatFixture : IDisposable
         float beamResolveInterval = .1f,
         float agentMinHitProbability = 0f,
         float unaidedAccuracy = .05f,
-        float unaidedTracking = 10f) => new GameplaySettings
+        float unaidedTracking = 10f) => TestCatalog.TestSettings(s =>
     {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TargetDetectionInfoThreshold = .1f,
-        TargetGearInfoThreshold = .8f,
-        FiringArc = firingArc,
-        CommitHorizon = commitHorizon,
-        SchematicCellSize = cellSize,
-        UnaidedAccuracy = unaidedAccuracy,
-        UnaidedTracking = unaidedTracking,
-        UnaidedPrecision = unaidedPrecision,
-        AgentMinHitProbability = agentMinHitProbability,
-        BeamResolveInterval = beamResolveInterval
-    };
+        s.TargetDetectionInfoThreshold = .1f;
+        s.TargetGearInfoThreshold = .8f;
+        s.FiringArc = firingArc;
+        s.CommitHorizon = commitHorizon;
+        s.SchematicCellSize = cellSize;
+        s.UnaidedAccuracy = unaidedAccuracy;
+        s.UnaidedTracking = unaidedTracking;
+        s.UnaidedPrecision = unaidedPrecision;
+        s.AgentMinHitProbability = agentMinHitProbability;
+        s.BeamResolveInterval = beamResolveInterval;
+    });
 
     protected static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

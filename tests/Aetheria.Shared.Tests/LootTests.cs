@@ -21,15 +21,14 @@ using int2 = CultMath.int2;
 // production path: an entity's own death stream, observed by the one death subscription in Zone.
 public sealed class LootTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-loot-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-loot-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public LootTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
@@ -63,16 +62,21 @@ public sealed class LootTests : IDisposable
     private Lab Build(string zoneName = "Loot", float probability = .5f, float lifetime = 30f, float velocity = 25f,
         bool well = false, float spread = 0f, uint? runSeed = null)
     {
-        var settings = new GameplaySettings
+        var settings = TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f, TargetGearInfoThreshold = .8f,
-            FiringArc = 170, CommitHorizon = .5f, SchematicCellSize = 1f,
-            UnaidedAccuracy = .05f, UnaidedTracking = 10f, UnaidedPrecision = 2f, AgentMinHitProbability = 0f,
-            LootDropProbability = probability, LootDropVelocity = velocity, FloatingItemLifetime = lifetime
-        };
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 1f;
+            s.UnaidedAccuracy = .05f;
+            s.UnaidedTracking = 10f;
+            s.UnaidedPrecision = 2f;
+            s.AgentMinHitProbability = 0f;
+            s.LootDropProbability = probability;
+            s.LootDropVelocity = velocity;
+            s.FloatingItemLifetime = lifetime;
+        });
         var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), Path.Combine(_root, Guid.NewGuid().ToString("N") + ".run.cc"), catalogWritable: true);
         _caches.Add(cache);
         cache.Upsert(new VerseGrammar { Revision = 1 });

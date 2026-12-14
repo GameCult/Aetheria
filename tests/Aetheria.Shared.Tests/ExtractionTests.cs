@@ -24,11 +24,7 @@ public sealed class ExtractionTests : IDisposable
 
     public ExtractionTests()
     {
-        var path = Path.Combine(_root, "catalog.cc");
-        File.Copy(TestCatalog.Repo, path);
-        _cache = new CultCache(TestCatalog.Registry());
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(_root, "run.cc")), AetheriaStores.RunTypes);
+        _cache = TestCatalog.OpenCopy(_root);
         AddHull();
 
         var rig = Production.RunList(_cache, Design("Extraction Rig"));
@@ -240,7 +236,7 @@ public sealed class ExtractionTests : IDisposable
     // named facility and bay.
     private World Build(string facility, int[] beltRocks, FieldKindData[] fields = null, int giants = 0, string bay = "Vault", bool silo = false)
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var sunOrbit = _cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
         var pack = new ZonePack
         {
@@ -488,10 +484,7 @@ public sealed class ExtractionTests : IDisposable
     [Fact]
     public void ShippedAtmosphereIsTheBatch()
     {
-        var path = Path.Combine(_root, "shipped.cc");
-        File.Copy(TestCatalog.Repo, path);
-        using var shipped = new CultCache(TestCatalog.Registry());
-        shipped.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
+        using var shipped = TestCatalog.OpenCopy(Path.Combine(_root, "shipped"), withRunStore: false);
         Assert.NotNull(shipped.Get<AtmosphereData>(AtmosphereData.KeyOf(Deposits.GasGiantAtmosphere)));
         var author = new EconomyAuthor(shipped);
         new Atmospheres().Author(author);

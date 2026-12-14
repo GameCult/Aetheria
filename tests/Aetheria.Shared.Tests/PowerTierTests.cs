@@ -18,18 +18,13 @@ using GameCult.Caching;
 // (PowerTiers.Utility for both), which would otherwise put every Drain in this fixture in the same tier.
 public sealed class PowerTierTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-powertier-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-powertier-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public PowerTierTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings();
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

@@ -11,18 +11,13 @@ using Xunit;
 // products of one design with different role means resolve to different values through the same stat.
 public sealed class RoleAuthoringTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-roles-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-roles-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public RoleAuthoringTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private GameplaySettings Settings() => TestCatalog.TestSettings();
 
     // The rule the ruling names directly: "validation already refuses a stat naming a role its design lacks."
     // A term reading StatSource.Quality with Role "ghost" on a design that declares no roles at all must not

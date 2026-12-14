@@ -56,8 +56,8 @@ public sealed class RangeFalloffTests : CombatFixture
     [InlineData("Autocannon", false)]
     public void AnUnequippedWeaponsUnauthoredStatsEvaluate(string design, bool unauthored)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        using var cache = TestCatalog.OpenReadOnly();
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var data = cache.GetAll<WeaponItemData>().Single(x => x.Name == design);
         var lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(data), Origin = new Attributed(), Quality = .5f, Roles = new System.Collections.Generic.List<RoleFill>() });
         var item = (EquippableItem) items.CreateInstance(lot);
@@ -72,7 +72,7 @@ public sealed class RangeFalloffTests : CombatFixture
     [Fact]
     public void ShippedWeaponsFallOffAsAuthored()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var weapons = cache.GetAll<WeaponItemData>().SelectMany(i => i.Behaviors.OfType<WeaponData>().Select(w => (i.Name, w))).ToArray();
         Assert.Equal(27, weapons.Length);
         var falling = weapons.Where(x => !(x.w is LockWeaponData || x.w is GuidedWeaponData || x.w is MineLayerData)).ToArray();

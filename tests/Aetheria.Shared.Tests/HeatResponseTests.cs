@@ -10,19 +10,14 @@ using Xunit;
 // term goes to zero). Each rule here has a matching mutation in tests/mutation_tests_stats_power_cut1.py.
 public sealed class HeatResponseTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-heatresponse-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-heatresponse-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private static readonly int2 HardpointCell = new int2(0, 0);
 
-    public HeatResponseTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private GameplaySettings Settings() => TestCatalog.TestSettings();
 
     // A hull plus one thermal gear design, equipped and settled at the given start temperature (two
     // UpdatePerformance calls so deltaTemp reads 0 before the test drives its own change).
@@ -112,51 +107,36 @@ public sealed class HeatResponseTests : IDisposable
     // the next time somebody reopened it). Each test below proves the earlier refusal at Upsert time, then
     // confirms the record never reached disk by reopening read-only and finding it absent. ---
 
-    private static string NewRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "aetheria-heatresponse-invalid-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        return root;
-    }
-
     [Fact]
     public void UpsertRefusesAnOptimumOutsideItsBounds()
     {
-        var root = NewRoot();
-        try
+        using var dir = new TempDirectory("aetheria-heatresponse-invalid-");
+        var catalog = Path.Combine(dir.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
         {
-            var catalog = Path.Combine(root, "Aetheria.cc");
-            using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
-            cache.Upsert(new VerseGrammar { Revision = 1 });
-            var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
-            {
-                Name = "BadOptimum", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
-                MinimumTemperature = 0, MaximumTemperature = 100, OptimalTemperature = 150, PlateauWidth = 0
-            }));
-            Assert.Contains("BadOptimum", ex.Message);
-            cache.FlushAsync().Wait();
-            Assert.Null(cache.GetAll<GearData>().SingleOrDefault(g => g.Name == "BadOptimum"));
-        }
-        finally { Directory.Delete(root, true); }
+            Name = "BadOptimum", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
+            MinimumTemperature = 0, MaximumTemperature = 100, OptimalTemperature = 150, PlateauWidth = 0
+        }));
+        Assert.Contains("BadOptimum", ex.Message);
+        cache.FlushAsync().Wait();
+        Assert.Null(cache.GetAll<GearData>().SingleOrDefault(g => g.Name == "BadOptimum"));
     }
 
     [Fact]
     public void UpsertRefusesANegativePlateauWidth()
     {
-        var root = NewRoot();
-        try
+        using var dir = new TempDirectory("aetheria-heatresponse-invalid-");
+        var catalog = Path.Combine(dir.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
         {
-            var catalog = Path.Combine(root, "Aetheria.cc");
-            using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
-            cache.Upsert(new VerseGrammar { Revision = 1 });
-            var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
-            {
-                Name = "BadPlateau", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
-                MinimumTemperature = 0, MaximumTemperature = 100, OptimalTemperature = 50, PlateauWidth = -1
-            }));
-            Assert.Contains("BadPlateau", ex.Message);
-        }
-        finally { Directory.Delete(root, true); }
+            Name = "BadPlateau", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
+            MinimumTemperature = 0, MaximumTemperature = 100, OptimalTemperature = 50, PlateauWidth = -1
+        }));
+        Assert.Contains("BadPlateau", ex.Message);
     }
 
     // S5/S6: a zero-span range (Tractor Beam's exact bug) is refused, not silently accepted as an authored
@@ -164,20 +144,16 @@ public sealed class HeatResponseTests : IDisposable
     [Fact]
     public void UpsertRefusesAZeroSpanRange()
     {
-        var root = NewRoot();
-        try
+        using var dir = new TempDirectory("aetheria-heatresponse-invalid-");
+        var catalog = Path.Combine(dir.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
         {
-            var catalog = Path.Combine(root, "Aetheria.cc");
-            using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
-            cache.Upsert(new VerseGrammar { Revision = 1 });
-            var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
-            {
-                Name = "ZeroSpan", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
-                MinimumTemperature = 50, MaximumTemperature = 50, OptimalTemperature = 50, PlateauWidth = 0
-            }));
-            Assert.Contains("ZeroSpan", ex.Message);
-        }
-        finally { Directory.Delete(root, true); }
+            Name = "ZeroSpan", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
+            MinimumTemperature = 50, MaximumTemperature = 50, OptimalTemperature = 50, PlateauWidth = 0
+        }));
+        Assert.Contains("ZeroSpan", ex.Message);
     }
 
     // S5/S6: NaN in any of the four heat-response fields is refused.
@@ -188,20 +164,16 @@ public sealed class HeatResponseTests : IDisposable
     [InlineData(0f, 100f, 50f, float.NaN)]
     public void UpsertRefusesNaNInAnyHeatResponseField(float min, float max, float optimum, float plateau)
     {
-        var root = NewRoot();
-        try
+        using var dir = new TempDirectory("aetheria-heatresponse-invalid-");
+        var catalog = Path.Combine(dir.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
         {
-            var catalog = Path.Combine(root, "Aetheria.cc");
-            using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
-            cache.Upsert(new VerseGrammar { Revision = 1 });
-            var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
-            {
-                Name = "NaNHeat", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
-                MinimumTemperature = min, MaximumTemperature = max, OptimalTemperature = optimum, PlateauWidth = plateau
-            }));
-            Assert.Contains("NaNHeat", ex.Message);
-        }
-        finally { Directory.Delete(root, true); }
+            Name = "NaNHeat", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
+            MinimumTemperature = min, MaximumTemperature = max, OptimalTemperature = optimum, PlateauWidth = plateau
+        }));
+        Assert.Contains("NaNHeat", ex.Message);
     }
 
     // S5/S6: the plateau clamps to the bounds rather than poking past them -- an authored half-width that would
@@ -211,20 +183,16 @@ public sealed class HeatResponseTests : IDisposable
     [InlineData(0f, 100f, 90f, 40f)]  // high edge: 90 + 20 = 110 > 100
     public void UpsertRefusesAPlateauThatPokesPastItsBounds(float min, float max, float optimum, float plateau)
     {
-        var root = NewRoot();
-        try
+        using var dir = new TempDirectory("aetheria-heatresponse-invalid-");
+        var catalog = Path.Combine(dir.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
         {
-            var catalog = Path.Combine(root, "Aetheria.cc");
-            using var cache = AetheriaStores.Open(catalog, catalogWritable: true);
-            cache.Upsert(new VerseGrammar { Revision = 1 });
-            var ex = Assert.Throws<InvalidOperationException>(() => cache.Upsert(new GearData
-            {
-                Name = "PokingPlateau", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
-                MinimumTemperature = min, MaximumTemperature = max, OptimalTemperature = optimum, PlateauWidth = plateau
-            }));
-            Assert.Contains("PokingPlateau", ex.Message);
-        }
-        finally { Directory.Delete(root, true); }
+            Name = "PokingPlateau", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 1,
+            MinimumTemperature = min, MaximumTemperature = max, OptimalTemperature = optimum, PlateauWidth = plateau
+        }));
+        Assert.Contains("PokingPlateau", ex.Message);
     }
 
     // --- The wear lever (Entity.cs UpdatePerformance): inside the plateau the thermal term is zero ---

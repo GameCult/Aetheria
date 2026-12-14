@@ -10,14 +10,14 @@ using Xunit;
 // and every role a stat reads is min(part, assembly). Lots here come from CreateLot(product), the production mint.
 public sealed class AssemblyFromMakerTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-assembly-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-assembly-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly CultRecordRef<CraftedItemData> _lens;
 
     public AssemblyFromMakerTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         var gear = _cache.Upsert(new GearData
         {
@@ -25,13 +25,13 @@ public sealed class AssemblyFromMakerTests : IDisposable
             Roles = { new ItemRole { Name = "lens" } }
         });
         _lens = new CultRecordRef<CraftedItemData>(gear.Key);
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private FactionProductData Product(string name, Faction maker, float partMean, float partDeviation = 0)
