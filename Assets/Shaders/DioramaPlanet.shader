@@ -371,7 +371,6 @@ Shader "Aetheria/DioramaPlanet"
                 LightingStandard_GI(s, giInput, gi);
 
                 outEmission = LightingStandard_Deferred(s, viewDir, gi, outGBuffer0, outGBuffer1, outGBuffer2);
-                outEmission.rgb += s.Emission;
                 #ifndef UNITY_HDR_ON
                     outEmission.rgb = exp2(-outEmission.rgb);
                 #endif
