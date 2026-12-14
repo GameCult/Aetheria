@@ -1137,6 +1137,15 @@ public sealed class ShipModCatalogTests : IDisposable
             ShipModCatalog.PackageOf(cache, hull, Mods)).Message);
     }
 
+    [Fact]
+    public void ReadNodeIdsRefusesNonIntegerChildrenTokenWithInvalidOperationException()
+    {
+        var path = Write("bad-children.glb", ShipFixture.Glb(
+            "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[\"bad\"]},{}]}"));
+        var ex = Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadNodeIds(path));
+        Assert.Contains("children[0] must be an integer", ex.Message);
+    }
+
     // Every stored record's key, schema and payload bytes. StoredAt is a write timestamp, not record content. The shipped
     // catalog holds no element ids, so each open mints new random ones for the records Compose copies from it; those are
     // always compared with ids blank. A mod package's records carry the ids its ship.cc persisted and are compared as stored,

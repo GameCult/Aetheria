@@ -249,7 +249,9 @@ public class LoadoutGenerator
 
     public static bool HasHome(EquippableItemData design, HullData[] hulls) =>
         design.HardpointType == HardpointType.Tool || design.HardpointType == HardpointType.Hull ||
-        hulls.Any(hull => hull.Hardpoints.Any(hardpoint => hardpoint.Takes(design)));
+        hulls.Any(hull =>
+            (hull.Hardpoints != null && hull.Hardpoints.Any(hardpoint => hardpoint.Takes(design))) ||
+            (hull.Parts != null && hull.Parts.Any(part => part.Hardpoints != null && part.Hardpoints.Any(hardpoint => hardpoint.Takes(design)))));
 
     // No galaxy, or no faction, means no allegiance to filter by: every product is on offer. A fixture generates
     // loadouts that way, so a test can exercise placement and products without standing up a whole galaxy; a scenario

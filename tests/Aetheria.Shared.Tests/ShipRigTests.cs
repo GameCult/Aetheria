@@ -956,7 +956,7 @@ public sealed class ShipRigTests : IDisposable
             },
             weaponJoints: new[]
             {
-                new HullHitModel.WeaponJointNode("joint.gun", new[] { "joint.gun" }, 0, "gun.bow", new[] { "gun.bow" }, ItemRotation.None, 90f)
+                new HullHitModel.WeaponJointNode("joint.gun", 0, "gun.bow", new[] { "gun.bow" }, ItemRotation.None, 90f)
             });
 
         items.RegisterHitModel(hullData, hitModel);
@@ -977,5 +977,120 @@ public sealed class ShipRigTests : IDisposable
         for (var i = 0; i < 60; i++) ship.Update(0.1f);
         Assert.Equal(0f, ship.GetJointPose("joint.gun")[0], 2);
         Assert.Equal(25f, ship.GetJointPose("joint.wing")[0], 2);
+    }
+
+    [Fact]
+    public void WeaponJointSlew_SharedUndrivenAncestor_DoesNotClobberSiblingMounts()
+    {
+        var hullShape = new Shape(3, 3);
+        foreach (var c in hullShape.AllCoordinates) hullShape[c] = true;
+        var hullData = new HullData
+        {
+            Name = "SharedAncestorShip",
+            HullType = HullType.Ship,
+            Shape = hullShape,
+            Armor = 100f,
+            Durability = 100f,
+            Mass = 10f,
+            Hardpoints =
+            {
+                new HardpointData
+                {
+                    Type = HardpointType.Energy,
+                    Transform = "gA",
+                    Position = new CultMath.int2(0, 1),
+                    Shape = new Shape(),
+                    Rotation = ItemRotation.CounterClockwise,
+                    FiringArc = 90f,
+                    Armor = 10f
+                },
+                new HardpointData
+                {
+                    Type = HardpointType.Energy,
+                    Transform = "gB",
+                    Position = new CultMath.int2(2, 1),
+                    Shape = new Shape(),
+                    Rotation = ItemRotation.Clockwise,
+                    FiringArc = 90f,
+                    Armor = 10f
+                }
+            }
+        };
+
+        var catalogPath = Path.Combine(_directory.Path, "shared-ancestor-test.cc");
+        using var cache = AetheriaStores.Open(catalogPath, catalogWritable: true);
+        cache.Upsert(hullData);
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "SharedAncestorRigTest", Owner = null }, null);
+
+        var shipAuth = new ShipAuthoring
+        {
+            Id = "test.shared.ancestor",
+            ModelAsset = "ship.glb",
+            Joints = new List<ShipJoint>
+            {
+                new ShipJoint { Id = "joint.base", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } },
+                new ShipJoint { Id = "joint.a", Parent = "joint.base", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } },
+                new ShipJoint { Id = "joint.b", Parent = "joint.base", Axes = new[] { 0f, 1f, 0f }, Min = new[] { -45f }, Max = new[] { 45f } }
+            },
+            Anchors = new List<ShipAnchor>
+            {
+                new ShipAnchor { Id = "collider", Role = "hull-collider", ModelNodeId = "collider" },
+                new ShipAnchor { Id = "gA", Role = "weapon-mount", ModelNodeId = "gA", Joint = "joint.a" },
+                new ShipAnchor { Id = "gA.m", Role = "weapon-muzzle", ModelNodeId = "gA.m", ParentId = "gA", Order = 1 },
+                new ShipAnchor { Id = "gB", Role = "weapon-mount", ModelNodeId = "gB", Joint = "joint.b" },
+                new ShipAnchor { Id = "gB.m", Role = "weapon-muzzle", ModelNodeId = "gB.m", ParentId = "gB", Order = 1 }
+            }
+        };
+
+        var glbPath = Path.Combine(_directory.Path, "shared-ancestor.glb");
+        var nodes = new[]
+        {
+            ("collider", true, (int[])null),
+            ("joint.base", false, new[] { 2, 3 }),
+            ("joint.a", false, new[] { 4 }),
+            ("joint.b", false, new[] { 6 }),
+            ("gA", false, new[] { 5 }),
+            ("gA.m", false, (int[])null),
+            ("gB", false, new[] { 7 }),
+            ("gB.m", false, (int[])null)
+        };
+        var nodeJson = string.Join(",", nodes.Select(n =>
+        {
+            var meshPart = n.Item2 ? "\"mesh\":0," : "";
+            var childPart = n.Item3 != null ? $"\"children\":[{string.Join(",", n.Item3)}]," : "";
+            return $"{{{meshPart}{childPart}\"extras\":{{\"aetheria.id\":\"{n.Item1}\"}}}}";
+        }));
+        var meshBytes = ShipFixture.MeshBytes();
+        var rawJson = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}]," +
+            "\"buffers\":[{\"byteLength\":" + meshBytes.Length + "}]," +
+            "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}]," +
+            "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]," +
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}]}]," +
+            $"\"nodes\":[{nodeJson}]}}";
+        File.WriteAllBytes(glbPath, ShipFixture.Glb(rawJson, meshBytes));
+
+        var nodeIndices = ShipModCatalog.ReadNodeIds(glbPath).ToDictionary(kv => kv.Key, kv => kv.Value.Index, StringComparer.Ordinal);
+        var hitModel = ShipModCatalog.BuildHitModel(hullData, shipAuth, glbPath, nodeIndices, 1f);
+        Assert.Equal(2, hitModel.WeaponJoints.Length);
+        Assert.Contains(hitModel.WeaponJoints, w => w.JointId == "joint.a");
+        Assert.Contains(hitModel.WeaponJoints, w => w.JointId == "joint.b");
+        Assert.DoesNotContain(hitModel.WeaponJoints, w => w.JointId == "joint.base");
+
+        items.RegisterHitModel(hullData, hitModel);
+        var hullItem = (EquippableItem)items.CreateInstance(items.CreateLot(hullData, default, 1f));
+        var ship = new Ship(items, zone, hullItem, TestCatalog.TestSettings().DefaultEntitySettings);
+        zone.Admit(ship, piloted: false);
+        ship.Direction = new CultMath.float2(0f, 1f); // facing +Z
+
+        // Bow aim (+Z): gA (Quarter, Port) and gB (ThreeQuarters, Starboard) slew to opposite angles;
+        // shared undriven ancestor joint.base stays untouched at 0 deg.
+        ship.Aim = new CultMath.float3(0f, 0f, 1f);
+        for (var i = 0; i < 60; i++) ship.Update(0.1f);
+        Assert.Equal(0f, ship.GetJointPose("joint.base")[0], 2);
+        var aPose = ship.GetJointPose("joint.a")[0];
+        var bPose = ship.GetJointPose("joint.b")[0];
+        Assert.Equal(45f, MathF.Abs(aPose), 2);
+        Assert.Equal(-aPose, bPose, 2);
     }
 }

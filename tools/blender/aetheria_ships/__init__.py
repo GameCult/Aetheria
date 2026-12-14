@@ -1802,8 +1802,12 @@ def _build_hull_source(context, collection):
     for zone, mesh in hull.zones.items():
         name = zone.replace(":", ".")
         link(bpy.data.objects.new(name, _hull_mesh(name, mesh, _hull_material(ship_id, name, hull.colours[zone]))))
+    role, anchor_id, name = HULL_COLLIDER
+    collider = link(bpy.data.objects.new(name, _hull_mesh(
+        name, hull.zones[hull.body_zone], _hull_material(ship_id, "collider", (0.5, 0.5, 0.5)))))
+    collider["aetheria.role"], collider["aetheria.id"] = role, anchor_id
     placed, anchors = {}, {a.id: a for a in hull.anchors}
-    for anchor in hull.anchors:  # a muzzle follows its mount in the echo order the source gave
+    for anchor in hull.anchors:  # a muzzle or schematic-box follows its parent in the echo order the source gave
         yaw = math.radians(anchor.yaw)
         if anchor.role in hull_source.MESH_ROLES:
             colour, emissive = (hull.glow, True) if anchor.role == "thruster-emitter" else (hull.radiator, False)
@@ -1814,7 +1818,20 @@ def _build_hull_source(context, collection):
             obj["aetheria.role"], obj["aetheria.id"] = anchor.role, anchor.id
         elif anchor.role == "weapon-mount":
             obj = mark(_make_empty(collection, anchor.id, anchor.role, root, anchor.position, yaw))
-        else:
+        elif anchor.role == "schematic-box":
+            if anchor.parent in ("", "core", None, collider["aetheria.id"]):
+                obj = mark(_make_empty(collection, anchor.id, anchor.role, collider, anchor.position, yaw=yaw))
+            else:
+                if anchor.parent not in placed:
+                    raise ValueError(f"schematic-box '{anchor.id}' references unknown or unplaced parent '{anchor.parent}'")
+                parent_anchor = anchors[anchor.parent]
+                turn = -math.radians(parent_anchor.yaw)
+                dx, dy = anchor.position[0] - parent_anchor.position[0], anchor.position[1] - parent_anchor.position[1]
+                local = (dx * math.cos(turn) - dy * math.sin(turn), dx * math.sin(turn) + dy * math.cos(turn),
+                         anchor.position[2] - parent_anchor.position[2])
+                obj = mark(_make_empty(collection, anchor.id, anchor.role, placed[anchor.parent], local,
+                                       yaw=yaw - math.radians(parent_anchor.yaw)))
+        elif anchor.role == "weapon-muzzle":
             mount = anchors[anchor.parent]
             turn = -math.radians(mount.yaw)
             dx, dy = anchor.position[0] - mount.position[0], anchor.position[1] - mount.position[1]
@@ -1822,11 +1839,9 @@ def _build_hull_source(context, collection):
                      anchor.position[2] - mount.position[2])
             order = 1 + len(_muzzles(placed[anchor.parent]))
             obj = mark(_make_empty(collection, anchor.id, anchor.role, placed[anchor.parent], local, order=order))
+        else:
+            raise ValueError(f"Unsupported anchor role '{anchor.role}'")
         placed[anchor.id] = obj
-    role, anchor_id, name = HULL_COLLIDER
-    collider = link(bpy.data.objects.new(name, _hull_mesh(
-        name, hull.zones[hull.body_zone], _hull_material(ship_id, "collider", (0.5, 0.5, 0.5)))))
-    collider["aetheria.role"], collider["aetheria.id"] = role, anchor_id
     collection[HULL_BUILT] = {obj.name: _fingerprint(obj) for obj in made}
     collection[HULL_MAKER] = hull.languages[hull.brief.faction].maker
     collection[HULL_LINES] = [{"layer": line.layer, "cyclic": line.cyclic, "points": [c for p in line.points for c in p],

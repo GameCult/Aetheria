@@ -326,41 +326,39 @@ public abstract class Entity
                 }
             }
 
+            // One-joint-one-driver: drive only the weapon mount's directly assigned weapon joint, never shared ancestors.
+            var jointId = wj.JointId;
+            if (string.IsNullOrEmpty(jointId) || !HitModel.JointIndexById.TryGetValue(jointId, out var jIdx)) continue;
+            var joint = HitModel.Joints[jIdx].Joint;
+            var dofs = joint.Min?.Length ?? 0;
+            if (dofs == 0) continue;
+
+            var targets = _jointTargets.TryGetValue(jointId, out var existing) && existing.Length == dofs
+                ? (float[])existing.Clone()
+                : new float[dofs];
+
             var remaining = desiredDeg;
-            for (var c = 0; c < wj.JointChain.Length; c++)
+            var hasYaw = false;
+            for (var d = 0; d < dofs; d++)
             {
-                var jointId = wj.JointChain[c];
-                if (!HitModel.JointIndexById.TryGetValue(jointId, out var jIdx)) continue;
-                var joint = HitModel.Joints[jIdx].Joint;
-                var dofs = joint.Min?.Length ?? 0;
-                if (dofs == 0) continue;
-
-                var targets = _jointTargets.TryGetValue(jointId, out var existing) && existing.Length == dofs
-                    ? (float[])existing.Clone()
-                    : new float[dofs];
-
-                var hasYaw = false;
-                for (var d = 0; d < dofs; d++)
+                var ay = joint.Axes[3 * d + 1];
+                if (MathF.Abs(ay) < YawAxisCos) continue;
+                hasYaw = true;
+                if (ay > 0f)
                 {
-                    var ay = joint.Axes[3 * d + 1];
-                    if (MathF.Abs(ay) < YawAxisCos) continue;
-                    hasYaw = true;
-                    if (ay > 0f)
-                    {
-                        var angle = Math.Clamp(remaining, joint.Min[d], joint.Max[d]);
-                        targets[d] = angle;
-                        remaining -= angle;
-                    }
-                    else
-                    {
-                        var angle = Math.Clamp(-remaining, joint.Min[d], joint.Max[d]);
-                        targets[d] = angle;
-                        remaining += angle;
-                    }
+                    var angle = Math.Clamp(remaining, joint.Min[d], joint.Max[d]);
+                    targets[d] = angle;
+                    remaining -= angle;
                 }
-
-                if (hasYaw) SetJointTarget(jointId, targets);
+                else
+                {
+                    var angle = Math.Clamp(-remaining, joint.Min[d], joint.Max[d]);
+                    targets[d] = angle;
+                    remaining += angle;
+                }
             }
+
+            if (hasYaw) SetJointTarget(jointId, targets);
         }
     }
 

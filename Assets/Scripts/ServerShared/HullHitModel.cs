@@ -768,18 +768,16 @@ public sealed class HullHitModel
     public sealed class WeaponJointNode
     {
         public readonly string JointId;
-        public readonly string[] JointChain;
         public readonly int PartIndex;
         public readonly string HardpointTransform;
         public readonly string[] HardpointTransforms;
         public readonly ItemRotation Rotation;
         public readonly float FiringArc;
 
-        public WeaponJointNode(string jointId, string[] jointChain, int partIndex,
+        public WeaponJointNode(string jointId, int partIndex,
             string hardpointTransform, string[] hardpointTransforms, ItemRotation rotation, float firingArc)
         {
             JointId = jointId;
-            JointChain = jointChain ?? Array.Empty<string>();
             PartIndex = partIndex;
             HardpointTransform = hardpointTransform;
             HardpointTransforms = hardpointTransforms ?? Array.Empty<string>();

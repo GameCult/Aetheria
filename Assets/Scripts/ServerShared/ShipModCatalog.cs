@@ -572,26 +572,25 @@ public static class ShipModCatalog
                 MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb), owner.Hardpoint.Face));
         }
 
-        // Collect driven weapon-mount joint chains (below any owning HullPartData root joint) for Entity.UpdateJointTargets.
+        // Collect directly assigned weapon-mount joints (excluding any HullPartData root joint) for Entity.UpdateJointTargets.
+        // One-joint-one-driver: never walk up and overwrite shared ancestor joints across sibling mounts.
         var weaponJointList = new List<HullHitModel.WeaponJointNode>();
         if (orderedJoints.Count > 0)
         {
+            var partOwnedJoints = new HashSet<string>(
+                partVolumes.Where(v => !string.IsNullOrEmpty(v.JointId)).Select(v => v.JointId),
+                StringComparer.Ordinal);
             var weaponGroups = ship.Anchors
                 .Where(a => a.Role == "weapon-mount" && !string.IsNullOrEmpty(a.Joint) && hardpointOwnerPart.ContainsKey(a.Id))
                 .GroupBy(a => a.Joint, StringComparer.Ordinal);
             foreach (var group in weaponGroups)
             {
+                if (partOwnedJoints.Contains(group.Key)) continue;
                 var leadAnchor = group.First();
                 var owner = hardpointOwnerPart[leadAnchor.Id];
-                var partRootJoint = owner.PartIndex > 0 ? partVolumes[owner.PartIndex].JointId : null;
-                var fullChain = RigChains.Chain(ship, group.Key);
-                var subChain = string.IsNullOrEmpty(partRootJoint)
-                    ? fullChain
-                    : fullChain.Skip(Array.IndexOf(fullChain, partRootJoint) + 1).ToArray();
-                if (subChain.Length == 0) continue;
                 var transforms = group.Select(a => hardpointOwnerPart[a.Id].Hardpoint.Transform).Distinct(StringComparer.Ordinal).ToArray();
                 weaponJointList.Add(new HullHitModel.WeaponJointNode(
-                    group.Key, subChain, owner.PartIndex, owner.Hardpoint.Transform, transforms,
+                    group.Key, owner.PartIndex, owner.Hardpoint.Transform, transforms,
                     owner.Hardpoint.Rotation, owner.Hardpoint.FiringArc));
             }
         }
@@ -854,7 +853,11 @@ public static class ShipModCatalog
                 var children = nodes[parent]["children"] as JArray;
                 if (children == null) continue;
                 for (var c = 0; c < children.Count; c++)
+                {
+                    if (children[c].Type != JTokenType.Integer)
+                        throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
                     if ((int)children[c] == node) return parent;
+                }
             }
             return -1;
         }
@@ -866,7 +869,12 @@ public static class ShipModCatalog
             var children = nodes[node]["children"] as JArray;
             if (children == null || children.Count == 0) return Array.Empty<int>();
             var result = new int[children.Count];
-            for (var i = 0; i < children.Count; i++) result[i] = (int)children[i];
+            for (var i = 0; i < children.Count; i++)
+            {
+                if (children[i].Type != JTokenType.Integer)
+                    throw new InvalidOperationException($"GLB node {node} children[{i}] must be an integer.");
+                result[i] = (int)children[i];
+            }
             return result;
         }
 
@@ -1016,7 +1024,18 @@ public static class ShipModCatalog
             var parents = new Dictionary<int, int>();
             var nodes = (JArray)_json["nodes"];
             for (var parent = 0; parent < nodes.Count; parent++)
-                foreach (var child in nodes[parent]["children"]?.Select(token => (int)token) ?? Enumerable.Empty<int>()) parents[child] = parent;
+            {
+                var childrenTok = nodes[parent]["children"];
+                if (childrenTok == null || childrenTok.Type == JTokenType.Null) continue;
+                if (childrenTok is not JArray childrenArray)
+                    throw new InvalidOperationException($"GLB node {parent} children must be a JSON array.");
+                for (var c = 0; c < childrenArray.Count; c++)
+                {
+                    if (childrenArray[c].Type != JTokenType.Integer)
+                        throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
+                    parents[(int)childrenArray[c]] = parent;
+                }
+            }
             var world = Matrix4x4.Identity;
             for (int at = node, steps = 0; steps <= nodes.Count; steps++)
             {
@@ -1273,8 +1292,20 @@ public static class ShipModCatalog
         }
         var parents = Enumerable.Repeat(-1, nodes.Length).ToArray();
         for (var parent = 0; parent < nodes.Length; parent++)
-            foreach (var child in nodes[parent]["children"]?.Select(token => (int)token) ?? Enumerable.Empty<int>())
+        {
+            var childrenTok = nodes[parent]["children"];
+            if (childrenTok == null || childrenTok.Type == JTokenType.Null) continue;
+            if (childrenTok is not JArray childrenArray)
+                throw new InvalidOperationException($"{path}: GLB node {parent} children must be a JSON array.");
+            for (var c = 0; c < childrenArray.Count; c++)
+            {
+                var token = childrenArray[c];
+                if (token.Type != JTokenType.Integer)
+                    throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] must be an integer.");
+                var child = (int)token;
                 if (child >= 0 && child < nodes.Length) parents[child] = parent;
+            }
+        }
         uint index = 0;
         foreach (var node in nodes)
         {

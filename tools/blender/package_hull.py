@@ -421,8 +421,11 @@ def package(manifest, manifest_dir, game, openscad):
     for hp in state.hardpoints:
         print(f"ROW {hp.mount_id or '-'} kind {hp.kind} at ({hp.x},{hp.y}) {hp.footprint} rot {hp.rotation} armor {hp.armor:g} arc {hp.firing_arc:g}", flush=True)
 
-    has_t6 = any(k in manifest for k in ("core_two_sided", "core_box", "parts", "joints")) or any("face" in r for r in manifest["rows"])
+    has_t6 = (any(k in manifest for k in ("core_two_sided", "core_box", "parts", "joints"))
+              or any("face" in r or "joint" in r for r in manifest["rows"]))
     if has_t6:
+        ship_root = aetheria_ships._ship_root(collection)
+        require(ship_root is not None, "Ship Root is missing after Build")
         joint_objs = {}
         for j in manifest.get("joints", []):
             jobj = bpy.data.objects.new(j["id"], None)
@@ -434,10 +437,18 @@ def package(manifest, manifest_dir, game, openscad):
             if "position" in j:
                 jobj.location = tuple(j["position"])
             collection.objects.link(jobj)
+            jobj.parent = ship_root
             joint_objs[j["id"]] = jobj
         for j in manifest.get("joints", []):
             if j.get("parent"):
                 joint_objs[j["id"]].parent = joint_objs[j["parent"]]
+        bpy.context.view_layer.update()
+
+        def attach_to_joint(target_obj, jobj):
+            world = target_obj.matrix_world.copy()
+            target_obj.parent = jobj
+            target_obj.matrix_parent_inverse = jobj.matrix_world.inverted()
+            target_obj.matrix_world = world
 
         def attach_box(target_obj, box_id, box_spec):
             bobj = bpy.data.objects.new(box_id, None)
@@ -451,6 +462,12 @@ def package(manifest, manifest_dir, game, openscad):
             collection.objects.link(bobj)
             bobj.parent = target_obj
 
+        for row in manifest["rows"]:
+            if row.get("joint") in joint_objs:
+                aobj = next((o for o in collection.all_objects if o.get("aetheria.id") == row["id"]), None)
+                require(aobj is not None, f"Row {row['id']!r} names joint {row['joint']!r} but no anchor object was built for it")
+                attach_to_joint(aobj, joint_objs[row["joint"]])
+
         if "core_box" in manifest:
             collider = next((o for o in collection.all_objects if o.get("aetheria.role") == "hull-collider"), None)
             if collider is not None:
@@ -461,9 +478,14 @@ def package(manifest, manifest_dir, game, openscad):
             place(rows_of(manifest, part["rows"]), pw, ph, pocc)
             pobj = next((o for o in collection.all_objects if o.get("aetheria.id") == part["id"]), None)
             if pobj is not None and part.get("joint") in joint_objs:
-                pobj.parent = joint_objs[part["joint"]]
+                attach_to_joint(pobj, joint_objs[part["joint"]])
             if pobj is not None and "box" in part:
                 attach_box(pobj, f"schematic:{part['id']}", part["box"])
+            for row in part["rows"]:
+                if row.get("joint") in joint_objs:
+                    aobj = next((o for o in collection.all_objects if o.get("aetheria.id") == row["id"]), None)
+                    require(aobj is not None, f"Part {part['id']!r} row {row['id']!r} names joint {row['joint']!r} but no anchor object was built for it")
+                    attach_to_joint(aobj, joint_objs[row["joint"]])
 
         opened = aetheria_ships._open(bpy.context, str(ship_cc_path))
         t6_req = {"ship": opened["ship"], "versions": opened["versions"]}
