@@ -314,7 +314,7 @@ public class ActionGameManager : MonoBehaviour
             CurrentGalaxy == null ? RunStart.NoRunSeed
                 : RunStart.ItemSeed(CurrentGalaxy, PendingScenario != null ? RunStart.ArenaStep : RunStart.ContinueStep),
             CultCache, PendingScenario != null ? new ProvenanceLedger() : RunSave.Lots(CultCache),
-            Settings.GameplaySettings, Debug.Log);
+            Settings.GameplaySettings, Debug.Log, modsRoot: ModsPath);
         ZoneRenderer.ItemManager = ItemManager;
 
         #region Input Handling

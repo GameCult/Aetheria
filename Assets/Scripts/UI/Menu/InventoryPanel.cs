@@ -65,11 +65,14 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
     private Entity _displayedEntity;
     private EquippedCargoBay _displayedCargo;
+    private UnfoldedSchematicLayout _layout;
     private Texture2D _temperatureTexture;
 
     public ItemInstance FakeItem;
     public Shape FakeOccupancy;
     public Shape IgnoreOccupancy;
+    private int _fakePartIndex = -1;
+    private int _ignorePartIndex = -1;
 
     public bool Flip => Grid.Orientation == GridOrientation.UpperRight;
 
@@ -189,20 +192,23 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 MinTempLabel.text = ActionGameManager.PlayerSettings.FormatTemperature(_displayedEntity.MinTemp);
                 MaxTempLabel.text = ActionGameManager.PlayerSettings.FormatTemperature(_displayedEntity.MaxTemp);
             }
-            var hullData = GameManager.ItemManager.GetData(_displayedEntity.Hull) as HullData;
+            var denom = _displayedEntity.MaxTemp - _displayedEntity.MinTemp;
             for(var x = 0; x < _temperatureTexture.width; x++)
             {
                 for (var y = 0; y < _temperatureTexture.height; y++)
                 {
-                    if (hullData.Shape[int2(x-1, y-1)])
+                    var atlas = int2(x - 1, y - 1);
+                    if (_layout != null && _layout.TryFromUnfolded(atlas, out var pIdx, out var local) &&
+                        pIdx >= 0 && pIdx < _displayedEntity.Parts.Length)
                     {
-                        var temp = (_displayedEntity.Temperature[x - 1, y - 1] - _displayedEntity.MinTemp) / (_displayedEntity.MaxTemp-_displayedEntity.MinTemp);
+                        var part = _displayedEntity.Parts[pIdx];
+                        var temp = denom > 1e-5f ? (part.Temperature[local.x, local.y] - _displayedEntity.MinTemp) / denom : 0f;
                         var color = TemperatureColor.GetPixelBilinear(TemperatureColorCurve.Evaluate(temp), 0);
                         color.a = TemperatureAlphaCurve.Evaluate(temp) * opacity;
-                        _temperatureTexture.SetPixel(x,y,color);
+                        _temperatureTexture.SetPixel(x, y, color);
                     }
                     else
-                        _temperatureTexture.SetPixel(x,y,new Color(0,0,0,0));
+                        _temperatureTexture.SetPixel(x, y, new Color(0, 0, 0, 0));
                 }
             }
             _temperatureTexture.Apply();
@@ -220,6 +226,12 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     {
         _displayedCargo = null;
         _displayedEntity = null;
+        _layout = null;
+        FakeItem = null;
+        FakeOccupancy = null;
+        IgnoreOccupancy = null;
+        _fakePartIndex = -1;
+        _ignorePartIndex = -1;
         
         Grid.Clear();
         _cells = Array.Empty<int2>();
@@ -263,17 +275,18 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
 
     // The drag ghost: a copy of what the item's cells draw (before the source cells are ignored), on the union of their rects, parented
     // under DragParent. Half alpha is its vertex colour.
-    private void BeginGhost(Shape occupancy, PointerEventData data)
+    private void BeginGhost(Shape occupancy, PointerEventData data, int2 atlasOffset = default)
     {
         var cells = occupancy.Coordinates.ToArray();
         var min = int2(cells.Min(c => c.x), cells.Min(c => c.y));
         var max = int2(cells.Max(c => c.x), cells.Max(c => c.y));
         DragGhost.Resize(max.x - min.x + 1, max.y - min.y + 1, Grid.CellSize, new RectOffset(), Grid.Orientation);
-        var bounds = Grid.CellRect(cells[0]);
+        var bounds = Grid.CellRect(cells[0] + atlasOffset);
         foreach (var v in cells)
         {
-            DragGhost.SetCell(v - min, Grid.RecordAt(v));
-            var r = Grid.CellRect(v);
+            var atlas = v + atlasOffset;
+            DragGhost.SetCell(v - min, Grid.RecordAt(atlas));
+            var r = Grid.CellRect(atlas);
             bounds = Rect.MinMaxRect(Mathf.Min(bounds.xMin, r.xMin), Mathf.Min(bounds.yMin, r.yMin), Mathf.Max(bounds.xMax, r.xMax), Mathf.Max(bounds.yMax, r.yMax));
         }
         var ghost = DragGhost.rectTransform;
@@ -323,29 +336,38 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         }
 
         var hullData = GameManager.ItemManager.GetData(entity.Hull) as HullData;
+        _layout = UnfoldedSchematicLayout.Build(hullData);
 
         var cellSize = Grid.CellSize;
         if (FitToContent)
         {
             var rect = Grid.rectTransform.rect;
-            cellSize = (int) min(rect.width / (hullData.Shape.Width + 1), rect.height / (hullData.Shape.Height + 1));
+            cellSize = (int) min(rect.width / (_layout.Width + 1), rect.height / (_layout.Height + 1));
         }
-        Grid.Resize(hullData.Shape.Width, hullData.Shape.Height, cellSize, Grid.Padding, Grid.Orientation);
+        Grid.Resize(_layout.Width, _layout.Height, cellSize, Grid.Padding, Grid.Orientation);
         Grid.Thermal = thermal;
-        _cells = hullData.Shape.AllCoordinates.Where(v => hullData.Shape[v]).ToArray();
+        var allCells = new List<int2>();
+        for (var p = 0; p < entity.Parts.Length; p++)
+        {
+            var part = entity.Parts[p];
+            if (part.Shape == null) continue;
+            foreach (var c in part.Shape.Coordinates)
+                allCells.Add(_layout.ToUnfolded(p, c));
+        }
+        _cells = allCells.ToArray();
 
         if(TemperatureDisplay)
         {
             _temperatureTexture = new Texture2D(
-                hullData.Shape.Width + 2,
-                hullData.Shape.Height + 2,
+                _layout.Width + 2,
+                _layout.Height + 2,
                 TextureFormat.RGBA32,
                 false,
                 false);
             TemperatureDisplay.gameObject.SetActive(true);
             TemperatureDisplay.texture = _temperatureTexture;
             var tempRect = TemperatureDisplay.rectTransform;
-            tempRect.sizeDelta = Grid.CellSize * new Vector2(hullData.Shape.Width + 2, hullData.Shape.Height + 2);
+            tempRect.sizeDelta = Grid.CellSize * new Vector2(_layout.Width + 2, _layout.Height + 2);
         }
 
         if (Current)
@@ -367,23 +389,26 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                     .Subscribe(data =>
                     {
                         if (!ClickedCell(data, out var v)) return;
+                        if (!_layout.TryFromUnfolded(v, out var partIndex, out var local)) return;
                         CountClick(v);
-                        _onClick?.OnNext((new InventoryEntityEventData(data, v, entity), _clickCount));
+                        _onClick?.OnNext((new InventoryEntityEventData(data, local, entity, partIndex), _clickCount));
                     }));
                 _subscriptions.Add(Grid.OnBeginDragAsObservable()
                     .Subscribe(data =>
                     {
                         if (!PressedCell(data, out var v)) return;
-                        //Debug.Log("Entity Drag Start");
-                        var item = entity.GearOccupancy[v.x, v.y];
+                        if (!_layout.TryFromUnfolded(v, out var partIndex, out var local)) return;
+                        var part = entity.Parts[partIndex];
+                        var item = part.GearOccupancy[local.x, local.y];
                         if (item != null)
                         {
-                            var originalOccupancy = hullData.Shape.Inset(item.Data.Shape, item.Position, item.EquippableItem.Rotation);
-                            BeginGhost(originalOccupancy, data);
+                            var originalOccupancy = part.Shape.Inset(item.Data.Shape, item.Position, item.EquippableItem.Rotation);
+                            BeginGhost(originalOccupancy, data, _layout.Placements[partIndex].Offset);
                             IgnoreOccupancy = originalOccupancy;
+                            _ignorePartIndex = partIndex;
                             RefreshCells();
                             _originalRotation = item.EquippableItem.Rotation;
-                            GameManager.BeginDrag(new EquippedItemDragObject(item, entity, item.Position - v));
+                            GameManager.BeginDrag(new EquippedItemDragObject(item, entity, item.Position - local));
                             //AkSoundEngine.PostEvent("Pickup", gameObject);
                             // TODO: SFX: Pickup Item
                         }
@@ -393,10 +418,13 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                     .Subscribe(data =>
                     {
                         if (!PressedCell(data, out var v)) return;
-                        //Debug.Log("Entity Drag End");
                         IgnoreOccupancy = null;
-                        if (!GameManager.EndDrag())
-                            entity.GearOccupancy[v.x, v.y].EquippableItem.Rotation = _originalRotation;
+                        _ignorePartIndex = -1;
+                        if (!GameManager.EndDrag() && _layout.TryFromUnfolded(v, out var partIndex, out var local))
+                        {
+                            var dragged = entity.Parts[partIndex].GearOccupancy[local.x, local.y];
+                            if (dragged != null) dragged.EquippableItem.Rotation = _originalRotation;
+                        }
                         EndGhost();
                         RefreshCells();
                     }));
@@ -404,31 +432,31 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 {
                     if (was.HasValue)
                     {
-                        //Debug.Log("Entity Pointer Exit");
                         if (GameManager.DragObject is ItemDragObject)
                         {
                             FakeItem = null;
                             FakeOccupancy = null;
+                            _fakePartIndex = -1;
                             RefreshCells();
                             GameManager.UnregisterDragTarget();
                         }
                     }
                     if (!now.HasValue) return;
                     var v = now.Value;
-                    //Debug.Log("Entity Pointer Enter");
+                    if (!_layout.TryFromUnfolded(v, out var partIndex, out var local)) return;
                     if (!(GameManager.DragObject is ItemDragObject itemDragObject)) return;
                     var item = itemDragObject.Item;
                     var itemData = GameManager.ItemManager.GetData(item);
                     if (!(item is EquippableItem equippableItem)) return;
-                    var placementPosition = v + itemDragObject.OriginCellOffset;
-                    if (entity.ItemFits(equippableItem, placementPosition, out var seated))
+                    var placementPosition = local + itemDragObject.OriginCellOffset;
+                    if (entity.ItemFits(equippableItem, partIndex, placementPosition, out var seated))
                     {
                         FakeItem = item;
-                        FakeOccupancy = hullData.Shape.Inset(itemData.Shape, placementPosition, seated);
+                        FakeOccupancy = entity.Parts[partIndex].Shape.Inset(itemData.Shape, placementPosition, seated);
+                        _fakePartIndex = partIndex;
                         RefreshCells();
                         GameManager.RegisterDragTarget(drag =>
                         {
-                            //Debug.Log("Entity Drag Callback");
                             if (GameManager.DragObject is EquippedItemDragObject equippedItemDragObject)
                             {
                                 if(equippedItemDragObject.OriginEntity.TryUnequip(equippedItemDragObject.EquippedItem) == null)
@@ -441,15 +469,13 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                                     Dialog.Show();
                                     Dialog.MoveToCursor();
                                 }
-                                // else
-                                //     AkSoundEngine.PostEvent("Unequip", gameObject);
-                                // TODO: SFX: Unequip
                             }
                             else if (GameManager.DragObject is ItemInstanceDragObject itemInstanceDragObject)
                                 itemInstanceDragObject.OriginInventory.Remove(itemInstanceDragObject.Item);
 
                             FakeOccupancy = null;
-                            var success = entity.TryEquip(equippableItem, placementPosition);
+                            _fakePartIndex = -1;
+                            var success = entity.TryEquip(equippableItem, partIndex, placementPosition);
                             RefreshCells();
                             // TODO: SFX: Equip
                             return success;
@@ -464,42 +490,48 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 _subscriptions.Add(Grid.OnPointerClickAsObservable().Subscribe(data =>
                 {
                     if (!Grid.CellAt(data.position, data.pressEventCamera, out var v, out var point)) return;
-//                        Debug.Log($"Clicked at pos {data.position}, normalized {point}");
-                    if (hullData.Shape[int2(v.x - 1, v.y)] && point.x < ThermalToggleRegionSize)
+                    if (!_layout.TryFromUnfolded(v, out var partIndex, out var local)) return;
+                    var part = entity.Parts[partIndex];
+                    if (part.Shape[int2(local.x - 1, local.y)] && point.x < ThermalToggleRegionSize)
                     {
-                        entity.HullConductivity[v.x - 1, v.y].x = !entity.HullConductivity[v.x - 1, v.y].x;
-                        RefreshCells(new []{v,int2(v.x - 1, v.y)});
+                        part.HullConductivity[local.x - 1, local.y].x = !part.HullConductivity[local.x - 1, local.y].x;
+                        RefreshCells(new[] { v, _layout.ToUnfolded(partIndex, int2(local.x - 1, local.y)) });
                     }
-                    if (hullData.Shape[int2(v.x + 1, v.y)] && point.x > 1 - ThermalToggleRegionSize)
+                    if (part.Shape[int2(local.x + 1, local.y)] && point.x > 1 - ThermalToggleRegionSize)
                     {
-                        entity.HullConductivity[v.x, v.y].x = !entity.HullConductivity[v.x, v.y].x;
-                        RefreshCells(new []{v,int2(v.x + 1, v.y)});
+                        part.HullConductivity[local.x, local.y].x = !part.HullConductivity[local.x, local.y].x;
+                        RefreshCells(new[] { v, _layout.ToUnfolded(partIndex, int2(local.x + 1, local.y)) });
                     }
-                    if (hullData.Shape[int2(v.x, v.y - 1)] && point.y < ThermalToggleRegionSize)
+                    if (part.Shape[int2(local.x, local.y - 1)] && point.y < ThermalToggleRegionSize)
                     {
-                        entity.HullConductivity[v.x, v.y - 1].y = !entity.HullConductivity[v.x, v.y - 1].y;
-                        RefreshCells(new []{v,int2(v.x, v.y - 1)});
+                        part.HullConductivity[local.x, local.y - 1].y = !part.HullConductivity[local.x, local.y - 1].y;
+                        RefreshCells(new[] { v, _layout.ToUnfolded(partIndex, int2(local.x, local.y - 1)) });
                     }
-                    if (hullData.Shape[int2(v.x, v.y + 1)] && point.y > 1 - ThermalToggleRegionSize)
+                    if (part.Shape[int2(local.x, local.y + 1)] && point.y > 1 - ThermalToggleRegionSize)
                     {
-                        entity.HullConductivity[v.x, v.y].y = !entity.HullConductivity[v.x, v.y].y;
-                        RefreshCells(new []{v,int2(v.x, v.y + 1)});
+                        part.HullConductivity[local.x, local.y].y = !part.HullConductivity[local.x, local.y].y;
+                        RefreshCells(new[] { v, _layout.ToUnfolded(partIndex, int2(local.x, local.y + 1)) });
                     }
                 }));
             }
         }
         RefreshCells();
 
-        _subscriptions.Add(entity.ArmorDamage.Subscribe(hit =>
+        _subscriptions.Add(entity.PartArmorDamage.Subscribe(hit =>
         {
-            var hitCells = new[] { hit.pos };
-            StartCoroutine(Pulse(hitCells, HitType.Armor, _hitSequence++));
+            if (_layout == null || hit.partIndex < 0 || hit.partIndex >= _layout.Placements.Length) return;
+            var hitCells = new[] { _layout.ToUnfolded(hit.partIndex, hit.pos) };
+            if (gameObject.activeInHierarchy)
+                StartCoroutine(Pulse(hitCells, HitType.Armor, _hitSequence++));
             RefreshCells(hitCells);
         }));
 
         _subscriptions.Add(entity.ItemDamage.Where(hit=>hit.damage > HitDamageThreshold).Subscribe(hit =>
         {
-            var hitCells = hit.item.InsetShape.Coordinates;
+            if (_layout == null || hit.item.PartIndex < 0 || hit.item.PartIndex >= _layout.Placements.Length) return;
+            var hitCells = hit.item.InsetShape.Coordinates
+                .Select(c => _layout.ToUnfolded(hit.item.PartIndex, c))
+                .ToArray();
             if(gameObject.activeInHierarchy)
                 StartCoroutine(Pulse(hitCells, HitType.Armor, _hitSequence++));
             RefreshCells(hitCells);
@@ -653,42 +685,51 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
         RefreshCells();
     }
 
+    private ItemInstance EffectiveEntityItem(HullPartState part, int2 local)
+    {
+        if (_fakePartIndex == part.Index && (FakeOccupancy?[local] ?? false)) return FakeItem;
+        if (_ignorePartIndex == part.Index && (IgnoreOccupancy?[local] ?? false)) return null;
+        return part.GearOccupancy[local.x, local.y]?.EquippableItem;
+    }
+
     public void RefreshCells() => RefreshCells(_cells);
 
     // The one place a cell's record is composed: the match rules, GetColor (with the selection highlight, which the next refresh clears),
     // the pulse's background override. The grid draws it.
     public void RefreshCells(IEnumerable<int2> cells, bool highlight = false)
     {
-        if (_displayedEntity != null)
+        if (_displayedEntity != null && _layout != null)
         {
-            var hullData = GameManager.ItemManager.GetData(_displayedEntity.Hull) as HullData;
             foreach (var v in cells)
             {
-                if (!hullData.Shape[v]) continue;
+                if (!_layout.TryFromUnfolded(v, out var partIndex, out var local)) continue;
+                if (partIndex < 0 || partIndex >= _displayedEntity.Parts.Length) continue;
+                var part = _displayedEntity.Parts[partIndex];
+                if (!part.Shape[local]) continue;
 
                 var spriteIndex = 0;
-                var interior = hullData.InteriorCells[v];
-                var item = FakeOccupancy?[v]??false ? FakeItem : IgnoreOccupancy?[v]??false ? null : _displayedEntity.GearOccupancy[v.x, v.y]?.EquippableItem;
-                var hardpoint = _displayedEntity.Hardpoints[v.x, v.y];
+                var interior = part.InteriorCells[local];
+                var item = EffectiveEntityItem(part, local);
+                var hardpoint = part.Hardpoints[local.x, local.y];
 
                 bool HardpointMatch(int2 offset)
                 {
-                    var v2 = v + offset * (Flip ? -1 : 1);
+                    var l2 = local + offset * (Flip ? -1 : 1);
                     return !(
-                        hullData.Shape[v2] &&
-                        _displayedEntity.Hardpoints[v2.x, v2.y] == hardpoint &&
-                        (FakeOccupancy?[v2]??false ? FakeItem : IgnoreOccupancy?[v2]??false ? null : _displayedEntity.GearOccupancy[v2.x, v2.y]?.EquippableItem) == item
+                        part.Shape[l2] &&
+                        part.Hardpoints[l2.x, l2.y] == hardpoint &&
+                        EffectiveEntityItem(part, l2) == item
                     );
                 }
 
                 bool NoHardpointMatch(int2 offset)
                 {
-                    var v2 = v + offset * (Flip ? -1 : 1);
+                    var l2 = local + offset * (Flip ? -1 : 1);
                     return !(
-                        hullData.Shape[v2] && (
-                            !interior && !hullData.InteriorCells[v2] && _displayedEntity.Hardpoints[v2.x, v2.y] == null ||
-                            interior && item != null && 
-                            (FakeOccupancy?[v2]??false ? FakeItem : IgnoreOccupancy?[v2]??false ? null : _displayedEntity.GearOccupancy[v2.x, v2.y]?.EquippableItem) == item
+                        part.Shape[l2] && (
+                            !interior && !part.InteriorCells[l2] && part.Hardpoints[l2.x, l2.y] == null ||
+                            interior && item != null &&
+                            EffectiveEntityItem(part, l2) == item
                         )
                     );
                 }
@@ -715,14 +756,14 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
                 {
                     bool ThermalMatch(int2 offset)
                     {
-                        if (!hullData.Shape[v + offset]) return false;
+                        if (!part.Shape[local + offset]) return false;
                         var i = (offset.x, offset.y);
                         return i switch
                         {
-                            (1, 0) => _displayedEntity.HullConductivity[v.x, v.y].x,
-                            (-1, 0) => _displayedEntity.HullConductivity[v.x-1, v.y].x,
-                            (0, 1) => _displayedEntity.HullConductivity[v.x, v.y].y,
-                            (0, -1) => _displayedEntity.HullConductivity[v.x, v.y-1].y,
+                            (1, 0) => part.HullConductivity[local.x, local.y].x,
+                            (-1, 0) => part.HullConductivity[local.x - 1, local.y].x,
+                            (0, 1) => part.HullConductivity[local.x, local.y].y,
+                            (0, -1) => part.HullConductivity[local.x, local.y - 1].y,
                             _ => false
                         };
                     }
@@ -779,7 +820,17 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     public void SetHighlight(ItemInstance item, bool on)
     {
         if (item == null) return;
-        ItemInstance Occupant(int2 v) => _displayedEntity != null ? _displayedEntity.GearOccupancy[v.x, v.y]?.EquippableItem : _displayedCargo?.Occupancy[v.x, v.y];
+        ItemInstance Occupant(int2 v)
+        {
+            if (_displayedEntity != null)
+            {
+                if (_layout != null && _layout.TryFromUnfolded(v, out var partIndex, out var local) &&
+                    partIndex >= 0 && partIndex < _displayedEntity.Parts.Length)
+                    return _displayedEntity.Parts[partIndex].GearOccupancy[local.x, local.y]?.EquippableItem;
+                return null;
+            }
+            return _displayedCargo?.Occupancy[v.x, v.y];
+        }
         RefreshCells(_cells.Where(v => Occupant(v) == item).ToArray(), on);
     }
 
@@ -787,16 +838,18 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     {
         if (_displayedEntity != null)
         {
-            var hullData = GameManager.ItemManager.GetData(_displayedEntity.Hull) as HullData;
-            var interior = hullData.InteriorCells[position];
-            var hardpoint = _displayedEntity.Hardpoints[position.x, position.y];
-            var item = (FakeOccupancy?[position] ?? false ? FakeItem :
-                IgnoreOccupancy?[position] ?? false ? null : _displayedEntity.GearOccupancy[position.x, position.y]?.EquippableItem) as EquippableItem;
+            if (_layout == null || !_layout.TryFromUnfolded(position, out var partIndex, out var local) ||
+                partIndex < 0 || partIndex >= _displayedEntity.Parts.Length)
+                return Color.clear;
+            var part = _displayedEntity.Parts[partIndex];
+            var interior = part.InteriorCells[local];
+            var hardpoint = part.Hardpoints[local.x, local.y];
+            var item = EffectiveEntityItem(part, local) as EquippableItem;
 
             if (_hud)
             {
-                if (_displayedEntity.Armor[position.x, position.y] > .01f)
-                    return Settings.ArmorGradient.Evaluate(_displayedEntity.Armor[position.x, position.y] / _displayedEntity.MaxArmor[position.x, position.y]);
+                if (part.Armor[local.x, local.y] > .01f)
+                    return Settings.ArmorGradient.Evaluate(part.Armor[local.x, local.y] / part.MaxArmor[local.x, local.y]);
 
                 if (item != null) return Settings.DurabilityGradient.Evaluate(item.Durability / _displayedEntity.ItemManager.GetData(item).Durability);
                 return float3(.25f).ToColor();
@@ -847,7 +900,9 @@ public class InventoryPanel : MonoBehaviour, IPointerClickHandler
     {
         if (_displayedEntity != null && item is EquippableItem equippableItem)
         {
-            return _displayedEntity.TryFindSpace(equippableItem, out _);
+            for (var p = 0; p < _displayedEntity.Parts.Length; p++)
+                if (_displayedEntity.TryFindSpace(equippableItem, p, out _)) return true;
+            return false;
         }
 
         if (_displayedCargo != null)
@@ -904,13 +959,15 @@ public abstract class InventoryEventData
 
 public class InventoryEntityEventData : InventoryEventData
 {
-    public InventoryEntityEventData(PointerEventData pointerEventData, int2 position, Entity entity) : 
+    public InventoryEntityEventData(PointerEventData pointerEventData, int2 position, Entity entity, int partIndex = 0) : 
         base(pointerEventData, position)
     {
         Entity = entity;
+        PartIndex = partIndex;
     }
 
     public Entity Entity { get; }
+    public int PartIndex { get; }
 }
 
 public class InventoryCargoEventData : InventoryEventData

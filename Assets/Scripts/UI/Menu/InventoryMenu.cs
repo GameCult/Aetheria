@@ -91,7 +91,11 @@ public class InventoryMenu : MonoBehaviour
                 }
                 else if (e.data is InventoryEntityEventData entityEvent)
                 {
-                    var item = entityEvent.Entity.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y];
+                    var part = entityEvent.Entity.Parts != null && entityEvent.PartIndex >= 0 && entityEvent.PartIndex < entityEvent.Entity.Parts.Length
+                        ? entityEvent.Entity.Parts[entityEvent.PartIndex] : null;
+                    var item = part != null
+                        ? part.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y]
+                        : entityEvent.Entity.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y];
                     if (item != null)
                     {
                         if (e.clickCount == 2)
