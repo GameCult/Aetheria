@@ -179,6 +179,8 @@ public class ZoneRenderer : MonoBehaviour
 
     void Awake()
     {
+        if (LODHandler != null)
+            LODHandler.enabled = false;
         Map = new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
             AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
     }

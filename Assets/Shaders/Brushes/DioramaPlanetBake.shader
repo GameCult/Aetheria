@@ -58,7 +58,10 @@ Shader "Aetheria/DioramaPlanetBake"
     float3 FaceUVToDir(int face, float2 uv)
     {
         float a = uv.x * 2.0 - 1.0;
-        float b = uv.y * 2.0 - 1.0;
+        // Cubemap faces are top-down in both D3D11 and OpenGL (v=0 is top, v=1 is bottom).
+        // GL.LoadOrtho() maps uv.y=0 to row 0 (top) under both D3D11 RT projection flip and OpenGL,
+        // so b=+1 at uv.y=0 and b=-1 at uv.y=1 keeps all 12 cube edges seamless under texCUBE.
+        float b = 1.0 - uv.y * 2.0;
         if (face == 0) return normalize(float3( 1.0,  b, -a)); // +X
         if (face == 1) return normalize(float3(-1.0,  b,  a)); // -X
         if (face == 2) return normalize(float3( a,  1.0, -b)); // +Y
