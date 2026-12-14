@@ -141,6 +141,57 @@ public sealed class AssemblyTests
     }
 
     [Fact]
+    public void SchematicBoxAnchorAdmitsNullSchematicBasisAndEnforcesParentRules()
+    {
+        // Null SchematicBasis is admitted when a schematic-box anchor targets that part.
+        var ship = Fixture();
+        Only(ship).SchematicBasis = null;
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "schematic:A", Role = "schematic-box", ModelNodeId = "schematic:A", ParentId = "A" });
+        ShipAuthoringStore.Validate(ship.Hull, ship.Visual);
+
+        // Schematic-box targeting core via "core" or hull-collider id is admitted.
+        ship = Fixture();
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "schematic:core", Role = "schematic-box", ModelNodeId = "schematic:core", ParentId = "core" });
+        ShipAuthoringStore.Validate(ship.Hull, ship.Visual);
+
+        // Unknown ParentId is refused.
+        ship = Fixture();
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "box.bad", Role = "schematic-box", ModelNodeId = "box.bad", ParentId = "no-such-part" });
+        Assert.Contains("unknown parent", Refusal(ship));
+
+        // Duplicate schematic-box targeting the same part is refused.
+        ship = Fixture();
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "box.a1", Role = "schematic-box", ModelNodeId = "box.a1", ParentId = "A" });
+        ship.Visual.Anchors.Add(new ShipAnchor { Id = "box.a2", Role = "schematic-box", ModelNodeId = "box.a2", ParentId = "A" });
+        Assert.Contains("duplicate schematic-box", Refusal(ship));
+    }
+
+    [Fact]
+    public void PartFaceInnerIsRefusedOnOneSidedHostsAndAdmittedOnTwoSidedHosts()
+    {
+        // One-sided part refuses PartFace.Inner.
+        var ship = Fixture();
+        Only(ship).IsTwoSided = false;
+        Only(ship).Hardpoints[0].Face = PartFace.Inner;
+        Assert.Contains("PartFace.Inner on one-sided", Refusal(ship));
+
+        // Two-sided part admits PartFace.Inner.
+        ship = Fixture();
+        Only(ship).IsTwoSided = true;
+        Only(ship).Hardpoints[0].Face = PartFace.Inner;
+        ShipAuthoringStore.Validate(ship.Hull, ship.Visual);
+
+        // One-sided Core refuses PartFace.Inner; two-sided Core admits it.
+        ship = Fixture();
+        ship.Hull.CoreTwoSided = false;
+        ship.Hull.Hardpoints.Add(new HardpointData { Type = HardpointType.Tool, Position = new int2(0, 0), Shape = new Shape(), Transform = "core.tool", Face = PartFace.Inner });
+        Assert.Contains("PartFace.Inner on one-sided", Refusal(ship));
+
+        ship.Hull.CoreTwoSided = true;
+        ShipAuthoringStore.Validate(ship.Hull, ship.Visual);
+    }
+
+    [Fact]
     public void HullPartNeedsMatchingHullPartAnchorWithJoint()
     {
         var ship = Fixture();

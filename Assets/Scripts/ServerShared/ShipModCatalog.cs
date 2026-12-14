@@ -6,6 +6,9 @@ using GameCult.Caching;
 using Newtonsoft.Json.Linq;
 using System.Numerics;
 using System.Text;
+using CultMath;
+using static CultMath.math;
+using float3 = CultMath.float3;
 
 // Builds the one catalog snapshot CultCache needs. Sources remain the shipped catalog and each
 // mod-owned ship.cc; this output is disposable and never becomes an authoring surface.
@@ -325,23 +328,78 @@ public static class ShipModCatalog
         }
     }
 
-    // Verifies HullData.CoreBasis (when authored) and every HullPartData mesh project with non-zero area onto
-    // both AxisU and AxisV of their PartSchematicBasis (failing Bind loudly on edge-on or degenerate projections).
+    // Resolves the canonical PartSchematicFrame for Core or an articulated part: prefers a direct child GLB
+    // schematic-box node (ruling cut-t6-wireframe-box-projection-authoring), falling back to explicit PartSchematicBasis.
+    private static PartSchematicFrame ResolvePartFrame(GlbGeometry model, ShipAuthoring ship,
+        IReadOnlyDictionary<string, uint> nodeIndices, int parentNodeIndex, string targetKey, string hullColliderId,
+        HashSet<string> partIds, Shape shape, PartSchematicBasis explicitBasis, float defaultCellSize, bool allowDefaultCore)
+    {
+        var boxNode = -1;
+        ShipAnchor boxAnchor = null;
+        foreach (var anchor in ship.Anchors)
+        {
+            if (anchor.Role != "schematic-box") continue;
+            var target = ShipAuthoringStore.ResolveSchematicBoxTarget(ship.Id, anchor, hullColliderId, partIds);
+            if (!string.Equals(target, targetKey, StringComparison.Ordinal)) continue;
+            boxAnchor = anchor;
+            break;
+        }
+
+        if (boxAnchor != null)
+        {
+            if (!nodeIndices.TryGetValue(boxAnchor.ModelNodeId, out var rawIdx))
+                throw new InvalidOperationException($"{ship.Id}: schematic-box anchor {boxAnchor.Id} references missing model node {boxAnchor.ModelNodeId}.");
+            boxNode = (int)rawIdx;
+            if (model.ParentOf(boxNode) != parentNodeIndex)
+                throw new InvalidOperationException($"{ship.Id}: schematic-box anchor {boxAnchor.Id} (node {boxAnchor.ModelNodeId}) must be a direct child of {targetKey} GLB node.");
+        }
+        else
+        {
+            boxNode = model.FindSchematicBoxNode(parentNodeIndex, targetKey, hullColliderId, ship.Id);
+        }
+
+        if (boxNode >= 0)
+        {
+            var derived = model.DerivePartSchematicBasis(boxNode, shape, ship.Id, targetKey);
+            return PartSchematicFrame.FromBasis(derived);
+        }
+
+        if (explicitBasis != null)
+            return PartSchematicFrame.FromBasis(explicitBasis);
+
+        if (allowDefaultCore)
+            return PartSchematicFrame.DefaultCore(shape, defaultCellSize);
+
+        throw new InvalidOperationException($"{ship.Id}: hull part {targetKey} has neither a GLB schematic-box child node nor an explicit PartSchematicBasis.");
+    }
+
+    // Verifies HullData.CoreBasis / Core schematic-box (when authored) and every HullPartData mesh project with non-zero
+    // area onto both AxisU and AxisV of their resolved PartSchematicFrame (failing Bind loudly on edge-on, misparented,
+    // skewed, or degenerate projections).
     private static void BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, string modelPath)
     {
         var parts = hull.Parts;
         var hasParts = parts != null && parts.Count > 0;
         var hasCoreBasis = hull.CoreBasis != null;
-        if (!hasParts && !hasCoreBasis) return;
+        var hasBoxAnchors = ship.Anchors.Any(a => a.Role == "schematic-box");
+        var coreAnchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-collider");
+        if (!hasParts && !hasCoreBasis && !hasBoxAnchors && coreAnchor == null) return;
 
         var model = GlbGeometry.Read(modelPath);
-        if (hasCoreBasis)
+        var nodeIndices = nodes.ToDictionary(kv => kv.Key, kv => kv.Value.Index, StringComparer.Ordinal);
+        var partIds = new HashSet<string>((parts ?? new List<HullPartData>()).Select(p => p.Id), StringComparer.Ordinal);
+        var hullColliderId = coreAnchor?.Id ?? "core";
+
+        if (coreAnchor != null)
         {
-            var coreFrame = PartSchematicFrame.FromBasis(hull.CoreBasis);
-            var coreAnchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-collider");
-            if (coreAnchor != null)
+            var coreNode = (int)nodes[coreAnchor.ModelNodeId].Index;
+            var hasCoreBoxAnchor = ship.Anchors.Any(a => a.Role == "schematic-box" &&
+                string.Equals(ShipAuthoringStore.ResolveSchematicBoxTarget(ship.Id, a, hullColliderId, partIds), "core", StringComparison.Ordinal));
+            var hasCoreBoxChild = !hasCoreBoxAnchor && model.FindSchematicBoxNode(coreNode, "core", hullColliderId, ship.Id) >= 0;
+            if (hasCoreBasis || hasCoreBoxAnchor || hasCoreBoxChild)
             {
-                var coreNode = (int)nodes[coreAnchor.ModelNodeId].Index;
+                var coreFrame = ResolvePartFrame(model, ship, nodeIndices, coreNode, "core", hullColliderId, partIds,
+                    hull.Shape, hull.CoreBasis, 1f, allowDefaultCore: false);
                 var coreTriangles = model.LocalTrianglesSim(coreNode);
                 var coreBvh = MeshBvh.FromTriangles(coreTriangles);
                 coreBvh.ComputeBasisExtent(coreFrame, out var coreSpanU, out var coreSpanV);
@@ -355,9 +413,10 @@ public static class ShipModCatalog
         {
             var anchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == part.Id);
             var nodeIndex = (int)nodes[anchor.ModelNodeId].Index;
+            var frame = ResolvePartFrame(model, ship, nodeIndices, nodeIndex, part.Id, hullColliderId, partIds,
+                part.Shape, part.SchematicBasis, 1f, allowDefaultCore: false);
             var triangles = model.LocalTrianglesSim(nodeIndex);
             var bvh = MeshBvh.FromTriangles(triangles);
-            var frame = PartSchematicFrame.FromBasis(part.SchematicBasis);
             bvh.ComputeBasisExtent(frame, out var spanU, out var spanV);
             if (!(spanU > 1e-4f) || !(spanV > 1e-4f))
                 throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} mesh projects with zero extent onto its PartSchematicBasis (spanU={spanU:F4}, spanV={spanV:F4}).");
@@ -413,19 +472,19 @@ public static class ShipModCatalog
 
         var partVolumes = new HullHitModel.PartVolume[1 + partList.Count];
         var partNodeIdx = new int[1 + partList.Count];
+        var partIds = new HashSet<string>(partList.Select(p => p.Id), StringComparer.Ordinal);
 
         // Core (PartIndex 0) from hull-collider anchor.
         var coreAnchor = ship.Anchors.Single(a => a.Role == "hull-collider");
         var coreNode = (int)nodeIndices[coreAnchor.ModelNodeId];
         partNodeIdx[0] = coreNode;
         var coreTris = model.LocalTrianglesSim(coreNode);
-        var coreFrame = hull.CoreBasis != null
-            ? PartSchematicFrame.FromBasis(hull.CoreBasis)
-            : PartSchematicFrame.DefaultCore(hull.Shape, defaultCellSize);
+        var coreFrame = ResolvePartFrame(model, ship, nodeIndices, coreNode, "core", coreAnchor.Id, partIds,
+            hull.Shape, hull.CoreBasis, defaultCellSize, allowDefaultCore: true);
         var coreWorldGlb = model.WorldTransformGlb(coreNode);
         partVolumes[0] = new HullHitModel.PartVolume(
             0, "core", MeshBvh.FromTriangles(coreTris), coreFrame, hull.Shape,
-            null, -1, Matrix4x4.Identity, GlbFrame.ToSimMatrix(coreWorldGlb));
+            null, -1, Matrix4x4.Identity, GlbFrame.ToSimMatrix(coreWorldGlb), hull.CoreTwoSided);
 
         var hardpointOwnerPart = new Dictionary<string, (int PartIndex, HardpointData Hardpoint)>(StringComparer.Ordinal);
         foreach (var hp in hull.Hardpoints ?? new List<HardpointData>())
@@ -439,7 +498,8 @@ public static class ShipModCatalog
             var node = (int)nodeIndices[anchor.ModelNodeId];
             partNodeIdx[pIndex] = node;
             var tris = model.LocalTrianglesSim(node);
-            var frame = PartSchematicFrame.FromBasis(part.SchematicBasis);
+            var frame = ResolvePartFrame(model, ship, nodeIndices, node, part.Id, coreAnchor.Id, partIds,
+                part.Shape, part.SchematicBasis, defaultCellSize, allowDefaultCore: false);
             var nodeWorldGlb = model.WorldTransformGlb(node);
             var jIdx = !string.IsNullOrEmpty(anchor.Joint) && jointIndexById.TryGetValue(anchor.Joint, out var ji) ? ji : -1;
             Matrix4x4 restToJointGlb;
@@ -454,7 +514,7 @@ public static class ShipModCatalog
             }
             partVolumes[pIndex] = new HullHitModel.PartVolume(
                 pIndex, part.Id, MeshBvh.FromTriangles(tris), frame, part.Shape,
-                anchor.Joint, jIdx, restToJointGlb, GlbFrame.ToSimMatrix(nodeWorldGlb));
+                anchor.Joint, jIdx, restToJointGlb, GlbFrame.ToSimMatrix(nodeWorldGlb), part.IsTwoSided);
 
             foreach (var hp in part.Hardpoints ?? new List<HardpointData>())
                 hardpointOwnerPart[hp.Transform] = (pIndex, hp);
@@ -479,7 +539,7 @@ public static class ShipModCatalog
                 .ToArray();
             mounts.Add(new HullHitModel.MountVolume(
                 anchor.Id, anchor.Role, owner.PartIndex, owner.Hardpoint.Transform, hpCells,
-                MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb)));
+                MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb), owner.Hardpoint.Face));
         }
 
         return new HullHitModel(true, partVolumes, mounts.ToArray(), jointNodes);
@@ -560,6 +620,149 @@ public static class ShipModCatalog
         }
 
         public Matrix4x4 WorldTransformGlb(int node) => World(node);
+
+        public int ParentOf(int node)
+        {
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null) return -1;
+            for (var parent = 0; parent < nodes.Count; parent++)
+            {
+                var children = nodes[parent]["children"] as JArray;
+                if (children == null) continue;
+                for (var c = 0; c < children.Count; c++)
+                    if ((int)children[c] == node) return parent;
+            }
+            return -1;
+        }
+
+        public int[] DirectChildren(int node)
+        {
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null || node < 0 || node >= nodes.Count) return Array.Empty<int>();
+            var children = nodes[node]["children"] as JArray;
+            if (children == null || children.Count == 0) return Array.Empty<int>();
+            var result = new int[children.Count];
+            for (var i = 0; i < children.Count; i++) result[i] = (int)children[i];
+            return result;
+        }
+
+        public Matrix4x4 LocalTransformGlb(int node) => Local((JObject)_json["nodes"][node]);
+
+        public bool TryLocalMeshBoundsSim(int node, out float3 minSim, out float3 maxSim)
+        {
+            minSim = float3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            maxSim = float3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            var meshIndex = (int?)_json["nodes"][node]["mesh"];
+            if (meshIndex == null) return false;
+            var found = false;
+            foreach (var primitive in (JArray)_json["meshes"][meshIndex.Value]["primitives"])
+            {
+                var attributes = (JObject)primitive["attributes"];
+                if (primitive["extensions"] is JObject extensions && extensions.Properties().Any(p => HidesGeometry(p.Name)))
+                    throw Unreadable($"mesh {meshIndex} is compressed by {extensions.Properties().First(p => HidesGeometry(p.Name)).Name}");
+                if (attributes["POSITION"] == null) continue;
+                var positions = Vectors((int)attributes["POSITION"]);
+                for (var i = 0; i < positions.Length; i++)
+                {
+                    var p = GlbFrame.ToSimPoint(positions[i]);
+                    minSim = min(minSim, p);
+                    maxSim = max(maxSim, p);
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        public int FindSchematicBoxNode(int parentNode, string targetKey, string hullColliderId, string shipId)
+        {
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null) return -1;
+            var expectedPrimary = "schematic:" + targetKey;
+            var expectedAlt = string.Equals(targetKey, "core", StringComparison.Ordinal) && !string.IsNullOrEmpty(hullColliderId)
+                ? "schematic:" + hullColliderId : null;
+            var matched = -1;
+            foreach (var childIdx in DirectChildren(parentNode))
+            {
+                if (childIdx < 0 || childIdx >= nodes.Count) continue;
+                var child = nodes[childIdx] as JObject;
+                if (child == null) continue;
+                var role = child["extras"]?["aetheria.role"]?.Type == JTokenType.String ? (string)child["extras"]["aetheria.role"] : null;
+                var id = child["extras"]?["aetheria.id"]?.Type == JTokenType.String ? (string)child["extras"]["aetheria.id"] : null;
+                var name = child["name"]?.Type == JTokenType.String ? (string)child["name"] : null;
+                var isMatch =
+                    string.Equals(role, "schematic-box", StringComparison.Ordinal) ||
+                    string.Equals(id, expectedPrimary, StringComparison.Ordinal) ||
+                    (expectedAlt != null && string.Equals(id, expectedAlt, StringComparison.Ordinal)) ||
+                    string.Equals(name, expectedPrimary, StringComparison.Ordinal) ||
+                    (expectedAlt != null && string.Equals(name, expectedAlt, StringComparison.Ordinal));
+                if (!isMatch) continue;
+                if (matched >= 0)
+                    throw new InvalidOperationException($"{shipId}: multiple schematic-box child nodes found under {targetKey}.");
+                matched = childIdx;
+            }
+            return matched;
+        }
+
+        public PartSchematicBasis DerivePartSchematicBasis(int boxNode, Shape shape, string shipId, string targetLabel)
+        {
+            var mSim = GlbFrame.ToSimMatrix(LocalTransformGlb(boxNode));
+            var vecX = float3(mSim.M11, mSim.M12, mSim.M13);
+            var vecY = float3(mSim.M21, mSim.M22, mSim.M23);
+            var vecZ = float3(mSim.M31, mSim.M32, mSim.M33);
+
+            var lenX = length(vecX);
+            var lenY = length(vecY);
+            var lenZ = length(vecZ);
+            if (!float.IsFinite(lenX) || !float.IsFinite(lenY) || !float.IsFinite(lenZ) ||
+                lenX <= 1e-4f || lenY <= 1e-4f || lenZ <= 1e-4f)
+                throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} has degenerate scale.");
+
+            var axisU = vecX / lenX;
+            var normal = vecY / lenY;
+            var axisV = vecZ / lenZ;
+            const float orthoTol = 1e-3f;
+            if (MathF.Abs(dot(axisU, axisV)) > orthoTol ||
+                MathF.Abs(dot(axisU, normal)) > orthoTol ||
+                MathF.Abs(dot(axisV, normal)) > orthoTol)
+                throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} has skewed or non-orthogonal transform.");
+
+            float3 localCenter;
+            float3 localSpan;
+            if (TryLocalMeshBoundsSim(boxNode, out var localMin, out var localMax))
+            {
+                localCenter = (localMin + localMax) * 0.5f;
+                localSpan = localMax - localMin;
+            }
+            else
+            {
+                // Meshless Empty cube: unit half-extents [-1, +1] matching ShieldEnvelope convention.
+                localCenter = float3.zero;
+                localSpan = float3(2f, 2f, 2f);
+            }
+
+            var spanU = localSpan.x * lenX;
+            var spanV = localSpan.z * lenZ;
+            if (!float.IsFinite(spanU) || !float.IsFinite(spanV) || !(spanU > 1e-4f) || !(spanV > 1e-4f))
+                throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} has zero projection extent (spanU={spanU:F4}, spanV={spanV:F4}).");
+
+            var w = Math.Max(1, shape?.Width ?? 1);
+            var h = Math.Max(1, shape?.Height ?? 1);
+            var cellSize = 0.5f * (spanU / w + spanV / h);
+            var boxCenter = GlbFrame.TransformPoint(localCenter, mSim);
+            var origin = boxCenter - axisU * ((w - 1) * 0.5f * cellSize) - axisV * ((h - 1) * 0.5f * cellSize);
+
+            var basis = new PartSchematicBasis
+            {
+                Origin = origin,
+                AxisU = axisU,
+                AxisV = axisV,
+                Normal = normal,
+                CellSize = cellSize
+            };
+            if (!PartSchematicFrame.ValidateBasis(basis, out var err))
+                throw new InvalidOperationException($"{shipId}: schematic-box for {targetLabel} produced an invalid PartSchematicBasis: {err}.");
+            return basis;
+        }
 
         // Row-vector matrices, so a child's world is its local times its parent's world.
         private Matrix4x4 World(int node)

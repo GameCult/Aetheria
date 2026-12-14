@@ -552,7 +552,8 @@ public class WeaponItemData : GearData
     public WeaponFuse? Fuse;
 }
 
-[CultDocument("aetheria.hulldata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+// CompatibleSchemaIds accepts dropping retired Key(34) (Assemblies) when migrating pre-cut-t6a HullData records.
+[CultDocument("aetheria.hulldata", "1", CompatibleSchemaIds = new[] { "sha256:eca1f67f4a3d2b682f7c5ff0e250229be856d941b38cdaac9a16bb45e60197a4" }), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class HullData : EquippableItemData
 {
     [Inspectable, JsonProperty("hardpoints"), Key(23)]  
@@ -593,9 +594,14 @@ public class HullData : EquippableItemData
     public List<HullPartData> Parts = new List<HullPartData>();
 
     // Optional explicit canonical projection basis for Core (Parts[0]); when null, derived from Shape.CenterOfMass
-    // and GameplaySettings.SchematicCellSize (+X starboard, +Z bow, +Y up). Key 37 is the next free key.
+    // and GameplaySettings.SchematicCellSize (+X starboard, +Z bow, +Y up).
     [Inspectable, JsonProperty("coreBasis"), Key(36)]
     public PartSchematicBasis CoreBasis;
+
+    // Opt-in two-sided schematic armor/mount layers for Core (ruling cut-t6-two-sided-part-schematics).
+    // False by default on dorsal ships; true for two-sided coronal/mech Core hulls. Key 38 is the next free key.
+    [Inspectable, JsonProperty("coreTwoSided"), Key(37)]
+    public bool CoreTwoSided;
 
     // The farthest corner of any occupied hull cell from the centre of mass the schematic frame uses, in world
     // units: a true bound on how far the hull reaches from its position (the half-diagonal of the bounding box is not,
@@ -627,6 +633,14 @@ public class HullData : EquippableItemData
     private Shape _interiorCells;
 
     [IgnoreMember] public override HardpointType HardpointType => HardpointType.Hull;
+}
+
+// Which face of a two-sided hull part a mount or armor layer belongs to (ruling cut-t6-two-sided-part-schematics).
+// Single-sided parts always resolve to Outer (0).
+public enum PartFace
+{
+    Outer = 0,
+    Inner = 1
 }
 
 [Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
@@ -691,6 +705,8 @@ public class HardpointData
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(8)] [CultElementId] public string Id = "";
+    // Which armor/mount face this hardpoint sits on when its host part is two-sided (defaults to Outer = 0).
+    [Inspectable, JsonProperty("face"), Key(9)] public PartFace Face;
 }
 
 // Canonical schematic projection frame for a hull part (Core or articulated part), defined in part-local Sim mesh
@@ -723,6 +739,8 @@ public class HullPartData
     [Inspectable, JsonProperty("uiOffset"), Key(6)] public int2 UiOffset;
     // Element identity, derived from the part id so it never changes across rewrites.
     [Key(7)] [CultElementId(nameof(Id))] public string ElementId = "";
+    // Opt-in two-sided armor/mount layers on this part (ruling cut-t6-two-sided-part-schematics); false by default.
+    [Inspectable, JsonProperty("isTwoSided"), Key(8)] public bool IsTwoSided;
 }
 
 // What a PerformanceStat reads to resolve one number: the lot it prices quality against, and the per-context

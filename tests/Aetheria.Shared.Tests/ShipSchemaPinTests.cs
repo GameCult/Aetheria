@@ -34,7 +34,7 @@ public sealed class ShipSchemaPinTests
         Assert.Equal(taken.Length, taken.Distinct().Count());
     }
 
-    // Key 34 was retired when subregion-carving Assemblies were replaced by per-part HullData.Parts (Key 35) and CoreBasis (Key 36).
+    // Key 34 was retired when subregion-carving Assemblies were replaced by per-part HullData.Parts (Key 35), CoreBasis (Key 36), and CoreTwoSided (Key 37).
     [Fact]
     public void HullPartsAreKey35CoreBasisIsKey36AndRetiredKey34IsNotReused()
     {
@@ -42,15 +42,22 @@ public sealed class ShipSchemaPinTests
             member => member.GetCustomAttribute<KeyAttribute>()?.IntKey == 34);
         Assert.Equal(35, KeyOf(typeof(HullData), nameof(HullData.Parts)));
         Assert.Equal(36, KeyOf(typeof(HullData), nameof(HullData.CoreBasis)));
+        Assert.Equal(37, KeyOf(typeof(HullData), nameof(HullData.CoreTwoSided)));
 
         var partKeys = new[]
         {
             nameof(HullPartData.Id), nameof(HullPartData.Shape), nameof(HullPartData.Hardpoints), nameof(HullPartData.Armor),
-            nameof(HullPartData.Slew), nameof(HullPartData.SchematicBasis), nameof(HullPartData.UiOffset), nameof(HullPartData.ElementId)
+            nameof(HullPartData.Slew), nameof(HullPartData.SchematicBasis), nameof(HullPartData.UiOffset), nameof(HullPartData.ElementId),
+            nameof(HullPartData.IsTwoSided)
         };
         Assert.Equal(Enumerable.Range(0, partKeys.Length), partKeys.Select(member => KeyOf(typeof(HullPartData), member)));
         Assert.Equal(partKeys.Length, typeof(HullPartData).GetMembers(BindingFlags.Public | BindingFlags.Instance)
             .Count(member => member.GetCustomAttribute<KeyAttribute>() != null));
+
+        Assert.Equal(9, KeyOf(typeof(HardpointData), nameof(HardpointData.Face)));
+        Assert.Equal(0, (int)PartFace.Outer);
+        Assert.Equal(1, (int)PartFace.Inner);
+        Assert.Equal(2, Enum.GetValues(typeof(PartFace)).Length);
 
         var basisKeys = new[]
         {

@@ -168,10 +168,33 @@ public static class ShipModShips
             return hardpoint;
         }).ToArray();
 
+        void HideSchematicBox(Transform box)
+        {
+            if (box == null) return;
+            foreach (var r in box.GetComponentsInChildren<Renderer>(true))
+                Hide(r, template.Invisible);
+        }
+        void HideDirectSchematicBoxChildren(Transform parent)
+        {
+            if (parent == null) return;
+            for (var i = 0; i < parent.childCount; i++)
+            {
+                var child = parent.GetChild(i);
+                if (child.name.StartsWith("schematic:", StringComparison.Ordinal))
+                    HideSchematicBox(child);
+            }
+        }
+
+        HideDirectSchematicBoxChildren(hullNode);
         if (plan.Parts != null)
         {
             foreach (var part in plan.Parts)
-                Node(part.Id);
+                HideDirectSchematicBoxChildren(Node(part.Id));
+        }
+        if (plan.SchematicBoxes != null)
+        {
+            foreach (var boxId in plan.SchematicBoxes)
+                HideSchematicBox(Node(boxId));
         }
 
         var lines = visual.Root.transform.Find("Schematic Lines");

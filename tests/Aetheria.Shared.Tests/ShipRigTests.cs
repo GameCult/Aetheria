@@ -875,7 +875,7 @@ public sealed class ShipRigTests : IDisposable
         var options = CultDocumentMessagePackSerialization.OptionsFor(typeof(HardpointData).Assembly);
         var hardpoint = new HardpointData { Type = HardpointType.Thruster, Shape = new Shape(), Transform = "t", FiringArc = 40f, Row = "left" };
         var fields = MessagePackSerializer.Deserialize<object[]>(MessagePackSerializer.Serialize(hardpoint, options), options);
-        Assert.Equal(9, fields.Length);
+        Assert.Equal(10, fields.Length); // Key(8) is ElementId, Key(9) is PartFace Face
         Assert.Equal(40f, Convert.ToSingle(fields[6]));
         Assert.Equal("left", fields[7]);
         Assert.Null(MessagePackSerializer.Deserialize<object[]>(MessagePackSerializer.Serialize(new HardpointData { Shape = new Shape() }, options), options)[7]);
