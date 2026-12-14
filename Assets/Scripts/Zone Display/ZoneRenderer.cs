@@ -94,6 +94,8 @@ public class ZoneRenderer : MonoBehaviour
     private Entity _perspectiveEntity;
     private IDisposable[] _perspectiveSubscriptions = new IDisposable[2];
     private List<IDisposable> _zoneSubscriptions = new List<IDisposable>();
+    private ImpactPresenter _chunkImpacts;
+    private CapabilityPresentationBinder _chunkBinder;
     private PlanetObject[] _suns;
 
     public Dictionary<Wormhole, (GameObject gravity, CompassIcon icon)> WormholeInstances = new Dictionary<Wormhole, (GameObject, CompassIcon)>();
@@ -253,6 +255,24 @@ public class ZoneRenderer : MonoBehaviour
         {
             //Debug.Log($"Unloading entity {e.Value.Name} from zone remove event");
             UnloadEntity(e.Value);
+        }));
+
+        // Zone-level rock impact presenter bound once per zone onto Zone.ChunkCapabilities under ZoneRoot.
+        var chunkRoot = ZoneRoot != null ? ZoneRoot.gameObject : gameObject;
+        _chunkImpacts = chunkRoot.GetComponent<ImpactPresenter>() ?? chunkRoot.AddComponent<ImpactPresenter>();
+        _chunkImpacts.Entity = null;
+        _chunkImpacts.Zone = zone;
+        _chunkImpacts.ZoneRenderer = this;
+        _chunkBinder = chunkRoot.GetComponent<CapabilityPresentationBinder>() ?? chunkRoot.AddComponent<CapabilityPresentationBinder>();
+        _chunkBinder.Bind(zone.ChunkCapabilities);
+        _zoneSubscriptions.Add(Disposable.Create(() =>
+        {
+            if (_chunkBinder != null) _chunkBinder.Unbind();
+            if (_chunkImpacts != null)
+            {
+                _chunkImpacts.ClearEffects();
+                _chunkImpacts.Zone = null;
+            }
         }));
 
         // Every mine, whoever laid it, is drawn through this one subscription. A mine leaves Zone.Mines only by

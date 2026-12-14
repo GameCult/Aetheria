@@ -215,6 +215,7 @@ public class ActionGameManager : MonoBehaviour
     // Whether the turn axis was last driven by keys; kept while released so the ramp down still applies.
     private bool _turnDigital;
     private TextMeshProUGUI _faceAimMark;
+    private TextMeshProUGUI _targetRockLabel;
     private (HardpointData[] hardpoints, Transform[] barrels, PlaceUIElementWorldspace crosshair)[] _articulationGroups;
     // The outgoing progress indicators on the player's target: one per lock weapon (its Lock, shown only on a hostile target)
     // and one per scanner (its scan Progress, shown on any target: a scan reads no stance).
@@ -1452,11 +1453,55 @@ public class ActionGameManager : MonoBehaviour
     {
         TargetIndicator.gameObject.SetActive(!target.IsNone);
         TargetShipPanel.gameObject.SetActive(target.Entity != null);
+        if (TargetShieldsBackground != null && TargetShieldsBackground.transform.parent != null)
+            TargetShieldsBackground.transform.parent.gameObject.SetActive(target.Entity != null);
         if (target.Entity != null)
         {
             TargetShipPanel.Display(target.Entity, true);
             TargetSchematicDisplay.ShowShip(target.Entity, CurrentEntity);
+            ShowTargetRockLabel(null);
         }
+        else if (target.Chunk is ChunkId chunk && CurrentEntity != null)
+        {
+            UpdateRockTargetReadout(chunk);
+        }
+        else
+        {
+            ShowTargetRockLabel(null);
+        }
+    }
+
+    private void UpdateRockTargetReadout(ChunkId chunk)
+    {
+        var readout = CurrentEntity.ChunkReadout(chunk);
+        TargetVisibilityFill.fillAmount = lerp(.25f, .75f, readout.VisibilityFraction);
+        TargetHitpointsFill.fillAmount = lerp(.25f, .75f, readout.HealthFraction);
+        VisibilityToTargetFill.fillAmount = 0f;
+        TargetShieldsFill.fillAmount = 0f;
+        ShowTargetRockLabel(readout.FormatLabel());
+    }
+
+    // Lazily builds the rock readout label under TargetIndicator on first rock target (no scene or prefab edit).
+    private void ShowTargetRockLabel(string text)
+    {
+        var show = !string.IsNullOrEmpty(text);
+        if (_targetRockLabel == null)
+        {
+            if (!show || TargetIndicator == null) return;
+            var child = new GameObject("RockReadoutLabel", typeof(RectTransform));
+            child.transform.SetParent(TargetIndicator.transform, false);
+            _targetRockLabel = child.AddComponent<TextMeshProUGUI>();
+            _targetRockLabel.fontSize = 14;
+            _targetRockLabel.alignment = TextAlignmentOptions.Top;
+            _targetRockLabel.raycastTarget = false;
+            var rect = _targetRockLabel.rectTransform;
+            rect.anchorMin = rect.anchorMax = new Vector2(.5f, 0f);
+            rect.pivot = new Vector2(.5f, 1f);
+            rect.anchoredPosition = new Vector2(0f, -6f);
+            rect.sizeDelta = new Vector2(220f, 40f);
+        }
+        _targetRockLabel.gameObject.SetActive(show);
+        if (show && _targetRockLabel.text != text) _targetRockLabel.text = text;
     }
 
     // The one way a run ends, won or lost: the run is cleared and the main menu returns.
@@ -1653,7 +1698,8 @@ public class ActionGameManager : MonoBehaviour
 
                 UpdateMusic();
                 UpdateFireControlDebug(CurrentEntity.Target.Value);
-                var target = CurrentEntity.Target.Value.Entity;
+                var currentTarget = CurrentEntity.Target.Value;
+                var target = currentTarget.Entity;
                 if (target != null)
                 {
                     var threshold = Settings.GameplaySettings.TargetDetectionInfoThreshold;
@@ -1661,6 +1707,10 @@ public class ActionGameManager : MonoBehaviour
                     VisibilityToTargetFill.fillAmount = lerp(.25f, .75f, saturate(CurrentEntity.Visibility / OwnSignatureFullScale));
                     TargetHitpointsFill.fillAmount = lerp(.25f, .75f, target.Hull.Durability / target.EquippedHull.Data.Durability);
                     TargetShieldsFill.fillAmount = target.Shield == null ? 0 : lerp(.25f, .75f, target.Shield.Progress);
+                }
+                else if (currentTarget.Chunk is ChunkId targetChunk)
+                {
+                    UpdateRockTargetReadout(targetChunk);
                 }
 
                 if (!Live(Input.Player.TractorBeam)) CurrentEntity.Command.Tractor = 0;

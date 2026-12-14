@@ -10,39 +10,78 @@ using UnityEngine;
 public class ImpactPresenter : MonoBehaviour, IAbsorbPresenter
 {
     public Entity Entity;
+    public Zone Zone;
+    public ZoneRenderer ZoneRenderer;
 
     private readonly List<Prototype> _live = new List<Prototype>();
 
     public void Absorb(AbsorbEvent e)
     {
         var feedback = ImpactFeedback.Instance;
-        if (feedback == null || Entity == null) return;
+        if (feedback == null) return;
 
         var manager = ActionGameManager.Instance;
-        var cue = Feedback.Cue(e, Entity.EquippedHull.Data.Durability,
-            manager != null && Entity == manager.CurrentEntity,
-            ActionGameManager.PlayerSettings.GraphicsSettings.ScreenShake, feedback.IntensityScale);
-        var point = DrawAhead.Carried(Entity, cue.Position, ActionGameManager.Clock.Lead).ToUnity();
-
-        if (e.Layer == AbsorbLayer.Hull && feedback.HullEffect != null && ActionGameManager.DrawsAt(Entity))
+        if (e.Chunk is ChunkId chunk)
         {
-            _live.RemoveAll(live => live == null || !live.gameObject.activeSelf);
-            var effect = feedback.HullEffect.Instantiate<Prototype>();
-            var size = Mathf.Max(feedback.MinEffectScale, cue.Intensity);
-            effect.transform.SetParent(transform, false);
-            effect.transform.position = point;
-            effect.transform.localScale = Vector3.one * (size / Mathf.Max(transform.lossyScale.x, 1e-3f));
-            _live.Add(effect);
+            var zone = Zone ?? Entity?.Zone;
+            if (zone == null) return;
+
+            var perspective = ZoneRenderer != null ? ZoneRenderer.PerspectiveEntity : null;
+            if (perspective != null && !perspective.ChunkVisible(chunk)) return;
+
+            var cue = Feedback.Cue(e, zone.ChunkMaxHitpoints(chunk), false,
+                ActionGameManager.PlayerSettings.GraphicsSettings.ScreenShake, feedback.IntensityScale);
+
+            if (e.Layer == AbsorbLayer.Hull && feedback.HullEffect != null)
+            {
+                var gameplaySettings = ZoneRenderer != null && ZoneRenderer.Settings != null
+                    ? ZoneRenderer.Settings.GameplaySettings
+                    : manager?.Settings?.GameplaySettings;
+                var point = e.Position.ToUnity();
+                if (gameplaySettings != null)
+                {
+                    var chunkPlanarPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+                    var offset = e.Position.xz - chunkPlanarPos;
+                    var drawnCenter = DrawAhead.Chunk(zone, gameplaySettings, chunk, ActionGameManager.Clock.Lead);
+                    point = new Vector3(drawnCenter.x + offset.x, drawnCenter.y, drawnCenter.z + offset.y);
+                }
+                SpawnHullImpact(feedback, point, cue.Intensity);
+            }
+            return;
         }
 
-        if (cue.Shake > 0f)
-            feedback.Kick(point, new Vector3(cue.Direction.x, 0f, cue.Direction.z), cue.Shake);
+        if (Entity == null) return;
+
+        var entityCue = Feedback.Cue(e, Entity.EquippedHull.Data.Durability,
+            manager != null && Entity == manager.CurrentEntity,
+            ActionGameManager.PlayerSettings.GraphicsSettings.ScreenShake, feedback.IntensityScale);
+        var entityPoint = DrawAhead.Carried(Entity, entityCue.Position, ActionGameManager.Clock.Lead).ToUnity();
+
+        if (e.Layer == AbsorbLayer.Hull && feedback.HullEffect != null && ActionGameManager.DrawsAt(Entity))
+            SpawnHullImpact(feedback, entityPoint, entityCue.Intensity);
+
+        if (entityCue.Shake > 0f)
+            feedback.Kick(entityPoint, new Vector3(entityCue.Direction.x, 0f, entityCue.Direction.z), entityCue.Shake);
     }
 
-    // A live effect is a pooled child of this instance; hand it back before the instance takes it down with it.
-    private void OnDestroy()
+    private void SpawnHullImpact(ImpactFeedback feedback, Vector3 point, float intensity)
+    {
+        _live.RemoveAll(live => live == null || !live.gameObject.activeSelf);
+        var effect = feedback.HullEffect.Instantiate<Prototype>();
+        var size = Mathf.Max(feedback.MinEffectScale, intensity);
+        effect.transform.SetParent(transform, false);
+        effect.transform.position = point;
+        effect.transform.localScale = Vector3.one * (size / Mathf.Max(transform.lossyScale.x, 1e-3f));
+        _live.Add(effect);
+    }
+
+    public void ClearEffects()
     {
         foreach (var live in _live)
             if (live != null && live.gameObject.activeSelf) live.ReturnToPool();
+        _live.Clear();
     }
+
+    // A live effect is a pooled child of this instance; hand it back before the instance takes it down with it.
+    private void OnDestroy() => ClearEffects();
 }

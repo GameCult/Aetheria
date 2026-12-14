@@ -62,8 +62,8 @@ public class Zone
     // the entities, and one provider per belt. The reticle, cycling and any range query over rocks go through it;
     // nothing else scans a belt.
     public readonly TargetingIndex Targets = new TargetingIndex();
-    // Mining cut 4a: the receiver of every rock impact FireControl.Detonate publishes. Notification only: a presenter
-    // subscribes once per zone, and nothing in ServerShared reads it.
+    // Mining cut 4a: the receiver of every rock impact FireControl.Publish publishes (ApplyRockHit and DetonateAt).
+    // Notification only: a presenter subscribes once per zone, and nothing in ServerShared reads it.
     public readonly CapabilityEvents ChunkCapabilities = new CapabilityEvents();
     private readonly List<Sun> _suns = new List<Sun>();
 
@@ -77,8 +77,8 @@ public class Zone
     private readonly Dictionary<object, Flight> _flights = new Dictionary<object, Flight>();
     public IEnumerable<Flight> Flights => _flights.Values;
 
-    // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists and
-    // ChunkRadius are the only readers besides the pack/unpack round trip below.
+    // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists,
+    // ChunkRadius and ChunkHealthFraction are the only readers besides the pack/unpack round trip below.
     private Dictionary<ChunkId, ChunkWear> _wear = new Dictionary<ChunkId, ChunkWear>();
 
     // Cut 3 (docs/fire-control-cut.md, 0b table): Zone owns the pending-shot collection and the ShotId
@@ -762,6 +762,47 @@ public class Zone
 
         _wear[chunk] = new ChunkWear { Damage = newDamage, BrokenUntil = null };
         return damage;
+    }
+
+    // Maximum hitpoints of a chunk from its authored size and Settings.AsteroidHitpoints; 0 when missing.
+    public float ChunkMaxHitpoints(ChunkId chunk)
+    {
+        if (Settings == null) return 0f;
+        if (!(Planets.TryGetValue(chunk.Field, out var body) && body is AsteroidBeltData beltData))
+            return 0f;
+        if (chunk.Index < 0 || chunk.Index >= beltData.Asteroids.Length)
+            return 0f;
+        return Settings.AsteroidHitpoints.Evaluate(beltData.Asteroids[chunk.Index].Size);
+    }
+
+    // Remaining integrity fraction of a chunk in [0, 1], derived from _wear and Settings.AsteroidHitpoints; 0 when broken or missing.
+    public float ChunkHealthFraction(ChunkId chunk)
+    {
+        if (!ChunkExists(chunk)) return 0f;
+        var maxHitpoints = ChunkMaxHitpoints(chunk);
+        if (!(maxHitpoints > 0f)) return 0f;
+        if (!_wear.TryGetValue(chunk, out var wear)) return 1f;
+        return saturate((maxHitpoints - wear.Damage) / maxHitpoints);
+    }
+
+    // Per-rock ore weights derived from FieldKinds.Yield and ChunkCompositionVariance; empty when missing or barren.
+    public (CultRecordRef<SimpleCommodityData> Commodity, float Weight)[] ChunkOreWeights(ChunkId chunk, CultCache catalog)
+    {
+        if (catalog == null || Settings == null || !AsteroidBelts.TryGetValue(chunk.Field, out var belt))
+            return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+        if (chunk.Index < 0 || chunk.Index >= belt.Data.Asteroids.Length)
+            return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+        var ores = FieldKinds.Yield(belt.Data.Kind, GalaxyZone?.Province?.Type ?? default, catalog);
+        if (ores.Length == 0) return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+
+        var site = belt.Data.SiteOr(chunk.Field);
+        var result = new (CultRecordRef<SimpleCommodityData> Commodity, float Weight)[ores.Length];
+        for (var i = 0; i < ores.Length; i++)
+        {
+            var g = $"{site}:{chunk.Index}:{ores[i].Commodity.Key.Value}".StableHash() / 2147483648.0 - 1.0;
+            result[i] = (ores[i].Commodity, ores[i].Amount * (float) Math.Exp(Settings.ChunkCompositionVariance * g));
+        }
+        return result;
     }
 
     // Cut 1 (docs/mining-cut.md): a chunk's pose is a pure function of zone time, computed when asked. No stored

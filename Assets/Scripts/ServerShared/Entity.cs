@@ -16,6 +16,44 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
+// Observed state of a targeted asteroid rock from one entity's sensors, derived on read and never stored.
+// Ruling cut-t12b-rock-target-readout-contents: kind and integrity appear once detected; dominant ore hints unlock
+// once sensor info reaches TargetGearInfoThreshold.
+public readonly struct ChunkReadout
+{
+    public readonly bool Exists;
+    public readonly bool Detected;
+    public readonly bool Scanned;
+    public readonly float Info;
+    public readonly float VisibilityFraction;
+    public readonly float HealthFraction;
+    public readonly string KindName;
+    public readonly string[] Ores;
+
+    public ChunkReadout(bool exists, bool detected, bool scanned, float info, float visibilityFraction,
+        float healthFraction, string kindName, string[] ores)
+    {
+        Exists = exists;
+        Detected = detected;
+        Scanned = scanned;
+        Info = info;
+        VisibilityFraction = visibilityFraction;
+        HealthFraction = healthFraction;
+        KindName = kindName ?? "";
+        Ores = ores ?? Array.Empty<string>();
+    }
+
+    public string FormatLabel()
+    {
+        if (!Exists || !Detected) return "";
+        var kind = string.IsNullOrEmpty(KindName) ? "Asteroid" : KindName;
+        var integrity = (int) Math.Round(saturate(HealthFraction) * 100f);
+        var header = $"{kind} {integrity}%";
+        if (!Scanned || Ores == null || Ores.Length == 0) return header;
+        return $"{header}\n{string.Join(", ", Ores)}";
+    }
+}
+
 public abstract class Entity
 {
     // Every hull cell's temperature (kelvin) when the entity is built.
@@ -689,6 +727,51 @@ public abstract class Entity
     // Mining Cut 3: the detection threshold, read through the chunk path. A chunk is visible exactly as an entity
     // enters VisibleEntities: its info exceeds TargetDetectionInfoThreshold.
     public bool ChunkVisible(ChunkId chunk) => ChunkInfo(chunk) > ItemManager.GameplaySettings.TargetDetectionInfoThreshold;
+
+    // Observed readout for a targeted rock, gated by TargetDetectionInfoThreshold (kind + integrity) and
+    // TargetGearInfoThreshold (dominant ore hints, ordered by rock composition weight).
+    public ChunkReadout ChunkReadout(ChunkId chunk)
+    {
+        if (Zone == null || !Zone.ChunkExists(chunk))
+            return new ChunkReadout(false, false, false, 0f, 0f, 0f, "", Array.Empty<string>());
+
+        var settings = ItemManager.GameplaySettings;
+        var info = ChunkInfo(chunk);
+        var detectThreshold = settings.TargetDetectionInfoThreshold;
+        var detected = info > detectThreshold;
+        var scanned = detected && info >= settings.TargetGearInfoThreshold;
+        var visibility = detected && detectThreshold < 1f
+            ? saturate((info - detectThreshold) / (1f - detectThreshold))
+            : 0f;
+        var health = Zone.ChunkHealthFraction(chunk);
+
+        if (!detected)
+            return new ChunkReadout(true, false, false, info, 0f, health, "", Array.Empty<string>());
+
+        var catalog = ItemManager.ItemData;
+        var beltData = Zone.Planets.TryGetValue(chunk.Field, out var body) ? body as AsteroidBeltData : null;
+        var kindData = beltData != null ? catalog.Get(beltData.Kind) : null;
+        var kindName = !string.IsNullOrEmpty(kindData?.Name) ? kindData.Name : "Asteroid";
+
+        var ores = Array.Empty<string>();
+        if (scanned)
+        {
+            var weights = Zone.ChunkOreWeights(chunk, catalog);
+            if (weights.Length > 0)
+            {
+                ores = weights
+                    .Where(w => w.Weight > 0f)
+                    .OrderByDescending(w => w.Weight)
+                    .ThenBy(w => w.Commodity.Key.Value, StringComparer.Ordinal)
+                    .Select(w => (catalog.Get(w.Commodity) as ItemData)?.Name)
+                    .Where(name => !string.IsNullOrEmpty(name))
+                    .Take(3)
+                    .ToArray();
+            }
+        }
+
+        return new ChunkReadout(true, true, scanned, info, visibility, health, kindName, ores);
+    }
 
     // Mining Cut 3 (Q13 A): the reach for picking a chunk -- the longest range among this entity's active weapons
     // that can mine (Weapon.CanMine, Q12 A). Every visible chunk within it, written into `into` (cleared first), by
