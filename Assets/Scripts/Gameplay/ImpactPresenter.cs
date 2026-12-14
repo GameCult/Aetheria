@@ -17,32 +17,32 @@ public class ImpactPresenter : MonoBehaviour, IAbsorbPresenter
 
     public void Absorb(AbsorbEvent e)
     {
+        if (this == null) return;
         var feedback = ImpactFeedback.Instance;
         if (feedback == null) return;
 
         var manager = ActionGameManager.Instance;
         if (e.Chunk is ChunkId chunk)
         {
-            var zone = Zone ?? Entity?.Zone;
-            if (zone == null) return;
+            if (Zone == null || ZoneRenderer == null) return;
 
-            var perspective = ZoneRenderer != null ? ZoneRenderer.PerspectiveEntity : null;
+            var perspective = ZoneRenderer.PerspectiveEntity;
             if (perspective != null && !perspective.ChunkVisible(chunk)) return;
 
-            var cue = Feedback.Cue(e, zone.ChunkMaxHitpoints(chunk), false,
+            var cue = Feedback.Cue(e, Zone.ChunkMaxHitpoints(chunk), false,
                 ActionGameManager.PlayerSettings.GraphicsSettings.ScreenShake, feedback.IntensityScale);
 
             if (e.Layer == AbsorbLayer.Hull && feedback.HullEffect != null)
             {
-                var gameplaySettings = ZoneRenderer != null && ZoneRenderer.Settings != null
+                var gameplaySettings = ZoneRenderer.Settings != null
                     ? ZoneRenderer.Settings.GameplaySettings
                     : manager?.Settings?.GameplaySettings;
                 var point = e.Position.ToUnity();
                 if (gameplaySettings != null)
                 {
-                    var chunkPlanarPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+                    var chunkPlanarPos = Zone.ChunkPose(chunk.Field, chunk.Index).xy;
                     var offset = e.Position.xz - chunkPlanarPos;
-                    var drawnCenter = DrawAhead.Chunk(zone, gameplaySettings, chunk, ActionGameManager.Clock.Lead);
+                    var drawnCenter = DrawAhead.Chunk(Zone, gameplaySettings, chunk, ActionGameManager.Clock.Lead);
                     point = new Vector3(drawnCenter.x + offset.x, drawnCenter.y, drawnCenter.z + offset.y);
                 }
                 SpawnHullImpact(feedback, point, cue.Intensity);
@@ -83,5 +83,11 @@ public class ImpactPresenter : MonoBehaviour, IAbsorbPresenter
     }
 
     // A live effect is a pooled child of this instance; hand it back before the instance takes it down with it.
-    private void OnDestroy() => ClearEffects();
+    private void OnDestroy()
+    {
+        ClearEffects();
+        Entity = null;
+        Zone = null;
+        ZoneRenderer = null;
+    }
 }

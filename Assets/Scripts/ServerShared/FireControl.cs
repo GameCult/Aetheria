@@ -2017,8 +2017,8 @@ public static class FireControl
     // from the shot's own dice: the damage it absorbed is that fraction of its hitpoints, and the same fraction of the
     // units its size authors (AsteroidYield), so a rock pays its whole yield however many hits break it. Whole units, and
     // one Bernoulli draw on the fraction. Each unit draws an ore by weight: the belt's yields for this province, scaled by
-    // exp(variance x g), g a stable hash of (field, index, ore) in [-1, 1) -- a rock's composition, derived here every call
-    // and never stored. A shot with no Source (a mine) yields nothing. The units go to the shooter's cargo bays in
+    // exp(variance x g), g a stable hash of (field, index, ore) in [-1, 1) -- a rock's composition, derived by
+    // Zone.ChunkOreWeights every call and never stored. A shot with no Source (a mine) yields nothing. The units go to the shooter's cargo bays in
     // stacks; what does not fit, or everything when the shooter has left the zone, floats at the rock (ruling
     // mining-overflow-floats).
     // `only` restricts the rock to paying one ore (a rig working the rocks of the ore its pick named: Facility.Work), and `landing` is
@@ -2031,7 +2031,7 @@ public static class FireControl
         var settings = zone.Settings;
         var belt = zone.AsteroidBelts[chunk.Field];
         var catalog = shooter.ItemManager.ItemData;
-        var ores = FieldKinds.Yield(belt.Data.Kind, zone.GalaxyZone?.Province?.Type ?? default, catalog);
+        var ores = zone.ChunkOreWeights(chunk, catalog);
         if (only != null) ores = ores.Where(ore => ore.Commodity.Key.Equals(only.Value)).ToArray();
         if (ores.Length == 0) return;
 
@@ -2041,19 +2041,14 @@ public static class FireControl
         if (dice.NextFloat() < owed - units) units++;
         if (units == 0) return;
 
-        var weights = new float[ores.Length];
         var total = 0f;
-        for (var i = 0; i < ores.Length; i++)
-        {
-            var g = $"{belt.Data.SiteOr(chunk.Field)}:{chunk.Index}:{ores[i].Commodity.Key.Value}".StableHash() / 2147483648.0 - 1.0;
-            total += weights[i] = ores[i].Amount * (float) Math.Exp(settings.ChunkCompositionVariance * g);
-        }
+        for (var i = 0; i < ores.Length; i++) total += ores[i].Weight;
         var counts = new int[ores.Length];
         for (var unit = 0; unit < units; unit++)
         {
             var pick = dice.NextFloat() * total;
             var ore = 0;
-            while (ore < ores.Length - 1 && pick >= weights[ore]) pick -= weights[ore++];
+            while (ore < ores.Length - 1 && pick >= ores[ore].Weight) pick -= ores[ore++].Weight;
             counts[ore]++;
         }
 

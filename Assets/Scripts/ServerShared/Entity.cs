@@ -739,14 +739,15 @@ public abstract class Entity
         var info = ChunkInfo(chunk);
         var detectThreshold = settings.TargetDetectionInfoThreshold;
         var detected = info > detectThreshold;
-        var scanned = detected && info >= settings.TargetGearInfoThreshold;
-        var visibility = detected && detectThreshold < 1f
+
+        if (!detected)
+            return new ChunkReadout(true, false, false, info, 0f, 0f, "", Array.Empty<string>());
+
+        var scanned = info >= settings.TargetGearInfoThreshold;
+        var visibility = detectThreshold < 1f
             ? saturate((info - detectThreshold) / (1f - detectThreshold))
             : 0f;
         var health = Zone.ChunkHealthFraction(chunk);
-
-        if (!detected)
-            return new ChunkReadout(true, false, false, info, 0f, health, "", Array.Empty<string>());
 
         var catalog = ItemManager.ItemData;
         var beltData = Zone.Planets.TryGetValue(chunk.Field, out var body) ? body as AsteroidBeltData : null;
