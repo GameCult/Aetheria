@@ -6,9 +6,9 @@ using System.Linq;
 // - Boost Light/Heavy Shield Projector energy reserves so shields anchor maneuvering before break windows
 //   while keeping shielded cruiser duels inside the ~25-45s TTK band.
 // - Clamp extreme weapon DPS outliers (raise Autocannon; rein in Slug Rifle, Long Slug Rifle, Cell Blaster,
-//   Cluster Cannon, Heavy Beam Laser, Charged Scattergun, and Charged Scatter Blaster spikes; leave Light Laser
-//   and Guided Missile Launcher untouched because DemoTerminus starter mining and Deposits.RigOf depend on them)
-//   toward ~12-25s frigate and ~25-45s cruiser TTK.
+//   Cluster Cannon, Heavy Beam Laser, Charged Scattergun, Charged Scatter Blaster, and Charged Blaster spikes;
+//   leave Light Laser and Guided Missile Launcher untouched because DemoTerminus starter mining and
+//   Deposits.RigOf depend on them) toward ~12-25s frigate and ~25-45s cruiser TTK.
 // Writes whole values only where they differ so reruns converge cleanly.
 public sealed class CombatPace : EconomyBatch
 {
@@ -22,8 +22,9 @@ public sealed class CombatPace : EconomyBatch
         EditAutoWeapon(author, "Cell Blaster", dmgMin: 30f, dmgMax: 90f, cdMin: 0.55f, cdMax: 0.30f);
         EditAutoWeapon(author, "Cluster Cannon", dmgMin: 140f, dmgMax: 210f, cdMin: 0.65f, cdMax: 0.60f);
         EditAutoWeapon(author, "Heavy Beam Laser", dmgMin: 90f, dmgMax: 300f, cdMin: null, cdMax: null);
-        EditInstantWeapon(author, "Charged Scattergun", dmgMin: 30f, dmgMax: 90f, cdMin: null, cdMax: null);
-        EditInstantWeapon(author, "Charged Scatter Blaster", dmgMin: 40f, dmgMax: 140f, cdMin: null, cdMax: null);
+        EditInstantWeapon(author, "Charged Scattergun", dmgMin: 12f, dmgMax: 30f, cdMin: null, cdMax: null);
+        EditInstantWeapon(author, "Charged Scatter Blaster", dmgMin: 24f, dmgMax: 80f, cdMin: null, cdMax: null);
+        EditInstantWeapon(author, "Charged Blaster", dmgMin: 24f, dmgMax: 80f, cdMin: null, cdMax: null);
         EditAutoWeapon(author, "Autocannon", dmgMin: 24f, dmgMax: 60f, cdMin: null, cdMax: null);
     }
 

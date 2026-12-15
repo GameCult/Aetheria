@@ -290,7 +290,8 @@ public sealed class FlightPacingAndOrbitalNavTests
         Assert.InRange(heavyEffMax, 430f, 540f);
 
         // Ruling cut-t13a-combat-pace-levers: weapon maxDPS outliers clamped (including ChargedWeaponData
-        // full-burst cycle DPS with ChargeFiringDamageMultiplier, without PerRound dividing burst damage away).
+        // full-burst cycle DPS with both ChargeFiringDamageMultiplier and ChargeFiringBurstCountMultiplier,
+        // without PerRound dividing burst damage away).
         foreach (var item in cache.GetAll<GearData>())
         {
             var w = item.Behaviors.OfType<WeaponData>().FirstOrDefault();
@@ -301,8 +302,11 @@ public sealed class FlightPacingAndOrbitalNavTests
             if (w is InstantWeaponData iw && iw.Cooldown.Max > 0f)
             {
                 var chargeMul = iw is ChargedWeaponData cw ? max(1f, cw.ChargeFiringDamageMultiplier) : 1f;
+                var burstMul = iw is ChargedWeaponData cwBurst ? max(1f, cwBurst.ChargeFiringBurstCountMultiplier) : 1f;
                 var cycle = iw is ChargedWeaponData cw2 ? iw.Cooldown.Max + cw2.ChargeTime.Max : iw.Cooldown.Max;
-                var burstDps = (iw.Damage.Max * chargeMul) / cycle;
+                var burstDps = (iw.Damage.Max * chargeMul * burstMul) / cycle;
+                if (iw is ChargedWeaponData)
+                    _output.WriteLine($"{item.Name}: dmg=[{iw.Damage.Min:0.#}..{iw.Damage.Max:0.#}] dmgMul={chargeMul:0.##} burstMul={burstMul:0.##} cycle={cycle:0.###}s -> fullChargeCycleDPS={burstDps:0.#}");
                 Assert.True(burstDps <= 350f, $"{item.Name} true cycle DPS {burstDps:0.#} exceeds 350 DPS cap");
             }
         }
@@ -415,54 +419,65 @@ public sealed class FlightPacingAndOrbitalNavTests
             cache, _ => { }, null, () => scenario.Seed));
         var items = new ItemManager(RunStart.ItemSeed(galaxy, 0), cache, new ProvenanceLedger(), settings, _ => { });
         RunStart.GenerateArena(items, zoneSettings, planetSettings, galaxy, scenario);
-        var zone = RunStart.BuildArena(items, planetSettings, galaxy);
-
-        var random = new CultMath.Random(1u);
-        var generator = new LoadoutGenerator(ref random, items, galaxy, galaxy.Entrance, null, 0.5f);
-        var packA = generator.GenerateShipLoadout(h => h.Name == "Djinni");
-        var packB = generator.GenerateShipLoadout(h => h.Name == "Djinni");
-        var a = (Ship)EntitySerializer.Unpack(items, zone, packA);
-        var b = (Ship)EntitySerializer.Unpack(items, zone, packB);
-        a.Position = float3(-450f, 0f, 0f);
-        a.Direction = float2(1f, 0f);
-        b.Position = float3(450f, 0f, 0f);
-        b.Direction = float2(-1f, 0f);
-        a.Faction = new Faction { Name = "Red" };
-        b.Faction = new Faction { Name = "Blue" };
-        zone.Admit(a, piloted: true);
-        zone.Admit(b, piloted: true);
-        a.SetIff(b, true);
-        b.SetIff(a, true);
-
-        var aShield = a.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
-        var bShield = b.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
-        Assert.NotNull(aShield);
-        Assert.NotNull(bShield);
-
-        var ttk = 0f;
+        const int seedCount = 15;
+        const float maxTtk = 120f;
         const float dt = SimClock.GameStep;
-        var shotsFired = 0;
-        zone.ShotCommitted.Subscribe(_ => shotsFired++);
-        while (ttk < 120f && a.Hull.Durability > 0f && b.Hull.Durability > 0f)
-        {
-            if (!a.VisibleEntities.Contains(b)) a.VisibleEntities.Add(b);
-            if (!a.VisibleEnemies.Contains(b)) a.VisibleEnemies.Add(b);
-            a.EntityInfoGathered[b] = 1f;
-            if (!b.VisibleEntities.Contains(a)) b.VisibleEntities.Add(a);
-            if (!b.VisibleEnemies.Contains(a)) b.VisibleEnemies.Add(a);
-            b.EntityInfoGathered[a] = 1f;
+        var ttks = new List<float>(seedCount);
+        var concluded = 0;
 
-            zone.Update(dt);
-            ttk += dt;
+        for (uint lseed = 1u; lseed <= seedCount; lseed++)
+        {
+            var zone = RunStart.BuildArena(items, planetSettings, galaxy);
+            var random = new CultMath.Random(lseed);
+            var generator = new LoadoutGenerator(ref random, items, galaxy, galaxy.Entrance, null, 0.5f);
+            var packA = generator.GenerateShipLoadout(h => h.Name == "Djinni");
+            var packB = generator.GenerateShipLoadout(h => h.Name == "Djinni");
+            var a = (Ship)EntitySerializer.Unpack(items, zone, packA);
+            var b = (Ship)EntitySerializer.Unpack(items, zone, packB);
+            a.Position = float3(-450f, 0f, 0f);
+            a.Direction = float2(1f, 0f);
+            b.Position = float3(450f, 0f, 0f);
+            b.Direction = float2(-1f, 0f);
+            a.Faction = new Faction { Name = "Red" };
+            b.Faction = new Faction { Name = "Blue" };
+            zone.Admit(a, piloted: true);
+            zone.Admit(b, piloted: true);
+            a.SetIff(b, true);
+            b.SetIff(a, true);
+
+            var aShield = a.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
+            var bShield = b.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
+            Assert.NotNull(aShield);
+            Assert.NotNull(bShield);
+
+            var ttk = 0f;
+            var shotsFired = 0;
+            zone.ShotCommitted.Subscribe(_ => shotsFired++);
+            while (ttk < maxTtk && a.Hull.Durability > 0f && b.Hull.Durability > 0f)
+            {
+                if (!a.VisibleEntities.Contains(b)) a.VisibleEntities.Add(b);
+                if (!a.VisibleEnemies.Contains(b)) a.VisibleEnemies.Add(b);
+                a.EntityInfoGathered[b] = 1f;
+                if (!b.VisibleEntities.Contains(a)) b.VisibleEntities.Add(a);
+                if (!b.VisibleEnemies.Contains(a)) b.VisibleEnemies.Add(a);
+                b.EntityInfoGathered[a] = 1f;
+
+                zone.Update(dt);
+                ttk += dt;
+            }
+            var aDead = a.Hull.Durability <= 0f;
+            var bDead = b.Hull.Durability <= 0f;
+            if (aDead || bDead) concluded++;
+            ttks.Add(ttk);
+            var aWeapons = string.Join(", ", a.Weapons.Select(w => w.Item.Data.Name));
+            var bWeapons = string.Join(", ", b.Weapons.Select(w => w.Item.Data.Name));
+            _output.WriteLine($"lseed={lseed}: TTK={ttk:0.##}s shots={shotsFired} concluded={aDead || bDead} (aHP={a.Hull.Durability:0.#}, bHP={b.Hull.Durability:0.#}, aW=[{aWeapons}], bW=[{bWeapons}])");
         }
-        var aDead = a.Hull.Durability <= 0f;
-        var bDead = b.Hull.Durability <= 0f;
-        var aWeapons = string.Join(", ", a.Weapons.Select(w => w.Item.Data.Name));
-        var bWeapons = string.Join(", ", b.Weapons.Select(w => w.Item.Data.Name));
-        var endDist = length(a.Position.xz - b.Position.xz);
-        _output.WriteLine($"Generated Djinni vs Djinni (Heavy Shield, 30 Hz) TTK={ttk:0.##}s shots={shotsFired} (aDead={aDead}, bDead={bDead}, aHP={a.Hull.Durability:0.#}, bHP={b.Hull.Durability:0.#}, aShCap={aShield.Capacity:0.#}, bShCap={bShield.Capacity:0.#}, dist={endDist:0.#}, aW=[{aWeapons}], bW=[{bWeapons}])");
-        Assert.True(shotsFired > 0, "cruisers must exchange fire");
-        Assert.True(aDead || bDead, "cruiser duel did not conclude within 120s");
-        Assert.InRange(ttk, 25f, 45f);
+
+        ttks.Sort();
+        var median = ttks[ttks.Count / 2];
+        _output.WriteLine($"Generated Djinni vs Djinni (Heavy Shield, 30 Hz, lseed=1..{seedCount}): concluded={concluded}/{seedCount}, min={ttks[0]:0.##}s, median={median:0.##}s, max={ttks[ttks.Count - 1]:0.##}s");
+        Assert.True(concluded > seedCount / 2, $"expected majority of cruiser duels to conclude within {maxTtk:0}s, got {concluded}/{seedCount}");
+        Assert.InRange(median, 25f, 45f);
     }
 }

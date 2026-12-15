@@ -28,8 +28,9 @@ public class LoadoutGenerator
     public const float ShipConsumableChance = .1f;
     public const int ShipConsumableUnits = 1;
 
-    // Ammunition-fed weapons reload from cargo (ruling ballistics-real-ammo), so a generated ship carries this many crates of every
-    // distinct AmmoType its weapons draw: enough to fight on past the first magazine, few enough to leave the rest of the hold.
+    // Ammunition-fed weapons reload from cargo (ruling ballistics-real-ammo), so a generated ship carries a base of this many crates
+    // per distinct AmmoType (scaled by hull durability class in Loadouts.AmmunitionCratesFor): enough to fight a full duel
+    // without exhausting the hold mid-fight, few enough to leave cargo space for trade and loot.
     public const int AmmunitionCrates = 3;
 
     public LoadoutGenerator(

@@ -29,7 +29,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
                 foreach (var key in drawn)
                 {
                     Assert.True(ship.CountItemsInCargo(key) > 0, $"{name}: a weapon draws {key.Value} and the hold has none");
-                    Assert.Equal(LoadoutGenerator.AmmunitionCrates, ship.CountItemsInCargo(key));
+                    Assert.Equal(Loadouts.AmmunitionCratesFor(ship, key), ship.CountItemsInCargo(key));
                 }
                 foreach (var key in ammunition.Except(drawn))
                     Assert.True(ship.CountItemsInCargo(key) == 0, $"{name}: no weapon draws {key.Value} and the hold carries it");
@@ -51,7 +51,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
             foreach (var key in turret.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key).Distinct())
             {
                 fed++;
-                Assert.Equal(LoadoutGenerator.AmmunitionCrates, turret.CountItemsInCargo(key));
+                Assert.Equal(Loadouts.AmmunitionCratesFor(turret, key), turret.CountItemsInCargo(key));
             }
         }
         Assert.True(fed > 0, "fixture: some generated turret carries an ammunition-fed weapon");
@@ -179,10 +179,10 @@ public sealed class AmmunitionStockingTests : RunStartFixture
             var (_, _, staged, failures) = Launch(new Scripted(false, stage => stage.Player(stage.Generated(stage.StartingHull), float2(0, 0)), seed),
                 Inputs(() => seed));
             Assert.True(failures.Count == 0, string.Join("; ", failures));
-            foreach (var count in FedTypesStocked(staged.Player, out var types))
+            foreach (var key in staged.Player.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key).Distinct())
             {
-                Assert.Equal(LoadoutGenerator.AmmunitionCrates, count);
-                fed += types;
+                Assert.Equal(Loadouts.AmmunitionCratesFor(staged.Player, key), staged.Player.CountItemsInCargo(key));
+                fed++;
             }
         }
         Assert.True(fed > 0, "fixture: some new-run player ship carries an ammunition-fed weapon");
@@ -210,7 +210,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
         Assert.True(failures.Count == 0, string.Join("; ", failures));
 
         string Label(string name) => ship.Weapons.Single(weapon => _items.GetData(weapon.Item.EquippableItem).Name == name).AmmoReadout;
-        var reserve = LoadoutGenerator.AmmunitionCrates;
+        var reserve = Loadouts.AmmunitionCratesFor(ship, rounds.Key);
         Assert.Equal(reserve.ToString(), Label("Fed Beam"));
         Assert.Equal($"{ship.Weapons.Single(w => _items.GetData(w.Item.EquippableItem).Name == "Fed Gun").Ammo}/{reserve}", Label("Fed Gun"));
         Assert.Equal("", Label("Plain Gun"));

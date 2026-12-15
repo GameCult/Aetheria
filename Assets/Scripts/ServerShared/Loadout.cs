@@ -211,7 +211,19 @@ public static class Loadouts
         return entity;
     }
 
-    // The crates an entity's weapons reload from: LoadoutGenerator.AmmunitionCrates of each distinct AmmoType, stopping when no hold takes
+    // How many crates of ammoKey an entity starts with: LoadoutGenerator.AmmunitionCrates for light/frigate hulls
+    // (Durability <= 500, preserving starter sortie economics), scaling up for heavier cruiser/capital hulls
+    // (e.g. 4x = 12 crates on a 1000-durability Djinni) so high-EHP cruisers carry enough ammo for a full shielded duel.
+    public static int AmmunitionCratesFor(Entity entity, CultRecordKey ammoKey)
+    {
+        var hull = entity?.Hull != null ? entity.ItemManager?.GetData(entity.Hull) as HullData : null;
+        var hullScale = hull != null && hull.Durability > 500f
+            ? Math.Max(1, (int)Math.Round(hull.Durability / 250f))
+            : 1;
+        return LoadoutGenerator.AmmunitionCrates * hullScale;
+    }
+
+    // The crates an entity's weapons reload from: AmmunitionCratesFor(entity, key) of each distinct AmmoType, stopping when no hold takes
     // another. The one owner of ammunition stock: every path that fits weapons onto a new entity (the generator, a Loadout's Materialize,
     // so a scenario's Fit, a boss, a console-built ship) ends here. A saved or packed entity is never stocked: its cargo is its own.
     // Draws nothing from the random stream, so adding it moves no other roll.
@@ -219,9 +231,20 @@ public static class Loadouts
     {
         foreach (var key in entity.Weapons.Select(weapon => weapon.WeaponData.AmmoType).Where(type => type.IsSet()).Select(type => type.Key).Distinct())
         {
-            var crates = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = LoadoutGenerator.AmmunitionCrates };
-            if (!entity.CargoBays.Any(bay => bay.TryStore(crates)))
-                itemManager.Log($"{entity.Name}: no room for {LoadoutGenerator.AmmunitionCrates} crates of {key.Value}.");
+            var data = itemManager.ItemData.Get<ItemData>(key);
+            var maxStack = data is SimpleCommodityData commodity && commodity.MaxStack > 0 ? commodity.MaxStack : int.MaxValue;
+            var remaining = AmmunitionCratesFor(entity, key);
+            while (remaining > 0)
+            {
+                var batch = Math.Min(remaining, maxStack);
+                var crates = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = batch };
+                if (!entity.CargoBays.Any(bay => bay.TryStore(crates)))
+                {
+                    itemManager.Log($"{entity.Name}: no room for {remaining} crates of {key.Value}.");
+                    break;
+                }
+                remaining -= batch;
+            }
         }
     }
 
