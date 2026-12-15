@@ -213,14 +213,74 @@ public static class Loadouts
 
     // How many crates of ammoKey an entity starts with: LoadoutGenerator.AmmunitionCrates for light/frigate hulls
     // (Durability <= 500, preserving starter sortie economics), scaling up for heavier cruiser/capital hulls
-    // (e.g. 4x = 12 crates on a 1000-durability Djinni) so high-EHP cruisers carry enough ammo for a full shielded duel.
+    // (e.g. 4x = 12 crates on a 1000-durability Djinni, capped at 5x = 15 crates on capital hulls like Nakovalnya),
+    // and bounded fairly by the free cargo cells available across all distinct AmmoTypes the entity's weapons draw.
     public static int AmmunitionCratesFor(Entity entity, CultRecordKey ammoKey)
     {
-        var hull = entity?.Hull != null ? entity.ItemManager?.GetData(entity.Hull) as HullData : null;
+        if (entity == null || !ammoKey.IsSet()) return 0;
+
+        var drawnKeys = entity.Weapons
+            .Select(weapon => weapon.WeaponData.AmmoType)
+            .Where(type => type.IsSet())
+            .Select(type => type.Key)
+            .Distinct()
+            .OrderBy(key => key.Value, StringComparer.Ordinal)
+            .ToList();
+        var targetIndex = drawnKeys.IndexOf(ammoKey);
+        if (targetIndex < 0) return 0;
+
+        var drawnSet = new HashSet<CultRecordKey>(drawnKeys);
+        var availableCells = 0;
+        foreach (var bay in entity.CargoBays)
+        {
+            foreach (var cell in bay.Data.InteriorShape.Coordinates)
+            {
+                var occupant = bay.Occupancy[cell.x, cell.y];
+                if (occupant == null || (occupant is ICommodityStack && drawnSet.Contains(occupant.Data.Key)))
+                    availableCells++;
+            }
+        }
+        if (availableCells <= 0) return 0;
+
+        var itemData = entity.ItemManager?.ItemData;
+        var hull = entity.Hull != null ? entity.ItemManager?.GetData(entity.Hull) as HullData : null;
         var hullScale = hull != null && hull.Durability > 500f
-            ? Math.Max(1, (int)Math.Round(hull.Durability / 250f))
+            ? Math.Min(5, Math.Max(1, (int)Math.Round(hull.Durability / 250f)))
             : 1;
-        return LoadoutGenerator.AmmunitionCrates * hullScale;
+        var desired = LoadoutGenerator.AmmunitionCrates * hullScale;
+
+        var count = drawnKeys.Count;
+        var maxStacks = new int[count];
+        var cellsPerStack = new int[count];
+        var neededCells = new int[count];
+        var allocatedCells = new int[count];
+        for (var i = 0; i < count; i++)
+        {
+            var data = itemData?.Get<ItemData>(drawnKeys[i]);
+            maxStacks[i] = data is SimpleCommodityData commodity && commodity.MaxStack > 0 ? commodity.MaxStack : int.MaxValue;
+            cellsPerStack[i] = Math.Max(1, data?.Shape?.Coordinates.Length ?? 1);
+            var stacksNeeded = maxStacks[i] == int.MaxValue ? 1 : (desired + maxStacks[i] - 1) / maxStacks[i];
+            neededCells[i] = stacksNeeded * cellsPerStack[i];
+        }
+
+        var remainingCells = availableCells;
+        bool progressed;
+        do
+        {
+            progressed = false;
+            for (var i = 0; i < count; i++)
+            {
+                if (allocatedCells[i] < neededCells[i] && remainingCells >= cellsPerStack[i])
+                {
+                    allocatedCells[i] += cellsPerStack[i];
+                    remainingCells -= cellsPerStack[i];
+                    progressed = true;
+                }
+            }
+        } while (progressed);
+
+        var allocatedStacks = allocatedCells[targetIndex] / cellsPerStack[targetIndex];
+        return (int)Math.Min(desired, (long)allocatedStacks * maxStacks[targetIndex]);
     }
 
     // The crates an entity's weapons reload from: AmmunitionCratesFor(entity, key) of each distinct AmmoType, stopping when no hold takes
@@ -229,11 +289,11 @@ public static class Loadouts
     // Draws nothing from the random stream, so adding it moves no other roll.
     public static void StockAmmunition(ItemManager itemManager, Entity entity)
     {
-        foreach (var key in entity.Weapons.Select(weapon => weapon.WeaponData.AmmoType).Where(type => type.IsSet()).Select(type => type.Key).Distinct())
+        foreach (var key in entity.Weapons.Select(weapon => weapon.WeaponData.AmmoType).Where(type => type.IsSet()).Select(type => type.Key).Distinct().OrderBy(key => key.Value, StringComparer.Ordinal))
         {
             var data = itemManager.ItemData.Get<ItemData>(key);
             var maxStack = data is SimpleCommodityData commodity && commodity.MaxStack > 0 ? commodity.MaxStack : int.MaxValue;
-            var remaining = AmmunitionCratesFor(entity, key);
+            var remaining = AmmunitionCratesFor(entity, key) - entity.CountItemsInCargo(key);
             while (remaining > 0)
             {
                 var batch = Math.Min(remaining, maxStack);
