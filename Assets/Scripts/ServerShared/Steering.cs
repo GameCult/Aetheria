@@ -7,10 +7,15 @@ using static CultMath.math;
 public static class Steering
 {
     const float Deadband = .01f;
-    // Horizon (s) used to clamp proportional turn demand near alignment against the hull's live yaw rate
-    // (Envelope.Clockwise / CounterClockwise), preventing single-step overshoot oscillation at standard
-    // sim tick rates (50-60 Hz) while preserving the sqrt(|d|) curve at larger bearings.
-    const float ClampHorizon = .02f;
+    // Horizons (s) used to clamp proportional turn demand against the hull's live yaw rate
+    // (Envelope.Clockwise / CounterClockwise). Outside NearAlignmentAngle, clamp to one SimClock.GameStep
+    // (30 Hz) so a single step cannot jump past the target while preserving the sqrt(|d|) curve at large
+    // bearings (e.g. 45 deg). Inside NearAlignmentAngle (~28.6 deg), clamp to 2 * SimClock.GameStep so a
+    // settling tick closes half the remaining angle per step with zero overshoot even when thruster output
+    // rebounds as power brownout eases.
+    const float ClampHorizon = SimClock.GameStep;
+    const float SettleHorizon = SimClock.GameStep * 2f;
+    const float NearAlignmentAngle = 0.5f;
 
     // Positive is clockwise. Lateral component of the heading with sqrt shaping, a deadband, and a step-rate
     // clamp against the hull's live turn authority near alignment; a heading behind the hull turns at full
@@ -29,7 +34,8 @@ public static class Steering
         if (maxRate > 0f)
         {
             var angle = atan2(abs(d), f);
-            var maxDemand = angle / (maxRate * ClampHorizon);
+            var horizon = angle < NearAlignmentAngle ? SettleHorizon : ClampHorizon;
+            var maxDemand = angle / (maxRate * horizon);
             if (maxDemand < demand) demand = maxDemand;
         }
         return demand * sign(d);

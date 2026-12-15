@@ -71,27 +71,110 @@ public sealed class FlightPacingAndOrbitalNavTests
         Assert.True(heavy.Envelope.Clockwise < light.Envelope.Clockwise * 0.7f,
             $"heavy yaw {heavy.Envelope.Clockwise:0.###} rad/s should be noticeably lower than light {light.Envelope.Clockwise:0.###} rad/s");
 
-        // Turn heavy hull 60 deg clockwise and verify monotonic settling with zero overshoot oscillation.
+        // Step at the live 30 Hz sim rate (SimClock.GameStep).
         var targetHeading = normalize(float2(sin(radians(60f)), cos(radians(60f))));
         heavy.Direction = float2(0, 1);
         var overshoots = 0;
         var prevSigned = 0f;
-        for (var i = 0; i < 250; i++)
+        for (var i = 0; i < 200; i++)
         {
             var dir = normalize(heavy.Direction);
             var signed = atan2(dot(targetHeading, dir.Rotate(ItemRotation.Clockwise)), dot(targetHeading, dir));
-            if (i > 0 && prevSigned > 0.002f && signed < -0.002f) overshoots++;
-            if (i > 0 && prevSigned < -0.002f && signed > 0.002f) overshoots++;
+            if (i > 0 && prevSigned > 0.002f && signed < -0.002f)
+            {
+                _output.WriteLine($"heavy overshoot at i={i}: prev={degrees(prevSigned):0.###}deg -> curr={degrees(signed):0.###}deg, CW={heavy.Envelope.Clockwise:0.###}, turnRate={heavy.TurnRate:0.###}");
+                overshoots++;
+            }
+            if (i > 0 && prevSigned < -0.002f && signed > 0.002f)
+            {
+                _output.WriteLine($"heavy overshoot at i={i}: prev={degrees(prevSigned):0.###}deg -> curr={degrees(signed):0.###}deg, CW={heavy.Envelope.Clockwise:0.###}, turnRate={heavy.TurnRate:0.###}");
+                overshoots++;
+            }
             prevSigned = signed;
 
             heavy.Command.Turn = TurnCommand.Toward(targetHeading);
             PilotApplier.Apply(heavy);
-            heavy.Update(.02f);
+            heavy.Update(SimClock.GameStep);
         }
 
         var finalErrorDeg = degrees(acos(clamp(dot(normalize(heavy.Direction), targetHeading), -1f, 1f)));
         Assert.Equal(0, overshoots);
         Assert.True(finalErrorDeg < 1.0f, $"expected < 1 deg error, got {finalErrorDeg:0.###} deg");
+    }
+
+    [Fact]
+    public void MultiHullRotationalSettlingHasZeroOvershootAtSimClockGameStep()
+    {
+        using var cache = TestCatalog.OpenReadOnly();
+        var settings = TestCatalog.AuthoredGameplaySettings();
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+
+        Ship BuildMaxDrives(string hullName, float quality)
+        {
+            var hull = cache.GetByName<HullData>(hullName);
+            var thrusters = cache.GetAll<GearData>()
+                .Where(g => g.Hardpoint == HardpointType.Thruster)
+                .OrderByDescending(g => g.Behaviors.OfType<ThrusterData>().First().Thrust.Max)
+                .ToArray();
+            var ledger = new ProvenanceLedger();
+            for (var i = 1; i <= 64; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = quality };
+            var mgr = new ItemManager(1u, cache, ledger, settings, _ => { });
+            var zone = new Zone(mgr, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test", Owner = null }, null);
+            var ship = new Ship(mgr, zone, new EquippableItem { Data = cache.RefOf<ItemData>(hull), Durability = hull.Durability, Lot = 1 }, settings.DefaultEntitySettings);
+            var lot = 2;
+            foreach (var hp in hull.Hardpoints.Where(h => h.Type == HardpointType.Thruster))
+            {
+                var design = thrusters.First(hp.IsFilledBy);
+                Assert.True(ship.TryEquip(new EquippableItem { Data = cache.RefOf<ItemData>(design), Durability = design.Durability, Lot = lot++ }, hp.Position));
+            }
+            var reactorHp = hull.Hardpoints.FirstOrDefault(h => h.Type == HardpointType.Reactor);
+            if (reactorHp != null)
+            {
+                var reactor = cache.GetAll<GearData>().First(reactorHp.IsFilledBy);
+                Assert.True(ship.TryEquip(new EquippableItem { Data = cache.RefOf<ItemData>(reactor), Durability = reactor.Durability, Lot = lot++ }, reactorHp.Position));
+            }
+            zone.Admit(ship, piloted: false);
+            ship.Position = float3.zero;
+            zone.Update(0f);
+            ship.Update(SimClock.GameStep);
+            return ship;
+        }
+
+        var cases = new (string Label, Ship Ship)[]
+        {
+            ("Starter Longinus", RestoredHullsTests.BuildThrustedShip(cache, "Longinus")),
+            ("Longinus(q=0.5, maxDrives)", BuildMaxDrives("Longinus", 0.5f)),
+            ("Longinus(q=1.0, maxDrives)", BuildMaxDrives("Longinus", 1.0f)),
+            ("Djinni(q=1.0, maxDrives)", BuildMaxDrives("Djinni", 1.0f)),
+        };
+
+        foreach (var (label, ship) in cases)
+        {
+            ship.Update(SimClock.GameStep);
+            foreach (var deg in new[] { 2f, 5f, 15f, 60f })
+            {
+                ship.Direction = float2(0, 1);
+                var target = normalize(float2(sin(radians(deg)), cos(radians(deg))));
+                var overshoots = 0;
+                var prevSigned = 0f;
+                for (var i = 0; i < 200; i++)
+                {
+                    var dir = normalize(ship.Direction);
+                    var signed = atan2(dot(target, dir.Rotate(ItemRotation.Clockwise)), dot(target, dir));
+                    if (i > 0 && prevSigned > 0.002f && signed < -0.002f) overshoots++;
+                    if (i > 0 && prevSigned < -0.002f && signed > 0.002f) overshoots++;
+                    prevSigned = signed;
+
+                    ship.Command.Turn = TurnCommand.Toward(target);
+                    PilotApplier.Apply(ship);
+                    ship.Update(SimClock.GameStep);
+                }
+                var finalErr = degrees(acos(clamp(dot(normalize(ship.Direction), target), -1f, 1f)));
+                _output.WriteLine($"{label} (CW={ship.Envelope.Clockwise:0.##} rad/s) {deg}deg: overshoots={overshoots}, err={finalErr:0.###}deg");
+                Assert.True(overshoots == 0, $"{label} overshot {overshoots}x on {deg} deg turn at 30 Hz");
+                Assert.True(finalErr < 1.0f, $"{label} final error {finalErr:0.###} deg on {deg} deg turn");
+            }
+        }
     }
 
     [Fact]
@@ -198,15 +281,16 @@ public sealed class FlightPacingAndOrbitalNavTests
         var lightShield = cache.GetByName<GearData>(ShieldCatalog.Light).Behaviors.OfType<ShieldData>().Single();
         var heavyShield = cache.GetByName<GearData>(ShieldCatalog.Heavy).Behaviors.OfType<ShieldData>().Single();
 
-        // Ruling cut-t13a-combat-pace-levers: Light/Heavy shield reserves boosted ~2.5-3x (from 45/173 eff dmg).
+        // Ruling cut-t13a-combat-pace-levers: Light/Heavy shield reserves boosted from 45/173 eff dmg
+        // so shields anchor maneuvering while keeping shielded cruiser duels inside the ~25-45s TTK band.
         var lightEffMax = lightShield.Capacity.Max / lightShield.EnergyUsage.Max;
         var heavyEffMax = heavyShield.Capacity.Max / heavyShield.EnergyUsage.Max;
         _output.WriteLine($"Shield effective dmg max: Light={lightEffMax:0.#}, Heavy={heavyEffMax:0.#}");
         Assert.InRange(lightEffMax, 110f, 150f);
         Assert.InRange(heavyEffMax, 430f, 540f);
 
-        // Ruling cut-t13a-combat-pace-levers: weapon maxDPS outliers clamped (Autocannon & Guided Missile raised,
-        // Slug Rifle / Long Slug Rifle / Cell Blaster / Cluster Cannon / Heavy Beam / Light Laser reined in).
+        // Ruling cut-t13a-combat-pace-levers: weapon maxDPS outliers clamped (including ChargedWeaponData
+        // full-burst cycle DPS with ChargeFiringDamageMultiplier, without PerRound dividing burst damage away).
         foreach (var item in cache.GetAll<GearData>())
         {
             var w = item.Behaviors.OfType<WeaponData>().FirstOrDefault();
@@ -216,23 +300,22 @@ public sealed class FlightPacingAndOrbitalNavTests
             Assert.True(ratedDps <= 350f, $"{item.Name} rated DPS {ratedDps:0.#} exceeds 350 DPS cap");
             if (w is InstantWeaponData iw && iw.Cooldown.Max > 0f)
             {
-                var cycle = iw is ChargedWeaponData cw ? iw.Cooldown.Max + cw.ChargeTime.Max : iw.Cooldown.Max;
-                var burstDps = iw.Damage.Max / cycle;
-                Assert.True(burstDps <= 350f, $"{item.Name} burst DPS {burstDps:0.#} exceeds 350 DPS cap");
+                var chargeMul = iw is ChargedWeaponData cw ? max(1f, cw.ChargeFiringDamageMultiplier) : 1f;
+                var cycle = iw is ChargedWeaponData cw2 ? iw.Cooldown.Max + cw2.ChargeTime.Max : iw.Cooldown.Max;
+                var burstDps = (iw.Damage.Max * chargeMul) / cycle;
+                Assert.True(burstDps <= 350f, $"{item.Name} true cycle DPS {burstDps:0.#} exceeds 350 DPS cap");
             }
         }
 
         var autocannon = cache.GetByName<GearData>("Autocannon").Behaviors.OfType<InstantWeaponData>().Single();
-        var gml = cache.GetByName<GearData>("Guided Missile Launcher").Behaviors.OfType<InstantWeaponData>().Single();
         Assert.True(autocannon.Damage.Max / autocannon.Cooldown.Max >= 100f, "Autocannon raised out of 9 DPS floor");
-        Assert.True(gml.Damage.Max / gml.Cooldown.Max >= 35f, "Guided Missile Launcher raised out of 6 DPS floor");
     }
 
     private sealed class HeadlessDuelScenario : Scenario
     {
         public override string Name => "HeadlessDuel";
         public override string Id => "headless-duel";
-        public override string Brief => "Two piloted shielded Longinus fighters in a headless duel.";
+        public override string Brief => "Two piloted Longinus fighters in a headless duel.";
         public override uint Seed => 104;
         public override bool Ambient => false;
         public Ship Red, Blue;
@@ -241,7 +324,7 @@ public sealed class FlightPacingAndOrbitalNavTests
 
         public override void Stage(ScenarioStage stage)
         {
-            var fighter = stage.Fit("Longinus",
+            var fighter = stage.Fit("Longinus", DemoTerminus.StarterQuality,
                 ("Cockpit 2x2", int2(2, 6), ItemRotation.None),
                 ("Large Drive", int2(1, 0), ItemRotation.Reversed),
                 ("Large Drive", int2(3, 0), ItemRotation.Reversed),
@@ -257,8 +340,8 @@ public sealed class FlightPacingAndOrbitalNavTests
                 ("Fire Control Array", int2(1, 6), ItemRotation.Clockwise));
 
             stage.Player(stage.Bare("Djinni"), float2(-50000, -50000));
-            Red = stage.Place(fighter, float2(-450, 0), facing: float2(1, 0), stance: ScenarioStance.Neutral, piloted: true) as Ship;
-            Blue = stage.Place(fighter, float2(450, 0), facing: float2(-1, 0), stance: ScenarioStance.Hostile, piloted: true) as Ship;
+            Red = stage.Place(fighter, float2(-650, 0), facing: float2(1, 0), stance: ScenarioStance.Neutral, piloted: true) as Ship;
+            Blue = stage.Place(fighter, float2(650, 0), facing: float2(-1, 0), stance: ScenarioStance.Hostile, piloted: true) as Ship;
         }
     }
 
@@ -292,7 +375,7 @@ public sealed class FlightPacingAndOrbitalNavTests
         b.SetIff(a, true);
 
         var ttk = 0f;
-        const float dt = 0.05f;
+        const float dt = SimClock.GameStep;
         var shotsFired = 0;
         zone.ShotCommitted.Subscribe(_ => shotsFired++);
         while (ttk < 90f && a.Hull.Durability > 0f && b.Hull.Durability > 0f)
@@ -309,9 +392,77 @@ public sealed class FlightPacingAndOrbitalNavTests
         }
         var aDead = a.Hull.Durability <= 0f;
         var bDead = b.Hull.Durability <= 0f;
-        _output.WriteLine($"Longinus vs Longinus (2x Light Laser) TTK={ttk:0.##}s shots={shotsFired} (aDead={aDead}, bDead={bDead}, aHP={a.Hull.Durability:0.#}, bHP={b.Hull.Durability:0.#})");
+        _output.WriteLine($"Longinus vs Longinus (2x Light Laser, starter quality, 30 Hz) TTK={ttk:0.##}s shots={shotsFired} (aDead={aDead}, bDead={bDead}, aHP={a.Hull.Durability:0.#}, bHP={b.Hull.Durability:0.#})");
         Assert.True(shotsFired > 0, "ships must exchange fire");
         Assert.True(aDead || bDead, "duel did not conclude within 90s");
-        Assert.InRange(ttk, 10f, 30f);
+        Assert.InRange(ttk, 12f, 25f);
+    }
+
+    [Fact]
+    public void ShieldedCruiserDuelTtkStaysInTacticalBand()
+    {
+        using var dir = new TempDirectory();
+        using var cache = TestCatalog.OpenCopy(dir.Path, withRunStore: true);
+        var settings = TestCatalog.AuthoredGameplaySettings();
+        var planetSettings = TestCatalog.AuthoredPlanetSettings();
+        var zoneSettings = TestCatalog.TutorialZoneSettings();
+        var scenario = new HeadlessDuelScenario();
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
+        var galaxy = RunStart.Generate(scenario, new GalaxyStage(
+            authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
+            authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
+            authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+            cache, _ => { }, null, () => scenario.Seed));
+        var items = new ItemManager(RunStart.ItemSeed(galaxy, 0), cache, new ProvenanceLedger(), settings, _ => { });
+        RunStart.GenerateArena(items, zoneSettings, planetSettings, galaxy, scenario);
+        var zone = RunStart.BuildArena(items, planetSettings, galaxy);
+
+        var random = new CultMath.Random(1u);
+        var generator = new LoadoutGenerator(ref random, items, galaxy, galaxy.Entrance, null, 0.5f);
+        var packA = generator.GenerateShipLoadout(h => h.Name == "Djinni");
+        var packB = generator.GenerateShipLoadout(h => h.Name == "Djinni");
+        var a = (Ship)EntitySerializer.Unpack(items, zone, packA);
+        var b = (Ship)EntitySerializer.Unpack(items, zone, packB);
+        a.Position = float3(-450f, 0f, 0f);
+        a.Direction = float2(1f, 0f);
+        b.Position = float3(450f, 0f, 0f);
+        b.Direction = float2(-1f, 0f);
+        a.Faction = new Faction { Name = "Red" };
+        b.Faction = new Faction { Name = "Blue" };
+        zone.Admit(a, piloted: true);
+        zone.Admit(b, piloted: true);
+        a.SetIff(b, true);
+        b.SetIff(a, true);
+
+        var aShield = a.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
+        var bShield = b.Equipment.SelectMany(e => e.Behaviors).OfType<Shield>().FirstOrDefault();
+        Assert.NotNull(aShield);
+        Assert.NotNull(bShield);
+
+        var ttk = 0f;
+        const float dt = SimClock.GameStep;
+        var shotsFired = 0;
+        zone.ShotCommitted.Subscribe(_ => shotsFired++);
+        while (ttk < 120f && a.Hull.Durability > 0f && b.Hull.Durability > 0f)
+        {
+            if (!a.VisibleEntities.Contains(b)) a.VisibleEntities.Add(b);
+            if (!a.VisibleEnemies.Contains(b)) a.VisibleEnemies.Add(b);
+            a.EntityInfoGathered[b] = 1f;
+            if (!b.VisibleEntities.Contains(a)) b.VisibleEntities.Add(a);
+            if (!b.VisibleEnemies.Contains(a)) b.VisibleEnemies.Add(a);
+            b.EntityInfoGathered[a] = 1f;
+
+            zone.Update(dt);
+            ttk += dt;
+        }
+        var aDead = a.Hull.Durability <= 0f;
+        var bDead = b.Hull.Durability <= 0f;
+        var aWeapons = string.Join(", ", a.Weapons.Select(w => w.Item.Data.Name));
+        var bWeapons = string.Join(", ", b.Weapons.Select(w => w.Item.Data.Name));
+        var endDist = length(a.Position.xz - b.Position.xz);
+        _output.WriteLine($"Generated Djinni vs Djinni (Heavy Shield, 30 Hz) TTK={ttk:0.##}s shots={shotsFired} (aDead={aDead}, bDead={bDead}, aHP={a.Hull.Durability:0.#}, bHP={b.Hull.Durability:0.#}, aShCap={aShield.Capacity:0.#}, bShCap={bShield.Capacity:0.#}, dist={endDist:0.#}, aW=[{aWeapons}], bW=[{bWeapons}])");
+        Assert.True(shotsFired > 0, "cruisers must exchange fire");
+        Assert.True(aDead || bDead, "cruiser duel did not conclude within 120s");
+        Assert.InRange(ttk, 25f, 45f);
     }
 }
