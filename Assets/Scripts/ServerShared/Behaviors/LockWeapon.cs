@@ -131,10 +131,10 @@ public class LockWeapon : InstantWeapon
             Decay = Evaluate(_data.Decay);
 
             var degrees = acos(dot(normalize(target.Position - Entity.Position), normalize(Entity.Aim))) * 57.2958f;
-            if (degrees < LockAngle)
+            if (degrees < LockAngle && Entity.EntityInfoGathered.TryGetValue(target, out var info))
             {
                 var lerp = 1 - unlerp(0, 90, degrees);
-                _lock = saturate(_lock + pow(lerp, DirectionImpact) * dt * LockSpeed * pow(Entity.EntityInfoGathered[target], SensorImpact));
+                _lock = saturate(_lock + pow(lerp, DirectionImpact) * dt * LockSpeed * pow(info, SensorImpact));
                 target.ReceivePaint(Entity, Item, PaintMode.Track, Lock);
                 Entity.Emit(Item, Range / InterceptFactor);
                 if (!_locking && _lock > 0f)

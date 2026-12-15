@@ -14,6 +14,7 @@ using float2 = CultMath.float2;
 public class Agent
 {
     private const float FORWARD_DELTA_THRESHOLD = 20;
+    private const float FORWARD_DELTA_EXIT_THRESHOLD = 8;
     private const float THRUST_DELTA_THRESHOLD = 1;
     // The Strength of one Track paint in this ship's own IncomingPaints: a fire-control emitter tracking this
     // that hard (rulings lock-warning-strength, sensor-stat-set item 4, launcher-lock-solution-quality).
@@ -21,6 +22,7 @@ public class Agent
     protected BaseState _rootState;
     private BaseState _currentState;
     private VelocityLimit _velocityLimit;
+    private bool _mainDriveBurn;
     
     public AgentTask Task { get; set; }
     // What this pilot's side knows of other ships. A ship outside a flight is a side of one: a view over itself, until
@@ -99,22 +101,34 @@ public class Agent
     {
         var deltaV = targetVelocity - Ship.Velocity;
         var deltaVMag = length(deltaV);
-        var deltaVDirection = normalize(deltaV);
-        // If Delta V is above the threshold, direct the ship towards the delta and use only main thrusters
-        if (!noTurn && deltaVMag > FORWARD_DELTA_THRESHOLD)
+        if (deltaVMag <= THRUST_DELTA_THRESHOLD)
+        {
+            _mainDriveBurn = false;
+            Ship.Command.Movement = float2.zero;
+            return;
+        }
+
+        var deltaVDirection = deltaV / deltaVMag;
+        if (noTurn)
+            _mainDriveBurn = false;
+        else if (deltaVMag > FORWARD_DELTA_THRESHOLD)
+            _mainDriveBurn = true;
+        else if (deltaVMag <= FORWARD_DELTA_EXIT_THRESHOLD)
+            _mainDriveBurn = false;
+
+        var forward = normalize(Ship.Direction);
+        // When burning on main drives, align nose with deltaV and gate forward thrust by max(0, dot)^2
+        // so the hull never fires forward thrust away from deltaV while turning.
+        if (!noTurn && _mainDriveBurn)
         {
             Ship.Command.Turn = TurnCommand.Toward(deltaVDirection);
-            Ship.Command.Movement = float2(0, pow(dot(Ship.Direction, deltaVDirection), 2));
-        }
-        // If Delta V is low, use all thrusters and leave Turn to the caller (MoveTo already pointed it at the target)
-        else if(deltaVMag > THRUST_DELTA_THRESHOLD)
-        {
-            var right = Ship.Direction.Rotate(ItemRotation.Clockwise);
-            Ship.Command.Movement = float2(dot(right, deltaVDirection), dot(Ship.Direction, deltaVDirection));
+            var alignment = max(0f, dot(forward, deltaVDirection));
+            Ship.Command.Movement = float2(0f, alignment * alignment);
         }
         else
         {
-            Ship.Command.Movement = float2.zero;
+            var right = forward.Rotate(ItemRotation.Clockwise);
+            Ship.Command.Movement = float2(dot(right, deltaVDirection), dot(forward, deltaVDirection));
         }
     }
 }

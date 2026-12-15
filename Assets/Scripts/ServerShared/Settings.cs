@@ -260,6 +260,9 @@ public class GameplaySettings
     public ExponentialLerp LockIndicatorFrequency;
     public ExponentialLerp LockSpinSpeed;
     public float TorqueMultiplier;
+    // Reference mass (kg) above which hull rotational authority scales down as (TorqueMassReference / Mass)^0.75,
+    // approximating moment-of-inertia growth so heavy haulers/cruisers turn heavier than light fighters. 0 disables.
+    public float TorqueMassReference = 4500f;
     public float VisibilityDecay;
     // Seconds a reveal's bearing keeps a ship Detected after its last act with no track (Entity.ContactOf).
     public float BearingMemory = 6;

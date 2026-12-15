@@ -29,7 +29,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
                 foreach (var key in drawn)
                 {
                     Assert.True(ship.CountItemsInCargo(key) > 0, $"{name}: a weapon draws {key.Value} and the hold has none");
-                    Assert.Equal(LoadoutGenerator.AmmunitionCrates, ship.CountItemsInCargo(key));
+                    Assert.Equal(Loadouts.AmmunitionCratesFor(ship, key), ship.CountItemsInCargo(key));
                 }
                 foreach (var key in ammunition.Except(drawn))
                     Assert.True(ship.CountItemsInCargo(key) == 0, $"{name}: no weapon draws {key.Value} and the hold carries it");
@@ -51,7 +51,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
             foreach (var key in turret.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key).Distinct())
             {
                 fed++;
-                Assert.Equal(LoadoutGenerator.AmmunitionCrates, turret.CountItemsInCargo(key));
+                Assert.Equal(Loadouts.AmmunitionCratesFor(turret, key), turret.CountItemsInCargo(key));
             }
         }
         Assert.True(fed > 0, "fixture: some generated turret carries an ammunition-fed weapon");
@@ -179,10 +179,10 @@ public sealed class AmmunitionStockingTests : RunStartFixture
             var (_, _, staged, failures) = Launch(new Scripted(false, stage => stage.Player(stage.Generated(stage.StartingHull), float2(0, 0)), seed),
                 Inputs(() => seed));
             Assert.True(failures.Count == 0, string.Join("; ", failures));
-            foreach (var count in FedTypesStocked(staged.Player, out var types))
+            foreach (var key in staged.Player.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key).Distinct())
             {
-                Assert.Equal(LoadoutGenerator.AmmunitionCrates, count);
-                fed += types;
+                Assert.Equal(Loadouts.AmmunitionCratesFor(staged.Player, key), staged.Player.CountItemsInCargo(key));
+                fed++;
             }
         }
         Assert.True(fed > 0, "fixture: some new-run player ship carries an ammunition-fed weapon");
@@ -210,7 +210,7 @@ public sealed class AmmunitionStockingTests : RunStartFixture
         Assert.True(failures.Count == 0, string.Join("; ", failures));
 
         string Label(string name) => ship.Weapons.Single(weapon => _items.GetData(weapon.Item.EquippableItem).Name == name).AmmoReadout;
-        var reserve = LoadoutGenerator.AmmunitionCrates;
+        var reserve = Loadouts.AmmunitionCratesFor(ship, rounds.Key);
         Assert.Equal(reserve.ToString(), Label("Fed Beam"));
         Assert.Equal($"{ship.Weapons.Single(w => _items.GetData(w.Item.EquippableItem).Name == "Fed Gun").Ammo}/{reserve}", Label("Fed Gun"));
         Assert.Equal("", Label("Plain Gun"));
@@ -219,5 +219,91 @@ public sealed class AmmunitionStockingTests : RunStartFixture
         Assert.True(Shown("Fed Gun"));
         Assert.True(Shown("Fed Beam"));
         Assert.False(Shown("Plain Gun"));
+    }
+
+    private Ship BuildShipWithDistinctAmmoWeapons(ItemManager items, string hullName, string bayName, int ammoTypesWanted)
+    {
+        var hullData = _cache.GetAll<HullData>().Single(h => h.Name == hullName);
+        var hull = (EquippableItem)items.CreateInstance(items.CreateLot(hullData, default, Loadouts.UnbrandedQuality));
+        var ship = new Ship(items, null, hull, items.GameplaySettings.DefaultEntitySettings);
+
+        if (bayName != null)
+        {
+            var bayData = _cache.GetAll<CargoBayData>().Single(b => b.Name == bayName);
+            var bay = (EquippableItem)items.CreateInstance(items.CreateLot(bayData, default, Loadouts.UnbrandedQuality));
+            Assert.True(ship.TryEquip(bay), $"{hullName}: failed to equip {bayName}");
+        }
+
+        var equippedTypes = new HashSet<GameCult.Caching.CultRecordKey>();
+        foreach (var weaponData in _cache.GetAll<WeaponItemData>().OrderBy(w => w.Name, System.StringComparer.Ordinal))
+        {
+            var ammo = weaponData.Behaviors.OfType<WeaponData>().Select(b => b.AmmoType).FirstOrDefault(t => t.IsSet());
+            if (!ammo.IsSet() || equippedTypes.Contains(ammo.Key)) continue;
+            var weapon = (EquippableItem)items.CreateInstance(items.CreateLot(weaponData, default, Loadouts.UnbrandedQuality));
+            if (ship.TryEquip(weapon))
+            {
+                equippedTypes.Add(ammo.Key);
+                if (equippedTypes.Count >= ammoTypesWanted) break;
+            }
+        }
+        Assert.Equal(ammoTypesWanted, equippedTypes.Count);
+        return ship;
+    }
+
+    // Djinni (Durability=1000) rolling Small Cargo Bay (4 cells) with 2 distinct ammo types splits available cells
+    // fairly across both types instead of exhausting the bay on the first type and dropping the second.
+    [Theory]
+    [InlineData(false, 10, 10)]
+    [InlineData(true, 10, 5)]
+    public void DjinniWithSmallCargoBaySplitsFreeCellsFairlyAcrossAmmoTypes(bool prefillOneCellConsumable, int expectedFirst, int expectedSecond)
+    {
+        var logs = new List<string>();
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), _items.GameplaySettings, logs.Add);
+        var ship = BuildShipWithDistinctAmmoWeapons(items, "Djinni", "Small Cargo Bay", ammoTypesWanted: 2);
+
+        if (prefillOneCellConsumable)
+        {
+            var consumableData = _cache.GetAll<ConsumableItemData>()
+                .OrderBy(c => c.Name, System.StringComparer.Ordinal)
+                .First(c => c.Shape.Coordinates.Length == 1);
+            var consumable = items.CreateInstance(items.CreateLot(consumableData, default, Loadouts.UnbrandedQuality));
+            Assert.True(ship.CargoBays.Any(b => b.TryStore(consumable)));
+        }
+
+        Loadouts.StockAmmunition(items, ship);
+
+        Assert.DoesNotContain(logs, log => log.Contains("no room for"));
+        var keys = ship.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key)
+            .Distinct().OrderBy(k => k.Value, System.StringComparer.Ordinal).ToArray();
+        Assert.Equal(2, keys.Length);
+        Assert.Equal(expectedFirst, ship.CountItemsInCargo(keys[0]));
+        Assert.Equal(expectedSecond, ship.CountItemsInCargo(keys[1]));
+        foreach (var key in keys)
+            Assert.Equal(Loadouts.AmmunitionCratesFor(ship, key), ship.CountItemsInCargo(key));
+    }
+
+    // Capital hulls (Nakovalnya, Durability=8000) scale up to a bounded cap (15 crates/type, never uncapped 96)
+    // within Cargo Bay / Secure Cargo Bay capacity with zero overflow, and 0-bay hulls skip stocking without noise.
+    [Theory]
+    [InlineData("Cargo Bay", 15)]
+    [InlineData("Secure Cargo Bay", 15)]
+    [InlineData(null, 0)]
+    public void NakovalnyaScalesWithinCapAndNeverOverflows(string bayName, int expectedCratesPerType)
+    {
+        var logs = new List<string>();
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), _items.GameplaySettings, logs.Add);
+        var ship = BuildShipWithDistinctAmmoWeapons(items, "Nakovalnya", bayName, ammoTypesWanted: 1);
+        Assert.Equal(8000f, ((HullData)items.GetData(ship.Hull)).Durability);
+
+        Loadouts.StockAmmunition(items, ship);
+
+        Assert.DoesNotContain(logs, log => log.Contains("no room for"));
+        var keys = ship.Weapons.Select(w => w.WeaponData.AmmoType).Where(t => t.IsSet()).Select(t => t.Key).Distinct().ToArray();
+        Assert.Single(keys);
+        foreach (var key in keys)
+        {
+            Assert.Equal(expectedCratesPerType, ship.CountItemsInCargo(key));
+            Assert.Equal(Loadouts.AmmunitionCratesFor(ship, key), ship.CountItemsInCargo(key));
+        }
     }
 }
