@@ -126,7 +126,7 @@ public sealed class PaintModeTests : IDisposable
         }
         zone.Admit(ship, piloted: false);
         ship.Position = position;
-        ship.SetSignature(new object(), SignatureChannel.Reflection, 5f, null);
+        ship.SetSignature(new object(), Spectrum.Band(SpectralBand.Reflected, 5f), null);
         zone.Update(0f); // brings the gear online
         _ships.Add(ship);
         return ship;

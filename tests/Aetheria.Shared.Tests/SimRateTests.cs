@@ -212,7 +212,7 @@ public sealed partial class ContactRevealTests
             var observer = Add(float3(0, 0, 0), new[] { "Eye" });
             var target = Add(float3(0, 0, 100));
             var marker = new object();
-            void Glow() => target.SetSignature(marker, SignatureChannel.Thermal, 5f, null); // held as bright as a thruster
+            void Glow() => target.SetSignature(marker, Spectrum.Band(SpectralBand.ThermalLow, 5f), null); // held as bright as a thruster
             Glow();
             Tick(0f);
             var distance = 100f;

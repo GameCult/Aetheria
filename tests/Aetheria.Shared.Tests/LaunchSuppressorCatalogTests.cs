@@ -154,8 +154,8 @@ public sealed class LaunchSuppressorCatalogTests
         public float Launch(float strength)
         {
             var source = new object();
-            Ship.SetSignature(source, SignatureChannel.LaunchFlash, strength, Suppressor);
-            return Ship.VisibilitySources[source].Strength;
+            Ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, strength), Suppressor);
+            return Ship.VisibilitySources[source].Spectrum.Total;
         }
 
         public float Reading(PerformanceStat stat) => Suppressor.Evaluate(stat);

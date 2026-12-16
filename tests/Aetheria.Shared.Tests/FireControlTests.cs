@@ -277,7 +277,7 @@ public sealed class FireControlTests : IDisposable
         zone.Update(1f);
         Assert.Null(shooter.AimedAt.Item);
 
-        shooter.RecordReveal(target, targetGun, SignatureChannel.LaunchFlash, targetGun.Data);
+        shooter.RecordReveal(target, targetGun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), targetGun.Data);
         zone.Update(1f);
 
         Assert.Same(targetGun, shooter.AimedAt.Item);
@@ -319,13 +319,13 @@ public sealed class FireControlTests : IDisposable
         var targetGun = target.Equipment.Single(x => x.Behaviors.Any(b => b is Weapon));
 
         target.Claim(targetGun, new GearData { Name = "NotAGun" });
-        shooter.RecordReveal(target, targetGun, SignatureChannel.LaunchFlash, target.ClaimOf(targetGun));
+        shooter.RecordReveal(target, targetGun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(targetGun));
         zone.Update(1f);
         zone.Update(1f);
         Assert.Null(shooter.AimedAt.Item);
 
         target.Claim(targetGun, null);
-        shooter.RecordReveal(target, targetGun, SignatureChannel.LaunchFlash, target.ClaimOf(targetGun));
+        shooter.RecordReveal(target, targetGun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(targetGun));
         zone.Update(1f);
         Assert.Same(targetGun, shooter.AimedAt.Item);
     }
@@ -342,8 +342,8 @@ public sealed class FireControlTests : IDisposable
 
         void See()
         {
-            shooter.RecordReveal(target, strong, SignatureChannel.LaunchFlash, target.ClaimOf(strong));
-            shooter.RecordReveal(target, weak, SignatureChannel.LaunchFlash, target.ClaimOf(weak));
+            shooter.RecordReveal(target, strong, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(strong));
+            shooter.RecordReveal(target, weak, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(weak));
             zone.Update(1f);
             zone.Update(1f);
         }
@@ -369,8 +369,8 @@ public sealed class FireControlTests : IDisposable
 
         target.Claim(strong, ClaimedDesign("Dart", 10f, range: 12f, effective: 0f)); // ~1.7 at 10, ~5.8 at 5
         target.Claim(weak, ClaimedDesign("Slug", 5f));                                // 5 at any range
-        shooter.RecordReveal(target, strong, SignatureChannel.LaunchFlash, target.ClaimOf(strong));
-        shooter.RecordReveal(target, weak, SignatureChannel.LaunchFlash, target.ClaimOf(weak));
+        shooter.RecordReveal(target, strong, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(strong));
+        shooter.RecordReveal(target, weak, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(weak));
         zone.Update(1f);
         zone.Update(1f);
 
@@ -427,8 +427,8 @@ public sealed class FireControlTests : IDisposable
 
         target.Claim(strong, ClaimedDesign("Dart", 100f, range: (planar + space) / 2f, effective: planar));
         target.Claim(weak, ClaimedDesign("Slug", 5f));
-        shooter.RecordReveal(target, strong, SignatureChannel.LaunchFlash, target.ClaimOf(strong));
-        shooter.RecordReveal(target, weak, SignatureChannel.LaunchFlash, target.ClaimOf(weak));
+        shooter.RecordReveal(target, strong, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(strong));
+        shooter.RecordReveal(target, weak, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(weak));
         zone.Update(1f);
         zone.Update(1f);
 
@@ -477,8 +477,8 @@ public sealed class FireControlTests : IDisposable
         var strongData = (InstantWeaponData) strong.Data.Behaviors.Single(b => b is InstantWeaponData);
         target.Resolver.AttachModifier(strong, strongData.Damage, "worn", StatModifierType.Multiplier, .01f);
 
-        shooter.RecordReveal(target, strong, SignatureChannel.LaunchFlash, target.ClaimOf(strong));
-        shooter.RecordReveal(target, weak, SignatureChannel.LaunchFlash, target.ClaimOf(weak));
+        shooter.RecordReveal(target, strong, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(strong));
+        shooter.RecordReveal(target, weak, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(weak));
         zone.Update(1f);
         zone.Update(1f);
 
@@ -501,8 +501,8 @@ public sealed class FireControlTests : IDisposable
         target.Claim(first, design);
         target.Claim(second, design);
 
-        shooter.RecordReveal(target, second, SignatureChannel.LaunchFlash, target.ClaimOf(second)); // seen first
-        shooter.RecordReveal(target, first, SignatureChannel.LaunchFlash, target.ClaimOf(first));
+        shooter.RecordReveal(target, second, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(second)); // seen first
+        shooter.RecordReveal(target, first, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), target.ClaimOf(first));
         zone.Update(1f);
         zone.Update(1f);
 

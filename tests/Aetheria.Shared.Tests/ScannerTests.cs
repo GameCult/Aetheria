@@ -78,7 +78,8 @@ public sealed partial class ContactRevealTests
         foreach (var item in quiet)
         {
             var reveal = Assert.Single(s.RevealsOf(target), r => r.Item == item);
-            Assert.Null(reveal.Channel);
+            Assert.Equal(RevealKind.Scan, reveal.Kind);
+            Assert.Equal(Spectrum.Zero, reveal.Spectrum);
             AssertBearing(0f, 1f, reveal.Bearing); // normalize((target - scanner).xz)
             Assert.Equal(_zone.Time, reveal.Time);
         }
@@ -250,7 +251,7 @@ public sealed partial class ContactRevealTests
         AssertBearing(0f, -1f, paint.Bearing); // normalize((scanner - target).xz)
         var warned = Assert.Single(target.RevealsOf(s));
         Assert.Same(ScannerItemOf(s), warned.Item);
-        Assert.Equal(SignatureChannel.Emission, warned.Channel);
+        Assert.Equal(RevealKind.Emission, warned.Kind);
     }
 
     // ---- AThirdPartyHearsTheScanner ----
@@ -275,7 +276,7 @@ public sealed partial class ContactRevealTests
         }
         var reveal = Assert.Single(third.RevealsOf(s));
         Assert.Same(ScannerItemOf(s), reveal.Item);
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
         AssertBearing(1f, 0f, reveal.Bearing); // normalize((scanner - third).xz)
     }
 
@@ -317,8 +318,8 @@ public sealed partial class ContactRevealTests
 
         var after = Assert.Single(s.RevealsOf(target), r => r.Item == gun);
         Assert.Equal(firedAt, after.Time);
-        Assert.Equal(SignatureChannel.LaunchFlash, after.Channel);
-        Assert.Contains(s.RevealsOf(target), r => r.Item != gun && r.Channel == null); // fixture: the scan finished
+        Assert.Equal(RevealKind.Light, after.Kind);
+        Assert.Contains(s.RevealsOf(target), r => r.Item != gun && r.Kind == RevealKind.Scan); // fixture: the scan finished
     }
 
     // ---- AScanReadsNoHostility ----
@@ -359,7 +360,7 @@ public sealed partial class ContactRevealTests
         Hold(s, 1, target);
 
         Assert.Equal(4, s.RevealsOf(target).Count()); // the reactor, radiator, suppressor and the target's own sensor
-        Assert.Equal(SignatureChannel.Emission, Assert.Single(third.RevealsOf(s)).Channel);
+        Assert.Equal(RevealKind.Emission, Assert.Single(third.RevealsOf(s)).Kind);
         var reveal = Assert.Single(s.RevealsOf(target), r => r.Item == reactor);
         Assert.Same(lies ? radiator : reactor.Data, reveal.Claimed);
         Assert.NotEmpty(target.IncomingPaints.Where(p => p.Mode == PaintMode.Scan));
@@ -405,7 +406,7 @@ public sealed partial class ContactRevealTests
 
         Assert.Equal(3, player.RevealsOf(target).Count());
         Func<Entity, string[]> book = o => o.RevealsOf(target)
-            .Select(r => r.Item.Data.Name + "|" + r.Claimed.Name + "|" + (r.Channel?.ToString() ?? "scan")).OrderBy(x => x).ToArray();
+            .Select(r => r.Item.Data.Name + "|" + r.Claimed.Name + "|" + r.Kind + "|" + r.Spectrum.Total).OrderBy(x => x).ToArray();
         Assert.Equal(book(player), book(ai));
     }
 
@@ -424,7 +425,7 @@ public sealed partial class ContactRevealTests
         var gun = Guns(target)[0];
         var reactor = target.Equipment.Where(i => i.Behaviors.Any(b => b is Reactor)).Last();
         target.Claim(reactor, DataOf("Radiator"));
-        target.SetSignature(new object(), SignatureChannel.LaunchFlash, 1000000f, target.EquippedHull);
+        target.SetSignature(new object(), Spectrum.Band(SpectralBand.Flash, 1000000f), target.EquippedHull);
         Tick(.1f);
         Assert.Equal(target.EquippedHull, Assert.Single(s.RevealsOf(target)).Item); // fixture: the hull is in the book, as a hull class
         Assert.IsAssignableFrom<HullData>(s.RevealsOf(target).Single().Claimed);

@@ -16,8 +16,9 @@ public class VisibilityData : BehaviorData
     [Inspectable, JsonProperty("visibilityDecay"), Key(2)]  
     public PerformanceStat VisibilityDecay = new PerformanceStat();
 
-    [Inspectable, JsonProperty("channel"), Key(3)]
-    public SignatureChannel Channel = SignatureChannel.Thermal;
+    // Key(3) retired (legacy channel enum deleted in ew-signature-spectrum); do not reuse.
+    [Inspectable, JsonProperty("spectrum"), Key(4)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.ThermalLow, 1f);
     
     public override Behavior CreateInstance(EquippedItem item)
     {
@@ -44,7 +45,10 @@ public class Visibility : Behavior
 
     public override bool Execute(float dt)
     {
-        Entity.SetSignature(this, _data.Channel, Evaluate(_data.Visibility), Item);
+        var shape = _data.Spectrum.HasEnergy
+            ? _data.Spectrum.Normalized()
+            : Spectrum.Band(SpectralBand.ThermalLow, 1f);
+        Entity.SetSignature(this, shape * Evaluate(_data.Visibility), Item);
         return true;
     }
 }

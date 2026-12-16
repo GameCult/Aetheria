@@ -119,17 +119,15 @@ public abstract class Entity
     public IReadOnlyDictionary<object, Signature> VisibilitySources => _visibilityView ??= new ReadOnlyDictionary<object, Signature>(_visibilitySources);
 
     // The one writer of VisibilitySources (the decay loop in Update is the one decayer). Every light signature
-    // names its channel and the item that produced it (null for the hull). Emission is active emission (paints now,
-    // Entity.Emit after emissions-heard), never light: ruling visibility-per-capability-reveal, map R1.
-    public void SetSignature(object source, SignatureChannel channel, float strength, EquippedItem item)
+    // carries a 7-band Spectrum and the item that produced it (null for the hull). Active emissions stay out of
+    // VisibilitySources on Entity.Emit / ReceivePaint -> RevealKind.Emission.
+    public void SetSignature(object source, Spectrum spectrum, EquippedItem item)
     {
-        if (channel == SignatureChannel.Emission)
-            throw new ArgumentException("Emission is active emission, never a light signature.", nameof(channel));
         // A light signature is thinned by the ship's own gear at the moment it is written (aetheria-ew, lie-is-own-emission):
-        // each equipped suppressor folds the strength in equipment order and pays for what it alone removed.
+        // each equipped suppressor folds the spectrum in equipment order and pays for what it alone removed.
         foreach (var suppressor in GetBehaviors<LaunchSuppressor>())
-            strength = suppressor.Suppress(channel, strength);
-        _visibilitySources[source] = new Signature(channel, strength, item, ClaimOf(item));
+            spectrum = suppressor.Suppress(spectrum);
+        _visibilitySources[source] = new Signature(spectrum, item, ClaimOf(item));
     }
 
     // What this ship's acts claim (aetheria-ew, lie-is-own-emission, classify-from-belief): per equipped item, the
@@ -228,7 +226,17 @@ public abstract class Entity
     public float MinTemp { get; private set; }
     public ItemManager ItemManager { get; }
     public float Mass { get; private set; }
-    public float Visibility => VisibilitySources.Values.Sum(s => s.Strength);
+    public Spectrum TotalSpectrum
+    {
+        get
+        {
+            var total = Spectrum.Zero;
+            foreach (var s in _visibilitySources.Values)
+                total = total + s.Spectrum;
+            return total;
+        }
+    }
+    public float Visibility => TotalSpectrum.Total;
 
     public Subject<Entity> IncomingHit = new Subject<Entity>();
     // One per entity, created with it, never replaced: FireControl publishes each landed impact on it (Absorb).
@@ -957,7 +965,7 @@ public abstract class Entity
         foreach (var paint in _paintInbox)
         {
             _incomingPaints.Add(paint.Warning);
-            RecordReveal(paint.Emitter, paint.Item, SignatureChannel.Emission, paint.Warning.EmitterClass);
+            RecordReveal(paint.Emitter, paint.Item, RevealKind.Emission, Spectrum.Zero, paint.Warning.EmitterClass);
             if (paint.Warning.Mode == PaintMode.Track) Provoke(paint.Emitter);
         }
         _paintInbox.Clear();
@@ -992,23 +1000,25 @@ public abstract class Entity
     }
 
     // The reveal book's one way in and its one membership gate (callers: Sense, PublishInbox and RecordInspection, all in
-    // this file): this observer saw `item` of `subject` act on `channel`, now, from this bearing. An item-less act (hull
-    // radiation, a consumable) reveals nothing, and neither does a subject that is not in the zone: a departed
+    // this file): this observer saw `item` of `subject` act (`kind` + `spectrum`), now, from this bearing. An item-less act
+    // (hull radiation, a consumable) reveals nothing, and neither does a subject that is not in the zone: a departed
     // subject's entries are never created or refreshed, from any caller, and neither does an item this observer
     // perceives destroyed (PerceivesDestroyed). A later act of the same item replaces the
     // earlier one. `claimed` is the class the carrier (signature, emission or paint) stamped: what this observer's
     // classifying readers will believe of the act; `item` stays the aim and book key.
-    internal void RecordReveal(Entity subject, EquippedItem item, SignatureChannel? channel, EquippableItemData claimed)
+    internal void RecordReveal(Entity subject, EquippedItem item, RevealKind kind, Spectrum spectrum, EquippableItemData claimed)
     {
+        if (kind != RevealKind.Light && spectrum.HasEnergy)
+            throw new ArgumentException("Non-light reveals cannot carry a light spectrum.", nameof(spectrum));
         if (!_active || item == null || !Zone.Entities.Contains(subject) || PerceivesDestroyed(subject, item)) return;
         if (!_reveals.TryGetValue(subject, out var book))
             _reveals[subject] = book = new Dictionary<EquippedItem, Reveal>();
-        book[item] = new Reveal(item, channel, normalize((subject.Position - Position).xz), Zone.Time, claimed);
+        book[item] = new Reveal(item, kind, spectrum, normalize((subject.Position - Position).xz), Zone.Time, claimed);
     }
 
     // A finished scan (Scanner.Execute; rulings scan-is-an-act, quiet-gear-identifiable-hull-layout-known: quiet gear
     // that never acts stays identifiable through special gear): this observer learns every fitted item of `subject`,
-    // channel null. It records what the item claims, not what it is (ClaimOf, as every act's carrier stamps it: the
+    // kind Scan. It records what the item claims, not what it is (ClaimOf, as every act's carrier stamps it: the
     // aetheria-ew one judge, classify-from-belief), skips the hull (its class is the track's to give) and a destroyed
     // item, and goes through RecordReveal's gate like any act. It calls no EndReveals: a scan ends nothing
     // (reveal-ends-on-perception).
@@ -1017,7 +1027,7 @@ public abstract class Entity
         foreach (var item in subject.Equipment)
         {
             if (item == subject.EquippedHull || item.EquippableItem.IsDestroyed) continue;
-            RecordReveal(subject, item, null, subject.ClaimOf(item));
+            RecordReveal(subject, item, RevealKind.Scan, Spectrum.Zero, subject.ClaimOf(item));
         }
     }
 
@@ -1181,7 +1191,7 @@ public abstract class Entity
             {
                 if (signature.Item == null) continue;
                 if (perSignature < 0f) perSignature = PassiveInfo(other.Position.xz, 1f);
-                if (signature.Strength * perSignature > threshold) RecordReveal(other, signature.Item, signature.Channel, signature.Claimed);
+                if (signature.Spectrum.Total * perSignature > threshold) RecordReveal(other, signature.Item, RevealKind.Light, signature.Spectrum, signature.Claimed);
             }
             // Every emission this ship made this tick that reaches this observer is revealed, bearing only (ruling
             // sensor-stat-set), through RecordReveal's one gate. It feeds no track.
@@ -1192,7 +1202,7 @@ public abstract class Entity
                 for (var j = 0; j < other._emissions.Count; j++)
                 {
                     var emission = other._emissions[j];
-                    if (planar <= emission.HearRange * hearing * obscuration) RecordReveal(other, emission.Item, SignatureChannel.Emission, emission.Claimed);
+                    if (planar <= emission.HearRange * hearing * obscuration) RecordReveal(other, emission.Item, RevealKind.Emission, Spectrum.Zero, emission.Claimed);
                 }
             }
             // The observer resolves this ship's gear (PerceivesDestroyed), so it perceives an item of it destroyed: the
@@ -1885,9 +1895,9 @@ public abstract class Entity
 
         foreach (var v in _visibilitySources.Keys.ToArray())
         {
-            _visibilitySources[v] = _visibilitySources[v].WithStrength(decay(_visibilitySources[v].Strength, ItemManager.GameplaySettings.VisibilityDecay, delta));
- 
-            if (_visibilitySources[v].Strength < 0.1f) _visibilitySources.Remove(v);
+            var decayed = _visibilitySources[v].Spectrum.Decay(ItemManager.GameplaySettings.VisibilityDecay, delta);
+            if (decayed.Total < 0.1f) _visibilitySources.Remove(v);
+            else _visibilitySources[v] = _visibilitySources[v].WithSpectrum(decayed);
         }
 
         UpdateTemperature(delta);
@@ -2081,7 +2091,7 @@ public abstract class Entity
                 MaxTemp = NewTemperature[v.x, v.y];
         }
 
-        SetSignature(this, SignatureChannel.Thermal, radiation, null);
+        SetSignature(this, Spectrum.Band(SpectralBand.ThermalLow, radiation), null);
         var swap = Temperature;
         Temperature = NewTemperature;
         NewTemperature = swap;

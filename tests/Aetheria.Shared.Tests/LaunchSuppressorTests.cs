@@ -53,12 +53,13 @@ public sealed partial class ContactRevealTests
 
         // Read each flash on the tick it is written: signatures decay at once, so a later tick erases the earlier ship's.
         Fire(control, Guns(control).Single());
-        var controlFlash = control.VisibilitySources[Guns(control).Single().Behaviors.Single(b => b is InstantWeapon)].Strength;
+        var controlFlash = control.VisibilitySources[Guns(control).Single().Behaviors.Single(b => b is InstantWeapon)].Spectrum[SpectralBand.Flash];
         Fire(hidden, Guns(hidden).Single());
-        var hiddenFlash = hidden.VisibilitySources[Guns(hidden).Single().Behaviors.Single(b => b is InstantWeapon)].Strength;
+        var hiddenFlash = hidden.VisibilitySources[Guns(hidden).Single().Behaviors.Single(b => b is InstantWeapon)].Spectrum[SpectralBand.Flash];
 
         var reveal = Assert.Single(o.RevealsOf(control));
-        Assert.Equal(SignatureChannel.LaunchFlash, reveal.Channel);
+        Assert.Equal(RevealKind.Light, reveal.Kind);
+        Assert.True(reveal.Spectrum[SpectralBand.Flash] > 0f);
         AssertBearing(.6f, .8f, reveal.Bearing);
         Assert.Empty(o.RevealsOf(hidden));
         Assert.Equal(5f, controlFlash, 3);
@@ -74,7 +75,7 @@ public sealed partial class ContactRevealTests
         var cell = CellOf(SuppressorItem(ship, "Suppressor"));
         var before = Snapshot(ship);
 
-        ship.SetSignature(new object(), SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(new object(), Spectrum.Band(SpectralBand.Flash, 5f), null);
 
         AssertHeat((5f - .5f) * 2f, ship, cell, before[cell.x, cell.y]); // removed 4.5 at 2 heat a unit
         AssertOnlyCellsMoved(before, ship, cell);
@@ -89,12 +90,12 @@ public sealed partial class ContactRevealTests
         var openBefore = Snapshot(open);
         var source = new object();
 
-        free.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        open.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        free.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        open.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(.5f, free.VisibilitySources[source].Strength, 3); // it still thins the flash...
+        Assert.Equal(.5f, free.VisibilitySources[source].Spectrum.Total, 3); // it still thins the flash...
         AssertOnlyCellsMoved(freeBefore, free);                        // ...at no cost with HeatPerUnit 0
-        Assert.Equal(5f, open.VisibilitySources[source].Strength, 3);  // Factor 1 removes nothing
+        Assert.Equal(5f, open.VisibilitySources[source].Spectrum.Total, 3);  // Factor 1 removes nothing
         AssertOnlyCellsMoved(openBefore, open);
     }
 
@@ -124,15 +125,15 @@ public sealed partial class ContactRevealTests
         ship.Temperature[cell.x, cell.y] = 600f; // past the rated 400
         var hot = Snapshot(ship);
 
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(5f, ship.VisibilitySources[source].Strength, 3); // the flash is as bright as a control
+        Assert.Equal(5f, ship.VisibilitySources[source].Spectrum.Total, 3); // the flash is as bright as a control
         AssertOnlyCellsMoved(hot, ship);                              // and the call paid nothing, in any cell
         Assert.Equal(600f, ship.Temperature[cell.x, cell.y]);
 
         ship.Temperature[cell.x, cell.y] = 300f; // cooled below
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        Assert.Equal(.5f, ship.VisibilitySources[source].Strength, 3);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        Assert.Equal(.5f, ship.VisibilitySources[source].Spectrum.Total, 3);
         Assert.True(ship.Temperature[cell.x, cell.y] > 300f);
     }
 
@@ -146,19 +147,19 @@ public sealed partial class ContactRevealTests
         var source = new object();
 
         ship.Temperature[cell.x, cell.y] = 399.99f; // one step below
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        Assert.Equal(.5f, ship.VisibilitySources[source].Strength, 3);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        Assert.Equal(.5f, ship.VisibilitySources[source].Spectrum.Total, 3);
 
         ship.Temperature[cell.x, cell.y] = 400f; // exactly rated
         var atRated = Snapshot(ship);
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        Assert.Equal(.5f, ship.VisibilitySources[source].Strength, 3);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        Assert.Equal(.5f, ship.VisibilitySources[source].Spectrum.Total, 3);
         Assert.True(ship.Temperature[cell.x, cell.y] > atRated[cell.x, cell.y]); // and it paid
 
         ship.Temperature[cell.x, cell.y] = 400.01f; // one step above
         var above = Snapshot(ship);
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        Assert.Equal(5f, ship.VisibilitySources[source].Strength, 3);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        Assert.Equal(5f, ship.VisibilitySources[source].Spectrum.Total, 3);
         AssertOnlyCellsMoved(above, ship);
     }
 
@@ -171,9 +172,9 @@ public sealed partial class ContactRevealTests
         var before = Snapshot(ship);
         var source = new object();
 
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(5f, ship.VisibilitySources[source].Strength, 3); // clamped to 1: the flash is as written
+        Assert.Equal(5f, ship.VisibilitySources[source].Spectrum.Total, 3); // clamped to 1: the flash is as written
         AssertOnlyCellsMoved(before, ship);                           // and nothing was "removed", so no heat, hot or cold
     }
 
@@ -185,30 +186,40 @@ public sealed partial class ContactRevealTests
         var before = Snapshot(ship);
         var source = new object();
 
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(0f, ship.VisibilitySources[source].Strength, 3);       // clamped to 0: no negative light
+        Assert.Equal(0f, ship.VisibilitySources[source].Spectrum.Total, 3);       // clamped to 0: no negative light
         AssertHeat(5f * 2f, ship, cell, before[cell.x, cell.y]);            // paid for exactly the 5 it removed
         AssertOnlyCellsMoved(before, ship, cell);
     }
 
-    // ---- OnlyTheLaunchFlashChannelIsScaled ----
+    // ---- LaunchSuppressorScalesOnlyFlashBand ----
 
     [Fact]
-    public void OnlyTheLaunchFlashChannelIsScaled()
+    public void LaunchSuppressorScalesOnlyFlashBand()
     {
         var ship = Add(float3(0, 0, 0), null, new[] { "Suppressor" });
+        var cell = CellOf(SuppressorItem(ship, "Suppressor"));
         var before = Snapshot(ship);
         var thermal = new object();
         var plume = new object();
+        var mixed = new object();
 
-        ship.SetSignature(thermal, SignatureChannel.Thermal, 5f, null);
-        ship.SetSignature(plume, SignatureChannel.DrivePlume, 5f, null);
+        ship.SetSignature(thermal, Spectrum.Band(SpectralBand.ThermalHigh, 5f), null);
+        ship.SetSignature(plume, Spectrum.Band(SpectralBand.Plume, 5f), null);
 
-        Assert.Equal(5f, ship.VisibilitySources[thermal].Strength, 3);
-        Assert.Equal(5f, ship.VisibilitySources[plume].Strength, 3);
+        Assert.Equal(5f, ship.VisibilitySources[thermal].Spectrum.Total, 3);
+        Assert.Equal(5f, ship.VisibilitySources[plume].Spectrum.Total, 3);
         AssertOnlyCellsMoved(before, ship);
-        Assert.Throws<ArgumentException>(() => ship.SetSignature(new object(), SignatureChannel.Emission, 5f, null));
+
+        ship.SetSignature(mixed, new Spectrum(0f, 3f, 0f, 4f, 5f, 0f, 0f), null);
+        var stored = ship.VisibilitySources[mixed].Spectrum;
+        Assert.Equal(3f, stored.ThermalHigh, 3);
+        Assert.Equal(4f, stored.Plume, 3);
+        Assert.Equal(.5f, stored.Flash, 3);
+        Assert.Equal(7.5f, stored.Total, 3);
+        AssertHeat((5f - .5f) * 2f, ship, cell, before[cell.x, cell.y]);
+        AssertOnlyCellsMoved(before, ship, cell);
     }
 
     // ---- AnUnpoweredOrSwitchedOffSuppressorDoesNothing ----
@@ -223,14 +234,14 @@ public sealed partial class ContactRevealTests
         Assert.False(item.Active.Value);
         var before = Snapshot(ship);
 
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(5f, ship.VisibilitySources[source].Strength, 3);
+        Assert.Equal(5f, ship.VisibilitySources[source].Spectrum.Total, 3);
         AssertOnlyCellsMoved(before, ship);
 
         item.Enabled.Value = true;
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
-        Assert.Equal(.5f, ship.VisibilitySources[source].Strength, 3);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
+        Assert.Equal(.5f, ship.VisibilitySources[source].Spectrum.Total, 3);
     }
 
     // ---- TwoSuppressorsScaleInEquipmentOrderAndEachPaysForItsOwnRemoval ----
@@ -248,9 +259,9 @@ public sealed partial class ContactRevealTests
         var before = Snapshot(ship);
         var source = new object();
 
-        ship.SetSignature(source, SignatureChannel.LaunchFlash, 5f, null);
+        ship.SetSignature(source, Spectrum.Band(SpectralBand.Flash, 5f), null);
 
-        Assert.Equal(5f * .5f * .2f, ship.VisibilitySources[source].Strength, 3);
+        Assert.Equal(5f * .5f * .2f, ship.VisibilitySources[source].Spectrum.Total, 3);
         // The first in equipment order sees 5, the second sees what the first left: the removals, and so the heat, differ by order.
         var halfRemoved = halfFirst ? 5f * .5f : 5f * .2f * .5f; // factor .5 of what it is given
         var fifthRemoved = halfFirst ? 5f * .5f * .8f : 5f * .8f; // factor .2 of what it is given
@@ -279,9 +290,9 @@ public sealed partial class ContactRevealTests
         {
             Tick(.1f);
             excess[tick] = paying.Temperature[p.x, p.y] - twin.Temperature[t.x, t.y];
-            var controlFlash = control.VisibilitySources[BeamItem(control).Behaviors.Single(b => b is ConstantWeapon)].Strength;
+            var controlFlash = control.VisibilitySources[BeamItem(control).Behaviors.Single(b => b is ConstantWeapon)].Spectrum.Total;
             Assert.Equal(5f, controlFlash, 3);
-            Assert.Equal(.1f * controlFlash, paying.VisibilitySources[BeamItem(paying).Behaviors.Single(b => b is ConstantWeapon)].Strength, 3); // scaled on every tick write
+            Assert.Equal(.1f * controlFlash, paying.VisibilitySources[BeamItem(paying).Behaviors.Single(b => b is ConstantWeapon)].Spectrum.Total, 3); // scaled on every tick write
         }
         Assert.True(excess[0] > 0f);
         Assert.True(excess[2] > excess[0]); // the cost is paid again on later ticks, not once

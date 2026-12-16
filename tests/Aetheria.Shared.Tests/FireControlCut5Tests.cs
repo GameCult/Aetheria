@@ -585,8 +585,8 @@ public sealed class FireControlCut5Tests : IDisposable
         target.Zone.Admit(observer, piloted: false);
         observer.SetTarget(target);
 
-        observer.RecordReveal(target, big, SignatureChannel.LaunchFlash, big.Data);
-        observer.RecordReveal(target, medium, SignatureChannel.LaunchFlash, medium.Data);
+        observer.RecordReveal(target, big, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), big.Data);
+        observer.RecordReveal(target, medium, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), medium.Data);
         Assert.True(FireControl.IsRevealed(observer, big));
         Assert.True(FireControl.IsRevealed(observer, medium));
         Assert.True(observer.TrySelectTargetItem(big));

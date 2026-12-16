@@ -90,8 +90,12 @@ public sealed class SignatureTests : IDisposable
     // A 5x5 hull with a reactor and, optionally, a fused gun or beam (it fires at no target: Range 40 outruns its
     // arming distance 30), then the given gear. A thruster goes on the centre column so it needs no torque.
     private Rig Build(Armament armament, float visibilityDecay, ThrusterData thruster, params BehaviorData[] gear)
+        => Build(armament, visibilityDecay, thruster, withSun: false, gear);
+
+    private Rig Build(Armament armament, float visibilityDecay, ThrusterData thruster, bool withSun, params BehaviorData[] gear)
     {
-        var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), catalogWritable: true);
+        var runPath = withSun ? Path.Combine(_root, Guid.NewGuid().ToString("N") + ".run") : null;
+        var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), runPath: runPath, catalogWritable: true);
         _caches.Add(cache);
         cache.Upsert(new VerseGrammar { Revision = 1 });
         var hull = new HullData
@@ -128,12 +132,26 @@ public sealed class SignatureTests : IDisposable
         }
         if (thruster != null) cache.Upsert(Gear("Thruster", thruster));
         for (var i = 0; i < gear.Length; i++) cache.Upsert(Gear("Gear" + i, gear[i]));
+
+        var pack = new ZonePack();
+        var planetSettings = new PlanetSettings();
+        if (withSun)
+        {
+            planetSettings.BodyRadius = new ExponentialCurve();
+            planetSettings.WellStrength = new ExponentialCurve { Constant = 9f };
+            planetSettings.RocheLimit = new ExponentialCurve { Constant = 1f };
+            planetSettings.LightRadius = new ExponentialCurve { Constant = 1000f };
+            var orbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+            var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(orbit), Mass = 1f }).Key;
+            pack.Orbits.Add(new CultRecordRef<OrbitData>(orbit));
+            pack.Planets.Add(new CultRecordRef<BodyData>(sun));
+        }
         cache.FlushAsync().Wait();
 
         var ledger = new ProvenanceLedger();
         for (var i = 1; i <= 100; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
         var items = new ItemManager(1u, cache, ledger, Settings(visibilityDecay), _ => { });
-        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Signatures", Owner = null }, null);
+        var zone = new Zone(items, planetSettings, pack, new GalaxyZone { Name = "Signatures", Owner = null }, null);
         var lot = 1;
         EquippableItem Make(string name) => new EquippableItem
         {
@@ -193,9 +211,9 @@ public sealed class SignatureTests : IDisposable
         var r = Build(Armament.Gun, 0f, null);
         Fire(r);
         var s = Of(r.Ship, r.Weapon);
-        Assert.Equal(SignatureChannel.LaunchFlash, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.Flash, visibility), s.Spectrum);
         Assert.Same(r.WeaponItem, s.Item);
-        Assert.Equal(visibility, s.Strength, 3);
+        Assert.Equal(visibility, s.Spectrum.Total, 3);
     }
 
     [Theory]
@@ -207,9 +225,9 @@ public sealed class SignatureTests : IDisposable
         var r = Build(Armament.Beam, 0f, null);
         Fire(r);
         var s = Of(r.Ship, r.Weapon);
-        Assert.Equal(SignatureChannel.LaunchFlash, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.Flash, visibility), s.Spectrum);
         Assert.Same(r.WeaponItem, s.Item);
-        Assert.Equal(visibility, s.Strength, 3);
+        Assert.Equal(visibility, s.Spectrum.Total, 3);
     }
 
     private static ThrusterData Drive(float visibility) =>
@@ -231,9 +249,9 @@ public sealed class SignatureTests : IDisposable
         thruster.Item.UpdatePerformance();
         Burn(r, 1f);
         var s = Of(r.Ship, thruster);
-        Assert.Equal(SignatureChannel.DrivePlume, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.Plume, s.Spectrum.Total), s.Spectrum);
         Assert.Same(thruster.Item, s.Item);
-        Assert.Equal(visibility, s.Strength, 3);
+        Assert.Equal(visibility, s.Spectrum.Total, 3);
     }
 
     // The radiator's light is HeatRadiationMultiplier x Emissivity at a radiation exponent of 0 (the temperature
@@ -249,9 +267,9 @@ public sealed class SignatureTests : IDisposable
         });
         var radiator = Single<Radiator>(r.Ship);
         var s = Of(r.Ship, radiator);
-        Assert.Equal(SignatureChannel.Thermal, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalHigh, .75f), s.Spectrum);
         Assert.Same(radiator.Item, s.Item);
-        Assert.Equal(.75f, s.Strength, 3);
+        Assert.Equal(.75f, s.Spectrum.Total, 3);
     }
 
     // At a radiation exponent of 2 the strength is T^2 x multiplier x emissivity of the radiator's own temperature,
@@ -274,7 +292,9 @@ public sealed class SignatureTests : IDisposable
             Assert.True(t > 1f, "fixture: the radiator is warm");
             radiator.Update(0f); // no cooling: the entry is the formula at exactly t
             var expected = Math.Pow(t, 2) * .001 * 3;
-            Assert.InRange(Of(r.Ship, radiator).Strength, expected * .999, expected * 1.001);
+            var spec = Of(r.Ship, radiator).Spectrum;
+            Assert.InRange(spec.Total, expected * .999, expected * 1.001);
+            Assert.Equal(spec.Total, spec[SpectralBand.ThermalHigh]);
             r.Zone.Update(1f); // the radiator cools
         }
         Assert.True(Math.Abs(seen[0] - seen[1]) > 1e-3, "fixture: the two temperatures differ");
@@ -300,114 +320,156 @@ public sealed class SignatureTests : IDisposable
         var cooled = radiator.RadiatorTemperature;
         Assert.True(cooled < before - 1e-3, "fixture: this tick cooled the radiator");
         var expected = Math.Pow(before, 2) * .001 * 3;
-        Assert.InRange(Of(r.Ship, radiator).Strength, expected * .999, expected * 1.001);
+        var spec = Of(r.Ship, radiator).Spectrum;
+        Assert.InRange(spec.Total, expected * .999, expected * 1.001);
+        Assert.Equal(spec.Total, spec[SpectralBand.ThermalHigh]);
     }
 
     [Fact]
     public void AReflectorShowsAReflectionWithItsItem()
     {
-        var r = Build(Armament.None, 0f, null, new ReflectorData { CrossSection = Constant(3) });
+        var r = Build(Armament.None, 0f, null, withSun: true, new ReflectorData { CrossSection = Constant(3) });
         var reflector = Single<Reflector>(r.Ship);
         var s = Of(r.Ship, reflector);
-        Assert.Equal(SignatureChannel.Reflection, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.Reflected, 3f), s.Spectrum);
         Assert.Same(reflector.Item, s.Item);
+        Assert.Equal(3f, s.Spectrum.Total, 3);
     }
 
     [Fact]
     public void TheHullRadiatesOnTheThermalChannelWithNoItem()
     {
+        _radiationMultiplier = .25f;
+        _radiationExponent = 0f;
         var r = Build(Armament.None, 0f, null);
         var s = Of(r.Ship, r.Ship);
-        Assert.Equal(SignatureChannel.Thermal, s.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, s.Spectrum.Total), s.Spectrum);
+        Assert.True(s.Spectrum.ThermalLow > 0f);
         Assert.Null(s.Item);
     }
 
-    // Emission is active emission, never light: SetSignature refuses it before writing, and a Visibility gear
-    // authored on it throws on the Zone.Update that first executes it.
+    // Non-light reveals (Emission, Scan) cannot carry a non-zero Spectrum: RecordReveal refuses them before writing.
     [Theory]
-    [InlineData(true, 5f)]
-    [InlineData(false, 5f)]
-    [InlineData(true, 0f)]
-    [InlineData(false, 0f)]
-    public void SetSignatureRefusesEmission(bool withItem, float strength)
+    [InlineData(RevealKind.Emission)]
+    [InlineData(RevealKind.Scan)]
+    public void RecordRevealRefusesSpectrumOnNonLightReveal(RevealKind kind)
     {
         var r = Build(Armament.Gun, 0f, null);
-        Fire(r);
-        var before = r.Ship.VisibilitySources.ToDictionary(kv => kv.Key, kv => kv.Value);
-        Assert.NotEmpty(before);
+        var observer = new Ship(r.Ship.ItemManager, r.Zone, r.Ship.Hull, new EntitySettings());
+        r.Zone.Admit(observer, piloted: false);
 
-        Assert.Throws<ArgumentException>(() => r.Ship.SetSignature(new object(), SignatureChannel.Emission, strength, withItem ? r.WeaponItem : null));
+        Assert.Throws<ArgumentException>(() =>
+            observer.RecordReveal(r.Ship, r.WeaponItem, kind, Spectrum.Band(SpectralBand.Flash, 1f), r.WeaponItem.Data));
+        Assert.Empty(observer.RevealsOf(r.Ship));
 
-        Assert.Equal(before.Count, r.Ship.VisibilitySources.Count);
-        foreach (var kv in before) Assert.Equal(kv.Value, r.Ship.VisibilitySources[kv.Key]);
-        Assert.Throws<ArgumentException>(() => Build(Armament.None, 0f, null,
-            new VisibilityData { Visibility = Constant(2), VisibilityDecay = Constant(0), Channel = SignatureChannel.Emission }));
+        observer.RecordReveal(r.Ship, r.WeaponItem, kind, Spectrum.Zero, r.WeaponItem.Data);
+        var reveal = Assert.Single(observer.RevealsOf(r.Ship));
+        Assert.Equal(kind, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
     }
 
-    // A catalog-authored Visibility behaviour travels on the channel its data names, thermal unless it says more.
-    [Theory]
-    [InlineData(SignatureChannel.Thermal)]
-    [InlineData(SignatureChannel.DrivePlume)]
-    public void AVisibilityBehaviourTravelsOnItsAuthoredChannel(SignatureChannel channel)
+    // A catalog-authored Visibility behaviour writes Normalized(Spectrum) * Visibility, falling back to ThermalLow if zero.
+    [Fact]
+    public void AVisibilityBehaviourTravelsOnItsAuthoredSpectrum()
     {
-        var r = Build(Armament.None, 0f, null, new VisibilityData { Visibility = Constant(7), VisibilityDecay = Constant(0), Channel = channel });
+        var shape = new Spectrum(1f, 0f, 3f, 0f, 0f, 0f, 0f);
+        var r = Build(Armament.None, 0f, null, new VisibilityData { Visibility = Constant(8f), VisibilityDecay = Constant(0), Spectrum = shape });
         var behaviour = Single<Visibility>(r.Ship);
         var s = Of(r.Ship, behaviour);
-        Assert.Equal(channel, s.Channel);
         Assert.Same(behaviour.Item, s.Item);
-        Assert.Equal(7f, s.Strength, 3);
+        Assert.Equal(2f, s.Spectrum.ThermalLow, 3);
+        Assert.Equal(6f, s.Spectrum.Reflected, 3);
+        Assert.Equal(8f, s.Spectrum.Total, 3);
+
+        var zeroShape = Build(Armament.None, 0f, null, new VisibilityData { Visibility = Constant(5f), VisibilityDecay = Constant(0), Spectrum = Spectrum.Zero });
+        var z = Of(zeroShape.Ship, Single<Visibility>(zeroShape.Ship));
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, 5f), z.Spectrum);
     }
 
     [Fact]
-    public void AVisibilityBehaviourDefaultsToThermal()
+    public void AVisibilityBehaviourDefaultsToThermalLow()
     {
-        Assert.Equal(SignatureChannel.Thermal, new VisibilityData().Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, 1f), new VisibilityData().Spectrum);
     }
 
-    // ---- VisibilityIsStillTheSum ----
-
-    // Every channel lit at once: a fired gun (100 on LaunchFlash), Visibility gear on Thermal (7), Reflection (4),
-    // DrivePlume (3) and a second Reflection (2), a reflector under no sun (0) and the non-radiating hull (0).
-    // Visibility is the sum of the strengths, 116, the value the single-number build gave on this fixture; the same
-    // total splits by channel over VisibilitySources, and none of it is Emission.
     [Fact]
-    public void VisibilityIsStillTheSum()
+    public void NormalizedSpectrumAndDecayPreserveShape()
+    {
+        var clamped = new Spectrum(-2f, 3f, float.NaN, 1f, float.PositiveInfinity, 0f, -0.5f);
+        Assert.Equal(0f, clamped.ThermalLow);
+        Assert.Equal(3f, clamped.ThermalHigh);
+        Assert.Equal(0f, clamped.Reflected);
+        Assert.Equal(1f, clamped.Plume);
+        Assert.Equal(0f, clamped.Flash);
+        Assert.Equal(0f, clamped.Bio);
+        Assert.Equal(4f, clamped.Total);
+        Assert.True(clamped.HasEnergy);
+        Assert.False(Spectrum.Zero.HasEnergy);
+        Assert.Equal(Spectrum.Zero, Spectrum.Zero.Normalized());
+
+        var shape = new Spectrum(1f, 2f, 0f, 5f, 2f, 0f, 0f);
+        var norm = shape.Normalized();
+        Assert.Equal(1f, norm.Total, 5);
+        Assert.Equal(.1f, norm.ThermalLow, 5);
+        Assert.Equal(.2f, norm.ThermalHigh, 5);
+        Assert.Equal(.5f, norm.Plume, 5);
+        Assert.Equal(.2f, norm.Flash, 5);
+
+        var decayed = shape.Decay(.5f, 1f);
+        Assert.Equal(decay(shape.Total, .5f, 1f), decayed.Total, 4);
+        var decayedNorm = decayed.Normalized();
+        Assert.Equal(norm.ThermalLow, decayedNorm.ThermalLow, 4);
+        Assert.Equal(norm.ThermalHigh, decayedNorm.ThermalHigh, 4);
+        Assert.Equal(norm.Plume, decayedNorm.Plume, 4);
+        Assert.Equal(norm.Flash, decayedNorm.Flash, 4);
+    }
+
+    // ---- TotalSpectrumSumsBands ----
+
+    // Every band lit at once: a fired gun (100 on Flash), Visibility gears on ThermalLow (7), Reflected (4),
+    // Plume (3) and a second Reflected (2), a reflector under no sun (0) and the non-radiating hull (0).
+    // Visibility == TotalSpectrum.Total == 116, and TotalSpectrum splits by band cleanly.
+    [Fact]
+    public void TotalSpectrumSumsBands()
     {
         var r = Build(Armament.Gun, 0f, null,
             new VisibilityData { Visibility = Constant(7), VisibilityDecay = Constant(0) },
-            new VisibilityData { Visibility = Constant(4), VisibilityDecay = Constant(0), Channel = SignatureChannel.Reflection },
-            new VisibilityData { Visibility = Constant(3), VisibilityDecay = Constant(0), Channel = SignatureChannel.DrivePlume },
-            new VisibilityData { Visibility = Constant(2), VisibilityDecay = Constant(0), Channel = SignatureChannel.Reflection },
+            new VisibilityData { Visibility = Constant(4), VisibilityDecay = Constant(0), Spectrum = Spectrum.Band(SpectralBand.Reflected, 1f) },
+            new VisibilityData { Visibility = Constant(3), VisibilityDecay = Constant(0), Spectrum = Spectrum.Band(SpectralBand.Plume, 1f) },
+            new VisibilityData { Visibility = Constant(2), VisibilityDecay = Constant(0), Spectrum = Spectrum.Band(SpectralBand.Reflected, 1f) },
             new ReflectorData { CrossSection = Constant(3) });
         Fire(r);
         var ship = r.Ship;
 
+        var total = ship.TotalSpectrum;
         Assert.Equal(116f, ship.Visibility, 2);
-        Assert.Equal(ship.VisibilitySources.Values.Sum(s => s.Strength), ship.Visibility, 3);
-        float On(SignatureChannel channel) => ship.VisibilitySources.Values.Where(s => s.Channel == channel).Sum(s => s.Strength);
-        Assert.Equal(100f, On(SignatureChannel.LaunchFlash), 2);
-        Assert.Equal(7f, On(SignatureChannel.Thermal), 2);
-        Assert.Equal(6f, On(SignatureChannel.Reflection), 2);
-        Assert.Equal(0f, On(SignatureChannel.Emission), 2);
-        Assert.Equal(3f, On(SignatureChannel.DrivePlume), 2);
+        Assert.Equal(total.Total, ship.Visibility, 3);
+        Assert.Equal(100f, total[SpectralBand.Flash], 2);
+        Assert.Equal(7f, total[SpectralBand.ThermalLow], 2);
+        Assert.Equal(6f, total[SpectralBand.Reflected], 2);
+        Assert.Equal(3f, total[SpectralBand.Plume], 2);
+        Assert.Equal(0f, total[SpectralBand.ThermalHigh], 2);
+        Assert.Equal(0f, total[SpectralBand.Core], 2);
+        Assert.Equal(0f, total[SpectralBand.Bio], 2);
     }
 
-    // ---- DecayKeepsChannelAndItem ----
+    // ---- DecayKeepsSpectrumAndItem ----
 
     [Fact]
-    public void DecayKeepsChannelAndItem()
+    public void DecayKeepsSpectrumAndItem()
     {
         const float lambda = .5f;
         var r = Build(Armament.Gun, lambda, null);
         Fire(r);
         var before = Of(r.Ship, r.Weapon);
-        Assert.Equal(SignatureChannel.LaunchFlash, before.Channel);
+        Assert.True(before.Spectrum.Total > 0f);
+        Assert.Equal(Spectrum.Band(SpectralBand.Flash, before.Spectrum.Total), before.Spectrum);
 
         r.Zone.Update(1f);
         var after = Of(r.Ship, r.Weapon);
-        Assert.Equal(decay(before.Strength, lambda, 1f), after.Strength, 3);
-        Assert.True(after.Strength < before.Strength);
-        Assert.Equal(SignatureChannel.LaunchFlash, after.Channel);
+        Assert.Equal(decay(before.Spectrum.Total, lambda, 1f), after.Spectrum.Total, 3);
+        Assert.True(after.Spectrum.Total < before.Spectrum.Total);
+        Assert.Equal(before.Spectrum.Normalized(), after.Spectrum.Normalized());
         Assert.Same(r.WeaponItem, after.Item);
 
         for (var i = 0; i < 30; i++) r.Zone.Update(1f);
@@ -421,7 +483,7 @@ public sealed class SignatureTests : IDisposable
     public void DecayKeepsEachSourcesOwnItem()
     {
         var r = Build(Armament.Gun, .5f, Drive(10),
-            new VisibilityData { Visibility = Constant(5f), VisibilityDecay = Constant(0), Channel = SignatureChannel.Reflection });
+            new VisibilityData { Visibility = Constant(5f), VisibilityDecay = Constant(0), Spectrum = Spectrum.Band(SpectralBand.Reflected, 1f) });
         var thruster = Single<Thruster>(r.Ship);
         var sensor = Single<Visibility>(r.Ship);
         thruster.Item.UpdatePerformance();
@@ -430,19 +492,18 @@ public sealed class SignatureTests : IDisposable
         Fire(r);
 
         var sources = new Behavior[] { thruster, sensor, r.Weapon };
-        // What each writer authors, named here and not read back from the fixture's own ticks.
-        var writes = new[] { SignatureChannel.DrivePlume, SignatureChannel.Reflection, SignatureChannel.LaunchFlash };
+        var bands = new[] { SpectralBand.Plume, SpectralBand.Reflected, SpectralBand.Flash };
         var before = sources.Select(b => Of(r.Ship, b)).ToArray();
         Assert.Equal(3, before.Select(e => e.Item).Distinct().Count());
-        Assert.All(before, e => Assert.True(e.Strength > 1f, "fixture: each source has a live entry"));
+        Assert.All(before, e => Assert.True(e.Spectrum.Total > 1f, "fixture: each source has a live entry"));
 
         r.Zone.Update(1f);
         for (var i = 0; i < sources.Length; i++)
         {
             var after = Of(r.Ship, sources[i]);
-            if (sources[i] != sensor) Assert.True(after.Strength < before[i].Strength, "fixture: decay touched the entry");
+            if (sources[i] != sensor) Assert.True(after.Spectrum.Total < before[i].Spectrum.Total, "fixture: decay touched the entry");
             Assert.Same(sources[i].Item, after.Item);
-            Assert.Equal(writes[i], after.Channel);
+            Assert.Equal(after.Spectrum.Total, after.Spectrum[bands[i]], 3);
         }
     }
 
@@ -454,7 +515,7 @@ public sealed class SignatureTests : IDisposable
         var view = r.Ship.VisibilitySources;
         Assert.False(view is Dictionary<object, Signature>);
         Assert.True(ReferenceEquals(view, r.Ship.VisibilitySources), "one view object per entity"); // not Assert.Same: its failure message formats the entity graph and aborts the test host
-        Assert.Throws<NotSupportedException>(() => ((IDictionary<object, Signature>) view)[r.Ship] = new Signature(SignatureChannel.Thermal, 1f, null, null));
+        Assert.Throws<NotSupportedException>(() => ((IDictionary<object, Signature>) view)[r.Ship] = new Signature(Spectrum.Band(SpectralBand.ThermalLow, 1f), null, null));
     }
 
     // ---- APlumeKeepsTheLargerBurn ----
@@ -467,9 +528,9 @@ public sealed class SignatureTests : IDisposable
         thruster.Item.UpdatePerformance();
 
         Burn(r, 1f);
-        var full = Of(r.Ship, thruster).Strength;
+        var full = Of(r.Ship, thruster).Spectrum.Total;
         Burn(r, .5f);
-        Assert.Equal(full, Of(r.Ship, thruster).Strength, 3);
+        Assert.Equal(full, Of(r.Ship, thruster).Spectrum.Total, 3);
         Assert.True(full > 1f, "fixture: the full burn lit the plume");
     }
 
@@ -481,9 +542,9 @@ public sealed class SignatureTests : IDisposable
         thruster.Item.UpdatePerformance();
 
         Burn(r, .5f);
-        var half = Of(r.Ship, thruster).Strength;
+        var half = Of(r.Ship, thruster).Spectrum.Total;
         Burn(r, 1f);
-        var full = Of(r.Ship, thruster).Strength;
+        var full = Of(r.Ship, thruster).Spectrum.Total;
         Assert.True(full > half && half > 0f, $"half {half}, full {full}");
     }
 
@@ -491,11 +552,12 @@ public sealed class SignatureTests : IDisposable
 
     private static MessagePackSerializerOptions Options => CultDocumentMessagePackSerialization.OptionsFor(typeof(ZonePack).Assembly);
 
-    // The channel is Key 3 of VisibilityData (union 22): the golden bytes, not a round trip against itself.
+    // Key 3 is retired (Nil), and Spectrum sits at Key 4 of VisibilityData (union 22): the golden bytes, not a round trip against itself.
     [Fact]
-    public void TheChannelIsKey3OfUnion22()
+    public void TheSpectrumIsKey4OfUnion22()
     {
-        var data = new VisibilityData { Visibility = Constant(1f), VisibilityDecay = Constant(2f), Channel = SignatureChannel.Emission };
+        var spec = new Spectrum(1f, 2f, 3f, 4f, 5f, 6f, 7f);
+        var data = new VisibilityData { Visibility = Constant(1f), VisibilityDecay = Constant(2f), Spectrum = spec };
         var bytes = MessagePackSerializer.Serialize<BehaviorData>(data, Options);
 
         var reader = new MessagePackReader(bytes);
@@ -505,12 +567,13 @@ public sealed class SignatureTests : IDisposable
         reader.Skip(); // Group
         Assert.Equal(1f, MessagePackSerializer.Deserialize<PerformanceStat>(ref reader, Options).Min);
         Assert.Equal(2f, MessagePackSerializer.Deserialize<PerformanceStat>(ref reader, Options).Min);
-        Assert.Equal(4, reader.ReadInt32());
+        Assert.True(reader.TryReadNil(), "Key(3) must remain retired as Nil");
+        Assert.Equal(spec, MessagePackSerializer.Deserialize<Spectrum>(ref reader, Options));
     }
 
-    // Append-only: a record written before the field existed (three slots) reads as Thermal.
+    // Append-only: a record written before Spectrum existed (three slots) reads as ThermalLow.
     [Fact]
-    public void ARecordWithoutTheChannelReadsAsThermal()
+    public void ARecordWithoutTheSpectrumReadsAsThermalLow()
     {
         var buffer = new System.Buffers.ArrayBufferWriter<byte>();
         var writer = new MessagePackWriter(buffer);
@@ -523,45 +586,56 @@ public sealed class SignatureTests : IDisposable
         MessagePackSerializer.Serialize(buffer, Constant(0f), Options);
 
         var data = Assert.IsType<VisibilityData>(MessagePackSerializer.Deserialize<BehaviorData>(buffer.WrittenMemory, Options));
-        Assert.Equal(SignatureChannel.Thermal, data.Channel);
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, 1f), data.Spectrum);
         Assert.Equal(7f, data.Visibility.Min);
     }
 
-    // Persisted ordinals: reordering the enum would silently re-label every authored record.
+    // Persisted ordinals: reordering the enum would silently re-label every authored Spectrum band.
     [Fact]
-    public void TheChannelOrdinalsAreFixed()
+    public void TheSpectralBandOrdinalsAreFixed()
     {
-        Assert.Equal(0, (int) SignatureChannel.Thermal);
-        Assert.Equal(1, (int) SignatureChannel.Reflection);
-        Assert.Equal(2, (int) SignatureChannel.DrivePlume);
-        Assert.Equal(3, (int) SignatureChannel.LaunchFlash);
-        Assert.Equal(4, (int) SignatureChannel.Emission);
-        Assert.Equal(5, Enum.GetValues(typeof(SignatureChannel)).Length);
+        Assert.Equal(0, (int) SpectralBand.ThermalLow);
+        Assert.Equal(1, (int) SpectralBand.ThermalHigh);
+        Assert.Equal(2, (int) SpectralBand.Reflected);
+        Assert.Equal(3, (int) SpectralBand.Plume);
+        Assert.Equal(4, (int) SpectralBand.Flash);
+        Assert.Equal(5, (int) SpectralBand.Core);
+        Assert.Equal(6, (int) SpectralBand.Bio);
+        Assert.Equal(7, Enum.GetValues(typeof(SpectralBand)).Length);
     }
 
     [Fact]
-    public void TheChannelIsTheJsonPropertyChannel()
+    public void TheSpectrumIsTheJsonPropertySpectrum()
     {
-        var json = JObject.Parse(JsonConvert.SerializeObject(new VisibilityData { Channel = SignatureChannel.Emission }));
-        Assert.Equal(4, (int) json["channel"]);
+        var spec = new Spectrum(1f, 2f, 3f, 4f, 5f, 6f, 7f);
+        var json = JObject.Parse(JsonConvert.SerializeObject(new VisibilityData { Spectrum = spec }));
+        var s = Assert.IsType<JObject>(json["spectrum"]);
+        Assert.Equal(1f, (float) s["thermalLow"]);
+        Assert.Equal(2f, (float) s["thermalHigh"]);
+        Assert.Equal(3f, (float) s["reflected"]);
+        Assert.Equal(4f, (float) s["plume"]);
+        Assert.Equal(5f, (float) s["flash"]);
+        Assert.Equal(6f, (float) s["core"]);
+        Assert.Equal(7f, (float) s["bio"]);
     }
 
-    // Through the real catalog store: authored channels come back from a reopened file, the unauthored one Thermal.
+    // Through the real catalog store: authored spectra come back from a reopened file, the unauthored one ThermalLow.
     [Fact]
-    public void AnAuthoredChannelSurvivesTheCatalogFile()
+    public void AnAuthoredSpectrumSurvivesTheCatalogFile()
     {
         var path = Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc");
+        var plume = new Spectrum(0f, 1f, 0f, 3f, 0f, 0f, 0f);
         using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
             cache.Upsert(new VerseGrammar { Revision = 1 });
-            cache.Upsert(Gear("Plume", new VisibilityData { Visibility = Constant(1), Channel = SignatureChannel.DrivePlume }));
+            cache.Upsert(Gear("Plume", new VisibilityData { Visibility = Constant(1), Spectrum = plume }));
             cache.Upsert(Gear("Plain", new VisibilityData { Visibility = Constant(1) }));
             cache.FlushAsync().Wait();
         }
 
         using var reopened = AetheriaStores.Open(path, catalogWritable: true);
         VisibilityData Read(string name) => Assert.IsType<VisibilityData>(reopened.GetByName<GearData>(name).Behaviors.Single());
-        Assert.Equal(SignatureChannel.DrivePlume, Read("Plume").Channel);
-        Assert.Equal(SignatureChannel.Thermal, Read("Plain").Channel);
+        Assert.Equal(plume, Read("Plume").Spectrum);
+        Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, 1f), Read("Plain").Spectrum);
     }
 }

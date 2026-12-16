@@ -59,7 +59,8 @@ public sealed partial class ContactRevealTests
 
         var reveal = Assert.Single(within.RevealsOf(p));
         Assert.Same(SensorItemOf(p), reveal.Item);
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
         AssertBearing(-1f, 0f, reveal.Bearing); // normalize((P - hearer).xz)
         Assert.Equal(at, reveal.Time);
         Assert.Empty(within.IncomingPaints); // fixture: off the beam, never painted
@@ -100,7 +101,8 @@ public sealed partial class ContactRevealTests
 
         Assert.Single(target.IncomingPaints); // fixture: the lock painted B
         var warned = Assert.Single(target.RevealsOf(locker)); // B records the launcher through its paint either way
-        Assert.Equal(SignatureChannel.Emission, warned.Channel);
+        Assert.Equal(RevealKind.Emission, warned.Kind);
+        Assert.Equal(Spectrum.Zero, warned.Spectrum);
         if (!heard)
         {
             Assert.Empty(third.RevealsOf(locker));
@@ -108,7 +110,8 @@ public sealed partial class ContactRevealTests
         }
         var reveal = Assert.Single(third.RevealsOf(locker));
         Assert.Same(locker.Equipment.Single(i => i.Behaviors.Any(b => b is LockWeapon)), reveal.Item);
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
         AssertBearing(-1f, 0f, reveal.Bearing);
         Assert.Equal(_zone.Time, reveal.Time);
         Assert.Empty(third.IncomingPaints);
@@ -372,6 +375,6 @@ public sealed partial class ContactRevealTests
             Assert.Empty(third.RevealsOf(emitter));
             return;
         }
-        Assert.Equal(SignatureChannel.Emission, Assert.Single(third.RevealsOf(emitter)).Channel);
+        Assert.Equal(RevealKind.Emission, Assert.Single(third.RevealsOf(emitter)).Kind);
     }
 }

@@ -114,8 +114,8 @@ public sealed partial class RunStartTests
 
         var first = SeamGun(west).Item;
         var second = west.Weapons.Select(w => w.Item).First(i => i != first && i.Data.Name == first.Data.Name);
-        east.RecordReveal(west, first, SignatureChannel.Emission, west.ClaimOf(first));
-        east.RecordReveal(west, second, SignatureChannel.Emission, west.ClaimOf(second));
+        east.RecordReveal(west, first, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(first));
+        east.RecordReveal(west, second, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(second));
         east.Command.Verb(TargetVerb.Next);
         arena.Update(SeamDt);
         Assert.Same(west, east.Target.Value.Entity);
@@ -136,8 +136,8 @@ public sealed partial class RunStartTests
         first = SeamGun(west).Item;
         var one = first;
         second = west.Weapons.Select(w => w.Item).First(i => i != one && i.Data.Name == one.Data.Name);
-        east.RecordReveal(west, first, SignatureChannel.Emission, west.ClaimOf(first));
-        east.RecordReveal(west, second, SignatureChannel.Emission, west.ClaimOf(second));
+        east.RecordReveal(west, first, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(first));
+        east.RecordReveal(west, second, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(second));
     }
 
     private static void SeamAimEqual(AimTarget expected, AimTarget actual)

@@ -249,7 +249,7 @@ public sealed partial class ContactRevealTests
         Assert.Same(decoy, e.ClaimOf(e.EquippedHull));
         Assert.Same(decoy, e.ClaimedHull);
 
-        e.SetSignature(new object(), SignatureChannel.LaunchFlash, 1000000f, e.EquippedHull);
+        e.SetSignature(new object(), Spectrum.Band(SpectralBand.Flash, 1000000f), e.EquippedHull);
         Tick(.1f);
 
         var reveal = Assert.Single(o.RevealsOf(e), r => r.Item == e.EquippedHull);
@@ -456,7 +456,7 @@ public sealed partial class ContactRevealTests
         Assert.Equal(before, o.SchematicRows(e).Select(r => r.Key).ToArray());
 
         e.Claim(gun, DataOf("SpanGun"));
-        e.SetSignature(new object(), SignatureChannel.LaunchFlash, 1000000f, gun);
+        e.SetSignature(new object(), Spectrum.Band(SpectralBand.Flash, 1000000f), gun);
         Tick(.1f);
 
         var after = o.SchematicRows(e).Select(r => r.Key).ToArray();
@@ -478,8 +478,8 @@ public sealed partial class ContactRevealTests
         var design = DataOf("SpanGun");
         e.Claim(guns[0], design);
         e.Claim(guns[1], design);
-        a.RecordReveal(e, guns[0], SignatureChannel.LaunchFlash, e.ClaimOf(guns[0]));
-        b.RecordReveal(e, guns[1], SignatureChannel.LaunchFlash, e.ClaimOf(guns[1]));
+        a.RecordReveal(e, guns[0], RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), e.ClaimOf(guns[0]));
+        b.RecordReveal(e, guns[1], RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), e.ClaimOf(guns[1]));
 
         var first = Assert.Single(a.SchematicRows(e));
         var second = Assert.Single(b.SchematicRows(e));
@@ -514,9 +514,9 @@ public sealed partial class ContactRevealTests
         var stale = Guns(gone);
         Assert.True(stale[0].EquippableItem.Lot < stale[1].EquippableItem.Lot);
 
-        o.RecordReveal(e, stale[1], SignatureChannel.LaunchFlash, stale[1].Data);
-        o.RecordReveal(e, stale[0], SignatureChannel.LaunchFlash, stale[0].Data);
-        o.RecordReveal(e, fitted, SignatureChannel.LaunchFlash, fitted.Data);
+        o.RecordReveal(e, stale[1], RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), stale[1].Data);
+        o.RecordReveal(e, stale[0], RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), stale[0].Data);
+        o.RecordReveal(e, fitted, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), fitted.Data);
 
         Assert.Equal(new[] { fitted, stale[0], stale[1] }, o.RevealedWeapons(e).Select(r => r.Item).ToArray());
     }

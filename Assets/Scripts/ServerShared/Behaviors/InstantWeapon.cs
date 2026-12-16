@@ -362,7 +362,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
             OnFire?.Invoke(shotId);
             CauseWearDamage(1);
             AddHeat(Heat);
-            Entity.SetSignature(this, SignatureChannel.LaunchFlash, Visibility, Item);
+            Entity.SetSignature(this, Spectrum.Band(SpectralBand.Flash, Visibility), Item);
         }
         // A cooldown shorter than the step it started in is over in that step.
         ended |= FinishCountdown(dt);

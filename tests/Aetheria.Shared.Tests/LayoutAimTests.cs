@@ -212,7 +212,7 @@ public sealed partial class ContactRevealTests
         Assert.False(observer.TrySelectTargetItem(radiator));
         Assert.DoesNotContain(observer.AimCycle(bay), a => a.Item != null);
 
-        observer.RecordReveal(bay, radiator, SignatureChannel.LaunchFlash, radiator.Data);
+        observer.RecordReveal(bay, radiator, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), radiator.Data);
         Assert.True(observer.TrySelectTargetItem(radiator));
         Assert.Contains(observer.AimCycle(bay), a => ReferenceEquals(a.Item, radiator));
     }
@@ -262,7 +262,7 @@ public sealed partial class ContactRevealTests
         Assert.Equal(3.5f, mountSil.AimPoint.y, 4);
         Assert.Equal(mountSil.POnHull, located.POnHull, 4);
 
-        shooter.RecordReveal(bay, reactor, SignatureChannel.LaunchFlash, reactor.Data);
+        shooter.RecordReveal(bay, reactor, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), reactor.Data);
         Assert.True(FireControl.IsRevealed(shooter, reactor), "fixture: the reactor is revealed");
         Assert.True(shooter.TrySelectTargetItem(reactor), "fixture: the revealed reactor is aimed at as an item");
         var revealed = FireControl.Inspect(weapon, shooter, bay);
@@ -332,7 +332,7 @@ public sealed partial class ContactRevealTests
         var shot = FireAt(weapon, gun, shooter);
         Assert.True(ReferenceEquals(reactor.Hardpoint, shot.AimedMount), "fixture: fired at the mount");
 
-        shooter.RecordReveal(bay, reactor, SignatureChannel.LaunchFlash, reactor.Data);
+        shooter.RecordReveal(bay, reactor, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), reactor.Data);
         Assert.True(FireControl.IsRevealed(shooter, reactor), "fixture: revealed before Commit");
         Assert.True(shooter.TrySelectTargetItem(reactor), "fixture: and aimed at as an item, which does not move a shot already fired");
 
@@ -398,7 +398,7 @@ public sealed partial class ContactRevealTests
         Assert.True(ReferenceEquals(mountA, rows[0].Mount) && ReferenceEquals(mountB, rows[1].Mount), "one mount row per mount, in order");
         Assert.Equal(new[] { false, true }, rows.Select(r => r.Marks(observer.ResolvedAim)).ToArray());
 
-        observer.RecordReveal(wing, gunA, SignatureChannel.LaunchFlash, gunA.Data);
+        observer.RecordReveal(wing, gunA, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), gunA.Data);
         rows = observer.SchematicRows(wing).ToArray();
         Assert.Equal(3, rows.Length);
         Assert.True(ReferenceEquals(rows[0].Item, gunA) && rows[0].Mount == null, "the revealed gun's row leads");

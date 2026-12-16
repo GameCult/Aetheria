@@ -393,7 +393,8 @@ public sealed partial class ContactRevealTests : IDisposable
 
         var reveal = Assert.Single(o.RevealsOf(e));
         Assert.Same(guns[0], reveal.Item);
-        Assert.Equal(SignatureChannel.LaunchFlash, reveal.Channel);
+        Assert.Equal(RevealKind.Light, reveal.Kind);
+        Assert.True(reveal.Spectrum[SpectralBand.Flash] > 0f);
         AssertBearing(.6f, .8f, reveal.Bearing); // normalize((E - O).xz)
         Assert.Equal(at, reveal.Time);
         Assert.DoesNotContain(o.RevealsOf(e), r => r.Item == guns[1]); // the unfired second gun
@@ -482,10 +483,12 @@ public sealed partial class ContactRevealTests : IDisposable
 
         var plume = Assert.Single(o.RevealsOf(burner));
         Assert.Same(thrusterItem, plume.Item);
-        Assert.Equal(SignatureChannel.DrivePlume, plume.Channel);
+        Assert.Equal(RevealKind.Light, plume.Kind);
+        Assert.True(plume.Spectrum[SpectralBand.Plume] > 0f);
         var radiator = Assert.Single(o.RevealsOf(glow));
         Assert.Same(glow.Equipment.Single(i => i.Behaviors.Any(b => b is Radiator)), radiator.Item);
-        Assert.Equal(SignatureChannel.Thermal, radiator.Channel);
+        Assert.Equal(RevealKind.Light, radiator.Kind);
+        Assert.True(radiator.Spectrum[SpectralBand.ThermalHigh] > 0f);
         Assert.True(bare.Visibility > 1f, "fixture: the bare hull is lit");
         Assert.Empty(o.RevealsOf(bare));
     }
@@ -509,7 +512,8 @@ public sealed partial class ContactRevealTests : IDisposable
         Assert.Equal(0f, Track(o, locker)); // unseen
         var reveal = Assert.Single(o.RevealsOf(locker));
         Assert.Same(locker.Equipment.Single(i => i.Behaviors.Any(b => b is LockWeapon)), reveal.Item);
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
         AssertBearing(0f, 1f, reveal.Bearing);
         Assert.False(o.ContactOf(locker).Tracked);
     }
@@ -547,7 +551,7 @@ public sealed partial class ContactRevealTests : IDisposable
         var data = _openCache.GetByName<ConsumableItemData>("Pinger");
         e.ActivateConsumable(Assert.IsType<ConsumableItem>(_items.CreateInstance(_items.CreateLot(data, _maker, .5f))));
         var source = e.FindActiveConsumable(data).Behaviors.Single();
-        e.SetSignature(source, SignatureChannel.Reflection, 1000f, null);
+        e.SetSignature(source, Spectrum.Band(SpectralBand.Reflected, 1000f), null);
 
         Tick(.01f);
 
@@ -736,8 +740,8 @@ public sealed partial class ContactRevealTests : IDisposable
     // Leaves the ship showing exactly `strength` of light: whatever its guns left glowing is put out first.
     private static void ShowOnly(Entity e, float strength, EquippedItem item)
     {
-        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, SignatureChannel.Reflection, 0f, item);
-        e.SetSignature(new object(), SignatureChannel.Reflection, strength, item);
+        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, Spectrum.Zero, item);
+        e.SetSignature(new object(), Spectrum.Band(SpectralBand.Reflected, strength), item);
         Assert.Equal(strength, e.Visibility, 4);
     }
 
@@ -857,14 +861,17 @@ public sealed partial class ContactRevealTests : IDisposable
         Assert.Equal(ended ? 0 : 1, o.RevealsOf(e).Count());
     }
 
-    // The departure records the subject's whole Visibility: no channel is excepted. The light at removal sits on each
-    // channel in turn, a hair above the observer's gate, and ends the reveals whichever channel carries it.
+    // The departure records the subject's whole Visibility: no spectral band is excepted. The light at removal sits on each
+    // band in turn, a hair above the observer's gate, and ends the reveals whichever band carries it.
     [Theory]
-    [InlineData(SignatureChannel.Thermal)]
-    [InlineData(SignatureChannel.DrivePlume)]
-    [InlineData(SignatureChannel.Reflection)]
-    [InlineData(SignatureChannel.LaunchFlash)]
-    public void ADepartureCountsLightOnEveryChannel(SignatureChannel channel)
+    [InlineData(SpectralBand.ThermalLow)]
+    [InlineData(SpectralBand.ThermalHigh)]
+    [InlineData(SpectralBand.Reflected)]
+    [InlineData(SpectralBand.Plume)]
+    [InlineData(SpectralBand.Flash)]
+    [InlineData(SpectralBand.Core)]
+    [InlineData(SpectralBand.Bio)]
+    public void ADepartureCountsLightOnEverySpectralBand(SpectralBand band)
     {
         var e = Add(float3(0, 0, 100), new[] { "Gun" });
         var o = Add(float3(0, 0, 0), new[] { "Eye" });
@@ -872,8 +879,8 @@ public sealed partial class ContactRevealTests : IDisposable
         Tick(.01f);
         Assert.Single(o.RevealsOf(e));
         var gate = _items.GameplaySettings.TargetDetectionInfoThreshold / o.PassiveInfo(e.Position.xz, 1f);
-        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, SignatureChannel.Reflection, 0f, Guns(e)[0]);
-        e.SetSignature(new object(), channel, gate * 1.01f, Guns(e)[0]);
+        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, Spectrum.Zero, Guns(e)[0]);
+        e.SetSignature(new object(), Spectrum.Band(band, gate * 1.01f), Guns(e)[0]);
 
         _zone.Remove(e);
         Tick(.1f);
@@ -894,10 +901,10 @@ public sealed partial class ContactRevealTests : IDisposable
         Tick(.01f);
         Assert.Single(o.RevealsOf(e));
         var gate = _items.GameplaySettings.TargetDetectionInfoThreshold / o.PassiveInfo(e.Position.xz, 1f);
-        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, SignatureChannel.Reflection, 0f, Guns(e)[0]);
-        e.SetSignature(new object(), SignatureChannel.Thermal, gate * against, null);
+        foreach (var source in e.VisibilitySources.Keys.ToArray()) e.SetSignature(source, Spectrum.Zero, Guns(e)[0]);
+        e.SetSignature(new object(), Spectrum.Band(SpectralBand.ThermalLow, gate * against), null);
         Assert.Equal(gate * against, e.Visibility, 4);
-        Assert.All(e.VisibilitySources.Values.Where(v => v.Strength > 0f), v => Assert.Null(v.Item)); // fixture: the deciding light names no item
+        Assert.All(e.VisibilitySources.Values.Where(v => v.Spectrum.Total > 0f), v => Assert.Null(v.Item)); // fixture: the deciding light names no item
 
         _zone.Remove(e);
         Tick(.1f);
@@ -1027,7 +1034,7 @@ public sealed partial class ContactRevealTests : IDisposable
         var guns = Guns(e);
         Fire(e, guns[0]);
         Fire(e, guns[1]);
-        e.SetSignature(new object(), SignatureChannel.Reflection, 1000f, guns[0]); // the dying gun's glare outlasts the tick
+        e.SetSignature(new object(), Spectrum.Band(SpectralBand.Reflected, 1000f), guns[0]); // the dying gun's glare outlasts the tick
         guns[0].EquippableItem.Durability = 0f;
         o.EntityInfoGathered[e] = 1f; // o's sensor keeps it at about 1 across the tick (decay .5 x dt)
 
@@ -1089,7 +1096,8 @@ public sealed partial class ContactRevealTests : IDisposable
         Assert.Equal(new[] { PaintMode.Search }, modes); // fixture: the sweep painted o once, as a search
         var reveal = Assert.Single(o.RevealsOf(p));
         Assert.Same(item, reveal.Item);
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
         AssertBearing(0f, 1f, reveal.Bearing);
     }
 
@@ -1703,7 +1711,7 @@ public sealed partial class ContactRevealTests : IDisposable
         {
             var ship = Add(float3(i * 3, 0, 10 + i), new[] { "Gun" });
             var item = Guns(ship)[0];
-            for (var s = 0; s < 10; s++) ship.SetSignature(new object(), SignatureChannel.Reflection, 1000f, item);
+            for (var s = 0; s < 10; s++) ship.SetSignature(new object(), Spectrum.Band(SpectralBand.Reflected, 1000f), item);
             gunItems.Add(item);
         }
         // One ship holds a lock paint on another, so the observer's sense hears an emission on every pass (the observer's
@@ -1727,9 +1735,9 @@ public sealed partial class ContactRevealTests : IDisposable
         gunItems[0].EquippableItem.Durability = 0f;
         sense();
         Assert.Empty(o.RevealsOf(identified)); // fixture: its gun is destroyed, ended, and still lit
-        Assert.Contains(identified.VisibilitySources.Values, v => v.Item == gunItems[0] && v.Strength > 0f);
+        Assert.Contains(identified.VisibilitySources.Values, v => v.Item == gunItems[0] && v.Spectrum.Total > 0f);
         var departed = _zone.Entities.Single(x => x.Equipment.Contains(gunItems[18]));
-        foreach (var source in departed.VisibilitySources.Keys.ToArray()) departed.SetSignature(source, SignatureChannel.Reflection, 0f, gunItems[18]);
+        foreach (var source in departed.VisibilitySources.Keys.ToArray()) departed.SetSignature(source, Spectrum.Zero, gunItems[18]);
         _zone.Remove(departed);
         Assert.Single((System.Collections.IList) typeof(Zone).GetProperty("Departures", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(_zone));
         sense();

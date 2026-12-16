@@ -47,15 +47,15 @@ public class LaunchSuppressor : Behavior
         _data = data;
     }
 
-    // Called by Entity.SetSignature for every light signature the ship writes; the strength passes through unchanged
-    // unless this is a launch flash and the suppressor is running below its rated temperature.
-    internal float Suppress(SignatureChannel channel, float strength)
+    // Called by Entity.SetSignature for every light signature the ship writes; only the Flash band is thinned
+    // when the suppressor is active and at or below its rated temperature. Other bands pass unchanged.
+    internal Spectrum Suppress(Spectrum spectrum)
     {
-        if (channel != SignatureChannel.LaunchFlash || Item == null || !Item.Active.Value || Temperature > Evaluate(_data.RatedTemperature))
-            return strength;
-        var scaled = strength * clamp(Evaluate(_data.Factor), 0f, 1f);
-        AddHeat((strength - scaled) * Evaluate(_data.HeatPerUnit));
-        return scaled;
+        if (spectrum.Flash <= 0f || Item == null || !Item.Active.Value || Temperature > Evaluate(_data.RatedTemperature))
+            return spectrum;
+        var scaled = spectrum.Flash * clamp(Evaluate(_data.Factor), 0f, 1f);
+        AddHeat((spectrum.Flash - scaled) * Evaluate(_data.HeatPerUnit));
+        return spectrum.WithBand(SpectralBand.Flash, scaled);
     }
 
     public override bool Execute(float dt) => true;

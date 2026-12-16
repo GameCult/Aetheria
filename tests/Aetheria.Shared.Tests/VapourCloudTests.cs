@@ -147,7 +147,7 @@ public sealed class VapourCloudTests : IDisposable
     {
         foreach (var ship in new[] { lab.Observer, lab.Target })
         {
-            ship.SetSignature(Glow, SignatureChannel.Thermal, 100f, null);
+            ship.SetSignature(Glow, Spectrum.Band(SpectralBand.ThermalLow, 100f), null);
             if (ship != lab.Target || lab.HoldTarget) ship.Velocity = float2.zero;
         }
         lab.Observer.Direction = float2(0, 1);

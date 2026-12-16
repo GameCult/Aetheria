@@ -2,38 +2,186 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using System.Linq;
 using CultMath;
+using MessagePack;
+using Newtonsoft.Json;
+using static CultMath.math;
 
-// Light signatures split by channel (ruling visibility-per-capability-reveal): an observer learns what a ship
-// is by which channel carries the light. Append-only: values are serialized in VisibilityData.
-public enum SignatureChannel
+// 7-band spectral basis (ruling signature-is-a-shaped-spectrum): amplitude is visibility, distribution across bands
+// is identity. Bands 0..6 fix the Spectrum layout for serialization and later profile matching / fauna blending.
+public enum SpectralBand
 {
-    Thermal,
-    Reflection,
-    DrivePlume,
-    LaunchFlash,
-    Emission
+    ThermalLow = 0,
+    ThermalHigh = 1,
+    Reflected = 2,
+    Plume = 3,
+    Flash = 4,
+    Core = 5,
+    Bio = 6
+}
+
+// How an observer learned of an item: passive light (carries Spectrum), active emission heard/painted, or scan.
+public enum RevealKind
+{
+    Light,
+    Emission,
+    Scan
+}
+
+[MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public readonly struct Spectrum : IEquatable<Spectrum>
+{
+    public static readonly Spectrum Zero = default;
+
+    [JsonProperty("thermalLow"), Key(0)] public readonly float ThermalLow;
+    [JsonProperty("thermalHigh"), Key(1)] public readonly float ThermalHigh;
+    [JsonProperty("reflected"), Key(2)] public readonly float Reflected;
+    [JsonProperty("plume"), Key(3)] public readonly float Plume;
+    [JsonProperty("flash"), Key(4)] public readonly float Flash;
+    [JsonProperty("core"), Key(5)] public readonly float Core;
+    [JsonProperty("bio"), Key(6)] public readonly float Bio;
+
+    [SerializationConstructor]
+    public Spectrum(float thermalLow, float thermalHigh, float reflected, float plume, float flash, float core, float bio)
+    {
+        ThermalLow = ClampBand(thermalLow);
+        ThermalHigh = ClampBand(thermalHigh);
+        Reflected = ClampBand(reflected);
+        Plume = ClampBand(plume);
+        Flash = ClampBand(flash);
+        Core = ClampBand(core);
+        Bio = ClampBand(bio);
+    }
+
+    private static float ClampBand(float v) => float.IsNaN(v) || float.IsInfinity(v) || v <= 0f ? 0f : v;
+
+    [IgnoreMember]
+    public float Total => ThermalLow + ThermalHigh + Reflected + Plume + Flash + Core + Bio;
+
+    [IgnoreMember]
+    public bool HasEnergy => Total > 0f;
+
+    [IgnoreMember]
+    public float this[SpectralBand band] => band switch
+    {
+        SpectralBand.ThermalLow => ThermalLow,
+        SpectralBand.ThermalHigh => ThermalHigh,
+        SpectralBand.Reflected => Reflected,
+        SpectralBand.Plume => Plume,
+        SpectralBand.Flash => Flash,
+        SpectralBand.Core => Core,
+        SpectralBand.Bio => Bio,
+        _ => throw new ArgumentOutOfRangeException(nameof(band), band, null)
+    };
+
+    public static Spectrum Band(SpectralBand band, float value) => band switch
+    {
+        SpectralBand.ThermalLow => new Spectrum(value, 0f, 0f, 0f, 0f, 0f, 0f),
+        SpectralBand.ThermalHigh => new Spectrum(0f, value, 0f, 0f, 0f, 0f, 0f),
+        SpectralBand.Reflected => new Spectrum(0f, 0f, value, 0f, 0f, 0f, 0f),
+        SpectralBand.Plume => new Spectrum(0f, 0f, 0f, value, 0f, 0f, 0f),
+        SpectralBand.Flash => new Spectrum(0f, 0f, 0f, 0f, value, 0f, 0f),
+        SpectralBand.Core => new Spectrum(0f, 0f, 0f, 0f, 0f, value, 0f),
+        SpectralBand.Bio => new Spectrum(0f, 0f, 0f, 0f, 0f, 0f, value),
+        _ => throw new ArgumentOutOfRangeException(nameof(band), band, null)
+    };
+
+    public Spectrum WithBand(SpectralBand band, float value) => band switch
+    {
+        SpectralBand.ThermalLow => new Spectrum(value, ThermalHigh, Reflected, Plume, Flash, Core, Bio),
+        SpectralBand.ThermalHigh => new Spectrum(ThermalLow, value, Reflected, Plume, Flash, Core, Bio),
+        SpectralBand.Reflected => new Spectrum(ThermalLow, ThermalHigh, value, Plume, Flash, Core, Bio),
+        SpectralBand.Plume => new Spectrum(ThermalLow, ThermalHigh, Reflected, value, Flash, Core, Bio),
+        SpectralBand.Flash => new Spectrum(ThermalLow, ThermalHigh, Reflected, Plume, value, Core, Bio),
+        SpectralBand.Core => new Spectrum(ThermalLow, ThermalHigh, Reflected, Plume, Flash, value, Bio),
+        SpectralBand.Bio => new Spectrum(ThermalLow, ThermalHigh, Reflected, Plume, Flash, Core, value),
+        _ => throw new ArgumentOutOfRangeException(nameof(band), band, null)
+    };
+
+    public Spectrum ScaleBand(SpectralBand band, float factor) => WithBand(band, this[band] * factor);
+
+    public static Spectrum operator +(Spectrum a, Spectrum b) => new Spectrum(
+        a.ThermalLow + b.ThermalLow,
+        a.ThermalHigh + b.ThermalHigh,
+        a.Reflected + b.Reflected,
+        a.Plume + b.Plume,
+        a.Flash + b.Flash,
+        a.Core + b.Core,
+        a.Bio + b.Bio);
+
+    public static Spectrum operator *(Spectrum s, float factor) => new Spectrum(
+        s.ThermalLow * factor,
+        s.ThermalHigh * factor,
+        s.Reflected * factor,
+        s.Plume * factor,
+        s.Flash * factor,
+        s.Core * factor,
+        s.Bio * factor);
+
+    public static Spectrum operator *(float factor, Spectrum s) => s * factor;
+
+    public Spectrum Decay(float lambda, float dt) => this * exp(-lambda * dt);
+
+    public Spectrum Normalized()
+    {
+        var total = Total;
+        if (total <= 0f) return Zero;
+        return new Spectrum(
+            ThermalLow / total,
+            ThermalHigh / total,
+            Reflected / total,
+            Plume / total,
+            Flash / total,
+            Core / total,
+            Bio / total);
+    }
+
+    public bool Equals(Spectrum other) =>
+        ThermalLow == other.ThermalLow
+        && ThermalHigh == other.ThermalHigh
+        && Reflected == other.Reflected
+        && Plume == other.Plume
+        && Flash == other.Flash
+        && Core == other.Core
+        && Bio == other.Bio;
+
+    public override bool Equals(object obj) => obj is Spectrum other && Equals(other);
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(ThermalLow);
+        hash.Add(ThermalHigh);
+        hash.Add(Reflected);
+        hash.Add(Plume);
+        hash.Add(Flash);
+        hash.Add(Core);
+        hash.Add(Bio);
+        return hash.ToHashCode();
+    }
+
+    public static bool operator ==(Spectrum left, Spectrum right) => left.Equals(right);
+    public static bool operator !=(Spectrum left, Spectrum right) => !left.Equals(right);
 }
 
 public readonly struct Signature
 {
-    public readonly SignatureChannel Channel;
-    public readonly float Strength;
+    public readonly Spectrum Spectrum;
     public readonly EquippedItem Item;
     // The class this act claims: the true item's Data unless its ship's EW claims otherwise (aetheria-ew,
     // classify-from-belief). Stamped by Entity.SetSignature from the ship's claim.
     public readonly EquippableItemData Claimed;
 
-    public Signature(SignatureChannel channel, float strength, EquippedItem item, EquippableItemData claimed)
+    public Signature(Spectrum spectrum, EquippedItem item, EquippableItemData claimed)
     {
-        Channel = channel;
-        Strength = strength;
+        Spectrum = spectrum;
         Item = item;
         Claimed = claimed;
     }
 
-    public Signature WithStrength(float strength) => new Signature(Channel, strength, Item, Claimed);
+    public Signature WithSpectrum(Spectrum spectrum) => new Signature(spectrum, Item, Claimed);
 }
 
 // What a painted ship learns of a beam on it (ruling sensor-stat-set item 4): a Search paint is a ping sweeping
@@ -98,25 +246,26 @@ public readonly struct PaintWarning
     }
 }
 
-// What an observer has seen `Item` do (ruling visibility-per-capability-reveal): the channel it showed on, the
-// bearing at that act and the zone clock then. Held per (subject, item) in the observer's Entity; the latest act
-// replaces the earlier one. Position is never carried: only the track gives it. `Item` stays the true item: it is the
-// book's key and what aim reads. `Claimed` is the class the act claimed, and is what every classifying reader reads
-// (aetheria-ew, classify-from-belief). A null `Channel` is a reveal by the observer's own scan (Entity.RecordInspection),
-// whose `Claimed` is the subject's claim for the item.
+// What an observer has seen `Item` do (ruling visibility-per-capability-reveal): how it revealed (`Kind`: passive
+// Light with its `Spectrum`, active `Emission`, or `Scan`), the bearing at that act and the zone clock then. Held per
+// (subject, item) in the observer's Entity; the latest act replaces the earlier one. Position is never carried: only the
+// track gives it. `Item` stays the true item: it is the book's key and what aim reads. `Claimed` is the class the act
+// claimed, and is what every classifying reader reads (aetheria-ew, classify-from-belief).
 public readonly struct Reveal
 {
     public readonly EquippedItem Item;
     public readonly EquippableItemData Claimed;
-    public readonly SignatureChannel? Channel;
+    public readonly RevealKind Kind;
+    public readonly Spectrum Spectrum;
     public readonly float2 Bearing;
     public readonly float Time;
 
-    public Reveal(EquippedItem item, SignatureChannel? channel, float2 bearing, float time, EquippableItemData claimed)
+    public Reveal(EquippedItem item, RevealKind kind, Spectrum spectrum, float2 bearing, float time, EquippableItemData claimed)
     {
         Item = item;
         Claimed = claimed;
-        Channel = channel;
+        Kind = kind;
+        Spectrum = spectrum;
         Bearing = bearing;
         Time = time;
     }

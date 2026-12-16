@@ -219,7 +219,7 @@ public sealed partial class RunStartTests
     {
         var (_, east, west) = SeamPair(false);
         var item = SeamGun(west).Item;
-        east.RecordReveal(west, item, SignatureChannel.Emission, west.ClaimOf(item));
+        east.RecordReveal(west, item, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(item));
         Assert.True(FireControl.IsRevealed(east, item));
 
         east.Command.Designate(west);
@@ -396,7 +396,7 @@ public sealed partial class RunStartTests
         Assert.IsType<CombatState>(SeamState(agent));
         var revealed = SeamGun(west).Item;
         east.EntityInfoGathered[west] = 1;
-        east.RecordReveal(west, revealed, SignatureChannel.Emission, west.ClaimOf(revealed));
+        east.RecordReveal(west, revealed, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(revealed));
 
         agent.Update(SeamDt); // learn the item Combat aims at
         var commanded = east.Command.Selections.LastOrDefault();
@@ -475,7 +475,7 @@ public sealed partial class RunStartTests
         var gun = SeamGun(east);
         var item = SeamGun(west).Item;
         east.EntityInfoGathered[west] = 1;
-        east.RecordReveal(west, item, SignatureChannel.Emission, west.ClaimOf(item));
+        east.RecordReveal(west, item, RevealKind.Emission, Spectrum.Zero, west.ClaimOf(item));
         east.SetTarget(west);
 
         var refusesFor = FireControl.Refuses(gun, east, west);

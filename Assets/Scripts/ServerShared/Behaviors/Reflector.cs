@@ -43,7 +43,7 @@ public class Reflector : Behavior
 
     public override bool Execute(float dt)
     {
-        Entity.SetSignature(this, SignatureChannel.Reflection, Evaluate(_data.CrossSection) * Entity.Zone.GetLight(Entity.Position.xz), Item);
+        Entity.SetSignature(this, Spectrum.Band(SpectralBand.Reflected, Evaluate(_data.CrossSection) * Entity.Zone.GetLight(Entity.Position.xz)), Item);
         
         return true;
     }

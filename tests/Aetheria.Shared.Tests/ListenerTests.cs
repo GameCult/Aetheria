@@ -38,7 +38,8 @@ public sealed partial class ContactRevealTests
 
         if (!heard) { Assert.Empty(ear.RevealsOf(p)); return; }
         var reveal = Assert.Single(ear.RevealsOf(p));
-        Assert.Equal(SignatureChannel.Emission, reveal.Channel);
+        Assert.Equal(RevealKind.Emission, reveal.Kind);
+        Assert.Equal(Spectrum.Zero, reveal.Spectrum);
         Assert.Equal(at, reveal.Time);
         AssertBearing(-1f, 0f, reveal.Bearing); // normalize((P - ear).xz)
         Assert.Equal(0f, Track(ear, p)); // bearing only: it builds no track

@@ -425,7 +425,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
     {
         var r = Build(velocity: 500f, targetLayerHeight: 40f);
         var targetGun = r.Target.Equipment.Single(i => i.Behaviors.OfType<Weapon>().Any());
-        r.Shooter.RecordReveal(r.Target, targetGun, SignatureChannel.LaunchFlash, targetGun.Data);
+        r.Shooter.RecordReveal(r.Target, targetGun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), targetGun.Data);
         var view = new PilotView(r.Shooter);
         var contact = PilotView.Handle(r.Target);
         var weapon = r.Gun.Weapon;
@@ -476,7 +476,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
     {
         var r = Build(velocity: 500f);
         var targetGun = r.Target.Equipment.Single(i => i.Behaviors.OfType<Weapon>().Any());
-        r.Shooter.RecordReveal(r.Target, targetGun, SignatureChannel.LaunchFlash, targetGun.Data);
+        r.Shooter.RecordReveal(r.Target, targetGun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), targetGun.Data);
         var view = standing == Standing.NotAMember ? new PilotView() : new PilotView(r.Shooter);
         var contact = PilotView.Handle(r.Target);
         var weapon = r.Gun.Weapon;
@@ -653,7 +653,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
         costs.Ammo = ammoBefore - weapon.Ammo;
         costs.ChargeSpent = chargeBefore - capacitor.Charge;
         costs.Heat = r.Gun.Item.Temperature - heatBefore;
-        costs.Visible = r.Shooter.VisibilitySources.TryGetValue(weapon, out var v) && v.Strength > 1f;
+        costs.Visible = r.Shooter.VisibilitySources.TryGetValue(weapon, out var v) && v.Spectrum.Total > 1f;
         costs.CanFire = weapon.CanFire;
         return costs;
     }
@@ -713,7 +713,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
         var request = weapon.PowerRequest(.1f);
         for (var i = 0; i < 5; i++) r.Zone.Update(.1f);
 
-        var visible = r.Shooter.VisibilitySources.TryGetValue(weapon, out var v) && v.Strength > 1f;
+        var visible = r.Shooter.VisibilitySources.TryGetValue(weapon, out var v) && v.Spectrum.Total > 1f;
         return (shots, wears, request, visible, r.Gun.Item.Temperature - heatBefore, stops, weapon.Firing);
     }
 

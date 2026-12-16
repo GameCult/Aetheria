@@ -34,7 +34,7 @@ public sealed partial class ContactRevealTests
         var observer = Add(float3(0, 0, 0));
         observer.EntityInfoGathered[bay] = 1f;
         var gun = Guns(bay).Single();
-        observer.RecordReveal(bay, gun, SignatureChannel.LaunchFlash, gun.Data);
+        observer.RecordReveal(bay, gun, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), gun.Data);
         var mounts = bay.HullData.Hardpoints;
         Assert.True(bay.Equipment.All(i => i.Hardpoint == null || !ReferenceEquals(i.Hardpoint, mounts[1])), "fixture: the shield mount is empty");
         Target(observer, bay);
@@ -162,7 +162,7 @@ public sealed partial class ContactRevealTests
     public void ADestroyedItemKnownOnlyByItsActLeavesItsMountUntilPerceived()
     {
         var (bay, observer, reactor) = Identified(Identify - .01f);
-        observer.RecordReveal(bay, reactor, SignatureChannel.LaunchFlash, reactor.Data);
+        observer.RecordReveal(bay, reactor, RevealKind.Light, Spectrum.Band(SpectralBand.Flash, 1f), reactor.Data);
         Assert.True(FireControl.IsRevealed(observer, reactor), "fixture: the reactor is in the book");
         var sense = SenseOf(observer);
 
