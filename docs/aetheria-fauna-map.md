@@ -300,8 +300,9 @@ options and recommendations are in the mind; the research for the first is the p
 21. `fauna-in-ew-blend`: fauna background kinds with motion-law envelopes in aetheria-ew's judge.
 22. `fauna-krill-obscure`: dense krill thin sight lines through `Zone.Obscuration`. Waits on an operator yes.
 23. `flow-moves-matter`: loose matter drifts with the flow, per `flow-moves-what`.
-24. `flow-slope-gradient-parity`: the brush-rendered heightfield and `Zone.GetHeight` agree, so the slope term can
-    be switched on (`flow-slope-terms`).
+24. `flow-slope-gradient-parity`: closed on this branch by `flow-slope-and-residuals` (`gravGradient` 180-deg inversion
+    fixed, `triNoise3d` phase folded mod 25, brush clocks bound to zone time, PlayMode `FlowFieldSceneVerify`); ready
+    for post-cut operator tuning of `SlopeAmplitude` and `SwirlAmplitude` (`flow-slope-terms`).
 25. `orbit-sync-helper`: the generic flying aid that holds a ship on the local orbital flow. Waits on an operator yes.
 
 ## r3: placement is a closed form evaluated at run time
@@ -377,7 +378,7 @@ evidence) and `aetheria-fauna:question:habitat-no-pop` (how a member is carried 
 21. `fauna-in-ew-blend`: fauna background kinds with motion-law envelopes in aetheria-ew's judge.
 22. `fauna-krill-obscure`: dense krill thin sight lines through `Zone.Obscuration`. Waits on an operator yes.
 23. `flow-moves-matter`: floating items, mines and vented clouds drift with the flow (`flow-moves-what-ruled`).
-24. `flow-slope-gradient-parity`: the brush-rendered heightfield and `Zone.GetHeight` agree (`flow-slope-terms`).
+24. `flow-slope-gradient-parity`: closed by `flow-slope-and-residuals` (ready for `flow-slope-terms` tuning).
 25. `orbit-sync-helper`: the generic flying aid that holds a ship on the local orbital flow. Waits on an operator yes.
 
 ## r4: placement is a trophic DAG
@@ -479,7 +480,11 @@ TN1-TN6). What this map's r4 decisions name and where it went:
 
 ### Cut sequence (r4, one line each; each is mapped when it is about to run; r3 lines 4-25 stand after line 7)
 
-1. `fauna-flow-field`: on master (`FlowField`, `Zone.Flow`, `FlowFieldParityVerify`).
+1. `fauna-flow-field`: on master (`FlowField`, `Zone.Flow`, `FlowFieldParityVerify`); `flow-slope-and-residuals`
+   closes `flow-slope-gradient-parity`, all 7 `flow-residuals-before-slope-on` s3 findings, and
+   `brush-clocks-from-zone-time` (`gravGradient` downhill parity under `Euler(90,180,0)` `getUV`, `FlowField.NoisePhase`
+   mod 25, `BrushTime.cginc` in `SimplexBrush`/`CellBrush`, and PlayMode `FlowFieldSceneVerify`), leaving only
+   post-cut operator tuning of `Settings.asset` `SlopeAmplitude`/`SwirlAmplitude`.
 2. `cultmath-trophic-nodes` (CultLib, campaign `cultmath-tapes`; see "trophic-nodes" below): three CultLib cuts,
    `trophic-nodes` (gaps (2)-(4), spec `cultmath-tapes:cut_spec:cut-trophic-nodes.r1`), then
    `lattice-weighted-cellular` (gap (1)), then `expr-trophic-ops` (the graph ops, the strand reduction, a CultMath

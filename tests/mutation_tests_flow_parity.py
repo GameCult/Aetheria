@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""Mutation tests for the flow-shader-parity rule (campaign aetheria-fauna, cut fauna-flow-field).
+"""Mutation tests for flow-shader-parity, flow-slope-gradient-parity, triNoise3d phase folding, and brush clocks.
 
-Assets/Scripts/Editor/FlowFieldSceneVerify.cs opens ARPG.unity and drives VolumeSampling and Stardust as the game
-does (the keywords, the stardust buffer, CloudShader's keywords); each mutant below names the check that must catch it.
-Assets/Scripts/Editor/FlowFieldParityVerify.cs evaluates the HLSL globalFlow and slopeFlow
-(Assets/Shaders/Volumetric.cginc, through FlowParity.compute) and FlowField (ServerShared) for the
-same positions, scrolls, settings and gradients, after VolumeSampling.LowerFlow has lowered a stepped
-Zone's flow into the shader globals. Tests.asmdef cannot see Assembly-CSharp and the check needs a GPU,
-so it runs here, in Unity batchmode WITHOUT -nographics (see ShieldPanelCut3Verify.cs).
+Assets/Scripts/Editor/FlowFieldSceneVerify.cs boots Main Menu -> duel in PlayMode and drives VolumeSampling, Stardust,
+SimplexBrush, CellBrush, and both displacement RTs as the game does; each mutant below names the check that must catch it.
+Assets/Scripts/Editor/FlowFieldParityVerify.cs evaluates the HLSL globalFlow, slopeFlow, rendered GravityField ->
+gravGradient, and folded triNoise3d (Assets/Shaders/Volumetric.cginc, through FlowParity.compute) against FlowField
+(ServerShared). Tests.asmdef cannot see Assembly-CSharp and the checks need a GPU, so they run in Unity batchmode
+WITHOUT -nographics.
 
-A control run proves the unmutated tree passes. Then each mutant edits the real source in one way a
-rule of the cut forbids, runs the check, asserts it goes red naming the check that owns the rule, and
-restores the file byte for byte. A mutant that fails for the wrong reason (a broken harness) cannot
-hide behind the control.
+A control run proves the unmutated tree passes. Then each mutant edits the real source in one way a rule of the cut
+forbids, runs the check, asserts it goes red naming the check that owns the rule, and restores the file byte for byte.
 
 Run from the repo root: py -3 tests/mutation_tests_flow_parity.py [--only <label>[,<label>]]
-Exit code 0 only if the control passed and every mutant was caught for its reason. Run one Unity at a
-time: never start this while another Unity process is running.
+Exit code 0 only if the control passed and every mutant was caught for its reason. Run one Unity at a time.
 """
 from __future__ import annotations
 
@@ -30,8 +26,11 @@ UNITY_EXE = r"C:\Program Files\Unity\Hub\Editor\6000.3.24f1\Editor\Unity.exe"
 PARITY = "Aetheria.EditorTools.FlowFieldParityVerify.Run"
 SCENE = "Aetheria.EditorTools.FlowFieldSceneVerify.Run"
 STARDUST_COMPUTE = "Assets/Shaders/Compute/Stardust/Stardust.compute"
+STARDUST_CS = "Assets/Shaders/Compute/Stardust/Stardust.cs"
 PARITY_COMPUTE = "Assets/Shaders/Compute/FlowParity.compute"
 CLOUD_SHADER = "Assets/Shaders/Raymarching/CloudShader.shader"
+SIMPLEX_BRUSH = "Assets/Shaders/Brushes/SimplexBrush.shader"
+CELL_BRUSH = "Assets/Shaders/Brushes/CellBrush.shader"
 CGINC = "Assets/Shaders/Volumetric.cginc"
 VOLUME_SAMPLING = "Assets/Scripts/Zone Display/VolumeSampling.cs"
 FLOW_FIELD = "Assets/Scripts/ServerShared/FlowField.cs"
@@ -47,19 +46,38 @@ MUTANTS = [
     ("hlsl-swirl-flipped", CGINC, "float3(ngrad.y, 0, -ngrad.x)", "float3(-ngrad.y, 0, ngrad.x)", "slope"),
     ("hlsl-swirl-1.0005", CGINC, "float3(ngrad.y, 0, -ngrad.x) * _FlowSwirlAmplitude", "float3(ngrad.y, 0, -ngrad.x) * _FlowSwirlAmplitude * 1.0005", "slope"),
     ("hlsl-zero-gradient-guard", CGINC, "    if (dot(grad, grad) == 0) return 0;\n", "", "slope"),
+    (
+        "hlsl-grav-gradient-sign",
+        CGINC,
+        "tex2Dlod(_NebulaSurfaceHeight, float4(uv.x - _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r -\n"
+        "        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x + _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r",
+        "tex2Dlod(_NebulaSurfaceHeight, float4(uv.x + _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r -\n"
+        "        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x - _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r",
+        "flow-keywords",
+    ),
+    ("hlsl-noise-frame-clock", CGINC, "p += dg + _NebulaNoisePhase;", "p += dg + _Time.y;", "nebula-noise-clock"),
+    ("hlsl-noise-rate-2x", CGINC, "p += dg + _NebulaNoisePhase;", "p += dg + _NebulaNoisePhase * 2.0;", "nebula-noise-parity"),
     ("lower-scroll-doubled", VOLUME_SAMPLING, "new Vector4(scroll.x, scroll.y)", "new Vector4(scroll.x * 2f, scroll.y)", "lowered-scroll"),
     ("lower-scale-halved", VOLUME_SAMPLING, 'Shader.SetGlobalFloat("_FlowScale", flow.GlobalScale);', 'Shader.SetGlobalFloat("_FlowScale", flow.GlobalScale * .5f);', "lowered-settings"),
     ("lower-frame-clock", VOLUME_SAMPLING, "FlowField.Scroll(flow, flowClock)", "FlowField.Scroll(flow, flowClock + Time.realtimeSinceStartup)", "lowered-scroll"),
     ("lower-cycle-frame-clock", VOLUME_SAMPLING, "FlowField.Cycle(flowClock, flow.Period)", "FlowField.Cycle(Time.realtimeSinceStartup, flow.Period)", "lowered-cycle"),
     ("lower-keywords-lookup-only", VOLUME_SAMPLING, 'GlobalKeyword.Create("FLOW_GLOBAL")', 'new GlobalKeyword("FLOW_GLOBAL")', "flow-keywords"),
+    ("lower-slope-keyword-misses-swirl", VOLUME_SAMPLING, "flow.SlopeAmplitude != 0 || flow.SwirlAmplitude != 0", "flow.SlopeAmplitude != 0", "swirl-only-flow-keywords"),
+    ("lower-noise-frame-clock", VOLUME_SAMPLING, "FlowField.NoisePhase(flowClock, noise.Speed)", "FlowField.NoisePhase(Time.realtimeSinceStartup, noise.Speed)", "nebula-noise-clock"),
+    ("lower-noise-float-clock", VOLUME_SAMPLING, "FlowField.NoisePhase(flowClock, noise.Speed)", "FlowField.NoisePhase((float) flowClock, noise.Speed)", "nebula-noise-clock"),
     ("csharp-scale-doubled", FLOW_FIELD, "var field = position / settings.GlobalScale;", "var field = position / (settings.GlobalScale * 2f);", "global"),
     ("asset-amplitude", SETTINGS_ASSET, "      GlobalAmplitude: 15\n", "      GlobalAmplitude: 14\n", "authored-flow"),
-    ("hlsl-noise-frame-clock", CGINC, "_NebulaNoiseTime * _NebulaNoiseSpeed", "_Time.y * _NebulaNoiseSpeed", "nebula-noise-clock"),
     ("parity-slope-pragma-removed", PARITY_COMPUTE, "#pragma multi_compile __ FLOW_SLOPE", "", "flow-keywords"),
     ("scene-stardust-pragma-removed", STARDUST_COMPUTE, "#pragma multi_compile __ FLOW_GLOBAL", "", "scene-stardust", SCENE),
+    ("scene-stardust-slope-pragma-removed", STARDUST_COMPUTE, "#pragma multi_compile __ FLOW_SLOPE", "", "scene-stardust-slope", SCENE),
+    ("scene-stardust-2x-rate", STARDUST_CS, "FlowField.Cycle(VolumeSampling.FlowClock, Period)", "FlowField.Cycle(VolumeSampling.FlowClock * 2.0, Period)", "scene-stardust-rate", SCENE),
     ("scene-cloud-include-without-pragmas", CLOUD_SHADER, '#include_with_pragmas "Assets/Shaders/Volumetric.cginc"', '#include "Assets/Shaders/Volumetric.cginc"', "scene-cloud-keywords", SCENE),
     ("scene-keyword-in-field-initializer", VOLUME_SAMPLING, "static GlobalKeyword? _keywordFlowGlobal;", 'static GlobalKeyword? _keywordFlowGlobal = GlobalKeyword.Create("FLOW_GLOBAL");', "scene-presenter-exception", SCENE),
-    ("scene-noise-time-frame-clock", VOLUME_SAMPLING, '"_NebulaNoiseTime", (float) clock', '"_NebulaNoiseTime", Time.realtimeSinceStartup', "scene-noise-clock", SCENE),
+    ("scene-flow-clock-level-time", VOLUME_SAMPLING, "? DrawAhead.Time(zone, ActionGameManager.Clock.Lead)", "? Time.timeSinceLevelLoad", "scene-pause-clock", SCENE),
+    ("scene-noise-phase-frame-clock", VOLUME_SAMPLING, "LowerNoise(environment.Noise, clock);", "LowerNoise(environment.Noise, Time.realtimeSinceStartup);", "scene-noise-clock", SCENE),
+    ("scene-brush-time-frame-clock", VOLUME_SAMPLING, "LowerBrushTime(clock);", "LowerBrushTime(Time.realtimeSinceStartup);", "scene-brush-clock", SCENE),
+    ("scene-simplex-brush-time-leak", SIMPLEX_BRUSH, "cultmath_snoise(float3(i.texcoord1.xy*_Frequency,i.phase))", "cultmath_snoise(float3(i.texcoord1.xy*_Frequency,_Time.y*_Speed))", "scene-simplex-brush-pause", SCENE),
+    ("scene-cell-brush-time-leak", CELL_BRUSH, "float2 o = sin(float2(1.93, 0) + phase)*.166;", "float2 o = sin(float2(1.93, 0) + _Time.y*_Speed)*.166;", "scene-cell-brush-pause", SCENE),
 ]
 
 

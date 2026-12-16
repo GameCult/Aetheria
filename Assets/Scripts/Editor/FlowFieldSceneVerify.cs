@@ -1,5 +1,6 @@
 ﻿using System;
-using System.IO;
+using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using UnityEditor;
@@ -10,30 +11,46 @@ using UnityEngine.Rendering;
 namespace Aetheria.EditorTools
 {
     /// <summary>
-    /// Batchmode check for the flow as the scene runs it (campaign aetheria-fauna, cut fauna-flow-field; target
-    /// invariants flow-one-owner and flow-shader-parity). FlowFieldParityVerify proves the HLSL against FlowField with
-    /// no scene loaded; this opens ARPG.unity, lets VolumeSampling and Stardust initialise as the game does, drives
-    /// their own Start and Update with a zone attached, and asserts what the presenters did:
-    ///  - nothing threw and nothing logged an error (a type that cannot initialise in a scene, as VolumeSampling once
-    ///    could when it created its keywords in a static field initializer, throws on its first use);
-    ///  - FLOW_GLOBAL and FLOW_SLOPE are enabled, _FlowAmplitude is the zone's, and the nebula noise clock is the zone's;
-    ///  - the stardust particle buffer changes with the flow and freezes when the zone pauses;
-    ///  - CloudShader pass 0 carries the FLOW_* keywords.
-    /// The scene is opened before any Aetheria type is touched: run this method alone in its own Unity session, never
-    /// after FlowFieldParityVerify (which would initialise VolumeSampling outside a MonoBehaviour constructor).
-    /// Dispatches compute and renders, so it needs a graphics device: run WITHOUT -nographics.
+    /// Batchmode PlayMode check for the flow and brush clocks as the game runs them (campaign aetheria-fauna, cut
+    /// flow-slope-and-residuals; target invariants flow-one-owner and flow-shader-parity).
+    /// Boots Main Menu -> duel via IsolinePlayCheck's InitializeOnLoad/SessionState pattern and verifies:
+    ///  - Surface Displacement camera rotation matches Volumetric.cginc:getUV (Euler(90, 180, 0));
+    ///  - VolumeSampling lowers _Flow*, _NebulaNoisePhase, _BrushTime, and FLOW_GLOBAL/FLOW_SLOPE cleanly;
+    ///  - ActionGameManager pause freezes _FlowScroll, _FlowCycle, _NebulaNoisePhase, _BrushTime, Fog Patch Displacement RT,
+    ///    Fog Surface Displacement RT, and Stardust buffer over real Play frames while _Time.y advances; unpause moves all;
+    ///  - Stardust advects at 1x FlowClock rate and compiles/runs live FLOW_SLOPE (swirl-only and slide-only);
+    ///  - SimplexBrush and CellBrush freeze under held _BrushTime while _Time.y runs and step smoothly at 100 days;
+    ///  - Stardust remains uncullable and attenuated under fog.
+    ///
+    /// Dispatches compute and renders in PlayMode, so run WITHOUT -nographics and without -quit:
     ///   Unity -batchmode -projectPath &lt;repo&gt; -executeMethod Aetheria.EditorTools.FlowFieldSceneVerify.Run -logFile &lt;path&gt;
-    /// Do not pass -quit: Run exits the Editor itself, 0 on success and 1 on any failure.
     /// </summary>
+    [InitializeOnLoad]
     public static class FlowFieldSceneVerify
     {
         const string Tag = "[FlowFieldSceneVerify]";
+        const string Flag = "FlowFieldSceneVerify.running";
+        const double Budget = 540;
+        const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        static readonly Stack<IEnumerator> Steps = new Stack<IEnumerator>();
         static bool _ok = true;
+        static double _started;
+
+        static FlowFieldSceneVerify()
+        {
+            if (SessionState.GetBool(Flag, false)) EditorApplication.playModeStateChanged += OnPlayMode;
+        }
 
         static void OnLog(string message, string stack, LogType type)
         {
             if ((type == LogType.Error || type == LogType.Exception || type == LogType.Assert) && !message.StartsWith(Tag))
-                Fail("logged-error", message.Split('\n')[0]);
+            {
+                if (message.Contains("TypeInitializationException") || message.Contains("GlobalKeyword") || stack.Contains("VolumeSampling"))
+                    Fail("scene-presenter-exception", message.Split('\n')[0]);
+                else
+                    Fail("logged-error", message.Split('\n')[0]);
+            }
         }
 
         static void Fail(string check, string detail)
@@ -51,102 +68,376 @@ namespace Aetheria.EditorTools
                 return;
             }
 
-            Application.logMessageReceived += OnLog;
             try
             {
-                // Before anything else touches the project's types: the scene constructs its MonoBehaviours here.
-                EditorSceneManager.OpenScene("Assets/Scenes/ARPG.unity", OpenSceneMode.Single);
-                Check();
-                Debug.Log(_ok ? $"{Tag} PASS" : $"{Tag} FAIL: see errors above");
+                EditorSceneManager.playModeStartScene = AssetDatabase.LoadAssetAtPath<SceneAsset>("Assets/Scenes/Main Menu.unity")
+                    ?? throw new InvalidOperationException("No Main Menu scene.");
+                SessionState.SetBool(Flag, true);
+                EditorApplication.EnterPlaymode();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"{Tag} FAIL exception: {e}");
+                SessionState.SetBool(Flag, false);
+                EditorSceneManager.playModeStartScene = null;
+                EditorApplication.Exit(1);
+            }
+        }
+
+        static void OnPlayMode(PlayModeStateChange change)
+        {
+            if (change != PlayModeStateChange.EnteredPlayMode) return;
+            _started = Time.realtimeSinceStartupAsDouble;
+            _ok = true;
+            Steps.Clear();
+            Application.logMessageReceived += OnLog;
+            Steps.Push(Play());
+            EditorApplication.update += Step;
+        }
+
+        static void Step()
+        {
+            try
+            {
+                if (Time.realtimeSinceStartupAsDouble - _started > Budget)
+                    throw new InvalidOperationException($"did not finish in {Budget} s");
+                while (Steps.Count > 0)
+                {
+                    var top = Steps.Peek();
+                    if (!top.MoveNext()) { Steps.Pop(); continue; }
+                    if (top.Current is IEnumerator nested) { Steps.Push(nested); continue; }
+                    return;
+                }
+                Finish();
             }
             catch (Exception e)
             {
                 Debug.LogError($"{Tag} FAIL exception: {e}");
                 _ok = false;
+                Finish();
             }
-            finally
-            {
-                Application.logMessageReceived -= OnLog;
-            }
+        }
+
+        static void Finish()
+        {
+            EditorApplication.update -= Step;
+            Application.logMessageReceived -= OnLog;
+            SessionState.SetBool(Flag, false);
+            EditorSceneManager.playModeStartScene = null;
+            Debug.Log(_ok ? $"{Tag} PASS" : $"{Tag} FAIL: see errors above");
             EditorApplication.Exit(_ok ? 0 : 1);
         }
 
-        static void Check()
+        static IEnumerator Play()
         {
-            var settings = AssetDatabase.LoadAssetAtPath<GameSettings>("Assets/Resources/Settings.asset")
-                ?? throw new InvalidOperationException("No Settings.asset.");
-            var agm = UnityEngine.Object.FindObjectsByType<ActionGameManager>(FindObjectsInactive.Include, FindObjectsSortMode.None).FirstOrDefault();
-            var volume = UnityEngine.Object.FindObjectsByType<VolumeSampling>(FindObjectsInactive.Include, FindObjectsSortMode.None).FirstOrDefault();
-            var dust = UnityEngine.Object.FindObjectsByType<Stardust>(FindObjectsInactive.Include, FindObjectsSortMode.None).FirstOrDefault();
-            if (agm == null || volume == null || dust == null)
+            MainMenu menu = null;
+            while (!(menu = UnityEngine.Object.FindFirstObjectByType<MainMenu>())) yield return null;
+            for (var i = 0; i < 30; i++) yield return null;
+
+            var scenario = Scenarios.Tests.First(s => s.Id == "duel");
+            Debug.Log($"{Tag} launching {scenario.Name} ({Screen.width}x{Screen.height}, {SystemInfo.graphicsDeviceName})");
+            menu.Launch(scenario);
+
+            ActionGameManager agm = null;
+            VolumeSampling volume = null;
+            Stardust dust = null;
+            while (!((agm = ActionGameManager.Instance) && agm.CurrentEntity != null && ActionGameManager.RunLive &&
+                     (volume = UnityEngine.Object.FindFirstObjectByType<VolumeSampling>()) &&
+                     (dust = UnityEngine.Object.FindFirstObjectByType<Stardust>())))
+                yield return null;
+            for (var i = 0; i < 20; i++) yield return null;
+
+            var zone = agm.Zone;
+            if (zone == null) { Fail("scene-objects", "ActionGameManager.Zone is null in PlayMode"); yield break; }
+
+            // Surface Displacement camera must match Volumetric.cginc:getUV (-X right, -Z up).
+            if (volume.GridCamera == null)
+                Fail("scene-camera", "VolumeSampling.GridCamera is null");
+            else
             {
-                Fail("scene-objects", $"ARPG.unity has ActionGameManager={agm != null}, VolumeSampling={volume != null}, Stardust={dust != null}");
-                return;
+                var rot = volume.GridCamera.transform.rotation;
+                if (Quaternion.Angle(rot, Quaternion.Euler(90f, 180f, 0f)) > 1e-2f ||
+                    Vector3.Dot(volume.GridCamera.transform.right, Vector3.left) < 0.999f ||
+                    Vector3.Dot(volume.GridCamera.transform.up, Vector3.back) < 0.999f)
+                    Fail("scene-camera", $"Surface Displacement camera rotation {rot.eulerAngles} does not match Euler(90, 180, 0)");
             }
 
-            // Every flow term live, so FLOW_SLOPE is on; and the same flow with every amplitude zero.
+            CheckCloudKeywords();
+
+            var originalFlow = zone.Settings.Flow;
             var on = new FlowSettings
             {
                 GlobalScale = 512f, GlobalAmplitude = 15f, GlobalScrollSpeed = .025f, Period = 8f, SlopeAmplitude = 3f, SwirlAmplitude = 5f
             };
             var off = new FlowSettings { GlobalScale = on.GlobalScale, GlobalScrollSpeed = on.GlobalScrollSpeed, Period = on.Period };
-            var work = Path.Combine(Path.GetTempPath(), "flow-scene-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(work);
+            var bufferField = typeof(Stardust).GetField("_particlesBuffer", Any);
+            var pausedField = typeof(ActionGameManager).GetField("_paused", Any);
+            var toggleMenu = typeof(ActionGameManager).GetMethod("ToggleFullscreenMenu", Any);
+
             try
             {
-                var zone = FlowFieldParityVerify.BuildZone(settings, work, on, 86400.0 * 3 + 12.3);
-                typeof(ActionGameManager).GetProperty("Instance").GetSetMethod(true).Invoke(null, new object[] { agm });
-                typeof(ActionGameManager).GetProperty("Zone").GetSetMethod(true).Invoke(agm, new object[] { zone });
-                if (agm.Settings == null) agm.Settings = settings;
+                zone.Settings.Flow = on;
+                yield return null;
 
-                Call(volume, "Start");
-                Call(volume, "Update");
                 if (!Shader.IsKeywordEnabled("FLOW_GLOBAL")) Fail("scene-keywords", "FLOW_GLOBAL is not enabled after VolumeSampling.Update");
                 if (!Shader.IsKeywordEnabled("FLOW_SLOPE")) Fail("scene-keywords", "FLOW_SLOPE is not enabled after VolumeSampling.Update");
                 if (Shader.GetGlobalFloat("_FlowAmplitude") != on.GlobalAmplitude)
-                    Fail("scene-amplitude", $"_FlowAmplitude is {Shader.GetGlobalFloat("_FlowAmplitude")}, the zone's flow has {on.GlobalAmplitude}");
+                    Fail("scene-amplitude", $"_FlowAmplitude is {Shader.GetGlobalFloat("_FlowAmplitude")}, zone has {on.GlobalAmplitude}");
+                var expectedScroll = FlowField.Scroll(on, VolumeSampling.FlowClock);
                 var scroll = Shader.GetGlobalVector("_FlowScroll");
-                if (scroll.x != zone.FlowScroll.x || scroll.y != zone.FlowScroll.y)
-                    Fail("scene-scroll", $"_FlowScroll ({scroll.x}, {scroll.y}) is not the zone's ({zone.FlowScroll.x}, {zone.FlowScroll.y})");
-                var noiseTime = Shader.GetGlobalFloat("_NebulaNoiseTime");
-                if (noiseTime != (float) zone.ExactTime)
-                    Fail("scene-noise-clock", $"_NebulaNoiseTime is {noiseTime}, the zone's time is {(float) zone.ExactTime}");
+                if (Mathf.Abs(scroll.x - expectedScroll.x) > 1e-5f || Mathf.Abs(scroll.y - expectedScroll.y) > 1e-5f)
+                    Fail("scene-scroll", $"_FlowScroll ({scroll.x}, {scroll.y}) != expected ({expectedScroll.x}, {expectedScroll.y})");
+                var expectedNoise = FlowField.NoisePhase(VolumeSampling.FlowClock, agm.CurrentEnvironment.Noise.Speed);
+                var noisePhase = Shader.GetGlobalFloat("_NebulaNoisePhase");
+                if (Mathf.Abs(noisePhase - expectedNoise) > 1e-5f)
+                    Fail("scene-noise-clock", $"_NebulaNoisePhase {noisePhase} != expected {expectedNoise}");
 
-                CheckCloudKeywords();
+                // Pause via the real game menu toggle and verify everything freezes across real Play frames.
+                toggleMenu.Invoke(agm, new object[] { agm.MainMenu.gameObject });
+                if (!(bool) pausedField.GetValue(agm)) Fail("scene-pause", "ToggleFullscreenMenu did not set _paused");
+                yield return null;
+                yield return null;
 
-                // Stardust follows the flow through its own dispatch: the particle buffer read back each frame.
-                Call(dust, "Start");
-                var bufferField = typeof(Stardust).GetField("_particlesBuffer", BindingFlags.NonPublic | BindingFlags.Instance);
-                float[] Frame()
-                {
-                    Call(dust, "Update");
-                    var buffer = (ComputeBuffer) bufferField.GetValue(dust);
-                    var data = new float[buffer.count * 7];
-                    buffer.GetData(data);
-                    return data;
-                }
-                var flowing = Frame();
-                VolumeSampling.LowerFlow(off, VolumeSampling.FlowClock);
-                var still = Frame();
-                if (Differing(flowing, still) == 0) Fail("scene-stardust", "the particle buffer is the same with the zone's flow and with no flow");
+                var clock0 = VolumeSampling.FlowClock;
+                var scroll0 = Shader.GetGlobalVector("_FlowScroll");
+                var cycle0 = Shader.GetGlobalFloat("_FlowCycle");
+                var noise0 = Shader.GetGlobalFloat("_NebulaNoisePhase");
+                var brush0 = Shader.GetGlobalVector("_BrushTime");
+                var patch0 = ReadRT(volume.NebulaPatchHeight);
+                var surface0 = ReadRT(volume.NebulaSurfaceHeight);
+                var dust0 = ReadParticles(dust, bufferField);
+                var level0 = Time.timeSinceLevelLoad;
 
-                // A paused zone freezes the particles and the nebula noise clock; a running one moves both.
-                Call(volume, "Update");
-                zone.Update(0f);
-                Call(volume, "Update");
-                if (Differing(flowing, Frame()) != 0) Fail("scene-stardust-pause", "the particle buffer moved while the zone was paused");
-                if (Shader.GetGlobalFloat("_NebulaNoiseTime") != noiseTime) Fail("scene-noise-clock", "_NebulaNoiseTime moved while the zone was paused");
-                zone.Update(.05f);
-                Call(volume, "Update");
-                if (Differing(flowing, Frame()) == 0) Fail("scene-stardust-run", "the particle buffer did not move while the zone ran");
-                if (Shader.GetGlobalFloat("_NebulaNoiseTime") == noiseTime) Fail("scene-noise-clock", "_NebulaNoiseTime did not move while the zone ran");
+                for (var i = 0; i < 15; i++) yield return null;
+                if (Time.timeSinceLevelLoad <= level0 + 0.02f)
+                    Fail("scene-time-guard", "Unity level time did not advance across paused frames");
 
+                if (VolumeSampling.FlowClock != clock0) Fail("scene-pause-clock", $"FlowClock moved while paused: {clock0} -> {VolumeSampling.FlowClock}");
+                if (Shader.GetGlobalVector("_FlowScroll") != scroll0) Fail("scene-flow-clock", "_FlowScroll moved while paused");
+                if (Shader.GetGlobalFloat("_FlowCycle") != cycle0) Fail("scene-flow-clock", "_FlowCycle moved while paused");
+                if (Shader.GetGlobalFloat("_NebulaNoisePhase") != noise0) Fail("scene-noise-clock", "_NebulaNoisePhase moved while paused");
+                if (Shader.GetGlobalVector("_BrushTime") != brush0) Fail("scene-brush-clock", "_BrushTime moved while paused");
+                if (Differing(patch0, ReadRT(volume.NebulaPatchHeight), 0f) != 0)
+                    Fail("scene-patch-pause", "Fog Patch Displacement RT changed while paused");
+                if (Differing(surface0, ReadRT(volume.NebulaSurfaceHeight), 0f) != 0)
+                    Fail("scene-surface-pause", "Fog Surface Displacement RT changed while paused");
+                if (Differing(dust0, ReadParticles(dust, bufferField), 0f) != 0)
+                    Fail("scene-stardust-pause", "Stardust particle buffer changed while paused");
+
+                // Unpause via the real game menu toggle and verify all clocks, RTs, and Stardust advance.
+                toggleMenu.Invoke(agm, new object[] { agm.MainMenu.gameObject });
+                if ((bool) pausedField.GetValue(agm)) Fail("scene-pause", "ToggleFullscreenMenu did not clear _paused");
+                for (var i = 0; i < 25; i++) yield return null;
+
+                if (VolumeSampling.FlowClock <= clock0) Fail("scene-flow-clock-run", "FlowClock did not advance after unpause");
+                if (Shader.GetGlobalVector("_FlowScroll") == scroll0) Fail("scene-scroll-run", "_FlowScroll did not advance after unpause");
+                if (Shader.GetGlobalFloat("_FlowCycle") == cycle0) Fail("scene-cycle-run", "_FlowCycle did not advance after unpause");
+                if (Shader.GetGlobalFloat("_NebulaNoisePhase") == noise0) Fail("scene-noise-run", "_NebulaNoisePhase did not advance after unpause");
+                if (Shader.GetGlobalVector("_BrushTime") == brush0) Fail("scene-brush-run", "_BrushTime did not advance after unpause");
+                if (Differing(patch0, ReadRT(volume.NebulaPatchHeight), 1e-4f) == 0)
+                    Fail("scene-patch-run", "Fog Patch Displacement RT did not advance after unpause");
+                if (Differing(surface0, ReadRT(volume.NebulaSurfaceHeight), 0f) == 0)
+                    Fail("scene-surface-run", "Fog Surface Displacement RT did not advance after unpause");
+                if (Differing(dust0, ReadParticles(dust, bufferField), 1e-4f) == 0)
+                    Fail("scene-stardust-run", "Stardust particle buffer did not advance after unpause");
+
+                // Pause again for controlled Stardust slope, 1x advection rate, and brush 100-day checks.
+                toggleMenu.Invoke(agm, new object[] { agm.MainMenu.gameObject });
+                yield return null;
+
+                CheckStardustFlowAndSlope(dust, bufferField, on, off);
+                CheckStardustRate(agm, zone, volume, dust, bufferField);
+                yield return CheckBrushes();
                 CheckStardustUncullable(dust, bufferField);
                 CheckStardustUnderFog(dust, bufferField);
             }
             finally
             {
-                try { Directory.Delete(work, true); } catch { }
+                zone.Settings.Flow = originalFlow;
+            }
+        }
+
+        static void CheckStardustFlowAndSlope(Stardust dust, FieldInfo bufferField, FlowSettings on, FlowSettings off)
+        {
+            float[] DispatchWith(FlowSettings flow)
+            {
+                VolumeSampling.LowerFlow(flow, VolumeSampling.FlowClock);
+                Call(dust, "Update");
+                return ReadParticles(dust, bufferField);
+            }
+
+            var still = DispatchWith(off);
+            var flowing = DispatchWith(on);
+            if (Differing(flowing, still, 1e-4f) == 0)
+                Fail("scene-stardust", "Stardust particle buffer is the same with global flow on and off");
+
+            var swirlOnly = new FlowSettings { GlobalScale = 512f, GlobalAmplitude = 0f, GlobalScrollSpeed = 0f, Period = 8f, SlopeAmplitude = 0f, SwirlAmplitude = 5f };
+            var slideOnly = new FlowSettings { GlobalScale = 512f, GlobalAmplitude = 0f, GlobalScrollSpeed = 0f, Period = 8f, SlopeAmplitude = 3f, SwirlAmplitude = 0f };
+            var swirl = DispatchWith(swirlOnly);
+            var slide = DispatchWith(slideOnly);
+            if (Differing(swirl, still, 1e-4f) == 0)
+                Fail("scene-stardust-slope", "Stardust.compute FLOW_SLOPE swirl-only moved no particles");
+            if (Differing(slide, still, 1e-4f) == 0)
+                Fail("scene-stardust-slope", "Stardust.compute FLOW_SLOPE slide-only moved no particles");
+            if (Differing(swirl, slide, 1e-4f) == 0)
+                Fail("scene-stardust-slope", "Stardust.compute FLOW_SLOPE swirl-only and slide-only produced identical buffers");
+        }
+
+        // With GlobalScrollSpeed = 0 and Slope = 0, flowVec at each slot is constant in time; stepping the zone by dt
+        // advects every non-wrapping particle by -flowVec * dt (1x FlowClock rate).
+        static void CheckStardustRate(ActionGameManager agm, Zone zone, VolumeSampling volume, Stardust dust, FieldInfo bufferField)
+        {
+            var steady = new FlowSettings
+            {
+                GlobalScale = 512f, GlobalAmplitude = 15f, GlobalScrollSpeed = 0f, Period = dust.Period, SlopeAmplitude = 0f, SwirlAmplitude = 0f
+            };
+            zone.Settings.Flow = steady;
+            Call(volume, "Update");
+            var t0 = VolumeSampling.FlowClock;
+            Call(dust, "Update");
+            var p0 = ReadParticles(dust, bufferField);
+
+            const float step = 0.02f;
+            zone.Update(step);
+            Call(volume, "Update");
+            var dt = (float) (VolumeSampling.FlowClock - t0);
+            Call(dust, "Update");
+            var p1 = ReadParticles(dust, bufferField);
+
+            var ratios = new List<float>();
+            var count = p0.Length / 7;
+            for (var i = 0; i < count; i += 8)
+            {
+                var pos0 = new Vector3(p0[i * 7 + 0], p0[i * 7 + 1], p0[i * 7 + 2]);
+                var pos1 = new Vector3(p1[i * 7 + 0], p1[i * 7 + 1], p1[i * 7 + 2]);
+                var dp = pos1 - pos0;
+                var f = FlowField.Global(steady, new CultMath.float3(pos0.x, pos0.y, pos0.z), CultMath.float2.zero);
+                var expected = new Vector3(f.x, f.y, f.z);
+                if (expected.magnitude < 2f) continue;
+                // Ignore particles that wrapped frac(phase + r) across 1 -> 0 (those jump opposite to -flowVec).
+                if (Vector3.Dot(dp, -expected) <= 0f) continue;
+                var ratio = dp.magnitude / (expected.magnitude * dt);
+                if (ratio < 3f) ratios.Add(ratio);
+            }
+            if (ratios.Count < 100)
+            {
+                Fail("scene-stardust-rate", $"only {ratios.Count} non-wrapping particles sampled for advection rate");
+                return;
+            }
+            ratios.Sort();
+            var median = ratios[ratios.Count / 2];
+            Debug.Log($"{Tag} stardust advection rate median={median:F4} (samples={ratios.Count})");
+            if (Mathf.Abs(median - 1f) > 0.05f)
+                Fail("scene-stardust-rate", $"Stardust advection rate {median:F4} != 1.0");
+        }
+
+        static IEnumerator CheckBrushes()
+        {
+            var simplexMat = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Brushes/Sector Waves Small.mat")
+                ?? throw new InvalidOperationException("No Sector Waves Small.mat");
+            var cellMat = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Brushes/Sector Patch Depth Large.mat")
+                ?? throw new InvalidOperationException("No Sector Patch Depth Large.mat");
+
+            const int size = 128;
+            var rt = RenderTexture.GetTemporary(size, size, 0, RenderTextureFormat.ARGBHalf);
+            var camGo = new GameObject("Brush Verify Camera");
+            var quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            var renderer = quad.GetComponent<MeshRenderer>();
+            UnityEngine.Object.DestroyImmediate(quad.GetComponent<Collider>());
+            const int layer = 30;
+            quad.layer = layer;
+            quad.transform.SetPositionAndRotation(Vector3.zero, Quaternion.Euler(90f, 0f, 0f));
+            quad.transform.localScale = new Vector3(1000f, 1000f, 1f);
+
+            var cam = camGo.AddComponent<Camera>();
+            cam.orthographic = true;
+            cam.orthographicSize = 500f;
+            cam.aspect = 1f;
+            cam.nearClipPlane = 0.3f;
+            cam.farClipPlane = 100f;
+            cam.cullingMask = 1 << layer;
+            cam.clearFlags = CameraClearFlags.SolidColor;
+            cam.backgroundColor = Color.black;
+            cam.allowHDR = true;
+            cam.targetTexture = rt;
+            camGo.transform.SetPositionAndRotation(new Vector3(0f, 10f, 0f), Quaternion.Euler(90f, 0f, 0f));
+
+            float[] RenderBrush(Material mat, double clock)
+            {
+                VolumeSampling.LowerBrushTime(clock);
+                renderer.sharedMaterial = mat;
+                cam.Render();
+                return ReadRT(rt);
+            }
+
+            try
+            {
+                // Held _BrushTime while real PlayMode frames advance _Time.y: neither brush may move.
+                var simplexHeld0 = RenderBrush(simplexMat, 10.0);
+                var cellHeld0 = RenderBrush(cellMat, 10.0);
+                for (var i = 0; i < 4; i++) yield return null;
+                var simplexHeld1 = RenderBrush(simplexMat, 10.0);
+                var cellHeld1 = RenderBrush(cellMat, 10.0);
+                if (Differing(simplexHeld0, simplexHeld1, 0f) != 0)
+                    Fail("scene-simplex-brush-pause", "SimplexBrush changed under held _BrushTime while _Time.y advanced");
+                if (Differing(cellHeld0, cellHeld1, 0f) != 0)
+                    Fail("scene-cell-brush-pause", "CellBrush changed under held _BrushTime while _Time.y advanced");
+
+                // At 100 days (8640000.3 s), a 0.05 s step must advance both brushes (a float clock loses 0.05 s there).
+                var s100a = RenderBrush(simplexMat, 8640000.3);
+                var s100b = RenderBrush(simplexMat, 8640000.3 + 0.05);
+                if (Differing(s100a, s100b, 1e-4f) < 100)
+                    Fail("scene-simplex-brush-100d", "SimplexBrush failed to step cleanly at 100 days");
+
+                var c100a = RenderBrush(cellMat, 8640000.3);
+                var c100b = RenderBrush(cellMat, 8640000.3 + 0.05);
+                if (Differing(c100a, c100b, 1e-4f) < 100)
+                    Fail("scene-cell-brush-100d", "CellBrush failed to step cleanly at 100 days");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(quad);
+                UnityEngine.Object.DestroyImmediate(camGo);
+                RenderTexture.ReleaseTemporary(rt);
+            }
+        }
+
+        static float[] ReadParticles(Stardust dust, FieldInfo bufferField)
+        {
+            var buffer = (ComputeBuffer) bufferField.GetValue(dust);
+            var data = new float[buffer.count * 7];
+            buffer.GetData(data);
+            return data;
+        }
+
+        static float[] ReadRT(RenderTexture rt)
+        {
+            var previous = RenderTexture.active;
+            RenderTexture.active = rt;
+            try
+            {
+                if (rt.format == RenderTextureFormat.RFloat)
+                {
+                    var tex = new Texture2D(rt.width, rt.height, TextureFormat.RFloat, false);
+                    tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+                    tex.Apply();
+                    var data = tex.GetPixelData<float>(0).ToArray();
+                    UnityEngine.Object.DestroyImmediate(tex);
+                    return data;
+                }
+                else
+                {
+                    var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAHalf, false);
+                    tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+                    tex.Apply();
+                    var data = tex.GetPixels().Select(p => p.r).ToArray();
+                    UnityEngine.Object.DestroyImmediate(tex);
+                    return data;
+                }
+            }
+            finally
+            {
+                RenderTexture.active = previous;
             }
         }
 
@@ -247,7 +538,7 @@ namespace Aetheria.EditorTools
             var readback = new Texture2D(Size, Size, TextureFormat.RGBAHalf, false);
             var previous = RenderTexture.active;
             var effects = camera.GetComponents<MonoBehaviour>().Where(behaviour => behaviour.enabled).ToArray();
-            var fields = new System.Collections.Generic.List<Texture2D>();
+            var fields = new List<Texture2D>();
             GameObject floor = null;
             float[] Render(bool fog, float size)
             {
@@ -333,7 +624,7 @@ namespace Aetheria.EditorTools
             }
         }
 
-        static Texture2D Uniform(TextureFormat format, Color colour, System.Collections.Generic.List<Texture2D> owner)
+        static Texture2D Uniform(TextureFormat format, Color colour, List<Texture2D> owner)
         {
             var texture = new Texture2D(1, 1, format, false) { wrapMode = TextureWrapMode.Clamp };
             texture.SetPixel(0, 0, colour);
@@ -369,18 +660,18 @@ namespace Aetheria.EditorTools
                 if (!keywords.Contains(name)) Fail("scene-cloud-keywords", $"CloudShader pass 0 does not carry {name}");
         }
 
-        static int Differing(float[] a, float[] b)
+        static int Differing(float[] a, float[] b, float tolerance)
         {
             var count = 0;
             for (var i = 0; i < a.Length; i++)
-                if (Math.Abs(a[i] - b[i]) > 1e-4f) count++;
+                if (Math.Abs(a[i] - b[i]) > tolerance) count++;
             return count;
         }
 
         // The presenters' own Start and Update, as the game calls them; an exception is a failure that names the type.
         static void Call(object target, string method)
         {
-            var info = target.GetType().GetMethod(method, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            var info = target.GetType().GetMethod(method, Any);
             if (info == null) { Fail("scene-presenter-exception", $"{target.GetType().Name}.{method} not found"); return; }
             try { info.Invoke(target, null); }
             catch (TargetInvocationException e)
