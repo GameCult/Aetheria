@@ -28,7 +28,6 @@ uniform half _NebulaFillDensity,
             _NebulaNoiseScale,
             _NebulaNoiseExponent,
             _NebulaNoiseAmplitude,
-            _NebulaNoiseSpeed,
             _NebulaNoiseSlopeExponent,
             _FlowScale,
             _FlowAmplitude,
@@ -42,8 +41,8 @@ uniform half _NebulaFillDensity,
             _DynamicIntensity,
             _DynamicSkyBoost;
 float2 _FlowScroll;
-// The flow clock (zone time, VolumeSampling.FlowClock): the nebula noise evolves on it, never on _Time.
-float _NebulaNoiseTime;
+// Pre-folded phase [0, 25) from FlowField.NoisePhase(clock, speed): nebula noise evolves on the flow clock, never on _Time.
+float _NebulaNoisePhase;
 
 inline float tri(in float x){return abs(frac(x)-.5);}
 inline float3 tri3(in float3 p){return float3( tri(p.z+tri(p.y*1.)), tri(p.z+tri(p.x*1.)), tri(p.y+tri(p.x*1.)));}
@@ -56,7 +55,7 @@ float triNoise3d(in float3 p)
     for (float i=0.; i<=1.; i++ )
     {
         float3 dg = tri3(bp * 2.);
-        p += dg + _NebulaNoiseTime * _NebulaNoiseSpeed;
+        p += dg + _NebulaNoisePhase;
 
         bp *= 1.8;
         z *= 1.5;
@@ -109,16 +108,16 @@ float cloudDensity(float3 pos, float surfaceDisp)
 float2 gravGradient (float2 uv)
 {
     return float2(
-        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x + _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r -
-        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x - _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r,
-        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x, uv.y + _NebulaSurfaceHeight_TexelSize.y, 0, 0)).r -
-        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x, uv.y - _NebulaSurfaceHeight_TexelSize.y, 0, 0)).r
+        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x - _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r -
+        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x + _NebulaSurfaceHeight_TexelSize.x, uv.y, 0, 0)).r,
+        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x, uv.y - _NebulaSurfaceHeight_TexelSize.y, 0, 0)).r -
+        tex2Dlod(_NebulaSurfaceHeight, float4(uv.x, uv.y + _NebulaSurfaceHeight_TexelSize.y, 0, 0)).r
     );
 }
 
 float3 gravNormal (float2 grad)
 {
-    float3 normal = float3(-grad.x, _NebulaSurfaceHeight_TexelSize.x*2*_GridTransform.z, -grad.y);
+    float3 normal = float3(grad.x, _NebulaSurfaceHeight_TexelSize.x*2*_GridTransform.z, grad.y);
     return normalize(normal);
 }
 

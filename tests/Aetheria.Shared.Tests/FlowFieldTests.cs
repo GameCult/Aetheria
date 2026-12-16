@@ -56,7 +56,8 @@ public sealed class FlowFieldTests : IDisposable
 
     private static readonly float3[] Probes =
     {
-        new float3(0, 0, 0), new float3(37.5f, 12f, -80.25f), new float3(-410f, -30f, 125f),
+        new float3(0, 0, 0), new float3(11f, 7f, -19f), new float3(-23f, -5f, 17f),
+        new float3(37.5f, 12f, -80.25f), new float3(-410f, -30f, 125f),
         new float3(1234f, 50f, 987f), new float3(-2501f, 7f, -3333f), new float3(9000f, 90f, -4000f)
     };
 
@@ -329,17 +330,91 @@ public sealed class FlowFieldTests : IDisposable
     [Fact]
     public void PhasesAreStrictlyBelowOne()
     {
-        // A phase just below an integer rounds to 1f in a float cast; the contract is [0, 1), so it reads 0 instead
-        // (1 is 0 modulo 1: the flow there is the flow at 0).
+        // A phase just below an integer rounds to 1f in a float cast; the contract is [0, 1) (and [0, 25) for
+        // NoisePhase), so it reads exact 0f instead (1 is 0 modulo 1: the flow there is the flow at 0).
         var f = Flow();
         double speed = f.GlobalScrollSpeed, golden = 1.61803398875f;
         foreach (var gap in new[] { 1e-9, 1e-12 })
         {
             var first = FlowField.Scroll(f, (1.0 - gap) / speed);
             var second = FlowField.Scroll(f, (2.0 - gap) / (speed * golden));
-            Assert.InRange(first.x, 0f, .9999999f);
-            Assert.InRange(second.y, 0f, .9999999f);
-            Assert.InRange(FlowField.Cycle(8.0 * (1.0 - gap), 8f), 0f, .9999999f);
+            Assert.Equal(0f, first.x);
+            Assert.Equal(0f, second.y);
+            Assert.Equal(0f, FlowField.Cycle(8.0 * (1.0 - gap), 8f));
+            Assert.Equal(0f, FlowField.NoisePhase(25.0 * (1.0 - gap), 1f));
+        }
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(100)]
+    public void NoisePhaseKeepsAdvancingAtDays(int days)
+    {
+        const double dt = 1.0 / 60.0;
+        foreach (var speed in new[] { .2f, 1f })
+        {
+            var time = days * 86400.0 + .1;
+            var previous = FlowField.NoisePhase(time, speed);
+            for (var step = 0; step < 30; step++)
+            {
+                time += dt;
+                var now = FlowField.NoisePhase(time, speed);
+                Assert.InRange(now, 0f, FlowField.NoisePhasePeriod);
+                Assert.True(now < FlowField.NoisePhasePeriod);
+                var advance = now - previous;
+                if (advance < -FlowField.NoisePhasePeriod * .5f) advance += FlowField.NoisePhasePeriod;
+                Assert.InRange((double) advance, speed * dt - 1e-4, speed * dt + 1e-4);
+                previous = now;
+            }
+        }
+    }
+
+    [Fact]
+    public void NoisePhaseZeroSpeedIsAlwaysZero()
+    {
+        foreach (var t in new[] { 0.0, 3.1, 86400.0, 8640000.3 })
+            Assert.Equal(0f, FlowField.NoisePhase(t, 0f));
+    }
+
+    private static double DoubleTriNoise3d(float3 p, double phase)
+    {
+        double z = 1.4, rz = 0.001;
+        double px = p.x, py = p.y, pz = p.z;
+        double bx = px, by = py, bz = pz;
+        for (var i = 0; i <= 1; i++)
+        {
+            var dgx = OTri(bz * 2.0 + OTri(by * 2.0));
+            var dgy = OTri(bz * 2.0 + OTri(bx * 2.0));
+            var dgz = OTri(by * 2.0 + OTri(bx * 2.0));
+            px = (px + dgx + phase) * 1.2;
+            py = (py + dgy + phase) * 1.2;
+            pz = (pz + dgz + phase) * 1.2;
+            bx = bx * 1.8 + 0.14;
+            by = by * 1.8 + 0.14;
+            bz = bz * 1.8 + 0.14;
+            z *= 1.5;
+            rz += OTri(pz + OTri(px + OTri(py))) / z;
+        }
+        return rz;
+    }
+
+    [Fact]
+    public void DoubleTriNoise3dHasExactPeriod25AndMatchesFoldedPhase()
+    {
+        foreach (var p in OffOrigin)
+        {
+            var scaled = p / 512f;
+            foreach (var basePhase in new[] { 0.0, 3.7, 24.99 })
+                Assert.Equal(DoubleTriNoise3d(scaled, basePhase), DoubleTriNoise3d(scaled, basePhase + 25.0), 12);
+
+            foreach (var speed in new[] { .2f, 1f })
+            foreach (var t in new[] { 0.0, 3.1, 24.99 / speed, 25.0 / speed, 25.01 / speed, 864000.3, 8640000.3 })
+            {
+                var folded = FlowField.NoisePhase(t, speed);
+                var fromFolded = DoubleTriNoise3d(scaled, folded);
+                var unfolded = DoubleTriNoise3d(scaled, (double) speed * t);
+                Assert.True(Math.Abs(fromFolded - unfolded) < 1e-4, $"speed={speed} t={t} p={p}: folded={fromFolded} unfolded={unfolded}");
+            }
         }
     }
 }

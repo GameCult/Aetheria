@@ -40,17 +40,25 @@ public class VolumeSampling : MonoBehaviour
 
     void Update()
     {
-        if(_gridTransform==null)
-            _gridTransform = GridCamera?.transform;
+        if (_gridTransform == null)
+            _gridTransform = GridCamera != null ? GridCamera.transform : null;
         // Shader needs to know the position and scale of cameras used to render input textures
-        if(GridCamera != null)
-            Shader.SetGlobalVector("_GridTransform", new Vector4(_gridTransform.position.x,_gridTransform.position.z,GridCamera.orthographicSize*2));
+        if (GridCamera != null)
+            Shader.SetGlobalVector("_GridTransform", new Vector4(_gridTransform.position.x, _gridTransform.position.z, GridCamera.orthographicSize * 2));
 
-        var environment = ActionGameManager.Instance?.CurrentEnvironment ?? Settings.DefaultEnvironment;
+        var environment = ActionGameManager.Instance?.CurrentEnvironment ?? Settings?.DefaultEnvironment;
         var clock = FlowClock;
-
-        if (GridMesh != null)
+        LowerBrushTime(clock);
+        if (environment == null)
         {
+            var flow = ActionGameManager.Instance?.Zone?.Settings.Flow ?? Settings?.PlanetSettings?.Flow;
+            if (flow != null) LowerFlow(flow, clock);
+            return;
+        }
+
+        if (GridMesh != null && _gridTransform != null && GridCamera != null)
+        {
+            _gridMeshRenderer ??= GridMesh.GetComponent<MeshRenderer>();
             GridMesh.gameObject.SetActive(environment.Grid.Enabled);
             _gridMeshRenderer.bounds = new Bounds(
                 new Vector3(_gridTransform.position.x, environment.Grid.Offset, _gridTransform.position.z),
@@ -83,16 +91,10 @@ public class VolumeSampling : MonoBehaviour
         Shader.SetGlobalFloat("_DynamicLodLow", environment.Lighting.DynamicLodLow);
         Shader.SetGlobalFloat("_DynamicIntensity", environment.Lighting.DynamicIntensity);
         
-        Shader.SetGlobalFloat("_NebulaNoiseScale", environment.Noise.Scale);
-        Shader.SetGlobalFloat("_NebulaNoiseExponent", environment.Noise.Exponent);
-        Shader.SetGlobalFloat("_NebulaNoiseAmplitude", environment.Noise.Amplitude);
-        Shader.SetGlobalFloat("_NebulaNoiseSpeed", environment.Noise.Speed);
-        // The noise the flow advects evolves on the flow's clock too: it pauses with the sim.
-        Shader.SetGlobalFloat("_NebulaNoiseTime", (float) clock);
-        Shader.SetGlobalFloat("_NebulaNoiseSlopeExponent", environment.Noise.SlopeExponent);
-        
+        LowerNoise(environment.Noise, clock);
+
         // The flow is the zone's: its settings and its time. Without a zone (menus) the same law runs on the presentation clock.
-        LowerFlow(ActionGameManager.Instance?.Zone?.Settings.Flow ?? Settings.PlanetSettings.Flow, clock);
+        LowerFlow(ActionGameManager.Instance?.Zone?.Settings.Flow ?? Settings?.PlanetSettings?.Flow ?? new FlowSettings(), clock);
         Shader.SetKeyword(_keywordNoiseSlope, environment.Noise.SlopeExponent != 0);
     }
 
@@ -130,5 +132,29 @@ public class VolumeSampling : MonoBehaviour
 
         Shader.SetKeyword(KeywordFlowGlobal, flow.GlobalAmplitude != 0);
         Shader.SetKeyword(KeywordFlowSlope, flow.SlopeAmplitude != 0 || flow.SwirlAmplitude != 0);
+    }
+
+    /// <summary>
+    /// Lowers the nebula noise settings and pre-folded [0, 25) phase from double zone/menu time so multi-day zones
+    /// advance without float clock precision loss.
+    /// </summary>
+    public static void LowerNoise(NoiseSettings noise, double flowClock)
+    {
+        if (noise == null) return;
+        Shader.SetGlobalFloat("_NebulaNoiseScale", noise.Scale);
+        Shader.SetGlobalFloat("_NebulaNoiseExponent", noise.Exponent);
+        Shader.SetGlobalFloat("_NebulaNoiseAmplitude", noise.Amplitude);
+        Shader.SetGlobalFloat("_NebulaNoiseSlopeExponent", noise.SlopeExponent);
+        Shader.SetGlobalFloat("_NebulaNoisePhase", FlowField.NoisePhase(flowClock, noise.Speed));
+    }
+
+    /// <summary>
+    /// Lowers the flow clock as a double-float pair (hi, lo, 0, 0) for BrushTime.cginc vertex-shader modular reduction.
+    /// </summary>
+    public static void LowerBrushTime(double flowClock)
+    {
+        var hi = (float) flowClock;
+        var lo = (float) (flowClock - hi);
+        Shader.SetGlobalVector("_BrushTime", new Vector4(hi, lo, 0f, 0f));
     }
 }

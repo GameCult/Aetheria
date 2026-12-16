@@ -31,6 +31,19 @@ public static class FlowField
         return phase < 1f ? phase : 0f;
     }
 
+    // Exact period of Volumetric.cginc's triNoise3d: iteration 0 shifts p by 1.2 * phase and iteration 1 by 2.64 * phase
+    // before tri(frac(...)); lcm(5, 25) = 25 makes both shifts exact integers (30 and 66).
+    public const float NoisePhasePeriod = 25f;
+
+    // Pre-folded noise phase in [0, 25) from double zone time so triNoise3d advances smoothly at 100+ days without float
+    // clock precision loss.
+    public static float NoisePhase(double zoneTime, float speed)
+    {
+        if (speed == 0f) return 0f;
+        var phase = (float) (frac((double) speed * zoneTime / NoisePhasePeriod) * NoisePhasePeriod);
+        return phase < NoisePhasePeriod ? phase : 0f;
+    }
+
     // The phase of a cycle of `period` seconds at zone time, in [0, 1). The nebula's flow-advected noise cycles and
     // Stardust's particle lifetimes take their phase from here, so drift follows sim time and stops with the sim.
     public static float Cycle(double zoneTime, float period) => period == 0f ? 0f : Phase(zoneTime / period);
@@ -47,9 +60,11 @@ public static class FlowField
     }
 
     // The slope term (Volumetric.cginc slopeFlow): swirl around and slide along the gravity gradient.
-    // `downhill` is the DOWNHILL gradient, -grad(height) in world xz. The shader's texel gradient is that same
-    // vector (getUV negates the world x and z axes), and Zone.GetNormal's xz is proportional to it.
-    // Skipped when both amplitudes are zero (the FLOW_SLOPE keyword), and zero for a zero gradient.
+    // `downhill` is the DOWNHILL gradient, +Force (or -grad(height)) in world xz. Because Surface Displacement cameras
+    // orient at Euler(90, 180, 0) and Volumetric.cginc:getUV negates world xz, gravGradient reverses its texel subtraction
+    // ((uv - texel) - (uv + texel)) to undo that 180-deg inversion and return world downhill (+Force/HeightExaggeration).
+    // Zone.GetNormal's xz is proportional to it. Skipped when both amplitudes are zero (the FLOW_SLOPE keyword), and zero
+    // for a zero gradient.
     public static float3 Slope(FlowSettings settings, float2 downhill)
     {
         if (settings.SlopeAmplitude == 0f && settings.SwirlAmplitude == 0f) return float3.zero;

@@ -22,10 +22,11 @@ Category {
 			CGPROGRAM
 			#pragma vertex vert
 			#pragma fragment frag
-			#pragma target 2.0
+			#pragma target 4.0
 
 			#include "UnityCG.cginc"
 			#include "Packages/org.gamecult.cultmath/Shaders/CultMath.hlsl"
+			#include "BrushTime.cginc"
 
 			float _Depth;
 			float _Power;
@@ -44,6 +45,7 @@ Category {
 				fixed4 color : COLOR;
 				float2 texcoord : TEXCOORD0;
 				float2 texcoord1 : TEXCOORD1;
+				float phase : TEXCOORD2;
 			};
 			
 			float4 _MainTex_ST;
@@ -55,6 +57,7 @@ Category {
 				o.color = v.color;
 				o.texcoord = v.texcoord;
 				o.texcoord1 = mul(unity_ObjectToWorld, v.vertex).xz;
+				o.phase = BrushPhase(_Speed, float2(867.0, 0.0));
 				return o;
 			}
 			
@@ -68,7 +71,7 @@ Category {
 			fixed4 frag (v2f i) : SV_Target
 			{
 				float dist = length(i.texcoord - float2(.5,.5));
-				return powerPulse(dist * 2,_Power) * (_Depth * abs(cultmath_snoise(float3(i.texcoord1.xy*_Frequency,_Time.y*_Speed)))+_Constant);
+				return powerPulse(dist * 2,_Power) * (_Depth * abs(cultmath_snoise(float3(i.texcoord1.xy*_Frequency,i.phase)))+_Constant);
 			}
 			ENDCG 
 		}
