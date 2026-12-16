@@ -222,14 +222,14 @@ public sealed partial class RunStartTests
         Assert.Contains(field, refusal.Message);
     }
 
-    // What a release build lists under New Game is the simulation alone (ruling ifl-wormhole-exit-standin): the demo run
-    // is reached through its exit, and the main galaxy is listed only in editor and development builds
-    // (MainMenu.ShowScenarios), with the demo and the test arenas.
+    // What a release build exposes under New Game is DemoTerminus directly with no scenario picker
+    // (ruling cut-t5-demo-terminus-in-modes), while the main galaxy and InfiniteFunLand sit in Development
+    // for editor and development builds alongside the test arenas.
     [Fact]
-    public void ReleaseBuildsListOnlyTheSimulation()
+    public void ReleaseBuildsListOnlyDemoTerminus()
     {
-        Assert.Equal(new[] { typeof(InfiniteFunLand) }, Scenarios.Modes.Select(scenario => scenario.GetType()));
-        Assert.Equal(new[] { typeof(MainGalaxy), typeof(DemoTerminus) }, Scenarios.Development.Select(scenario => scenario.GetType()));
+        Assert.Equal(new[] { typeof(DemoTerminus) }, Scenarios.Modes.Select(scenario => scenario.GetType()));
+        Assert.Equal(new[] { typeof(MainGalaxy), typeof(InfiniteFunLand) }, Scenarios.Development.Select(scenario => scenario.GetType()));
     }
 
     // The wide test cast at half influence is the galaxy it was before the prelude was retired: its cast, homes, entrance

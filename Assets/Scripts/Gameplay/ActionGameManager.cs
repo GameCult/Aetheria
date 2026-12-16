@@ -1424,11 +1424,11 @@ public class ActionGameManager : MonoBehaviour
     {
         UnbindEntity();
         CurrentEntity = null;
-        MainMenu.gameObject.SetActive(true);
         Menu.gameObject.SetActive(false);
         CurrentGalaxy = null;
         if (Simulation != null) DiscardSimulation();
         else RunSave.Clear(CultCache);
+        MainMenu.gameObject.SetActive(true);
         SavePlayerSettings();
     }
 
@@ -1473,9 +1473,7 @@ public class ActionGameManager : MonoBehaviour
                     HypothermiaPost.weight = 0;
                     SevereHypothermiaPost.weight = 0;
                     DeathPost.weight = 1;
-                    // Every run begins in the simulation (ruling terminus-boots-into-ifl), so death anywhere returns to it.
-                    // A New Game or Continue click during the fade has already launched; the scene reload ends the subscription.
-                    if (!MainMenu.Launching) MainMenu.Launch(Scenarios.Simulation);
+                    // EndRun() already cleared the run and surfaced MainMenu; death returns to MainMenu rather than launching IFL (ruling cut-t5-demo-terminus-in-modes).
                 })
             .AddTo(this);
     }
