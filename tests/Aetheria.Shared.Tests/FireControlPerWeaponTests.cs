@@ -86,7 +86,8 @@ public sealed class FireControlPerWeaponTests : IDisposable
         float range = 100f, float targetRange = 60f, float accuracy = 1f, float minHit = .2f, bool lockWeapon = false,
         bool turret = false, float energy = 0f, float heat = 0f, float visibility = 0f, int magazine = 0, bool singleAmmoBurst = false, bool decoy = false, bool charged = false, bool auto = false, float damage = 100f,
         float effective = float.PositiveInfinity, float damageAtMax = 0f, float velocity = 0f, float targetLayerHeight = 0f, int? crates = null, float reload = 1f,
-        float cooldown = 1f, int burstCount = 1, float burstTime = 0f, bool canFireEarly = true, float failureCharge = 0f, float failureDamage = 1f)
+        float cooldown = 1f, int burstCount = 1, float burstTime = 0f, bool canFireEarly = true, float failureCharge = 0f, float failureDamage = 1f,
+        float spread = 0f, float chargeTime = 1f, float chargeHeat = 5000f, float chargeDamageMul = 1f, float chargeHeatMul = 1f, float chargeSpreadMul = 1f, float chargeBurstMul = 1f, float chargeVisMul = 1f, float chargeVelMul = 1f)
     {
         mounts ??= new[] { (ItemRotation.None, 0f) };
         var hullData = new HullData
@@ -126,8 +127,11 @@ public sealed class FireControlPerWeaponTests : IDisposable
             behavior = new ChargedWeaponData
             {
                 Count = Constant(burstCount), BurstTime = Constant(burstTime), Cooldown = Constant(cooldown), SingleAmmoBurst = singleAmmoBurst,
-                ChargeTime = Constant(1), ChargeEnergy = Constant(0), ChargeHeat = Constant(5000), CanFireEarly = canFireEarly,
-                FailureCharge = failureCharge, FailureDamage = failureDamage
+                ChargeTime = Constant(chargeTime), ChargeEnergy = Constant(0), ChargeHeat = Constant(chargeHeat), CanFireEarly = canFireEarly,
+                FailureCharge = failureCharge, FailureDamage = failureDamage,
+                ChargeFiringDamageMultiplier = chargeDamageMul, ChargeFiringSpreadMultiplier = chargeSpreadMul,
+                ChargeFiringBurstCountMultiplier = chargeBurstMul, ChargeFiringVisibilityMultiplier = chargeVisMul,
+                ChargeFiringVelocityMultiplier = chargeVelMul, ChargeFiringHeatMultiplier = chargeHeatMul
             };
         else if (auto)
             behavior = new AutoWeaponData { Count = Constant(burstCount), BurstTime = Constant(burstTime), Cooldown = Constant(cooldown), SingleAmmoBurst = singleAmmoBurst };
@@ -139,7 +143,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
         behavior.EffectiveRange = Constant(effective);
         behavior.DamageAtMaxRange = damageAtMax;
         behavior.Velocity = Constant(velocity);
-        behavior.Spread = Constant(0);
+        behavior.Spread = Constant(spread);
         behavior.DamageSpread = Constant(0);
         behavior.Penetration = Constant(0);
         behavior.Energy = Constant(energy);
@@ -1436,6 +1440,186 @@ public sealed class FireControlPerWeaponTests : IDisposable
         Assert.Equal(0, rounds);
         Assert.False(weapon.Firing);
         Assert.False(IsCharging(weapon));
+    }
+
+    // Releasing a ChargedWeapon latches saturate(_charge) across Deactivate() -> UpdateStats() so the fired shot
+    // carries scaled damage, heat, spread, visibility, and velocity while Charge resets immediately and DamagePerSecond
+    // stays uncharged. Kills: Deactivate() zeroing _charge before UpdateStats() runs.
+    [Theory]
+    [InlineData(0.5f)]
+    [InlineData(1.2f)]
+    public void ReleasedChargedWeaponScalesShotPayloadAndHeatAtPartialAndFullCharge(float releaseCharge)
+    {
+        var control = Build(
+            charged: true, targetRange: 60f, damage: 100f, heat: 100f, spread: 4f, visibility: 10f, velocity: 200f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f,
+            chargeBurstMul: 1.5f, chargeVisMul: 5f, chargeVelMul: 2f);
+        var controlWeapon = (ChargedWeapon) control.Gun.Weapon;
+        var controlTempBefore = control.Gun.Item.Temperature;
+        controlWeapon.Activate();
+        controlWeapon.Deactivate();
+        control.Zone.Update(0.05f);
+        var controlTempDelta = control.Gun.Item.Temperature - controlTempBefore;
+        Assert.True(controlTempDelta > 0f, "control: uncharged firing heats the weapon item");
+
+        var r = Build(
+            charged: true, targetRange: 60f, damage: 100f, heat: 100f, spread: 4f, visibility: 10f, velocity: 200f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f,
+            chargeBurstMul: 1.5f, chargeVisMul: 5f, chargeVelMul: 2f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var shotId = -1;
+        weapon.OnFire += id => shotId = id;
+
+        weapon.Activate();
+        r.Zone.Update(releaseCharge);
+        Assert.Equal(releaseCharge, weapon.Charge, 4);
+
+        var tempBefore = r.Gun.Item.Temperature;
+        var hullBefore = r.Target.Hull.Durability;
+        weapon.Deactivate();
+        r.Zone.Update(0.05f);
+
+        var scale = saturate(releaseCharge);
+        var expectedDamage = 100f * lerp(1f, 3f, scale);
+        var expectedSpread = 4f * lerp(1f, 0.25f, scale);
+        var expectedVel = 200f * lerp(1f, 2f, scale);
+        var expectedVis = 10f * lerp(1f, 5f, scale);
+        var expectedDps = 100f * 3f / (1f + 1f);
+
+        Assert.Equal(0f, weapon.Charge);
+        Assert.True(shotId > 0, "released charged weapon should fire a shot");
+        Assert.True(r.Zone.TryGetShot(shotId, out var shot));
+        Assert.Equal(expectedDamage, shot.Damage, 3);
+        Assert.Equal(expectedSpread, shot.Spread, 3);
+        Assert.Equal(expectedVel, shot.Speed, 3);
+        Assert.Equal(controlTempDelta * lerp(1f, 4f, scale), r.Gun.Item.Temperature - tempBefore, 3);
+        Assert.True(r.Shooter.VisibilitySources.TryGetValue(weapon, out var sig));
+        Assert.Equal(expectedVis, sig.Spectrum[SpectralBand.Flash], 3);
+        Assert.Equal(expectedDps, weapon.DamagePerSecond, 3);
+
+        // Next tick restores uncharged weapon stats.
+        r.Zone.Update(0.05f);
+        Assert.Equal(100f, weapon.Damage, 3);
+        Assert.Equal(100f, weapon.Heat, 3);
+        Assert.Equal(4f, weapon.Spread, 3);
+        Assert.Equal(1f, weapon.BurstCount, 3);
+        Assert.Equal(10f, weapon.Visibility, 3);
+        Assert.Equal(200f, weapon.Velocity, 3);
+        Assert.Equal(expectedDps, weapon.DamagePerSecond, 3);
+
+        // Step through arrival so the shot commits and resolves hull damage.
+        r.Zone.Update(0.5f);
+        Assert.Equal(expectedDamage, hullBefore - r.Target.Hull.Durability, 3);
+    }
+
+    // A multi-tick burst released at full charge retains _releaseCharge across every round of the burst, then clears
+    // back to uncharged stats on the tick after _burstRemaining reaches zero.
+    [Fact]
+    public void ReleasedChargedWeaponMultiTickBurstKeepsScalingAcrossAllRounds()
+    {
+        var r = Build(
+            charged: true, burstCount: 2, burstTime: 0.4f, damage: 100f, spread: 4f, velocity: 200f, targetRange: 60f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeSpreadMul: 0.25f, chargeBurstMul: 2f, chargeVelMul: 2f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var shots = new List<PendingShot>();
+        weapon.OnFire += id =>
+        {
+            Assert.True(r.Zone.TryGetShot(id, out var shot));
+            shots.Add(shot);
+        };
+
+        weapon.Activate();
+        for (var i = 0; i < 11; i++) r.Zone.Update(0.1f);
+        Assert.True(weapon.Charge > 1f, "fixture: weapon reached full charge");
+
+        weapon.Deactivate();
+        for (var i = 0; i < 4; i++) r.Zone.Update(0.1f);
+
+        Assert.Equal(4, shots.Count);
+        Assert.Equal(0f, weapon.Charge);
+        foreach (var shot in shots)
+        {
+            Assert.Equal(150f, shot.Damage, 3);
+            Assert.Equal(1f, shot.Spread, 3);
+            Assert.Equal(400f, shot.Speed, 3);
+        }
+
+        // Next tick after _burstRemaining == 0 restores uncharged stats.
+        r.Zone.Update(0.1f);
+        Assert.Equal(50f, weapon.Damage, 3);
+        Assert.Equal(4f, weapon.Spread, 3);
+        Assert.Equal(200f, weapon.Velocity, 3);
+        Assert.Equal(2f, weapon.BurstCount, 3);
+    }
+
+    // Minion CombatState releasing a ChargedWeapon at Charge > 1f drives the full release path and fires a PendingShot
+    // carrying full charge-scaled damage, spread, and velocity while weapon.Charge is 0f.
+    [Fact]
+    public void ACombatPilotFiringAChargedWeaponDealsChargeScaledDamageAndUsesChargeVelocity()
+    {
+        var r = Build(
+            charged: true, damage: 100f, spread: 4f, velocity: 200f, targetRange: 60f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeSpreadMul: 0.25f, chargeVelMul: 2f,
+            canFireEarly: true, failureCharge: 2.5f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var fired = new List<(PendingShot Shot, float Charge)>();
+        weapon.OnFire += id =>
+        {
+            Assert.True(r.Zone.TryGetShot(id, out var shot));
+            fired.Add((shot, weapon.Charge));
+        };
+        r.Zone.Agents.Add(new Minion(r.Shooter, FactionDoctrine.Default(r.Shooter.ItemManager.GameplaySettings).Combatant));
+        const float dt = 1f / 30f;
+
+        for (var i = 0; i < 90 && fired.Count == 0; i++) r.Zone.Update(dt);
+
+        Assert.Single(fired);
+        Assert.Equal(300f, fired[0].Shot.Damage, 3);
+        Assert.Equal(1f, fired[0].Shot.Spread, 3);
+        Assert.Equal(400f, fired[0].Shot.Speed, 3);
+        Assert.Equal(0f, fired[0].Charge);
+    }
+
+    // Refused Deactivate() (Trigger returns false) and aborted early Deactivate() on CanFireEarly = false fire 0 rounds
+    // and leak no _releaseCharge onto idle weapon stats.
+    [Fact]
+    public void RefusedOrCanceledChargedReleaseLeaksNoReleaseCharge()
+    {
+        var r1 = Build(
+            charged: true, canFireEarly: true, damage: 100f, heat: 100f, spread: 4f, velocity: 200f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f, chargeVelMul: 2f);
+        var w1 = (ChargedWeapon) r1.Gun.Weapon;
+        var rounds1 = 0;
+        w1.OnFire += _ => rounds1++;
+        w1.Activate();
+        r1.Zone.Update(0.5f);
+        r1.Shooter.SetIff(r1.Target, false);
+        w1.Deactivate();
+        r1.Zone.Update(0.1f);
+
+        Assert.Equal(0, rounds1);
+        Assert.Equal(0f, w1.Charge);
+        Assert.Equal(100f, w1.Damage, 3);
+        Assert.Equal(100f, w1.Heat, 3);
+        Assert.Equal(4f, w1.Spread, 3);
+        Assert.Equal(200f, w1.Velocity, 3);
+
+        var r2 = Build(
+            charged: true, canFireEarly: false, damage: 100f, heat: 100f, spread: 4f, velocity: 200f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f, chargeVelMul: 2f);
+        var w2 = (ChargedWeapon) r2.Gun.Weapon;
+        var rounds2 = 0;
+        w2.OnFire += _ => rounds2++;
+        w2.Activate();
+        r2.Zone.Update(0.5f);
+        w2.Deactivate();
+        r2.Zone.Update(0.1f);
+
+        Assert.Equal(0, rounds2);
+        Assert.Equal(100f, w2.Damage, 3);
+        Assert.Equal(100f, w2.Heat, 3);
+        Assert.Equal(4f, w2.Spread, 3);
+        Assert.Equal(200f, w2.Velocity, 3);
     }
 
     // The pilot has commanded a weapon this step when any trigger, pull or release, names it: not only the last one, and not
