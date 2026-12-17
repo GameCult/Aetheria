@@ -142,18 +142,18 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         _ammo = Magazine;
     }
 
-    protected void Trigger()
+    protected bool Trigger()
     {
         // Safed: shooter has a target and hasn't declared hostility toward it.
-        if (!StanceAllowsFire) return;
+        if (!StanceAllowsFire) return false;
         // Cut 3 (docs/fire-control-cut.md, Q2): arc-gated the same way AI and turret fire are (Weapon.
         // ArcAllowsFire), and applied here because this is the one place every shooter's trigger passes
         // through -- a player's action-bar Activate() reaches this exactly the same way Combat.cs's and
         // TurretController.cs's Activate() calls do.
-        if (!ArcAllowsFire) return;
+        if (!ArcAllowsFire) return false;
         // A refused round is free (operator ruling 2026-09-30): no ammo, energy or cooldown is spent on a burst
         // whose first round FireControl would refuse.
-        if (FireControl.Refuses(this, Entity)) return;
+        if (FireControl.Refuses(this, Entity)) return false;
 
         // A burst that pays once (SingleAmmoBurst) pays at its first round that is not refused, in Execute, judged
         // with the Range that round flies with: paying here would judge with the Range of the previous tick, and a
@@ -165,6 +165,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         // The cooldown starts with the burst's first round that is not refused (Execute), not here: a burst whose
         // every round is refused fires nothing and leaves no cooldown behind.
         _burstStarted = false;
+        return _burstRemaining > 0;
     }
 
     private float ClampSemiAuto(float cooldown) => _data.Automatic ? cooldown : max(InstantWeaponData.ShortestSemiAutoCooldown, cooldown);

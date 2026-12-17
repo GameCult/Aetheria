@@ -71,6 +71,7 @@ public class ChargedWeapon : InstantWeapon
     private bool _charging;
     private bool _charged;
     private float _charge;
+    private float _releaseCharge;
     
     public float ChargeTime { get; protected set; }
     public float ChargeEnergy { get; protected set; }
@@ -131,12 +132,13 @@ public class ChargedWeapon : InstantWeapon
         ChargeEnergy = Evaluate(_data.ChargeEnergy);
         ChargeHeat = Evaluate(_data.ChargeHeat);
         _unchargedDamage = Damage;
-        Damage *= lerp(1, _data.ChargeFiringDamageMultiplier, saturate(_charge));
-        Heat *= lerp(1, _data.ChargeFiringHeatMultiplier, saturate(_charge));
-        Spread *= lerp(1, _data.ChargeFiringSpreadMultiplier, saturate(_charge));
-        BurstCount *= lerp(1, _data.ChargeFiringBurstCountMultiplier, saturate(_charge));
-        Visibility *= lerp(1, _data.ChargeFiringVisibilityMultiplier, saturate(_charge));
-        Velocity *= lerp(1, _data.ChargeFiringVelocityMultiplier, saturate(_charge));
+        var charge = saturate(_charging ? _charge : _burstRemaining > 0 ? _releaseCharge : 0f);
+        Damage *= lerp(1, _data.ChargeFiringDamageMultiplier, charge);
+        Heat *= lerp(1, _data.ChargeFiringHeatMultiplier, charge);
+        Spread *= lerp(1, _data.ChargeFiringSpreadMultiplier, charge);
+        BurstCount *= lerp(1, _data.ChargeFiringBurstCountMultiplier, charge);
+        Visibility *= lerp(1, _data.ChargeFiringVisibilityMultiplier, charge);
+        Velocity *= lerp(1, _data.ChargeFiringVelocityMultiplier, charge);
     }
 
     public override bool Execute(float dt)
@@ -159,11 +161,14 @@ public class ChargedWeapon : InstantWeapon
                 _firing = false;
                 StartCountdown();
                 _charge = 0;
+                _releaseCharge = 0;
                 OnFailed?.Invoke();
                 CauseDamage(_data.FailureDamage);
             }
         }
-        return base.Execute(dt);
+        var ran = base.Execute(dt);
+        if (!_charging && _burstRemaining == 0) _releaseCharge = 0;
+        return ran;
     }
 
     internal override void Activate()
@@ -176,6 +181,7 @@ public class ChargedWeapon : InstantWeapon
             OnStartCharging?.Invoke();
             _charging = true;
             _charged = false;
+            _releaseCharge = 0;
             _firing = true;
         }
     }
@@ -186,7 +192,7 @@ public class ChargedWeapon : InstantWeapon
         {
             if (_data.CanFireEarly || _charge > 1)
             {
-                Trigger();
+                if (Trigger()) _releaseCharge = saturate(_charge);
                 _charge = 0;
             }
             OnStopCharging?.Invoke();
