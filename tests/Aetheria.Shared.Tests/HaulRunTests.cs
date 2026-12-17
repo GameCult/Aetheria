@@ -265,4 +265,36 @@ public sealed partial class RunStartTests
         Assert.Same(task, pilot.Task);
         Assert.Null(pilot.View.TargetOf(world.Hauler));
     }
+
+    [Fact]
+    public void PilotCommandCallResolvesByOrbitAndIgnoresUnsetOrMissingOrbit()
+    {
+        var world = HaulStage(silo: 20);
+        Emptied(world.Hauler);
+        Assert.Equal(HaulRun.CanCall(world.Hauler, world.Zenith, world.Order), HaulRun.CanCall(world.Hauler, world.Zenith.OrbitData, world.Order));
+        Assert.Equal(HaulRun.CanCall(world.Hauler, world.Refinery, world.Order), HaulRun.CanCall(world.Hauler, world.Refinery.OrbitData, world.Order));
+        Assert.True(HaulRun.CanCall(world.Hauler, world.Zenith.OrbitData, world.Order));
+        Assert.False(HaulRun.CanCall(world.Hauler, default(CultRecordKey), world.Order));
+        Assert.False(HaulRun.CanCall(world.Hauler, new CultRecordKey("orbit:missing"), world.Order));
+        Assert.False(HaulRun.Call(world.Hauler, default(CultRecordKey)));
+        Assert.False(HaulRun.Call(world.Hauler, new CultRecordKey("orbit:missing")));
+
+        world.Hauler.Command.Call(default(CultRecordKey));
+        PilotApplier.Apply(world.Hauler);
+        Assert.Equal(0, Units(world.Hauler.CargoBays, world.Good));
+        Assert.Equal(20, Units(new[] { world.Silo }, world.Good));
+
+        world.Hauler.Command.Call(new CultRecordKey("orbit:missing"));
+        PilotApplier.Apply(world.Hauler);
+        Assert.Equal(0, Units(world.Hauler.CargoBays, world.Good));
+        Assert.Equal(20, Units(new[] { world.Silo }, world.Good));
+
+        world.Hauler.Command.Call(world.Zenith.OrbitData);
+        PilotApplier.Apply(world.Hauler);
+        var carried = Units(world.Hauler.CargoBays, world.Good);
+        Assert.True(carried > 0, "PilotCommand.Call(orbit) -> PilotApplier.Apply loaded silo ore");
+        Assert.Equal(20 - carried, Units(new[] { world.Silo }, world.Good));
+        Assert.Equal(HaulRun.CanCall(world.Hauler, world.Refinery, world.Order), HaulRun.CanCall(world.Hauler, world.Refinery.OrbitData, world.Order));
+        Assert.True(HaulRun.CanCall(world.Hauler, world.Refinery.OrbitData, world.Order));
+    }
 }

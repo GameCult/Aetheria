@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using CultMath;
 using GameCult.Caching;
 using UniRx;
@@ -315,5 +317,69 @@ public sealed class PilotViewTests : IDisposable
 
         view.Designate(outsider, null);
         Assert.Null(outsider.Command.Designated);
+    }
+
+    [Fact]
+    public void AgentTasksAndStatesHoldNoEntityHandles()
+    {
+        bool IsDisallowedEntity(Type type)
+        {
+            if (type == null) return false;
+            if (type.HasElementType) return IsDisallowedEntity(type.GetElementType());
+            if (typeof(Entity).IsAssignableFrom(type) && type != typeof(Ship)) return true;
+            if (type.IsGenericType)
+                foreach (var arg in type.GetGenericArguments())
+                    if (IsDisallowedEntity(arg)) return true;
+            return false;
+        }
+
+        const BindingFlags AnyMember = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        var assembly = typeof(Agent).Assembly;
+
+        foreach (var taskType in assembly.GetTypes().Where(t => !t.IsAbstract && typeof(AgentTask).IsAssignableFrom(t)))
+        {
+            foreach (var field in taskType.GetFields(AnyMember))
+                Assert.False(IsDisallowedEntity(field.FieldType) || typeof(Entity).IsAssignableFrom(field.FieldType),
+                    $"{taskType.Name}.{field.Name} holds Entity-assignable type {field.FieldType.Name}");
+            foreach (var prop in taskType.GetProperties(AnyMember))
+                Assert.False(IsDisallowedEntity(prop.PropertyType) || typeof(Entity).IsAssignableFrom(prop.PropertyType),
+                    $"{taskType.Name}.{prop.Name} holds Entity-assignable type {prop.PropertyType.Name}");
+        }
+
+        var roots = assembly.GetTypes().Where(t =>
+            t == typeof(Flight) || t == typeof(Minion) || t == typeof(Agent) || typeof(BaseState).IsAssignableFrom(t));
+        var visited = new HashSet<Type>();
+        var stack = new Stack<Type>(roots);
+        while (stack.Count > 0)
+        {
+            var type = stack.Pop();
+            if (!visited.Add(type)) continue;
+            foreach (var nested in type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+                stack.Push(nested);
+
+            foreach (var field in type.GetFields(AnyMember))
+                Assert.False(IsDisallowedEntity(field.FieldType), $"{type.FullName}.{field.Name} uses {field.FieldType.Name}");
+            foreach (var prop in type.GetProperties(AnyMember))
+                Assert.False(IsDisallowedEntity(prop.PropertyType), $"{type.FullName}.{prop.Name} uses {prop.PropertyType.Name}");
+            foreach (var ctor in type.GetConstructors(AnyMember))
+            {
+                foreach (var p in ctor.GetParameters())
+                    Assert.False(IsDisallowedEntity(p.ParameterType), $"{type.FullName}..ctor({p.Name}) uses {p.ParameterType.Name}");
+                var body = ctor.GetMethodBody();
+                if (body != null)
+                    foreach (var local in body.LocalVariables)
+                        Assert.False(IsDisallowedEntity(local.LocalType), $"{type.FullName}..ctor local uses {local.LocalType.Name}");
+            }
+            foreach (var method in type.GetMethods(AnyMember))
+            {
+                Assert.False(IsDisallowedEntity(method.ReturnType), $"{type.FullName}.{method.Name} returns {method.ReturnType.Name}");
+                foreach (var p in method.GetParameters())
+                    Assert.False(IsDisallowedEntity(p.ParameterType), $"{type.FullName}.{method.Name}({p.Name}) uses {p.ParameterType.Name}");
+                var body = method.GetMethodBody();
+                if (body != null)
+                    foreach (var local in body.LocalVariables)
+                        Assert.False(IsDisallowedEntity(local.LocalType), $"{type.FullName}.{method.Name} local uses {local.LocalType.Name}");
+            }
+        }
     }
 }
