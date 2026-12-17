@@ -43,7 +43,7 @@ public readonly struct Spectrum : IEquatable<Spectrum>
     [JsonProperty("core"), Key(5)] public readonly float Core;
     [JsonProperty("bio"), Key(6)] public readonly float Bio;
 
-    [SerializationConstructor]
+    [SerializationConstructor, JsonConstructor]
     public Spectrum(float thermalLow, float thermalHigh, float reflected, float plume, float flash, float core, float bio)
     {
         ThermalLow = ClampBand(thermalLow);

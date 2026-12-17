@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using CultMath;
 using GameCult.Caching;
 using GameCult.Caching.MessagePack;
@@ -637,5 +638,83 @@ public sealed class SignatureTests : IDisposable
         VisibilityData Read(string name) => Assert.IsType<VisibilityData>(reopened.GetByName<GearData>(name).Behaviors.Single());
         Assert.Equal(plume, Read("Plume").Spectrum);
         Assert.Equal(Spectrum.Band(SpectralBand.ThermalLow, 1f), Read("Plain").Spectrum);
+    }
+
+    [Fact]
+    public void JsonDeserializationClampsNegativeAndNonFiniteBandsBeforeVisibilityExecute()
+    {
+        var negAndFlash = JsonConvert.DeserializeObject<Spectrum>("{\"thermalLow\":-5,\"flash\":10}");
+        Assert.Equal(0f, negAndFlash.ThermalLow);
+        Assert.Equal(0, BitConverter.SingleToInt32Bits(negAndFlash.ThermalLow));
+        Assert.Equal(0f, negAndFlash.ThermalHigh);
+        Assert.Equal(0f, negAndFlash.Reflected);
+        Assert.Equal(0f, negAndFlash.Plume);
+        Assert.Equal(10f, negAndFlash.Flash);
+        Assert.Equal(0f, negAndFlash.Core);
+        Assert.Equal(0f, negAndFlash.Bio);
+        Assert.Equal(10f, negAndFlash.Total);
+
+        var nonFinite = JsonConvert.DeserializeObject<Spectrum>(
+            "{\"thermalLow\":\"NaN\",\"thermalHigh\":\"Infinity\",\"reflected\":\"-Infinity\",\"plume\":-0.0,\"flash\":-1.5,\"core\":2.5,\"bio\":0}");
+        Assert.Equal(new Spectrum(0f, 0f, 0f, 0f, 0f, 2.5f, 0f), nonFinite);
+        Assert.Equal(2.5f, nonFinite.Total);
+
+        var data = JsonConvert.DeserializeObject<VisibilityData>(
+            "{\"visibility\":{\"min\":10,\"max\":10},\"spectrum\":{\"thermalLow\":-5,\"flash\":10}}");
+        Assert.Equal(Spectrum.Band(SpectralBand.Flash, 10f), data.Spectrum);
+
+        var r = Build(Armament.None, 0f, null, data);
+        Assert.Equal(10f, r.Ship.Visibility, 3);
+        Assert.Equal(Spectrum.Band(SpectralBand.Flash, 10f), r.Ship.TotalSpectrum);
+    }
+
+    private interface ITestInspectorDrawer { }
+
+    [CultInspectorDrawer(typeof(Spectrum))]
+    private sealed class TestSpectrumDrawer : ITestInspectorDrawer { }
+
+    [Fact]
+    public void VisibilityDataSpectrumIsEditableInStudio()
+    {
+        var model = CultCacheMessagePack.CreateInspectorModel(TestCatalog.Registry());
+        var spectrumMember = Assert.Single(model.MembersOf(typeof(VisibilityData)), m => m.Name == nameof(VisibilityData.Spectrum));
+        Assert.False(spectrumMember.IsReadOnly);
+        Assert.True(spectrumMember.IsAssignable);
+        Assert.Equal(typeof(Spectrum), spectrumMember.ValueType);
+
+        // Spectrum's own readonly fields stay non-assignable in CultInspectorModel, so Studio requires a
+        // [CultInspectorDrawer(typeof(Spectrum))] drawer to edit all 7 bands via new Spectrum(...) instead of
+        // falling back to DrawNested's DisabledScope(true).
+        Assert.All(model.MembersOf(typeof(Spectrum)), band => Assert.True(band.IsReadOnly));
+
+        var claims = new CultInspectorDrawerClaims(new[] { typeof(TestSpectrumDrawer) }, typeof(ITestInspectorDrawer));
+        var claim = claims.Resolve(typeof(Spectrum), spectrumMember.Member);
+        Assert.Null(claim.Conflict);
+        Assert.Equal(typeof(TestSpectrumDrawer), claim.Drawer);
+
+        var drawersPath = Path.Combine(RunStartTests.FindRepoRoot(), "Assets", "Scripts", "Editor", "CultCacheDrawers.cs");
+        var drawersSource = File.ReadAllText(drawersPath);
+        Assert.Matches(
+            new Regex(@"(?m)^\s*\[CultInspectorDrawer\(typeof\(Spectrum\)\)\]\s*\r?\n\s*public\s+sealed\s+class\s+\w+\s*:\s*ICultInspectorDrawer\b"),
+            drawersSource);
+        Assert.Contains("new Spectrum(", drawersSource);
+        foreach (var band in new[] { "ThermalLow", "ThermalHigh", "Reflected", "Plume", "Flash", "Core", "Bio" })
+            Assert.Contains("." + band, drawersSource);
+
+        var path = Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc");
+        using var cache = AetheriaStores.Open(path, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var key = cache.Upsert(Gear("Beacon", new VisibilityData { Visibility = Constant(5f) })).Key;
+        cache.FlushAsync().Wait();
+
+        var stored = cache.AllStoredDocuments.Single(d => d.Key.Equals(key));
+        var edit = model.BeginEdit(stored);
+        var visData = Assert.IsType<VisibilityData>(((GearData) edit.Document).Behaviors.Single());
+        var edited = new Spectrum(-2f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f);
+        spectrumMember.SetValue(visData, edited);
+        Assert.True(edit.Commit(cache, out var error), error);
+
+        var persisted = Assert.IsType<VisibilityData>(cache.GetByName<GearData>("Beacon").Behaviors.Single());
+        Assert.Equal(new Spectrum(0f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f), persisted.Spectrum);
     }
 }

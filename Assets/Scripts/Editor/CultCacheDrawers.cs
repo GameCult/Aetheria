@@ -230,3 +230,37 @@ public sealed class HardpointFootprintDrawer : ICultInspectorDrawer
         return drawn;
     }
 }
+
+// 7-band Spectrum is an immutable readonly struct whose constructor clamps negative and non-finite inputs;
+// CultInspectorModel marks its Key(0..6) readonly fields read-only, so this drawer renders all seven bands
+// and constructs a new Spectrum(...) on edit to preserve clamping.
+[CultInspectorDrawer(typeof(Spectrum))]
+public sealed class SpectrumDrawer : ICultInspectorDrawer
+{
+    public object Draw(CultInspector inspector, string label, Type type, object value, MemberInfo member)
+    {
+        if (type != typeof(Spectrum)) return inspector.DrawDefault(label, type, value, member);
+        var spectrum = value is Spectrum current ? current : Spectrum.Zero;
+        EditorGUI.BeginChangeCheck();
+        EditorGUILayout.LabelField(label);
+        float thermalLow, thermalHigh, reflected, plume, flash, core, bio;
+        EditorGUI.indentLevel++;
+        try
+        {
+            thermalLow = EditorGUILayout.FloatField("Thermal Low", spectrum.ThermalLow);
+            thermalHigh = EditorGUILayout.FloatField("Thermal High", spectrum.ThermalHigh);
+            reflected = EditorGUILayout.FloatField("Reflected", spectrum.Reflected);
+            plume = EditorGUILayout.FloatField("Plume", spectrum.Plume);
+            flash = EditorGUILayout.FloatField("Flash", spectrum.Flash);
+            core = EditorGUILayout.FloatField("Core", spectrum.Core);
+            bio = EditorGUILayout.FloatField("Bio", spectrum.Bio);
+        }
+        finally
+        {
+            EditorGUI.indentLevel--;
+        }
+        return EditorGUI.EndChangeCheck()
+            ? new Spectrum(thermalLow, thermalHigh, reflected, plume, flash, core, bio)
+            : value;
+    }
+}
