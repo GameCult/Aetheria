@@ -67,7 +67,7 @@ public static class HaulRun
     }
 
     public static OrbitalEntity Station(Zone zone, CultRecordKey orbit) =>
-        zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(station => station.OrbitData.Equals(orbit));
+        orbit.IsSet() ? zone?.Entities.OfType<OrbitalEntity>().FirstOrDefault(station => station.OrbitData.Equals(orbit)) : null;
 
     // Whether a call at this station would do something: read-only, stored nowhere. The bay TryDock would take (the first with no docked
     // ship) must exist and hold no cargo, or TryUndock would refuse the ship its way out (finding call-ignores-undock-failure). At the From
@@ -75,6 +75,8 @@ public static class HaulRun
     // and loads a good up to its load limit, if the hold has a place for a unit of it. At the To station (read here, in its own zone) a
     // call delivers a carried good the station takes, or learns: a carried good the hauler has no memory of refusing is tried at the door.
     public static bool CanCall(Ship ship, OrbitalEntity station, HaulOrderData order) => Callable(ship, station, order, out _);
+    public static bool CanCall(Ship ship, CultRecordKey orbit, HaulOrderData order) =>
+        Station(ship.Zone, orbit) is OrbitalEntity station && Callable(ship, station, order, out _);
 
     // CanCall, and for the To station what the station takes of the carried goods: derived once, so a visit's call reads it from here.
     private static bool Callable(Ship ship, OrbitalEntity station, HaulOrderData order, out HashSet<CultRecordKey> taken)
@@ -103,6 +105,9 @@ public static class HaulRun
     // do there does not dock. At the From station it first returns what it remembers To refusing, then loads each good up to its load
     // limit. At the To station it delivers what the station takes and writes down, per good it carried, when, how many units were taken
     // and how many refused (Ship.HaulSeen). The pilot's Call verb and Fly are the callers. Returns whether it docked.
+    public static bool Call(Ship ship, CultRecordKey orbit) =>
+        Station(ship.Zone, orbit) is OrbitalEntity station && Call(ship, station);
+
     public static bool Call(Ship ship, Entity station)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);

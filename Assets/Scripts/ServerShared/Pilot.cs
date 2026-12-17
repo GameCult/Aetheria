@@ -4,6 +4,7 @@
 
 using System.Collections.Generic;
 using CultMath;
+using GameCult.Caching;
 
 // A turn demand as a pilot commands it: a rate, or a heading resolved against the hull's facing when it is applied, so a
 // held heading keeps steering as the hull turns.
@@ -59,7 +60,7 @@ public sealed class PilotCommand
     // The step's give verb: a Give, or a stop when its Receiver is null. The last one in a step wins.
     internal (Entity Receiver, ItemInstance Item, int Quantity)? GiveVerb;
     // The step's call on a station (HaulRun.Call): a one-shot a hauler's pilot commands.
-    internal Entity CallVerb;
+    internal CultRecordKey CallVerb;
     // The step's jump through the wormhole to this zone (HaulRun.Jump): a one-shot a hauler's pilot commands at its wormhole.
     internal GalaxyZone JumpVerb;
     internal int AimCycles;
@@ -68,7 +69,7 @@ public sealed class PilotCommand
     public void Designate(TargetRef target) => Designations.Add(target);
     public void SelectItem(EquippedItem item) => Selections.Add(item);
     public void Hail(string message) => Hails.Add(message);
-    public void Call(Entity station) => CallVerb = station;
+    public void Call(CultRecordKey orbit) => CallVerb = orbit;
     public void Jump(GalaxyZone hop) => JumpVerb = hop;
     public void Use(ConsumableItemData consumable) => Uses.Add(consumable);
     public void Pull(ActivatedBehavior behavior) => Triggers.Add((behavior, true));
@@ -126,7 +127,7 @@ public sealed class PilotCommand
         Iffs.Clear();
         TargetVerb = TargetVerb.None;
         GiveVerb = null;
-        CallVerb = null;
+        CallVerb = default;
         JumpVerb = null;
         AimCycles = 0;
         ShutdownOverrideToggles = HeatsinkToggles = ShieldToggles = Pings = 0;
@@ -169,7 +170,7 @@ public static class PilotApplier
             if (give.Receiver == null) CargoTransfer.End(entity, GiveEnd.Stopped);
             else if (!ReferenceEquals(give.Receiver, entity)) CargoTransfer.Begin(entity, new GiveOrder(give.Receiver, give.Item, give.Quantity));
         }
-        if (command.CallVerb is Entity station && entity is Ship caller) HaulRun.Call(caller, station);
+        if (command.CallVerb.IsSet() && entity is Ship caller) HaulRun.Call(caller, command.CallVerb);
         if (command.JumpVerb is GalaxyZone hop && entity is Ship jumper) HaulRun.Jump(jumper, hop);
         if (command.Aim is float3 aim) entity.Aim = aim;
         foreach (var (behavior, pull) in command.Triggers)

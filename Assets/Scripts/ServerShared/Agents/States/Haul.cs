@@ -13,12 +13,10 @@ public class HaulState : BaseState
         var leave = new MoveToPointState(agent);
         HaulOrderData Order() => _agent.Task is HaulingTask task ? HaulRun.OrderOf(_agent.ItemManager, task.Order) : null;
         (CultRecordKey Orbit, GalaxyZone Hop)? Way() => Order() is HaulOrderData order ? HaulRun.Waypoint(_agent.Ship, order) : null;
-        OrbitalEntity Station() => HaulRun.Station(_agent.Ship.Zone, move.Orbit);
         bool Callable()
         {
             var order = Order();
-            var station = order == null ? null : Station();
-            return station != null && move.Distance < _agent.Settings.DockingDistance && HaulRun.CanCall(_agent.Ship, station, order);
+            return order != null && move.Distance < _agent.Settings.DockingDistance && HaulRun.CanCall(_agent.Ship, move.Orbit, order);
         }
         bool Leaving() => leave.Distance < _agent.Settings.WormholeExitRadius && !_agent.Ship.WormholeAnimationInProgress;
 
@@ -26,7 +24,7 @@ public class HaulState : BaseState
         Transitions.Add(new StateTransition(leave, () => Way() is { Hop: not null }, () => leave.Point = _agent.Ship.Zone.WormholeTo(Way().Value.Hop)));
         // A changed waypoint re-enters this state, which points the child at it; a callable station commands the call, a reached wormhole the jump.
         move.Transitions.Add(new StateTransition(this, () => !(Way() is { Hop: null } way && way.Orbit.Equals(move.Orbit)), null));
-        move.Transitions.Add(new StateTransition(this, Callable, () => _agent.Ship.Command.Call(Station())));
+        move.Transitions.Add(new StateTransition(this, Callable, () => _agent.Ship.Command.Call(move.Orbit)));
         leave.Transitions.Add(new StateTransition(this, () => !(Way() is { Hop: not null } way && _agent.Ship.Zone.WormholeTo(way.Hop).Equals(leave.Point)), null));
         leave.Transitions.Add(new StateTransition(this, Leaving, () => _agent.Ship.Command.Jump(Way().Value.Hop)));
     }
