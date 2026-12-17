@@ -114,6 +114,7 @@ public sealed class SemiAutoCatalogTests
             HullType = HullType.Ship,
             Shape = hullShape,
             Durability = 100,
+            Mass = 1000,
             Hardpoints =
             {
                 new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() },
@@ -210,6 +211,7 @@ public sealed class SemiAutoCatalogTests
         var mulCharged = (ChargedWeapon) mulShip.Weapons.Single(w => w.Item.Data.Name == "Charged");
         var mulAuto = (AutoWeapon) mulShip.Weapons.Single(w => w.Item.Data.Name == "Auto");
 
+        Assert.True(mulPlain.Item.Online.Value);
         Assert.Equal(.1f, mulPlain.Cooldown, 4);
         Assert.Equal(.1f, mulCharged.Cooldown, 4);
         Assert.Equal(.0375f, mulAuto.Cooldown, 4);
