@@ -148,16 +148,16 @@ public sealed partial class RunStartTests
         Assert.Contains(main.arena.Pack.Entities, entity => entity is ShipPack { IsPlayerShip: false });
     }
 
-    // New Game boots Nibu's simulation, which is never saved; the run its exit launches is a development entry, and
-    // every other scenario is a run that saves.
+    // InfiniteFunLand is Nibu's unsaved simulation, kept in Scenarios.Development for editor/dev builds
+    // (ruling cut-t5-demo-terminus-in-modes); Modes holds Terminus alone, and every other scenario is a run that saves.
     [Fact]
     public void InfiniteFunLandIsASimulation()
     {
         Assert.False(Scenarios.Simulation.Saved);
         Assert.False(Scenarios.Simulation.Ambient);
         Assert.NotEqual(0u, Scenarios.Simulation.Seed);
-        Assert.Equal(new[] { Scenarios.Simulation }, Scenarios.Modes);
-        Assert.Contains(Scenarios.Terminus, Scenarios.Development);
+        Assert.Equal(new[] { Scenarios.Terminus }, Scenarios.Modes);
+        Assert.Contains(Scenarios.Simulation, Scenarios.Development);
         Assert.All(Scenarios.Modes.Concat(Scenarios.Development).Concat(Scenarios.Tests).Where(scenario => scenario != Scenarios.Simulation),
             scenario => Assert.True(scenario.Saved, scenario.Id));
     }

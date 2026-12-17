@@ -1,8 +1,9 @@
 using static CultMath.math;
 
-// Nibu's private simulation (ruling terminus-boots-into-ifl): New Game boots it, nothing in it is saved, and its
-// wormhole asks to leave and starts a Terminus run (ruling ifl-wormhole-exit-standin). It stages the Longinus until
-// the Nibu stand-in hull exists (ruling nibu-demo-hull-agent-standin); swapping the hull is the one line below.
+// Nibu's private simulation, kept in Scenarios.Development for editor and development builds (ruling
+// cut-t5-demo-terminus-in-modes; no longer booted by release New Game): nothing in it is saved, and its wormhole asks
+// to leave and starts a Terminus run (ruling ifl-wormhole-exit-standin). It stages the Longinus until the Nibu
+// stand-in hull exists (ruling nibu-demo-hull-agent-standin); swapping the hull is the one line below.
 public sealed class InfiniteFunLand : Scenario
 {
     public override string Name => "Infinite Fun Land";

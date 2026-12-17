@@ -30,33 +30,57 @@ public class MainMenu : MonoBehaviour
     private bool _fadeFromRight;
     private float _fadeLerp;
     private bool _fading;
+    private bool _initialized;
+    private bool _started;
     // True from the moment a run is being generated or entered until it fails; the scene reload ends it.
     public bool Launching { get; private set; }
     private Vector3 _panelPosition;
     //private Task<DatabaseCache> _databaseLoad;
-    
-    void Start()
+
+    void Awake() => EnsureInitialized();
+
+    void OnEnable()
     {
-        // Start loading the database in the background 'cause it takes a few seconds
-        //_databaseLoad = Task.Run(() => ActionGameManager.Database);
-        
+        if (_started && !Launching)
+        {
+            ShowMain();
+            Fade(true);
+        }
+    }
+
+    private void EnsureInitialized()
+    {
+        if (_initialized) return;
+        _initialized = true;
+
         _panelPosition = PanelPrototype.transform.position;
-        
+
         var panel1 = PanelPrototype.Instantiate<PropertiesPanel>();
         var detail1 = PanelPrototype.Instantiate<PropertiesPanel>();
         ScenarioPicker.Dock(detail1, panel1);
         _currentMenu = (panel1, panel1.GetComponent<CanvasGroup>(), detail1);
-        
+
         var panel2 = PanelPrototype.Instantiate<PropertiesPanel>();
         var detail2 = PanelPrototype.Instantiate<PropertiesPanel>();
         ScenarioPicker.Dock(detail2, panel2);
         _nextMenu = (panel2, panel2.GetComponent<CanvasGroup>(), detail2);
 
         _currentMenu.panel.gameObject.SetActive(false);
+    }
+
+    void Start()
+    {
+        // Start loading the database in the background 'cause it takes a few seconds
+        //_databaseLoad = Task.Run(() => ActionGameManager.Database);
+        EnsureInitialized();
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
-        
-        ShowMain();
-        Fade(true);
+
+        _started = true;
+        if (!Launching)
+        {
+            ShowMain();
+            Fade(true);
+        }
     }
 
     private void Update()
@@ -123,6 +147,7 @@ public class MainMenu : MonoBehaviour
                 Debug.Log("run store has no SavedGame; Continue disabled");
             _nextMenu.panel.AddButton("Continue", saved == null ? (Action) null : () =>
             {
+                if (Launching) return;
                 Galaxy galaxy;
                 try
                 {
@@ -137,8 +162,15 @@ public class MainMenu : MonoBehaviour
         _nextMenu.panel.AddButton("New Game",
             () =>
             {
-                ShowScenarios();
-                Fade(true);
+                if (Debug.isDebugBuild)
+                {
+                    ShowScenarios();
+                    Fade(true);
+                }
+                else
+                {
+                    Launch(Scenarios.Terminus);
+                }
             });
         _nextMenu.panel.AddButton("Settings",
             () =>
@@ -244,6 +276,9 @@ public class MainMenu : MonoBehaviour
 
     public void Launch(Scenario scenario)
     {
+        if (Launching) return;
+        EnsureInitialized();
+
         var generatorState = "Loading Database Contents";
         var phases = new ConcurrentQueue<string>();
 
