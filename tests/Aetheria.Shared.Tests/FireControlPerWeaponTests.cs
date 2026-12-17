@@ -1450,16 +1450,23 @@ public sealed class FireControlPerWeaponTests : IDisposable
     [InlineData(1.2f)]
     public void ReleasedChargedWeaponScalesShotPayloadAndHeatAtPartialAndFullCharge(float releaseCharge)
     {
+        var baseline = Build(
+            charged: true, targetRange: 60f, damage: 100f, heat: 100f, spread: 4f, visibility: 10f, velocity: 200f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f,
+            chargeBurstMul: 1.5f, chargeVisMul: 5f, chargeVelMul: 2f);
+        baseline.Zone.Update(releaseCharge);
+        baseline.Zone.Update(0.05f);
+
         var control = Build(
             charged: true, targetRange: 60f, damage: 100f, heat: 100f, spread: 4f, visibility: 10f, velocity: 200f,
             chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeHeatMul: 4f, chargeSpreadMul: 0.25f,
             chargeBurstMul: 1.5f, chargeVisMul: 5f, chargeVelMul: 2f);
         var controlWeapon = (ChargedWeapon) control.Gun.Weapon;
-        var controlTempBefore = control.Gun.Item.Temperature;
+        control.Zone.Update(releaseCharge);
         controlWeapon.Activate();
         controlWeapon.Deactivate();
         control.Zone.Update(0.05f);
-        var controlTempDelta = control.Gun.Item.Temperature - controlTempBefore;
+        var controlTempDelta = control.Gun.Item.Temperature - baseline.Gun.Item.Temperature;
         Assert.True(controlTempDelta > 0f, "control: uncharged firing heats the weapon item");
 
         var r = Build(
@@ -1474,7 +1481,6 @@ public sealed class FireControlPerWeaponTests : IDisposable
         r.Zone.Update(releaseCharge);
         Assert.Equal(releaseCharge, weapon.Charge, 4);
 
-        var tempBefore = r.Gun.Item.Temperature;
         var hullBefore = r.Target.Hull.Durability;
         weapon.Deactivate();
         r.Zone.Update(0.05f);
@@ -1492,7 +1498,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
         Assert.Equal(expectedDamage, shot.Damage, 3);
         Assert.Equal(expectedSpread, shot.Spread, 3);
         Assert.Equal(expectedVel, shot.Speed, 3);
-        Assert.Equal(controlTempDelta * lerp(1f, 4f, scale), r.Gun.Item.Temperature - tempBefore, 3);
+        Assert.Equal(controlTempDelta * lerp(1f, 4f, scale), r.Gun.Item.Temperature - baseline.Gun.Item.Temperature, 3);
         Assert.True(r.Shooter.VisibilitySources.TryGetValue(weapon, out var sig));
         Assert.Equal(expectedVis, sig.Spectrum[SpectralBand.Flash], 3);
         Assert.Equal(expectedDps, weapon.DamagePerSecond, 3);
@@ -1594,6 +1600,9 @@ public sealed class FireControlPerWeaponTests : IDisposable
         w1.Activate();
         r1.Zone.Update(0.5f);
         r1.Shooter.SetIff(r1.Target, false);
+        r1.Shooter.SetTarget(r1.Target);
+        Assert.Same(r1.Target, r1.Shooter.Target.Value.Entity);
+        Assert.False(r1.Shooter.IsHostileTo(r1.Target));
         w1.Deactivate();
         r1.Zone.Update(0.1f);
 
