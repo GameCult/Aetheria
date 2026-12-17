@@ -71,7 +71,6 @@ public class ChargedWeapon : InstantWeapon
     private bool _charging;
     private bool _charged;
     private float _charge;
-    private float _progress;
     
     public float ChargeTime { get; protected set; }
     public float ChargeEnergy { get; protected set; }
@@ -157,6 +156,7 @@ public class ChargedWeapon : InstantWeapon
             if (_data.FailureCharge > 1 && _charge > _data.FailureCharge)
             {
                 _charging = false;
+                _firing = false;
                 StartCountdown();
                 _charge = 0;
                 OnFailed?.Invoke();
@@ -176,6 +176,7 @@ public class ChargedWeapon : InstantWeapon
             OnStartCharging?.Invoke();
             _charging = true;
             _charged = false;
+            _firing = true;
         }
     }
 
@@ -191,6 +192,7 @@ public class ChargedWeapon : InstantWeapon
             OnStopCharging?.Invoke();
             _charging = false;
         }
+        _firing = false;
     }
 }
 

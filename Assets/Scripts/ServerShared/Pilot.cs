@@ -117,6 +117,12 @@ public sealed class PilotCommand
         return false;
     }
 
+    internal void CancelTriggers(ActivatedBehavior behavior)
+    {
+        for (var i = Triggers.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(Triggers[i].Behavior, behavior)) Triggers.RemoveAt(i);
+    }
+
     internal void ClearOneShots()
     {
         Designations.Clear();

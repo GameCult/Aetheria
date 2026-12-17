@@ -167,12 +167,14 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         _burstStarted = false;
     }
 
+    private float ClampSemiAuto(float cooldown) => _data.Automatic ? cooldown : max(InstantWeaponData.ShortestSemiAutoCooldown, cooldown);
+
     protected override void UpdateStats()
     {
         base.UpdateStats();
         BurstCount = Evaluate(_data.Count);
         BurstTime = Evaluate(_data.BurstTime);
-        Cooldown = Evaluate(_data.Cooldown);
+        Cooldown = ClampSemiAuto(Evaluate(_data.Cooldown));
 
         Damage = InstantWeaponData.PerRound(Damage, BurstCount);
         Heat = InstantWeaponData.PerRound(Heat, BurstCount);
@@ -196,7 +198,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     {
         var burstCount = max(1, (int) EvaluateNominalPower(_data.Count));
         var perShotEnergy = EvaluateNominalPower(_data.Energy) / burstCount;
-        var cooldown = EvaluateNominalPower(_data.Cooldown);
+        var cooldown = ClampSemiAuto(EvaluateNominalPower(_data.Cooldown));
         _capacitor.UpdateStats(perShotEnergy, cooldown, rateOverride: RateOverride);
     }
 

@@ -146,7 +146,9 @@ public class CombatState : BaseState
             // fires at, and "the target is designated" for a fused one.
             foreach (var weapon in _agent.Ship.WeaponGroups[selectedGroup].weapons)
             {
-                if (view.Fires(_agent.Ship, weapon, target.Value, _agent.Doctrine.MinHitProbability, bestTargetItem))
+                if (weapon is ChargedWeapon charged && charged.Firing && charged.Charge > 1f)
+                    _agent.Ship.Command.Release(weapon);
+                else if (view.Fires(_agent.Ship, weapon, target.Value, _agent.Doctrine.MinHitProbability, bestTargetItem))
                     _agent.Ship.Command.Pull(weapon);
                 // A lock pulled above this step counts as firing, as it did when it was activated in place.
                 else if (weapon.Firing || _agent.Ship.Command.Pulls(weapon))
@@ -157,21 +159,22 @@ public class CombatState : BaseState
         _agent.Ship.Command.Aim = toTarget;
         _agent.Ship.Command.Turn = TurnCommand.Toward(toTarget.xz);
         _agent.Accelerate(movementDirection * _agent.TopSpeed, true);//selectedGroup >= 0);
-
-        // Fire charged guns!
     }
 
     public override void OnExitState() => ReleaseUnwanted(ending: true);
 
     // The AI's trigger level is what it commands this step: a weapon holds a down trigger until it is released (a gun, a lock,
     // a beam), so every held one this step has no command for is let go, whether the target is gone, untracked, out of reach,
-    // its group is not the pick, or Combat has ended. Ending lets go of every held one, a weapon pulled this very step
-    // (held once the pull is applied) included, since nothing after Combat will command it.
+    // its group is not the pick, or Combat has ended. Ending releases held weapons and retracts unapplied same-step triggers,
+    // since nothing after Combat will command or apply them.
     private void ReleaseUnwanted(bool ending = false)
     {
         var command = _agent.Ship.Command;
         foreach (var weapon in _agent.Ship.Weapons)
-            if ((weapon.Firing || command.Pulls(weapon)) && (ending || !command.Commands(weapon))) command.Release(weapon);
+            if (ending && !weapon.Firing && command.Commands(weapon))
+                command.CancelTriggers(weapon);
+            else if ((weapon.Firing || command.Pulls(weapon)) && (ending || !command.Commands(weapon)))
+                command.Release(weapon);
     }
 
     // Overdrive to close a distant target ahead, through the same consumable gate as the vent (Agent.VentOnTrack).
