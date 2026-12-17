@@ -1558,6 +1558,86 @@ public sealed class FireControlPerWeaponTests : IDisposable
         Assert.Equal(2f, weapon.BurstCount, 3);
     }
 
+    // When Cooldown < BurstTime, CanFire turns true while rounds of the released burst are still pending.
+    // Re-activating mid-burst (manually or via AI CombatState) must not start a new charge or zero _releaseCharge;
+    // all 4 rounds of the burst preserve full charge-scaled damage (150.00).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReleasedChargedWeaponIgnoresMidBurstReactivationWhenCooldownIsShorterThanBurstTime(bool combatAi)
+    {
+        var r = Build(
+            charged: true, burstCount: 2, burstTime: 0.6f, cooldown: 0.1f, damage: 100f, targetRange: 60f,
+            chargeTime: 1f, chargeHeat: 0f, chargeDamageMul: 3f, chargeBurstMul: 2f,
+            canFireEarly: true, failureCharge: 2.5f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var shots = new List<PendingShot>();
+        var starts = 0;
+        weapon.OnStartCharging += () => starts++;
+        weapon.OnFire += id =>
+        {
+            Assert.True(r.Zone.TryGetShot(id, out var shot));
+            shots.Add(shot);
+        };
+
+        var sawMidBurstReady = false;
+        if (combatAi)
+        {
+            r.Zone.Agents.Add(new Minion(r.Shooter, FactionDoctrine.Default(r.Shooter.ItemManager.GameplaySettings).Combatant));
+            const float dt = 1f / 30f;
+            for (var i = 0; i < 120 && shots.Count < 4; i++)
+            {
+                r.Zone.Update(dt);
+                if (shots.Count >= 1 && shots.Count < 4 && weapon.CanFire)
+                {
+                    sawMidBurstReady = true;
+                    Assert.False(IsCharging(weapon));
+                    Assert.Equal(1, starts);
+                }
+            }
+        }
+        else
+        {
+            weapon.Activate();
+            for (var i = 0; i < 11; i++) r.Zone.Update(0.1f);
+            Assert.True(weapon.Charge > 1f, "fixture: weapon reached full charge");
+            weapon.Deactivate();
+
+            for (var i = 0; i < 30 && shots.Count < 4; i++)
+            {
+                r.Zone.Update(0.05f);
+                if (shots.Count >= 1 && shots.Count < 4 && weapon.CanFire)
+                {
+                    sawMidBurstReady = true;
+                    weapon.Activate();
+                    Assert.False(IsCharging(weapon));
+                    Assert.Equal(1, starts);
+                }
+            }
+        }
+
+        Assert.True(sawMidBurstReady, "fixture: Cooldown < BurstTime must open CanFire mid-burst");
+        Assert.Equal(4, shots.Count);
+        foreach (var shot in shots)
+            Assert.Equal(150f, shot.Damage, 3);
+
+        // Once the burst finishes, manual control returns to uncharged idle before a new charge starts,
+        // while CombatState immediately begins the next charge cycle.
+        r.Zone.Update(0.05f);
+        if (combatAi)
+        {
+            Assert.True(IsCharging(weapon));
+            Assert.Equal(2, starts);
+        }
+        else
+        {
+            Assert.Equal(50f, weapon.Damage, 3);
+            weapon.Activate();
+            Assert.True(IsCharging(weapon));
+            Assert.Equal(2, starts);
+        }
+    }
+
     // Minion CombatState releasing a ChargedWeapon at Charge > 1f drives the full release path and fires a PendingShot
     // carrying full charge-scaled damage, spread, and velocity while weapon.Charge is 0f.
     [Fact]
