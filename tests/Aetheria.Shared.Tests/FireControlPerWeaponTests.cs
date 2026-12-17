@@ -85,7 +85,8 @@ public sealed class FireControlPerWeaponTests : IDisposable
         (ItemRotation Rotation, float Arc)[] mounts = null, bool beam = false, WeaponFuse? fuse = null, float blast = 0f,
         float range = 100f, float targetRange = 60f, float accuracy = 1f, float minHit = .2f, bool lockWeapon = false,
         bool turret = false, float energy = 0f, float heat = 0f, float visibility = 0f, int magazine = 0, bool singleAmmoBurst = false, bool decoy = false, bool charged = false, bool auto = false, float damage = 100f,
-        float effective = float.PositiveInfinity, float damageAtMax = 0f, float velocity = 0f, float targetLayerHeight = 0f, int? crates = null, float reload = 1f)
+        float effective = float.PositiveInfinity, float damageAtMax = 0f, float velocity = 0f, float targetLayerHeight = 0f, int? crates = null, float reload = 1f,
+        float cooldown = 1f, int burstCount = 1, float burstTime = 0f, bool canFireEarly = true, float failureCharge = 0f, float failureDamage = 1f)
     {
         mounts ??= new[] { (ItemRotation.None, 0f) };
         var hullData = new HullData
@@ -124,13 +125,14 @@ public sealed class FireControlPerWeaponTests : IDisposable
         else if (charged)
             behavior = new ChargedWeaponData
             {
-                Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst,
-                ChargeTime = Constant(1), ChargeEnergy = Constant(0), ChargeHeat = Constant(5000), CanFireEarly = true
+                Count = Constant(burstCount), BurstTime = Constant(burstTime), Cooldown = Constant(cooldown), SingleAmmoBurst = singleAmmoBurst,
+                ChargeTime = Constant(1), ChargeEnergy = Constant(0), ChargeHeat = Constant(5000), CanFireEarly = canFireEarly,
+                FailureCharge = failureCharge, FailureDamage = failureDamage
             };
         else if (auto)
-            behavior = new AutoWeaponData { Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst };
+            behavior = new AutoWeaponData { Count = Constant(burstCount), BurstTime = Constant(burstTime), Cooldown = Constant(cooldown), SingleAmmoBurst = singleAmmoBurst };
         else
-            behavior = new InstantWeaponData { Count = Constant(1), BurstTime = Constant(0), Cooldown = Constant(1), SingleAmmoBurst = singleAmmoBurst };
+            behavior = new InstantWeaponData { Count = Constant(burstCount), BurstTime = Constant(burstTime), Cooldown = Constant(cooldown), SingleAmmoBurst = singleAmmoBurst };
         behavior.Damage = Constant(damage);
         behavior.Range = Constant(range);
         behavior.MinRange = Constant(0);
@@ -1263,8 +1265,7 @@ public sealed class FireControlPerWeaponTests : IDisposable
         Assert.Equal(!gunIsThePick, command.Pulls(r.Decoy.Weapon));
     }
 
-    // Combat's end lets go of a weapon it pulled this very step, which is not held until the pull is applied.
-    // Kills: an exit sweep that spares what the pilot commanded.
+    // Combat's end retracts a weapon it pulled this very step, and lets go of held weapons, wherever the end comes from.
     [Fact]
     public void CombatExitReleasesAWeaponItPulledInTheSameStep()
     {
@@ -1278,6 +1279,163 @@ public sealed class FireControlPerWeaponTests : IDisposable
         r.Zone.Update(.1f);
 
         Assert.False(gun.Firing);
+    }
+
+    // A plain InstantWeapon is tapped once per burst: when the pilot loses its target mid-burst, ReleaseUnwanted clears
+    // Firing the same step while the already-triggered 5-round burst finishes cleanly. Kills: an exit/loss sweep that
+    // skips non-Auto InstantWeapons.
+    [Theory]
+    [InlineData(Loss.NoTarget)]
+    [InlineData(Loss.Untracked)]
+    public void ACombatPilotThatLosesItsTargetReleasesItsPlainWeaponAndFinishesItsBurst(Loss loss)
+    {
+        var r = Build(auto: false, burstCount: 5, burstTime: 1f, cooldown: 1f);
+        var gun = (InstantWeapon) r.Gun.Weapon;
+        var rounds = 0;
+        gun.OnFire += _ => rounds++;
+        r.Zone.Agents.Add(new Minion(r.Shooter, FactionDoctrine.Default(r.Shooter.ItemManager.GameplaySettings).Combatant));
+        const float dt = 1f / 30f;
+
+        for (var i = 0; i < 60 && !gun.Firing; i++) r.Zone.Update(dt);
+        Assert.True(gun.Firing, "control: the pilot pulled the plain gun");
+        Assert.InRange(rounds, 1, 4);
+
+        LoseTheTarget(r, loss);
+        r.Zone.Update(dt);
+        Assert.False(gun.Firing, "the trigger is let go the step the target is lost");
+
+        for (var i = 0; i < 60; i++) r.Zone.Update(dt);
+        Assert.Equal(5, rounds);
+    }
+
+    // CombatState.OnExitState on an idle ship (!Firing, !Pulls) adds no triggers and leaves every weapon uncommanded.
+    // Kills: an exit sweep that emits Release unconditionally on every weapon.
+    [Fact]
+    public void CombatExitLeavesIdleWeaponsUncommanded()
+    {
+        var r = Build(auto: true, decoy: true);
+        var combat = CombatOf(r);
+        Assert.False(r.Gun.Weapon.Firing);
+        Assert.False(r.Decoy.Weapon.Firing);
+
+        combat.OnExitState();
+
+        Assert.False(r.Shooter.Command.Commands(r.Gun.Weapon));
+        Assert.False(r.Shooter.Command.Commands(r.Decoy.Weapon));
+        Assert.Empty(r.Shooter.Command.Triggers);
+    }
+
+    public enum ChargedReleaseReason { NoTarget, Untracked, OutOfReach, DecoyGroupSwitch, OnExitState }
+
+    public static IEnumerable<object[]> ChargedReleaseCases()
+    {
+        foreach (var canFireEarly in new[] { false, true })
+            foreach (ChargedReleaseReason reason in Enum.GetValues(typeof(ChargedReleaseReason)))
+                yield return new object[] { canFireEarly, reason };
+    }
+
+    private static bool IsCharging(ChargedWeapon weapon) =>
+        (bool) typeof(ChargedWeapon).GetField("_charging", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(weapon);
+
+    // A held ChargedWeapon syncs Weapon.Firing with active charging, so target loss, decoy group switch, or Combat exit
+    // stops the charge without ever hitting FailureCharge. Kills: ChargedWeapon leaving _firing permanently false.
+    [Theory, MemberData(nameof(ChargedReleaseCases))]
+    public void ACombatPilotReleasesAHeldChargedWeaponWhenTargetIsLostOrNotPicked(bool canFireEarly, ChargedReleaseReason reason)
+    {
+        var r = Build(
+            charged: true, canFireEarly: canFireEarly, failureCharge: 2f, failureDamage: 100f,
+            decoy: reason == ChargedReleaseReason.DecoyGroupSwitch, damage: 200f, effective: 50f, range: 100f, targetRange: 40f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var failed = false;
+        weapon.OnFailed += () => failed = true;
+        var hullBefore = r.Shooter.Hull.Durability;
+        var minion = new Minion(r.Shooter, FactionDoctrine.Default(r.Shooter.ItemManager.GameplaySettings).Combatant);
+        r.Zone.Agents.Add(minion);
+        const float dt = 1f / 30f;
+
+        for (var i = 0; i < 60 && !weapon.Firing; i++) r.Zone.Update(dt);
+        for (var i = 0; i < 5; i++) r.Zone.Update(dt);
+        Assert.True(weapon.Firing, "control: ChargedWeapon reports Firing while charging");
+        Assert.True(IsCharging(weapon), "control: ChargedWeapon is actively charging");
+        Assert.True(weapon.Charge < 1f, "control: still below full charge before release");
+
+        switch (reason)
+        {
+            case ChargedReleaseReason.NoTarget:
+                LoseTheTarget(r, Loss.NoTarget);
+                break;
+            case ChargedReleaseReason.Untracked:
+                LoseTheTarget(r, Loss.Untracked);
+                break;
+            case ChargedReleaseReason.OutOfReach:
+                r.Target.Position = r.Shooter.Position + float3(0, 0, 500);
+                break;
+            case ChargedReleaseReason.DecoyGroupSwitch:
+                r.Target.Position = r.Shooter.Position + float3(0, 0, 90);
+                break;
+            case ChargedReleaseReason.OnExitState:
+                r.Zone.Agents.Remove(minion);
+                CombatOf(r).OnExitState();
+                break;
+        }
+
+        r.Zone.Update(dt);
+        Assert.False(weapon.Firing, $"ChargedWeapon should release on {reason}");
+        Assert.False(IsCharging(weapon), $"ChargedWeapon should stop charging on {reason}");
+
+        for (var i = 0; i < 90; i++) r.Zone.Update(dt);
+        Assert.False(failed);
+        Assert.Equal(hullBefore, r.Shooter.Hull.Durability);
+        Assert.False(weapon.Firing);
+        Assert.False(IsCharging(weapon));
+    }
+
+    // Combat releases a held ChargedWeapon once Charge > 1f so the AI actually fires instead of holding into FailureCharge.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACombatPilotReleasesAFullyChargedWeaponToFire(bool canFireEarly)
+    {
+        var r = Build(charged: true, canFireEarly: canFireEarly, failureCharge: 2.5f, failureDamage: 100f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var rounds = 0;
+        var failed = false;
+        weapon.OnFire += _ => rounds++;
+        weapon.OnFailed += () => failed = true;
+        var hullBefore = r.Shooter.Hull.Durability;
+        r.Zone.Agents.Add(new Minion(r.Shooter, FactionDoctrine.Default(r.Shooter.ItemManager.GameplaySettings).Combatant));
+        const float dt = 1f / 30f;
+
+        for (var i = 0; i < 90; i++) r.Zone.Update(dt);
+
+        Assert.True(rounds >= 1, $"expected full-charge release to fire (fired {rounds})");
+        Assert.False(failed);
+        Assert.Equal(hullBefore, r.Shooter.Hull.Durability);
+    }
+
+    // Direct Combat.Update (pulling a CanFireEarly ChargedWeapon) followed by Combat.OnExitState retracts the unapplied pull
+    // via CancelTriggers rather than appending Release, firing 0 rounds and 0 OnStartCharging events. Kills: OnExitState
+    // appending Release after an unapplied same-step Pull (same-step Activate+Deactivate).
+    [Fact]
+    public void ChargedGunPulledInTheExitStepFiresNothingAtExit()
+    {
+        var r = Build(charged: true, canFireEarly: true);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var combat = CombatOf(r);
+        var starts = 0;
+        var rounds = 0;
+        weapon.OnStartCharging += () => starts++;
+        weapon.OnFire += _ => rounds++;
+
+        combat.Update(.1f);
+        Assert.True(r.Shooter.Command.Pulls(weapon), "control: Combat pulled the charged gun this step");
+        combat.OnExitState();
+        r.Zone.Update(.1f);
+
+        Assert.Equal(0, starts);
+        Assert.Equal(0, rounds);
+        Assert.False(weapon.Firing);
+        Assert.False(IsCharging(weapon));
     }
 
     // The pilot has commanded a weapon this step when any trigger, pull or release, names it: not only the last one, and not

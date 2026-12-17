@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using CultMath;
 using GameCult.Caching;
 using GameCult.Caching.MessagePack;
 using Xunit;
@@ -95,5 +96,144 @@ public sealed class SemiAutoCatalogTests
         Assert.Single(InstantWeaponData.SemiAutoFaults(new[] { Gun("Eighty", new InstantWeaponData { Cooldown = Const(.08f) }) }));
         Assert.Single(InstantWeaponData.SemiAutoFaults(new[] { Gun("Just under", new InstantWeaponData { Cooldown = Const(.0999f) }) }));
         Assert.Empty(InstantWeaponData.SemiAutoFaults(new[] { Gun("Just over", new InstantWeaponData { Cooldown = Const(.1001f) }) }));
+    }
+
+    // Runtime StatModifier stacks cannot push a semi-auto weapon's evaluated Cooldown or InputCapacitor cadence below
+    // ShortestSemiAutoCooldown (0.1 s), while an AutoWeapon remains unconstrained.
+    [Fact]
+    public void RuntimeCooldownRespectsTheSemiAutoFloorThroughModifiers()
+    {
+        using var work = new TempDirectory();
+        using var cache = AetheriaStores.Open(Path.Combine(work.Path, "Aetheria.cc"), catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var hullShape = new Shape(4, 4);
+        foreach (var cell in hullShape.AllCoordinates) hullShape[cell] = true;
+        cache.Upsert(new HullData
+        {
+            Name = "Skiff",
+            HullType = HullType.Ship,
+            Shape = hullShape,
+            Durability = 100,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(1, 0), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(2, 0), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 1), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(1, 1), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(2, 1), Shape = new Shape() },
+            }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = new Shape(),
+            Durability = 10,
+            Behaviors = { new ReactorData { Charge = Const(1000f), Efficiency = Const(1f), OverloadEfficiency = Const(1f), ThrottlingFactor = Const(2f) } }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "MultiplierBooster",
+            Hardpoint = HardpointType.Sensors,
+            Shape = new Shape(),
+            Durability = 10,
+            Behaviors =
+            {
+                new StatModifierData
+                {
+                    Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
+                    Modifier = Const(.25f),
+                    Type = StatModifierType.Multiplier
+                }
+            }
+        });
+        cache.Upsert(new GearData
+        {
+            Name = "NegativeBooster",
+            Hardpoint = HardpointType.Sensors,
+            Shape = new Shape(),
+            Durability = 10,
+            Behaviors =
+            {
+                new StatModifierData
+                {
+                    Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
+                    Modifier = Const(-.5f),
+                    Type = StatModifierType.Constant
+                }
+            }
+        });
+        cache.Upsert(Gun("Plain", new InstantWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
+        cache.Upsert(Gun("Charged", new ChargedWeaponData
+        {
+            Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f),
+            ChargeTime = Const(1f), ChargeEnergy = Const(0f), CanFireEarly = true
+        }));
+        cache.Upsert(Gun("Auto", new AutoWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
+        cache.FlushAsync().Wait();
+
+        var settings = new GameplaySettings
+        {
+            DefaultEntitySettings = new EntitySettings(),
+            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
+            QualityPriceModifier = new ExponentialLerp()
+        };
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
+        EquippableItem Mint(ItemData design) => new EquippableItem
+        {
+            Data = cache.RefOf<ItemData>(design),
+            Durability = design is EquippableItemData eq ? eq.Durability : 0,
+            Lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(design), Origin = new Attributed(), Quality = .5f, Roles = new List<RoleFill>() })
+        };
+
+        var hull = cache.GetByName<HullData>("Skiff");
+        var reactor = cache.GetByName<GearData>("Reactor");
+        var mulBooster = cache.GetByName<GearData>("MultiplierBooster");
+        var negBooster = cache.GetByName<GearData>("NegativeBooster");
+        var plainData = cache.GetByName<GearData>("Plain");
+        var chargedData = cache.GetByName<GearData>("Charged");
+        var autoData = cache.GetByName<GearData>("Auto");
+
+        // Multiplier 0.25x on 0.15 s -> raw 0.0375 s: semi-auto kinds clamp to 0.1 s, AutoWeapon evaluates to 0.0375 s.
+        var mulShip = new Ship(items, zone, Mint(hull), new EntitySettings());
+        Assert.True(mulShip.TryEquip(Mint(reactor), new int2(0, 0)));
+        Assert.True(mulShip.TryEquip(Mint(mulBooster), new int2(1, 0)));
+        Assert.True(mulShip.TryEquip(Mint(plainData), new int2(2, 0)));
+        Assert.True(mulShip.TryEquip(Mint(chargedData), new int2(0, 1)));
+        Assert.True(mulShip.TryEquip(Mint(autoData), new int2(1, 1)));
+        zone.Admit(mulShip, piloted: false);
+
+        // Stacked Multiplier 0.25x + Constant -0.5 s on semi-auto -> raw negative cooldown: still clamped to 0.1 s.
+        var stackedShip = new Ship(items, zone, Mint(hull), new EntitySettings());
+        Assert.True(stackedShip.TryEquip(Mint(reactor), new int2(0, 0)));
+        Assert.True(stackedShip.TryEquip(Mint(mulBooster), new int2(1, 0)));
+        Assert.True(stackedShip.TryEquip(Mint(negBooster), new int2(2, 0)));
+        Assert.True(stackedShip.TryEquip(Mint(plainData), new int2(0, 1)));
+        Assert.True(stackedShip.TryEquip(Mint(chargedData), new int2(1, 1)));
+        zone.Admit(stackedShip, piloted: false);
+
+        zone.Update(.001f);
+        zone.Update(.001f);
+
+        var mulPlain = (InstantWeapon) mulShip.Weapons.Single(w => w.Item.Data.Name == "Plain");
+        var mulCharged = (ChargedWeapon) mulShip.Weapons.Single(w => w.Item.Data.Name == "Charged");
+        var mulAuto = (AutoWeapon) mulShip.Weapons.Single(w => w.Item.Data.Name == "Auto");
+
+        Assert.Equal(.1f, mulPlain.Cooldown, 4);
+        Assert.Equal(.1f, mulCharged.Cooldown, 4);
+        Assert.Equal(.0375f, mulAuto.Cooldown, 4);
+        Assert.Equal(10f / .1f * .01f, mulPlain.PowerRequest(.01f), 4);
+        Assert.Equal(10f / .1f * .01f, mulCharged.PowerRequest(.01f), 4);
+        Assert.Equal(10f / .0375f * .01f, mulAuto.PowerRequest(.01f), 4);
+
+        var stackedPlain = (InstantWeapon) stackedShip.Weapons.Single(w => w.Item.Data.Name == "Plain");
+        var stackedCharged = (ChargedWeapon) stackedShip.Weapons.Single(w => w.Item.Data.Name == "Charged");
+
+        Assert.Equal(.1f, stackedPlain.Cooldown, 4);
+        Assert.Equal(.1f, stackedCharged.Cooldown, 4);
+        Assert.Equal(10f / .1f * .01f, stackedPlain.PowerRequest(.01f), 4);
+        Assert.Equal(10f / .1f * .01f, stackedCharged.PowerRequest(.01f), 4);
     }
 }
