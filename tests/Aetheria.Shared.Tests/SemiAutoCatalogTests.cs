@@ -124,53 +124,42 @@ public sealed class SemiAutoCatalogTests
                 new HardpointData { Type = HardpointType.Sensors, Position = new int2(2, 1), Shape = new Shape() },
             }
         });
-        cache.Upsert(new GearData
+        GearData OnlineGear(string name, params BehaviorData[] behaviors)
         {
-            Name = "Reactor",
-            Hardpoint = HardpointType.Sensors,
-            Shape = new Shape(),
-            Durability = 10,
-            Behaviors = { new ReactorData { Charge = Const(1000f), Efficiency = Const(1f), OverloadEfficiency = Const(1f), ThrottlingFactor = Const(2f) } }
-        });
-        cache.Upsert(new GearData
-        {
-            Name = "MultiplierBooster",
-            Hardpoint = HardpointType.Sensors,
-            Shape = new Shape(),
-            Durability = 10,
-            Behaviors =
+            var g = new GearData
             {
-                new StatModifierData
-                {
-                    Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
-                    Modifier = Const(.25f),
-                    Type = StatModifierType.Multiplier
-                }
-            }
-        });
-        cache.Upsert(new GearData
+                Name = name,
+                Hardpoint = HardpointType.Sensors,
+                Shape = new Shape(),
+                Durability = 10,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000
+            };
+            foreach (var b in behaviors) g.Behaviors.Add(b);
+            return g;
+        }
+        cache.Upsert(OnlineGear("Reactor", new ReactorData { Charge = Const(1000f), Efficiency = Const(1f), OverloadEfficiency = Const(1f), ThrottlingFactor = Const(2f) }));
+        cache.Upsert(OnlineGear("MultiplierBooster", new StatModifierData
         {
-            Name = "NegativeBooster",
-            Hardpoint = HardpointType.Sensors,
-            Shape = new Shape(),
-            Durability = 10,
-            Behaviors =
-            {
-                new StatModifierData
-                {
-                    Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
-                    Modifier = Const(-.5f),
-                    Type = StatModifierType.Constant
-                }
-            }
-        });
-        cache.Upsert(Gun("Plain", new InstantWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
-        cache.Upsert(Gun("Charged", new ChargedWeaponData
+            Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
+            Modifier = Const(.25f),
+            Type = StatModifierType.Multiplier
+        }));
+        cache.Upsert(OnlineGear("NegativeBooster", new StatModifierData
+        {
+            Stat = new StatReference { Target = nameof(InstantWeaponData), Stat = nameof(InstantWeaponData.Cooldown) },
+            Modifier = Const(-.5f),
+            Type = StatModifierType.Constant
+        }));
+        cache.Upsert(OnlineGear("Plain", new InstantWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
+        cache.Upsert(OnlineGear("Charged", new ChargedWeaponData
         {
             Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f),
             ChargeTime = Const(1f), ChargeEnergy = Const(0f), CanFireEarly = true
         }));
-        cache.Upsert(Gun("Auto", new AutoWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
+        cache.Upsert(OnlineGear("Auto", new AutoWeaponData { Cooldown = Const(.15f), Energy = Const(10f), Count = Const(1f), BurstTime = Const(0f) }));
         cache.FlushAsync().Wait();
 
         var settings = new GameplaySettings
