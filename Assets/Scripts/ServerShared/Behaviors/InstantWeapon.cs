@@ -144,6 +144,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
 
     protected bool Trigger()
     {
+        if ((Item != null && !Item.Active.Value) || _coolingDown) return false;
         // Safed: shooter has a target and hasn't declared hostility toward it.
         if (!StanceAllowsFire) return false;
         // Cut 3 (docs/fire-control-cut.md, Q2): arc-gated the same way AI and turret fire are (Weapon.

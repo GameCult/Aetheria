@@ -277,9 +277,11 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly Dictionary<Entity, List<Action>> _entityDetachActions = new Dictionary<Entity, List<Action>>();
     private readonly Dictionary<Entity, IDisposable> _dockSubs = new Dictionary<Entity, IDisposable>();
     private readonly HashSet<Entity> _lostVisibleThisTick = new HashSet<Entity>();
+    private readonly HashSet<ChunkId> _visibleChunksThisTick = new HashSet<ChunkId>();
 
     private bool _disposed;
     private double _lostVisibleTime = double.NaN;
+    private double _visibleChunksTime = double.NaN;
 
     // Listener edge-tracking state (derived from existing owners on SampleState).
     private Entity _trackedListener;
@@ -370,6 +372,27 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private bool CanHearOrRecentlyLost(Entity entity) =>
         entity != null && (CanHear(entity) || WasLostVisibleThisTick(entity));
+
+    private void RecordVisibleChunk(ChunkId chunk)
+    {
+        if (_visibleChunksTime != _zone.ExactTime)
+        {
+            _visibleChunksThisTick.Clear();
+            _visibleChunksTime = _zone.ExactTime;
+        }
+        _visibleChunksThisTick.Add(chunk);
+    }
+
+    private bool WasChunkVisibleThisTick(ChunkId chunk)
+    {
+        if (_visibleChunksTime != _zone.ExactTime)
+        {
+            _visibleChunksThisTick.Clear();
+            _visibleChunksTime = _zone.ExactTime;
+            return false;
+        }
+        return _visibleChunksThisTick.Contains(chunk);
+    }
 
     private void DisposeDockSub(Entity entity)
     {
@@ -854,7 +877,7 @@ public sealed class ZoneSfxObserver : IDisposable
     private void OnShotResolved(ShotOutcome outcome)
     {
         if (outcome == null || !outcome.Hit || outcome.Target == null) return;
-        if (!CanHear(outcome.Target)) return;
+        if (!CanHearOrRecentlyLost(outcome.Target)) return;
 
         var weaponData = outcome.Weapon?.Data as WeaponItemData;
         var isHitscan = outcome.ArrivalIn <= 1e-4f
@@ -869,7 +892,12 @@ public sealed class ZoneSfxObserver : IDisposable
         if (listener != null)
         {
             var heardSource = CanHearOrRecentlyLost(absorb.Source);
-            var visibleChunk = absorb.Chunk is ChunkId chunk && listener.ChunkVisible(chunk);
+            var visibleChunk = false;
+            if (absorb.Chunk is ChunkId chunk && listener.ChunkVisible(chunk))
+            {
+                visibleChunk = true;
+                RecordVisibleChunk(chunk);
+            }
             if (!heardSource && !visibleChunk) return;
         }
         Emit(SfxCue.MiningRockHit, SfxChannel.Effects, absorb.Position, saturate(absorb.Magnitude / 20f), absorb.DamageType);
@@ -889,7 +917,10 @@ public sealed class ZoneSfxObserver : IDisposable
         if (blast.AffectedChunks != null)
         {
             for (var i = 0; i < blast.AffectedChunks.Count; i++)
-                if (listener.ChunkVisible(blast.AffectedChunks[i])) return true;
+            {
+                var chunk = blast.AffectedChunks[i];
+                if (listener.ChunkVisible(chunk) || WasChunkVisibleThisTick(chunk)) return true;
+            }
         }
         return false;
     }
@@ -1114,5 +1145,6 @@ public sealed class ZoneSfxObserver : IDisposable
             dockSub.Dispose();
         _dockSubs.Clear();
         _lostVisibleThisTick.Clear();
+        _visibleChunksThisTick.Clear();
     }
 }

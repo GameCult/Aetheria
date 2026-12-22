@@ -1722,4 +1722,430 @@ public sealed class SfxHookCoverageTests : IDisposable
         Assert.Equal(1, sinkA.Count(SfxCue.ArmorHitOuter));
         Assert.Equal(1, sinkB.Count(SfxCue.ArmorHitOuter));
     }
+
+    [Fact]
+    public void UnseenEnemyBlastBreakingVisibleAndInvisibleChunksEmitsCuesOnlyForVisibleChunk()
+    {
+        using var cache = OpenCatalog("blast-rock-visibility", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[]
+            {
+                new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f },
+                new Asteroid { Distance = 3000f, Phase = (float) Math.PI, Size = 0.8f }
+            }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(18u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var zone = new Zone(items, MiningFixture.PlanetSettings(2000f), pack, new GalaxyZone { Name = "BlastRock" }, null);
+
+        var visibleChunk = new ChunkId(beltKey, 0);
+        var invisibleChunk = new ChunkId(beltKey, 1);
+        var visiblePos = zone.ChunkPose(visibleChunk.Field, visibleChunk.Index).xy;
+        var invisiblePos = zone.ChunkPose(invisibleChunk.Field, invisibleChunk.Index).xy;
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, sensor), 0, int2(1, 0)));
+        player.Position = float3(visiblePos.x - 250f, 0f, visiblePos.y);
+        player.Aim = float3(visiblePos.x, 0f, visiblePos.y);
+
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        unseenEnemy.Position = float3(visiblePos.x + 2000f, 0f, visiblePos.y);
+
+        zone.Admit(player, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(player.ChunkVisible(visibleChunk));
+        Assert.False(player.ChunkVisible(invisibleChunk));
+        Assert.False(player.VisibleEntities.Contains(unseenEnemy));
+        sink.Clear();
+
+        FireControl.Detonate(zone, visiblePos, 20f, 100000f, DamageType.Kinetic, source: unseenEnemy);
+        Assert.False(zone.ChunkExists(visibleChunk));
+        Assert.Equal(1, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(1, sink.Count(SfxCue.ImpactBlast));
+
+        sink.Clear();
+        FireControl.Detonate(zone, invisiblePos, 20f, 100000f, DamageType.Kinetic, source: unseenEnemy);
+        Assert.False(zone.ChunkExists(invisibleChunk));
+        Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(0, sink.Count(SfxCue.ImpactBlast));
+    }
+
+    [Fact]
+    public void MineBreakingVisibleAndInvisibleChunksEmitsCuesOnlyForVisibleChunk()
+    {
+        using var cache = OpenCatalog("mine-rock-visibility", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[]
+            {
+                new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f },
+                new Asteroid { Distance = 3000f, Phase = (float) Math.PI, Size = 0.8f }
+            }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(19u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var zone = new Zone(items, MiningFixture.PlanetSettings(2000f), pack, new GalaxyZone { Name = "MineRock" }, null);
+
+        var visibleChunk = new ChunkId(beltKey, 0);
+        var invisibleChunk = new ChunkId(beltKey, 1);
+        var visiblePos = zone.ChunkPose(visibleChunk.Field, visibleChunk.Index).xy;
+        var invisiblePos = zone.ChunkPose(invisibleChunk.Field, invisibleChunk.Index).xy;
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, sensor), 0, int2(1, 0)));
+        player.Position = float3(visiblePos.x - 250f, 0f, visiblePos.y);
+        player.Aim = float3(visiblePos.x, 0f, visiblePos.y);
+        zone.Admit(player, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(player.ChunkVisible(visibleChunk));
+        Assert.False(player.ChunkVisible(invisibleChunk));
+        sink.Clear();
+
+        zone.Mines.Add(new Mine
+        {
+            Layer = player,
+            Body = new KinematicBody { Position = visiblePos, Velocity = float2.zero },
+            BlastRadius = 20f,
+            Damage = 100000f,
+            DamageType = DamageType.Kinetic,
+            LaidAt = zone.ExactTime,
+            ArmingDelay = 0f,
+            FuseDelay = 0.05f,
+            Lifetime = 0.05f
+        });
+        zone.Update(0.05f);
+
+        Assert.False(zone.ChunkExists(visibleChunk));
+        Assert.Equal(1, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(1, sink.Count(SfxCue.MineDetonate));
+
+        sink.Clear();
+        zone.Mines.Add(new Mine
+        {
+            Layer = player,
+            Body = new KinematicBody { Position = invisiblePos, Velocity = float2.zero },
+            BlastRadius = 20f,
+            Damage = 100000f,
+            DamageType = DamageType.Kinetic,
+            LaidAt = zone.ExactTime,
+            ArmingDelay = 0f,
+            FuseDelay = 0.05f,
+            Lifetime = 0.05f
+        });
+        zone.Update(0.05f);
+
+        Assert.False(zone.ChunkExists(invisibleChunk));
+        Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(0, sink.Count(SfxCue.MineDetonate));
+    }
+
+    [Fact]
+    public void LethalDirectHitKillingVisibleEnemyEmitsShipDestroyedAndImpactCue()
+    {
+        using var cache = OpenCatalog("lethal-direct-hit");
+        var playerHull = new HullData
+        {
+            Name = "Player",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 200,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(2, 0), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Ballistic, Position = int2(3, 0), Shape = Solid(1, 1), FiringArc = 360 }
+            }
+        };
+        var enemyHull = new HullData
+        {
+            Name = "Enemy",
+            HullType = HullType.Ship,
+            Shape = Solid(3, 3),
+            Durability = 20,
+            Mass = 500,
+            Armor = 0
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(5000f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var targeting = Thermal(new GearData
+        {
+            Name = "Targeting",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new TargetingSystemData
+                {
+                    Accuracy = Const(1f),
+                    Resolution = Const(1000f),
+                    Precision = Const(1000f),
+                    Tracking = Const(1000000f)
+                }
+            }
+        });
+        var hitscanData = Thermal(new WeaponItemData
+        {
+            Name = "Hitscan",
+            Hardpoint = HardpointType.Energy,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.Laser,
+            WeaponFireTypes = WeaponFireType.Direct,
+            Behaviors = new List<BehaviorData>
+            {
+                new InstantWeaponData
+                {
+                    DamageType = DamageType.Optical,
+                    Damage = Const(5000f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    EffectiveRange = Const(200f),
+                    Cooldown = Const(0.2f),
+                    Count = Const(1f),
+                    BurstTime = Const(0f),
+                    Energy = Const(0f),
+                    Heat = Const(0f),
+                    Velocity = Const(0f),
+                    Spread = Const(0f)
+                }
+            }
+        });
+        var projectileData = Thermal(new WeaponItemData
+        {
+            Name = "Projectile",
+            Hardpoint = HardpointType.Ballistic,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            WeaponType = WeaponType.ExplosivelyPropelled,
+            WeaponFireTypes = WeaponFireType.Direct,
+            Behaviors = new List<BehaviorData>
+            {
+                new InstantWeaponData
+                {
+                    DamageType = DamageType.Kinetic,
+                    Damage = Const(5000f),
+                    Range = Const(200f),
+                    MinRange = Const(0f),
+                    EffectiveRange = Const(200f),
+                    Cooldown = Const(0.2f),
+                    Count = Const(1f),
+                    BurstTime = Const(0f),
+                    Energy = Const(0f),
+                    Heat = Const(0f),
+                    Velocity = Const(200f),
+                    Spread = Const(0f)
+                }
+            }
+        });
+        cache.Upsert(playerHull);
+        cache.Upsert(enemyHull);
+        cache.Upsert(reactor);
+        cache.Upsert(targeting);
+        cache.Upsert(hitscanData);
+        cache.Upsert(projectileData);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(20u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "LethalDirect" }, null);
+
+        var player = CreateShip(cache, items, zone, playerHull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, targeting), 0, int2(1, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, hitscanData), 0, int2(2, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, projectileData), 0, int2(3, 0)));
+
+        var enemy1 = CreateShip(cache, items, zone, enemyHull, isPlayer: false);
+        enemy1.Position = float3(0f, 0f, 50f);
+        var enemy2 = CreateShip(cache, items, zone, enemyHull, isPlayer: false);
+        enemy2.Position = float3(0f, 0f, 50f);
+
+        zone.Admit(player, piloted: false);
+        zone.Admit(enemy1, piloted: false);
+        zone.Admit(enemy2, piloted: false);
+        player.VisibleEntities.Add(enemy1);
+        player.EntityInfoGathered[enemy1] = 1f;
+        player.SetIff(enemy1, true);
+        player.VisibleEntities.Add(enemy2);
+        player.EntityInfoGathered[enemy2] = 1f;
+        player.SetIff(enemy2, true);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player, e => ReferenceEquals(e, player) || player.ContactOf(e).Tracked);
+
+        var hitscanItem = player.Equipment.Single(x => x.Data.Name == "Hitscan");
+        var hitscanWeapon = hitscanItem.GetBehavior<InstantWeapon>();
+        var projectileItem = player.Equipment.Single(x => x.Data.Name == "Projectile");
+        var projectileWeapon = projectileItem.GetBehavior<InstantWeapon>();
+
+        player.SetTarget(enemy1);
+        player.Aim = enemy1.Position;
+        zone.Update(0.05f);
+        sink.Clear();
+
+        FireControl.Fire(hitscanWeapon, hitscanItem, player);
+        zone.Update(0.05f);
+
+        Assert.False(zone.Entities.Contains(enemy1));
+        Assert.Equal(1, sink.Count(SfxCue.ShipDestroyed));
+        Assert.Equal(1, sink.Count(SfxCue.ImpactHitscan));
+
+        player.SetTarget(enemy2);
+        player.Aim = enemy2.Position;
+        zone.Update(0.05f);
+        sink.Clear();
+
+        FireControl.Fire(projectileWeapon, projectileItem, player);
+        for (var i = 0; i < 6 && zone.Entities.Contains(enemy2); i++)
+            zone.Update(0.05f);
+
+        Assert.False(zone.Entities.Contains(enemy2));
+        Assert.Equal(1, sink.Count(SfxCue.ShipDestroyed));
+        Assert.Equal(1, sink.Count(SfxCue.ImpactProjectile));
+    }
 }

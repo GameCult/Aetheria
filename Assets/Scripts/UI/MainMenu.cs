@@ -295,10 +295,11 @@ public class MainMenu : MonoBehaviour
     public void Launch(Scenario scenario)
     {
         if (Launching) return;
-        EnsureInitialized();
         Launching = true;
         try
         {
+            if (!gameObject.activeSelf) gameObject.SetActive(true);
+            EnsureInitialized();
             var generatorState = "Loading Database Contents";
             var phases = new ConcurrentQueue<string>();
 
