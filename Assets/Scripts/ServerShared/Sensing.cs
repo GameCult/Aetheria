@@ -129,6 +129,27 @@ public readonly struct Spectrum : IEquatable<Spectrum>
     {
         var total = Total;
         if (total <= 0f) return Zero;
+        if (float.IsInfinity(total))
+        {
+            var peak = max(max(max(ThermalLow, ThermalHigh), max(Reflected, Plume)), max(max(Flash, Core), Bio));
+            if (peak <= 0f) return Zero;
+            var tl = ThermalLow / peak;
+            var th = ThermalHigh / peak;
+            var r = Reflected / peak;
+            var p = Plume / peak;
+            var f = Flash / peak;
+            var c = Core / peak;
+            var b = Bio / peak;
+            var scaledTotal = tl + th + r + p + f + c + b;
+            return new Spectrum(
+                tl / scaledTotal,
+                th / scaledTotal,
+                r / scaledTotal,
+                p / scaledTotal,
+                f / scaledTotal,
+                c / scaledTotal,
+                b / scaledTotal);
+        }
         return new Spectrum(
             ThermalLow / total,
             ThermalHigh / total,

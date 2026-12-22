@@ -160,6 +160,13 @@ public sealed class SpectrumProfilesTests : IDisposable
             Assert.Equal(Spectrum.Band(band, 1f), fallback);
             Assert.Equal(1f, fallback.Total, 5);
         }
+
+        // Finite positive bands whose sum overflows float Total to +Infinity still normalize cleanly instead of returning Zero.
+        var overflow = new Spectrum(float.MaxValue, float.MaxValue, 0f, 0f, 0f, 0f, 0f);
+        Assert.True(float.IsInfinity(overflow.Total));
+        var overflowShaped = overflow.ShapeOr(SpectralBand.Core);
+        Assert.Equal(1f, overflowShaped.Total, 5);
+        AssertSpectrumClose(new Spectrum(.5f, .5f, 0f, 0f, 0f, 0f, 0f), overflowShaped);
     }
 
     [Fact]
@@ -543,10 +550,17 @@ public sealed class SpectrumProfilesTests : IDisposable
     [Fact]
     public void AllSixNewSpectrumFieldsClampJsonAndEditInStudio()
     {
-        var nonFinite = JsonConvert.DeserializeObject<Spectrum>(
-            "{\"thermalLow\":\"NaN\",\"thermalHigh\":\"Infinity\",\"reflected\":\"-Infinity\",\"plume\":-0.0,\"flash\":-2,\"core\":3.5,\"bio\":0}");
-        Assert.Equal(new Spectrum(0f, 0f, 0f, 0f, 0f, 3.5f, 0f), nonFinite);
-        Assert.Equal(0, BitConverter.SingleToInt32Bits(nonFinite.Plume));
+        const string unclampedJson = "{\"spectrum\":{\"thermalLow\":-1,\"thermalHigh\":\"NaN\",\"reflected\":\"Infinity\",\"plume\":-0.0,\"flash\":4.5,\"core\":5.5,\"bio\":6.5}}";
+        var clamped = new Spectrum(0f, 0f, 0f, 0f, 4.5f, 5.5f, 6.5f);
+
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<ReactorData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<InstantWeaponData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<ConstantWeaponData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<ThrusterData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<RadiatorData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<ReflectorData>(unclampedJson).Spectrum);
+        Assert.Equal(clamped, JsonConvert.DeserializeObject<HullData>(unclampedJson).Spectrum);
+        Assert.Equal(0, BitConverter.SingleToInt32Bits(JsonConvert.DeserializeObject<ReactorData>(unclampedJson).Spectrum.Plume));
 
         var model = CultCacheMessagePack.CreateInspectorModel(TestCatalog.Registry());
         var types = new[]
@@ -569,43 +583,58 @@ public sealed class SpectrumProfilesTests : IDisposable
         }
 
         var path = Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc");
-        using var cache = AetheriaStores.Open(path, catalogWritable: true);
-        cache.Upsert(new VerseGrammar { Revision = 1 });
-        var reactorKey = cache.Upsert(Tool("R", new ReactorData())).Key;
-        var weaponKey = cache.Upsert(new WeaponItemData
+        CultRecordKey reactorKey, weaponKey, thrusterKey, radiatorKey, reflectorKey, hullKey;
+        using (var cache = AetheriaStores.Open(path, catalogWritable: true))
         {
-            Name = "W", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
-            Behaviors = { new InstantWeaponData() }
-        }).Key;
-        var thrusterKey = cache.Upsert(Tool("T", new ThrusterData())).Key;
-        var radiatorKey = cache.Upsert(Tool("Rad", new RadiatorData())).Key;
-        var reflectorKey = cache.Upsert(Tool("Ref", new ReflectorData())).Key;
-        var hullKey = cache.Upsert(new HullData { Name = "H", HullType = HullType.Ship, Shape = Solid(3, 3) }).Key;
-        cache.FlushAsync().Wait();
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            reactorKey = cache.Upsert(Tool("R", new ReactorData())).Key;
+            weaponKey = cache.Upsert(new WeaponItemData
+            {
+                Name = "W", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+                Behaviors = { new InstantWeaponData() }
+            }).Key;
+            thrusterKey = cache.Upsert(Tool("T", new ThrusterData())).Key;
+            radiatorKey = cache.Upsert(Tool("Rad", new RadiatorData())).Key;
+            reflectorKey = cache.Upsert(Tool("Ref", new ReflectorData())).Key;
+            hullKey = cache.Upsert(new HullData { Name = "H", HullType = HullType.Ship, Shape = Solid(3, 3) }).Key;
+            cache.FlushAsync().Wait();
 
-        var edited = new Spectrum(-1f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f);
-        var clamped = new Spectrum(0f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f);
+            // Build a genuinely unclamped Spectrum (bypassing the constructor) so commit + store reload proves persistence clamping.
+            object unclamped = default(Spectrum);
+            typeof(Spectrum).GetField(nameof(Spectrum.ThermalLow)).SetValue(unclamped, -1f);
+            typeof(Spectrum).GetField(nameof(Spectrum.ThermalHigh)).SetValue(unclamped, float.NaN);
+            typeof(Spectrum).GetField(nameof(Spectrum.Reflected)).SetValue(unclamped, float.PositiveInfinity);
+            typeof(Spectrum).GetField(nameof(Spectrum.Plume)).SetValue(unclamped, -0.0f);
+            typeof(Spectrum).GetField(nameof(Spectrum.Flash)).SetValue(unclamped, 4.5f);
+            typeof(Spectrum).GetField(nameof(Spectrum.Core)).SetValue(unclamped, 5.5f);
+            typeof(Spectrum).GetField(nameof(Spectrum.Bio)).SetValue(unclamped, 6.5f);
+            Assert.NotEqual(clamped, (Spectrum) unclamped);
 
-        void EditAndVerify(CultRecordKey key, Type targetType, Func<object, object> unwrap)
-        {
-            var stored = cache.AllStoredDocuments.Single(d => d.Key.Equals(key));
-            var edit = model.BeginEdit(stored);
-            var target = unwrap(edit.Document);
-            var member = model.MembersOf(targetType).Single(m => m.Name == "Spectrum");
-            member.SetValue(target, edited);
-            Assert.True(edit.Commit(cache, out var error), error);
+            void EditAndCommit(CultRecordKey key, Type targetType, Func<object, object> unwrap)
+            {
+                var stored = cache.AllStoredDocuments.Single(d => d.Key.Equals(key));
+                var edit = model.BeginEdit(stored);
+                var target = unwrap(edit.Document);
+                var member = model.MembersOf(targetType).Single(m => m.Name == "Spectrum");
+                member.SetValue(target, unclamped);
+                Assert.True(edit.Commit(cache, out var error), error);
+            }
 
-            var reloaded = cache.AllStoredDocuments.Single(d => d.Key.Equals(key));
-            var roundTripped = model.BeginEdit(reloaded).Document;
-            Assert.Equal(clamped, member.GetValue(unwrap(roundTripped)));
+            EditAndCommit(reactorKey, typeof(ReactorData), d => ((GearData) d).Behaviors.Single());
+            EditAndCommit(weaponKey, typeof(InstantWeaponData), d => ((WeaponItemData) d).Behaviors.Single());
+            EditAndCommit(thrusterKey, typeof(ThrusterData), d => ((GearData) d).Behaviors.Single());
+            EditAndCommit(radiatorKey, typeof(RadiatorData), d => ((GearData) d).Behaviors.Single());
+            EditAndCommit(reflectorKey, typeof(ReflectorData), d => ((GearData) d).Behaviors.Single());
+            EditAndCommit(hullKey, typeof(HullData), d => d);
         }
 
-        EditAndVerify(reactorKey, typeof(ReactorData), d => ((GearData) d).Behaviors.Single());
-        EditAndVerify(weaponKey, typeof(InstantWeaponData), d => ((WeaponItemData) d).Behaviors.Single());
-        EditAndVerify(thrusterKey, typeof(ThrusterData), d => ((GearData) d).Behaviors.Single());
-        EditAndVerify(radiatorKey, typeof(RadiatorData), d => ((GearData) d).Behaviors.Single());
-        EditAndVerify(reflectorKey, typeof(ReflectorData), d => ((GearData) d).Behaviors.Single());
-        EditAndVerify(hullKey, typeof(HullData), d => d);
+        using var reopened = AetheriaStores.Open(path, catalogWritable: false);
+        Assert.Equal(clamped, reopened.Get<GearData>(reactorKey).Behaviors.OfType<ReactorData>().Single().Spectrum);
+        Assert.Equal(clamped, reopened.Get<WeaponItemData>(weaponKey).Behaviors.OfType<InstantWeaponData>().Single().Spectrum);
+        Assert.Equal(clamped, reopened.Get<GearData>(thrusterKey).Behaviors.OfType<ThrusterData>().Single().Spectrum);
+        Assert.Equal(clamped, reopened.Get<GearData>(radiatorKey).Behaviors.OfType<RadiatorData>().Single().Spectrum);
+        Assert.Equal(clamped, reopened.Get<GearData>(reflectorKey).Behaviors.OfType<ReflectorData>().Single().Spectrum);
+        Assert.Equal(clamped, reopened.Get<HullData>(hullKey).Spectrum);
     }
 
     private static byte[] TruncateBehaviorArray(BehaviorData behavior, int keepCount)
@@ -683,6 +712,31 @@ public sealed class SpectrumProfilesTests : IDisposable
             NilBehaviorSlots(new ReactorData { Charge = Const(42), Visibility = Const(9), Spectrum = Spectrum.Band(SpectralBand.Flash, 1f) }, 5, 6), Options));
         Assert.Null(reactorNil.Visibility);
         Assert.Equal(Spectrum.Band(SpectralBand.Core, 1f), reactorNil.Spectrum.ShapeOr(SpectralBand.Core));
+
+        // Ticking a legacy ReactorData with Visibility == null must not throw and must remain silent.
+        var (zone, items, _) = CreateZone(cache =>
+        {
+            cache.Upsert(new HullData { Name = "Hull", HullType = HullType.Ship, Shape = Solid(5, 5), Durability = 1000000, Mass = 1000 });
+            cache.Upsert(Tool("NilVisReactor", reactorNil));
+        });
+        var ship = new Ship(items, zone, new EquippableItem
+        {
+            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<HullData>("Hull")),
+            Durability = 10,
+            Lot = 1,
+        }, new EntitySettings());
+        var reactorItem = new EquippableItem
+        {
+            Data = items.ItemData.RefOf<ItemData>(items.ItemData.GetByName<GearData>("NilVisReactor")),
+            Durability = 10,
+            Lot = 2,
+        };
+        Assert.True(ship.TryFindSpace(reactorItem, out var rAt));
+        Assert.True(ship.TryEquip(reactorItem, rAt));
+        zone.Admit(ship, piloted: false);
+        zone.Update(.1f);
+        Assert.False(ship.VisibilitySources.ContainsKey(ship.GetBehavior<Reactor>()));
+        Assert.Equal(0f, ship.Visibility);
 
         var instant = Assert.IsType<InstantWeaponData>(MessagePackSerializer.Deserialize<BehaviorData>(
             TruncateBehaviorArray(new InstantWeaponData { Damage = Const(15) }, 38), Options));
@@ -934,5 +988,42 @@ public sealed class SpectrumProfilesTests : IDisposable
             db.Cache.FlushAsync().Wait();
         }
         Assert.Equal(afterApplyBytes, File.ReadAllBytes(catalogPath));
+
+        // IsFlat detection alone (with reactor.Spectrum already matching) must flag non-flat Visibility (Terms present or Min != Max).
+        using (var db = AetherDb.OpenShipped(catalogWritable: true, root: scratchRoot))
+        {
+            var compact = db.Cache.GetAll<GearData>().Single(g => g.Name == "Compact Reactor");
+            var reactor = compact.Behaviors.OfType<ReactorData>().Single();
+            reactor.Visibility = new PerformanceStat
+            {
+                Min = 4f,
+                Max = 4f,
+                Terms = new List<StatTerm> { new StatTerm { Source = StatSource.Quality, Role = "core", Exponent = 1f } },
+            };
+            db.Cache.Commit(batch =>
+            {
+                batch.ExpectUnchanged();
+                batch.Upsert(typeof(GearData), compact, db.Cache.RefOf(compact).Key);
+            });
+            db.Cache.FlushAsync().Wait();
+        }
+        using (var db = AetherDb.OpenShipped(catalogWritable: false, root: scratchRoot))
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, SpectrumProfilesCatalog.Run(db.Cache, apply: false, output));
+            Assert.Contains("Compact Reactor", output.ToString());
+            Assert.Contains("update 1 emitter records", output.ToString());
+        }
+        using (var db = AetherDb.OpenShipped(catalogWritable: true, root: scratchRoot))
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, SpectrumProfilesCatalog.Run(db.Cache, apply: true, output));
+            Assert.Contains("Wrote 1 emitter records", output.ToString());
+            db.Cache.FlushAsync().Wait();
+            var restored = db.Cache.GetAll<GearData>().Single(g => g.Name == "Compact Reactor").Behaviors.OfType<ReactorData>().Single();
+            Assert.Equal(4f, restored.Visibility.Min);
+            Assert.Equal(4f, restored.Visibility.Max);
+            Assert.Empty(restored.Visibility.Terms);
+        }
     }
 }
