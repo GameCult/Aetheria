@@ -83,6 +83,7 @@ public class EntityInstance : MonoBehaviour
             for (var i = 0; i < mesh.sharedMaterials.Length; i++)
             {
                 var material = mesh.sharedMaterials[i];
+                if (material == null || material.shader == null) continue;
                 if (material.shader.FindPropertyIndex("_Fade") >= 0)
                 {
                     var match = materials.FirstOrDefault(lm => lm.material == material);

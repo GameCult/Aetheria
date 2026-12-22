@@ -6,7 +6,8 @@ using MessagePack;
 using CultMath;
 using static CultMath.math;
 
-[CultDocument("aetheria.savedgame", "1"), CultGlobal, MessagePackObject]
+// CompatibleSchemaIds accepts dropping retired Key(11) so RunSave.Replace/Clear can overwrite pre-Key(11) run.cc saves.
+[CultDocument("aetheria.savedgame", "1", CompatibleSchemaIds = new[] { "sha256:18cb398c1d95866591850cf901766326d5aaef57b788e5046dca862287bcd222", "sha256:05557a6b3be985253b9b3634546dc66c75388b17c91c054bfff13f5e096ce810" }), CultGlobal, MessagePackObject]
 public class SavedGame
 {
     [Key(0)]

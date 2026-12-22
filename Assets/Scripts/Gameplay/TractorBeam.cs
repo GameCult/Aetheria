@@ -44,7 +44,7 @@ public class TractorBeam : MonoBehaviour, IGrabPresenter
             if (toHeld.sqrMagnitude > 1e-6f) _heldDirection = toHeld;
             look = _heldDirection;
         }
-        transform.rotation = Quaternion.LookRotation(look);
+        if (look.sqrMagnitude > 1e-6f) transform.rotation = Quaternion.LookRotation(look);
         var emission = ParticleSystem.emission;
         emission.rateOverTimeMultiplier = _grabbing ? Power : 0;
     }

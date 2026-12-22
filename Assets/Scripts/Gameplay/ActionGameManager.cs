@@ -420,8 +420,10 @@ public class ActionGameManager : MonoBehaviour
         var rig = new GameObject("View Rig");
         _viewRig = rig.AddComponent<CinemachineMixingCamera>();
         _viewRig.Priority = FollowCamera.Priority;
+        _viewRig.enabled = false;
         FollowCamera.transform.SetParent(rig.transform, false);
         FollowCamera.transform.SetAsFirstSibling();
+        FollowCamera.enabled = true;
         var tacticalCamera = new GameObject("Tactical Camera");
         tacticalCamera.transform.SetParent(rig.transform, false);
         _tacticalCamera = tacticalCamera.AddComponent<CinemachineVirtualCamera>();

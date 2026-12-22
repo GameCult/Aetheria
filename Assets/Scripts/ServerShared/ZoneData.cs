@@ -98,7 +98,8 @@ public abstract class BodyData
     public static string NameOf(string site) => site.StableHash().ToString("x8");
 }
 
-[CultDocument("aetheria.planetdata", "1"), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+// CompatibleSchemaIds accepts dropping retired BodyData.Resources Key(4) on pre-d92d77483 run.cc saves.
+[CultDocument("aetheria.planetdata", "1", CompatibleSchemaIds = new[] { "sha256:6bf6cd470c20b54f72e201d3d691a452d85fbfdaac97d6dc15b6c3a52d0d663c" }), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class PlanetData : BodyData
 {
 
@@ -467,7 +468,8 @@ public static class Provinces
     }
 }
 
-[CultDocument("aetheria.gasgiantdata", "1"), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+// CompatibleSchemaIds accepts dropping retired BodyData.Resources Key(4) on pre-d92d77483 run.cc saves.
+[CultDocument("aetheria.gasgiantdata", "1", CompatibleSchemaIds = new[] { "sha256:22064b36e9e1cf27126ee6c85a3b243c8d11c20b09e9dc26143fa8f9e14e413c" }), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class GasGiantData : BodyData
 {
     [JsonProperty("firstOffsetDomainRotationSpeed"), Key(9)]
@@ -492,7 +494,8 @@ public class GasGiantData : BodyData
     public float4[] Colors = new float4[0];
 }
 
-[CultDocument("aetheria.sundata", "1"), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+// CompatibleSchemaIds accepts dropping retired BodyData.Resources Key(4) on pre-d92d77483 run.cc saves.
+[CultDocument("aetheria.sundata", "1", CompatibleSchemaIds = new[] { "sha256:d3b5f5317c21b283b85b9574f8ff5ed04a0ed1e2af4b873066d631fb326fea19" }), MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class SunData : GasGiantData
 {
     [JsonProperty("lightColor"), Key(20)]

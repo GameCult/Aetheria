@@ -1,6 +1,5 @@
 using System;
 using System.Collections;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -289,9 +288,6 @@ public class MainMenu : MonoBehaviour
     // The only way into a new run: awaits ShipModShips.Loading, discards any live simulation, then generates, stages,
     // materializes, and seeds standing legs off the main thread inside RunSave.Replace/Beside before handing the
     // prepared run to ARPG. A run that cannot generate or stage rolls back inside RunSave with zero scene change or leak.
-    private const float PhaseDisplaySeconds = 0.35f;
-    private const string MaterializingPrefix = "Materializing zones: ";
-
     public void Launch(Scenario scenario)
     {
         if (Launching) return;
@@ -302,7 +298,6 @@ public class MainMenu : MonoBehaviour
             if (!wasActive) gameObject.SetActive(true);
             EnsureInitialized();
             var generatorState = "Loading Database Contents";
-            var phases = new ConcurrentQueue<string>();
 
             Fade(true);
             _nextMenu.panel.gameObject.SetActive(false);
@@ -313,7 +308,7 @@ public class MainMenu : MonoBehaviour
             Dialog.AddProperty(() => generatorState);
             Dialog.Show();
 
-            StartCoroutine(PaceGalaxyLaunch(scenario, phases, () => generatorState, state => generatorState = state));
+            StartCoroutine(PaceGalaxyLaunch(scenario, state => generatorState = state));
         }
         catch
         {
@@ -340,7 +335,6 @@ public class MainMenu : MonoBehaviour
         try
         {
             var loaderState = "Materializing zones";
-            var phases = new ConcurrentQueue<string>();
 
             Fade(true);
             _nextMenu.panel.gameObject.SetActive(false);
@@ -351,7 +345,7 @@ public class MainMenu : MonoBehaviour
             Dialog.AddProperty(() => loaderState);
             Dialog.Show();
 
-            StartCoroutine(PaceContinueLaunch(saved, galaxy, phases, () => loaderState, state => loaderState = state));
+            StartCoroutine(PaceContinueLaunch(saved, galaxy, state => loaderState = state));
         }
         catch
         {
@@ -370,48 +364,8 @@ public class MainMenu : MonoBehaviour
         showRefusal?.Invoke();
     }
 
-    private IEnumerator PacePhases(
-        Task work,
-        ConcurrentQueue<string> phases,
-        Func<string> currentState,
-        Action<string> setState)
-    {
-        while (!work.IsCompleted || !phases.IsEmpty)
-        {
-            if (work.IsFaulted) break;
-            if (phases.TryDequeue(out var next))
-            {
-                if (next.StartsWith(MaterializingPrefix, StringComparison.Ordinal))
-                {
-                    while (phases.TryPeek(out var peek) && peek.StartsWith(MaterializingPrefix, StringComparison.Ordinal))
-                        phases.TryDequeue(out next);
-                    if (!string.Equals(next, currentState(), StringComparison.Ordinal))
-                        setState(next);
-                    yield return null;
-                }
-                else
-                {
-                    if (string.Equals(next, currentState(), StringComparison.Ordinal)) continue;
-                    setState(next);
-                    var elapsed = 0f;
-                    while (elapsed < PhaseDisplaySeconds && !work.IsFaulted)
-                    {
-                        yield return null;
-                        elapsed += Time.unscaledDeltaTime;
-                    }
-                }
-            }
-            else
-            {
-                yield return null;
-            }
-        }
-    }
-
     private IEnumerator PaceGalaxyLaunch(
         Scenario scenario,
-        ConcurrentQueue<string> phases,
-        Func<string> currentState,
         Action<string> setState)
     {
         var handedOff = false;
@@ -441,6 +395,8 @@ public class MainMenu : MonoBehaviour
                 cache, new ProvenanceLedger(),
                 Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
 
+            string latestState = null;
+            string shownState = null;
             var stage = new GalaxyStage(
                 Settings.SectorGenerationSettings,
                 Settings.SectorBackgroundSettings,
@@ -449,7 +405,7 @@ public class MainMenu : MonoBehaviour
                 Debug.Log,
                 state =>
                 {
-                    if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
+                    if (!string.IsNullOrEmpty(state)) Volatile.Write(ref latestState, state);
                 });
             var failures = new List<string>();
             var preparation = Task.Run(() =>
@@ -474,7 +430,16 @@ public class MainMenu : MonoBehaviour
                 return (generated, prepared, begunSimulation);
             });
 
-            yield return PacePhases(preparation, phases, currentState, setState);
+            while (!preparation.IsCompleted)
+            {
+                var next = Volatile.Read(ref latestState);
+                if (next != null && !string.Equals(next, shownState, StringComparison.Ordinal))
+                {
+                    shownState = next;
+                    setState(next);
+                }
+                yield return null;
+            }
 
             if (preparation.IsFaulted)
             {
@@ -516,8 +481,6 @@ public class MainMenu : MonoBehaviour
     private IEnumerator PaceContinueLaunch(
         SavedGame saved,
         Galaxy galaxy,
-        ConcurrentQueue<string> phases,
-        Func<string> currentState,
         Action<string> setState)
     {
         var handedOff = false;
@@ -546,13 +509,24 @@ public class MainMenu : MonoBehaviour
                 cache, RunSave.Lots(cache),
                 Settings.GameplaySettings, Debug.Log, modsRoot: ActionGameManager.ModsPath);
 
+            string latestState = null;
+            string shownState = null;
             var materialize = Task.Run(() =>
                 RunStart.Materialize(itemManager, zoneSettings, planetSettings, galaxy, state =>
                 {
-                    if (!string.IsNullOrEmpty(state)) phases.Enqueue(state);
+                    if (!string.IsNullOrEmpty(state)) Volatile.Write(ref latestState, state);
                 }));
 
-            yield return PacePhases(materialize, phases, currentState, setState);
+            while (!materialize.IsCompleted)
+            {
+                var next = Volatile.Read(ref latestState);
+                if (next != null && !string.Equals(next, shownState, StringComparison.Ordinal))
+                {
+                    shownState = next;
+                    setState(next);
+                }
+                yield return null;
+            }
 
             if (materialize.IsFaulted)
             {
