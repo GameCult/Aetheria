@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using CultMath;
 using GameCult.Caching;
 using UniRx;
@@ -2147,5 +2148,338 @@ public sealed class SfxHookCoverageTests : IDisposable
         Assert.False(zone.Entities.Contains(enemy2));
         Assert.Equal(1, sink.Count(SfxCue.ShipDestroyed));
         Assert.Equal(1, sink.Count(SfxCue.ImpactProjectile));
+    }
+
+    [Fact]
+    public void VisibleChunkCacheClearsAcrossTickRollover()
+    {
+        using var cache = OpenCatalog("chunk-rollover", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[] { new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f } }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(21u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var zone = new Zone(items, MiningFixture.PlanetSettings(2000f), pack, new GalaxyZone { Name = "Rollover" }, null);
+
+        var chunk = new ChunkId(beltKey, 0);
+        var rockPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        var sensorItem = Mint(cache, items, sensor);
+        Assert.True(player.TryEquip(sensorItem, 0, int2(1, 0)));
+        player.Position = float3(rockPos.x - 250f, 0f, rockPos.y);
+
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        unseenEnemy.Position = float3(50000f, 0f, 0f);
+
+        zone.Admit(player, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => player);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(player.ChunkVisible(chunk));
+        Assert.False(player.VisibleEntities.Contains(unseenEnemy));
+
+        // Record chunk visibility in _visibleChunksThisTick at tick T0 without breaking it.
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(
+            float3(rockPos.x, 0f, rockPos.y), float3(0f, 0f, 1f), 10f, DamageType.Kinetic, AbsorbLayer.Hull,
+            chunk: chunk, source: unseenEnemy));
+        Assert.Equal(1, sink.Count(SfxCue.MiningRockHit));
+
+        // Advance time and disable the sensor so chunk is no longer visible on later tick T1.
+        var recordedAt = zone.ExactTime;
+        player.Equipment.Single(e => e.EquippableItem == sensorItem).Enabled.Value = false;
+        zone.Update(0.25f);
+        for (var i = 0; i < 40 && player.ChunkVisible(chunk); i++) zone.Update(0.25f);
+        Assert.True(zone.ExactTime > recordedAt);
+        Assert.False(player.ChunkVisible(chunk));
+        Assert.False(player.VisibleEntities.Contains(unseenEnemy));
+
+        sink.Clear();
+        FireControl.Detonate(zone, zone.ChunkPose(chunk.Field, chunk.Index).xy, 20f, 100000f, DamageType.Kinetic, source: unseenEnemy);
+        Assert.False(zone.ChunkExists(chunk));
+        Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(0, sink.Count(SfxCue.ImpactBlast));
+    }
+
+    [Fact]
+    public void DisposeClearsVisibleChunkCache()
+    {
+        using var cache = OpenCatalog("chunk-dispose", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[] { new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f } }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(22u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var zone = new Zone(items, MiningFixture.PlanetSettings(2000f), pack, new GalaxyZone { Name = "DisposeCache" }, null);
+
+        var chunk = new ChunkId(beltKey, 0);
+        var rockPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+
+        var player = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(player.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(player.TryEquip(Mint(cache, items, sensor), 0, int2(1, 0)));
+        player.Position = float3(rockPos.x - 250f, 0f, rockPos.y);
+        zone.Admit(player, piloted: false);
+
+        var sink = new RecordingSink();
+        var observer = new ZoneSfxObserver(zone, sink, () => player);
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(player.ChunkVisible(chunk));
+
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(
+            float3(rockPos.x, 0f, rockPos.y), float3(0f, 0f, 1f), 10f, DamageType.Kinetic, AbsorbLayer.Hull,
+            chunk: chunk));
+
+        var field = typeof(ZoneSfxObserver).GetField("_visibleChunksThisTick", BindingFlags.Instance | BindingFlags.NonPublic);
+        var cached = (HashSet<ChunkId>) field.GetValue(observer);
+        Assert.Single(cached);
+
+        observer.Dispose();
+        Assert.Empty(cached);
+    }
+
+    [Fact]
+    public void MidTickListenerSwapIsolatesVisibleChunkCache()
+    {
+        using var cache = OpenCatalog("chunk-listener-swap", withRun: true);
+        var kind = new FieldKindData { Name = "Silicate", CrossSection = 10f, GenerationWeight = 1f };
+        cache.Upsert(kind);
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sun = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltData = new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit),
+            Kind = cache.RefOf(kind),
+            Asteroids = new[] { new Asteroid { Distance = 250f, Phase = 0f, Size = 0.8f } }
+        };
+        var beltKey = cache.Upsert(beltData).Key;
+
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Armor = 20,
+            Hardpoints = new List<HardpointData>
+            {
+                new HardpointData { Type = HardpointType.Reactor, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(1, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor = Thermal(new GearData
+        {
+            Name = "Reactor",
+            Hardpoint = HardpointType.Reactor,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
+        });
+        var sensor = Thermal(new GearData
+        {
+            Name = "Sensor",
+            Hardpoint = HardpointType.Sensors,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            Behaviors = new List<BehaviorData>
+            {
+                new SensorData
+                {
+                    Sensitivity = Const(5f),
+                    SensitivityCurve = new BezierCurve { Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = Const(1f),
+                    PingCooldown = Const(1f),
+                    PingEnergy = Const(0f),
+                    PingRange = Const(500f),
+                    PingDuration = 0.1f
+                }
+            }
+        });
+        cache.Upsert(hull);
+        cache.Upsert(reactor);
+        cache.Upsert(sensor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(23u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sun), new CultRecordRef<BodyData>(beltKey) },
+            Radius = 5000f,
+            Mass = 10000f
+        };
+        var zone = new Zone(items, MiningFixture.PlanetSettings(2000f), pack, new GalaxyZone { Name = "SwapListener" }, null);
+
+        var chunk = new ChunkId(beltKey, 0);
+        var rockPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+
+        var playerA = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(playerA.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        Assert.True(playerA.TryEquip(Mint(cache, items, sensor), 0, int2(1, 0)));
+        playerA.Position = float3(rockPos.x - 250f, 0f, rockPos.y);
+
+        var playerB = CreateShip(cache, items, zone, hull, isPlayer: true);
+        Assert.True(playerB.TryEquip(Mint(cache, items, reactor), 0, int2(0, 0)));
+        playerB.Position = float3(rockPos.x - 4000f, 0f, rockPos.y);
+
+        var unseenEnemy = CreateShip(cache, items, zone, hull, isPlayer: false);
+        unseenEnemy.Position = float3(50000f, 0f, 0f);
+
+        zone.Admit(playerA, piloted: false);
+        zone.Admit(playerB, piloted: false);
+        zone.Admit(unseenEnemy, piloted: false);
+
+        Entity currentListener = playerA;
+        var sink = new RecordingSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => currentListener);
+
+        for (var i = 0; i < 4; i++) zone.Update(0.05f);
+        Assert.True(playerA.ChunkVisible(chunk));
+        Assert.False(playerB.ChunkVisible(chunk));
+        Assert.False(playerB.VisibleEntities.Contains(unseenEnemy));
+
+        // Record chunk under playerA on the current tick, then swap listener mid-tick before SampleState() runs.
+        zone.ChunkCapabilities.PublishAbsorb(new AbsorbEvent(
+            float3(rockPos.x, 0f, rockPos.y), float3(0f, 0f, 1f), 10f, DamageType.Kinetic, AbsorbLayer.Hull,
+            chunk: chunk, source: unseenEnemy));
+        currentListener = playerB;
+        sink.Clear();
+
+        FireControl.Detonate(zone, rockPos, 20f, 100000f, DamageType.Kinetic, source: unseenEnemy);
+        Assert.False(zone.ChunkExists(chunk));
+        Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
+        Assert.Equal(0, sink.Count(SfxCue.ImpactBlast));
     }
 }

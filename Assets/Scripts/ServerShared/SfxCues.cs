@@ -281,7 +281,9 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private bool _disposed;
     private double _lostVisibleTime = double.NaN;
+    private Entity _lostVisibleListener;
     private double _visibleChunksTime = double.NaN;
+    private Entity _visibleChunksListener;
 
     // Listener edge-tracking state (derived from existing owners on SampleState).
     private Entity _trackedListener;
@@ -350,10 +352,12 @@ public sealed class ZoneSfxObserver : IDisposable
     private void RecordLostVisible(Entity entity)
     {
         if (entity == null) return;
-        if (_lostVisibleTime != _zone.ExactTime)
+        var listener = Listener;
+        if (_lostVisibleTime != _zone.ExactTime || !ReferenceEquals(_lostVisibleListener, listener))
         {
             _lostVisibleThisTick.Clear();
             _lostVisibleTime = _zone.ExactTime;
+            _lostVisibleListener = listener;
         }
         _lostVisibleThisTick.Add(entity);
     }
@@ -361,10 +365,12 @@ public sealed class ZoneSfxObserver : IDisposable
     private bool WasLostVisibleThisTick(Entity entity)
     {
         if (entity == null) return false;
-        if (_lostVisibleTime != _zone.ExactTime)
+        var listener = Listener;
+        if (_lostVisibleTime != _zone.ExactTime || !ReferenceEquals(_lostVisibleListener, listener))
         {
             _lostVisibleThisTick.Clear();
             _lostVisibleTime = _zone.ExactTime;
+            _lostVisibleListener = listener;
             return false;
         }
         return _lostVisibleThisTick.Contains(entity);
@@ -375,20 +381,24 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private void RecordVisibleChunk(ChunkId chunk)
     {
-        if (_visibleChunksTime != _zone.ExactTime)
+        var listener = Listener;
+        if (_visibleChunksTime != _zone.ExactTime || !ReferenceEquals(_visibleChunksListener, listener))
         {
             _visibleChunksThisTick.Clear();
             _visibleChunksTime = _zone.ExactTime;
+            _visibleChunksListener = listener;
         }
         _visibleChunksThisTick.Add(chunk);
     }
 
     private bool WasChunkVisibleThisTick(ChunkId chunk)
     {
-        if (_visibleChunksTime != _zone.ExactTime)
+        var listener = Listener;
+        if (_visibleChunksTime != _zone.ExactTime || !ReferenceEquals(_visibleChunksListener, listener))
         {
             _visibleChunksThisTick.Clear();
             _visibleChunksTime = _zone.ExactTime;
+            _visibleChunksListener = listener;
             return false;
         }
         return _visibleChunksThisTick.Contains(chunk);
@@ -429,6 +439,10 @@ public sealed class ZoneSfxObserver : IDisposable
     private void SyncListenerBaseline(Entity listener)
     {
         _trackedListener = listener;
+        _lostVisibleThisTick.Clear();
+        _lostVisibleListener = listener;
+        _visibleChunksThisTick.Clear();
+        _visibleChunksListener = listener;
         if (listener == null)
         {
             _prevHeatsinksEnabled = true;
@@ -1145,6 +1159,8 @@ public sealed class ZoneSfxObserver : IDisposable
             dockSub.Dispose();
         _dockSubs.Clear();
         _lostVisibleThisTick.Clear();
+        _lostVisibleListener = null;
         _visibleChunksThisTick.Clear();
+        _visibleChunksListener = null;
     }
 }
