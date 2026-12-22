@@ -626,6 +626,7 @@ public sealed class SpectrumProfilesTests : IDisposable
             EditAndCommit(radiatorKey, typeof(RadiatorData), d => ((GearData) d).Behaviors.Single());
             EditAndCommit(reflectorKey, typeof(ReflectorData), d => ((GearData) d).Behaviors.Single());
             EditAndCommit(hullKey, typeof(HullData), d => d);
+            cache.FlushAsync().Wait();
         }
 
         using var reopened = AetheriaStores.Open(path, catalogWritable: false);
