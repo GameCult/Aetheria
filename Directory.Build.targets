@@ -13,6 +13,11 @@
                    Revision="$(CultLibRevision)"
                    Project="src\GameCult.Caching\GameCult.Caching.csproj"
                    RootProperty="CultLibRoot" />
+    <PinnedCultLib Include="Einherjar"
+                   Root="$(CultLibRoot)"
+                   Revision="$(CultLibRevision)"
+                   Project="src\GameCult.Einherjar\GameCult.Einherjar.csproj"
+                   RootProperty="CultLibRoot" />
   </ItemGroup>
 
   <Target Name="VerifyCultLibRevision"
