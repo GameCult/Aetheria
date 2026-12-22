@@ -77,9 +77,11 @@ public sealed partial class RunStartTests
     // windows-x64 5afdd8f9 -> 7ccb5487 (Starfire).
     // Station role bays (cut station-role-bays): a station's interior cells go to role bays and a stock share, so the zone station Zenith's gear and'
     // every draw after it move; linux-x64 012efbf8 -> 410bcb86 (Yggdrasil, ygg-verify), windows-x64 7ccb5487 -> 67ba8ecf (Starfire).
+    // EW spectrum profiles (cut ew-spectrum-profiles): Compact Reactor gains flat Visibility=4 and steady Core/Thermal emission in Aetheria.cc,
+    // moving EvLonginus visibility and fight tracking; linux-x64 410bcb86 -> 92a30234 (Yggdrasil, ygg-verify; windows-x64 unmeasured per no-local-test rule).
     private static readonly System.Collections.Generic.Dictionary<string, string> TwoAiPinnedDigests = new()
     {
-        ["linux-x64"] = "410bcb86959be2c612290a2dfb9a538d8f4d4157c2721c3fced6e49a97f703c6",
+        ["linux-x64"] = "92a30234fa529dca9c7cbe02c06f202fd0b60ca800c4d36d072e88f8f0ef184d",
         // Measured on windows-x64 at the commit that added this pin (the fight is one history there: TwoAiFightIsOneHistory).
         ["windows-x64"] = "67ba8ecfbb08c2a11872ba9303efa01627f95a0828a19f4961dc39fbbb0dcae8",
     };
