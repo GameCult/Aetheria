@@ -828,7 +828,6 @@ public sealed class SpectrumProfilesTests : IDisposable
         File.Copy(Path.Combine(AetherDb.FindRoot(), "GameData", "Aetheria.cc"), catalogPath);
 
         var emitterKeys = new HashSet<CultRecordKey>();
-        var nonEmitterBytes = new Dictionary<CultRecordKey, byte[]>();
 
         // Clear emitter Spectrum (and Reactor Visibility) on the scratch catalog.
         using (var db = AetherDb.OpenShipped(catalogWritable: true, root: scratchRoot))
@@ -893,14 +892,11 @@ public sealed class SpectrumProfilesTests : IDisposable
         }
 
         // Snapshot non-emitter stored payloads and whole-file bytes before dry run.
-        using (var db = AetherDb.OpenShipped(catalogWritable: false, root: scratchRoot))
-        {
-            foreach (var stored in db.Cache.AllStoredDocuments)
-                if (!emitterKeys.Contains(stored.Key))
-                    nonEmitterBytes[stored.Key] = stored.Payload.ToArray();
-        }
-
+        var emitterKeyStrings = new HashSet<string>(emitterKeys.Select(k => k.Value), StringComparer.Ordinal);
         var beforeBytes = File.ReadAllBytes(catalogPath);
+        var nonEmitterBytes = CultDocumentMessagePackSerialization.DeserializeSnapshot(beforeBytes).Records
+            .Where(r => !emitterKeyStrings.Contains(r.Key))
+            .ToDictionary(r => r.Key, r => r.Payload, StringComparer.Ordinal);
 
         // Dry run leaves bytes identical.
         using (var db = AetherDb.OpenShipped(catalogWritable: false, root: scratchRoot))
@@ -923,12 +919,10 @@ public sealed class SpectrumProfilesTests : IDisposable
         var afterApplyBytes = File.ReadAllBytes(catalogPath);
         Assert.NotEqual(beforeBytes, afterApplyBytes);
 
-        using (var db = AetherDb.OpenShipped(catalogWritable: false, root: scratchRoot))
-        {
-            var stored = db.Cache.AllStoredDocuments.ToDictionary(d => d.Key, d => d.Payload.ToArray());
-            foreach (var (key, bytes) in nonEmitterBytes)
-                Assert.True(bytes.AsSpan().SequenceEqual(stored[key]), $"Non-emitter record {key} changed bytes");
-        }
+        var afterRecords = CultDocumentMessagePackSerialization.DeserializeSnapshot(afterApplyBytes).Records
+            .ToDictionary(r => r.Key, r => r.Payload, StringComparer.Ordinal);
+        foreach (var (key, bytes) in nonEmitterBytes)
+            Assert.True(bytes.AsSpan().SequenceEqual(afterRecords[key]), $"Non-emitter record {key} changed bytes");
 
         // Second apply writes 0 changes and leaves file bytes identical.
         using (var db = AetherDb.OpenShipped(catalogWritable: true, root: scratchRoot))
