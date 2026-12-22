@@ -95,7 +95,7 @@ public class VolumeSampling : MonoBehaviour
 
         // The flow is the zone's: its settings and its time. Without a zone (menus) the same law runs on the presentation clock.
         LowerFlow(ActionGameManager.Instance?.Zone?.Settings.Flow ?? Settings?.PlanetSettings?.Flow ?? new FlowSettings(), clock);
-        Shader.SetKeyword(_keywordNoiseSlope, environment.Noise.SlopeExponent != 0);
+        Shader.SetKeyword(_keywordNoiseSlope, environment.Noise != null && environment.Noise.SlopeExponent != 0);
     }
 
     // GlobalKeyword's constructor only looks a keyword up; Create registers it. The shaders' pragmas and this owner
