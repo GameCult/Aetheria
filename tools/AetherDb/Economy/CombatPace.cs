@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 
 // Combat pacing balance batch (campaign aetheria-teardown, cut t13a; ruling cut-t13a-combat-pace-levers:
@@ -17,8 +18,8 @@ public sealed class CombatPace : EconomyBatch
         EditShield(author, ShieldCatalog.Light, capMin: 165f, capMax: 500f, refillMin: 20f, refillMax: 10f);
         EditShield(author, ShieldCatalog.Heavy, capMin: 470f, capMax: 1350f, refillMin: 30f, refillMax: 15f);
 
-        EditAutoWeapon(author, "Slug Rifle", dmgMin: 48f, dmgMax: 96f, cdMin: 3.10f, cdMax: 2.00f);
-        EditAutoWeapon(author, "Long Slug Rifle", dmgMin: 28f, dmgMax: 80f, cdMin: 0.45f, cdMax: 0.25f);
+        EditAutoWeapon(author, "Slug Rifle", dmgMin: 48f, dmgMax: 96f, cdMin: 3.10f, cdMax: 2.00f, cdRole: "feed mechanism");
+        EditAutoWeapon(author, "Long Slug Rifle", dmgMin: 28f, dmgMax: 80f, cdMin: 0.45f, cdMax: 0.25f, cdRole: "feed mechanism");
         EditAutoWeapon(author, "Cell Blaster", dmgMin: 30f, dmgMax: 90f, cdMin: 0.55f, cdMax: 0.30f);
         EditAutoWeapon(author, "Cluster Cannon", dmgMin: 140f, dmgMax: 210f, cdMin: 0.65f, cdMax: 0.60f);
         EditAutoWeapon(author, "Heavy Beam Laser", dmgMin: 90f, dmgMax: 300f, cdMin: null, cdMax: null);
@@ -44,16 +45,18 @@ public sealed class CombatPace : EconomyBatch
         });
     }
 
-    private static void EditAutoWeapon(EconomyAuthor author, string name, float dmgMin, float dmgMax, float? cdMin, float? cdMax) =>
-        EditInstantWeapon(author, name, dmgMin, dmgMax, cdMin, cdMax);
+    private static void EditAutoWeapon(EconomyAuthor author, string name, float dmgMin, float dmgMax, float? cdMin, float? cdMax, string cdRole = null) =>
+        EditInstantWeapon(author, name, dmgMin, dmgMax, cdMin, cdMax, cdRole);
 
-    private static void EditInstantWeapon(EconomyAuthor author, string name, float dmgMin, float dmgMax, float? cdMin, float? cdMax)
+    private static void EditInstantWeapon(EconomyAuthor author, string name, float dmgMin, float dmgMax, float? cdMin, float? cdMax, string cdRole = null)
     {
         var current = author.Catalog.GetAll<GearData>().Single(g => g.Name == name)
             .Behaviors.OfType<InstantWeaponData>().Single();
         var sameDmg = current.Damage.Min == dmgMin && current.Damage.Max == dmgMax;
         var sameCd = (!cdMin.HasValue || current.Cooldown.Min == cdMin.Value) && (!cdMax.HasValue || current.Cooldown.Max == cdMax.Value);
-        if (sameDmg && sameCd) return;
+        var qualityTerms = current.Cooldown.Terms?.Where(t => t.Source == StatSource.Quality).ToArray() ?? Array.Empty<StatTerm>();
+        var sameCdRole = cdRole == null || (qualityTerms.Length == 1 && qualityTerms[0].Role == cdRole && qualityTerms[0].Exponent > 0f);
+        if (sameDmg && sameCd && sameCdRole) return;
         author.Edit<GearData>(name, gear =>
         {
             var w = gear.Behaviors.OfType<InstantWeaponData>().Single();
@@ -61,6 +64,16 @@ public sealed class CombatPace : EconomyBatch
             w.Damage.Max = dmgMax;
             if (cdMin.HasValue) w.Cooldown.Min = cdMin.Value;
             if (cdMax.HasValue) w.Cooldown.Max = cdMax.Value;
+            if (cdRole != null)
+            {
+                w.Cooldown.Terms ??= new List<StatTerm>();
+                var existing = w.Cooldown.Terms.Where(t => t.Source == StatSource.Quality).ToArray();
+                if (existing.Length != 1 || existing[0].Role != cdRole || existing[0].Exponent <= 0f)
+                {
+                    w.Cooldown.Terms.RemoveAll(t => t.Source == StatSource.Quality);
+                    w.Cooldown.Terms.Add(new StatTerm { Source = StatSource.Quality, Exponent = 1f, Role = cdRole });
+                }
+            }
         });
     }
 }
