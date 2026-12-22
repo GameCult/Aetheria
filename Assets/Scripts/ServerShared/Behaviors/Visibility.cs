@@ -45,10 +45,7 @@ public class Visibility : Behavior
 
     public override bool Execute(float dt)
     {
-        var shape = _data.Spectrum.HasEnergy
-            ? _data.Spectrum.Normalized()
-            : Spectrum.Band(SpectralBand.ThermalLow, 1f);
-        Entity.SetSignature(this, shape * Evaluate(_data.Visibility), Item);
+        Entity.SetSignature(this, _data.Spectrum.ShapeOr(SpectralBand.ThermalLow) * Evaluate(_data.Visibility), Item);
         return true;
     }
 }

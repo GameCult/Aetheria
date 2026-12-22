@@ -42,6 +42,10 @@ public abstract class WeaponData : BehaviorData
     // The multiplier on damage at Range, the end of the lerp (0 is nothing arriving at maximum range).
     [Inspectable, JsonProperty("damageAtMaxRange"), Key(36)]
     public float DamageAtMaxRange;
+
+    // Slot 37 is owned by BehaviorData.Id.
+    [Inspectable, JsonProperty("spectrum"), Key(38)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.Flash, 1f);
     
     [Inspectable, CultInspectorAssetGuid, JsonProperty("effect"), Key(8)]  
     public string EffectPrefab;

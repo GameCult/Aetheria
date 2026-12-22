@@ -2091,7 +2091,7 @@ public abstract class Entity
                 MaxTemp = NewTemperature[v.x, v.y];
         }
 
-        SetSignature(this, Spectrum.Band(SpectralBand.ThermalLow, radiation), null);
+        SetSignature(this, hullData.Spectrum.ShapeOr(SpectralBand.ThermalLow) * radiation, null);
         var swap = Temperature;
         Temperature = NewTemperature;
         NewTemperature = swap;

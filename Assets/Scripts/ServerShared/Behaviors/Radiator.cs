@@ -27,6 +27,9 @@ public class RadiatorData : BehaviorData
     
     [Inspectable, JsonProperty("thermalMass"), Key(6), RuntimeInspectable]  
     public PerformanceStat ThermalMass = new PerformanceStat();
+
+    [Inspectable, JsonProperty("spectrum"), Key(7)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.ThermalHigh, 1f);
     
     public override Behavior CreateInstance(EquippedItem item)
     {
@@ -118,7 +121,7 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         Emissivity = Evaluate(_data.Emissivity);
         var rad = pow(RadiatorTemperature, ItemManager.GameplaySettings.HeatRadiationExponent) * ItemManager.GameplaySettings.HeatRadiationMultiplier * Emissivity;
         RadiatorTemperature -= rad * delta;
-        Entity.SetSignature(this, Spectrum.Band(SpectralBand.ThermalHigh, rad), Item);
+        Entity.SetSignature(this, _data.Spectrum.ShapeOr(SpectralBand.ThermalHigh) * rad, Item);
     }
 
     public void Initialize()

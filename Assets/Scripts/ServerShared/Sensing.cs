@@ -6,6 +6,7 @@ using System;
 using System.Linq;
 using CultMath;
 using MessagePack;
+using MessagePack.Formatters;
 using Newtonsoft.Json;
 using static CultMath.math;
 
@@ -30,7 +31,7 @@ public enum RevealKind
     Scan
 }
 
-[MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+[MessagePackObject, MessagePackFormatter(typeof(SpectrumFormatter)), JsonObject(MemberSerialization.OptIn)]
 public readonly struct Spectrum : IEquatable<Spectrum>
 {
     public static readonly Spectrum Zero = default;
@@ -138,6 +139,8 @@ public readonly struct Spectrum : IEquatable<Spectrum>
             Bio / total);
     }
 
+    public Spectrum ShapeOr(SpectralBand fallback) => HasEnergy ? Normalized() : Band(fallback, 1f);
+
     public bool Equals(Spectrum other) =>
         ThermalLow == other.ThermalLow
         && ThermalHigh == other.ThermalHigh
@@ -164,6 +167,45 @@ public readonly struct Spectrum : IEquatable<Spectrum>
 
     public static bool operator ==(Spectrum left, Spectrum right) => left.Equals(right);
     public static bool operator !=(Spectrum left, Spectrum right) => !left.Equals(right);
+}
+
+// Pre-Cut-2 BehaviorData arrays pad unused keys before BehaviorData.Id Key(37) with nil, so Spectrum slots on
+// existing ReactorData/ThrusterData/RadiatorData/ReflectorData records arrive as nil and map to Zero (ShapeOr fallback).
+public sealed class SpectrumFormatter : IMessagePackFormatter<Spectrum>
+{
+    public void Serialize(ref MessagePackWriter writer, Spectrum value, MessagePackSerializerOptions options)
+    {
+        writer.WriteArrayHeader(7);
+        writer.Write(value.ThermalLow);
+        writer.Write(value.ThermalHigh);
+        writer.Write(value.Reflected);
+        writer.Write(value.Plume);
+        writer.Write(value.Flash);
+        writer.Write(value.Core);
+        writer.Write(value.Bio);
+    }
+
+    public Spectrum Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+    {
+        if (reader.TryReadNil()) return Spectrum.Zero;
+        var len = reader.ReadArrayHeader();
+        float tl = 0f, th = 0f, r = 0f, p = 0f, f = 0f, c = 0f, b = 0f;
+        for (var i = 0; i < len; i++)
+        {
+            switch (i)
+            {
+                case 0: tl = reader.ReadSingle(); break;
+                case 1: th = reader.ReadSingle(); break;
+                case 2: r = reader.ReadSingle(); break;
+                case 3: p = reader.ReadSingle(); break;
+                case 4: f = reader.ReadSingle(); break;
+                case 5: c = reader.ReadSingle(); break;
+                case 6: b = reader.ReadSingle(); break;
+                default: reader.Skip(); break;
+            }
+        }
+        return new Spectrum(tl, th, r, p, f, c, b);
+    }
 }
 
 public readonly struct Signature

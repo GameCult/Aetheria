@@ -13,6 +13,9 @@ public class ReflectorData : BehaviorData
     [Inspectable, JsonProperty("crossSection"), Key(1), RuntimeInspectable]  
     public PerformanceStat CrossSection = new PerformanceStat();
 
+    [Inspectable, JsonProperty("spectrum"), Key(2)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.Reflected, 1f);
+
     // [InspectableAnimationCurve, JsonProperty("visibility"), Key(1)]  
     // public float4[] VisibilityCurve;
     
@@ -43,7 +46,7 @@ public class Reflector : Behavior
 
     public override bool Execute(float dt)
     {
-        Entity.SetSignature(this, Spectrum.Band(SpectralBand.Reflected, Evaluate(_data.CrossSection) * Entity.Zone.GetLight(Entity.Position.xz)), Item);
+        Entity.SetSignature(this, _data.Spectrum.ShapeOr(SpectralBand.Reflected) * (Evaluate(_data.CrossSection) * Entity.Zone.GetLight(Entity.Position.xz)), Item);
         
         return true;
     }

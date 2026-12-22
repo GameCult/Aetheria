@@ -30,6 +30,9 @@ public class ThrusterData : BehaviorData
     // (ruling mount-arc-gun-traverse). The swing limit is the hardpoint's FiringArc, the row its Row.
     [Inspectable, JsonProperty("slew"), Key(6), RuntimeInspectable]
     public PerformanceStat Slew = new PerformanceStat();
+
+    [Inspectable, JsonProperty("spectrum"), Key(7)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.Plume, 1f);
     
     public override Behavior CreateInstance(EquippedItem item)
     {
@@ -128,7 +131,7 @@ public class Thruster : Behavior, IPowerConsumer
             AddHeat(_input * Evaluate(_data.Heat) * dt);
             var vis = _input * Evaluate(_data.Visibility);
             if (!Entity.VisibilitySources.TryGetValue(this, out var burn) || vis > burn.Spectrum.Total)
-                Entity.SetSignature(this, Spectrum.Band(SpectralBand.Plume, vis), Item);
+                Entity.SetSignature(this, _data.Spectrum.ShapeOr(SpectralBand.Plume) * vis, Item);
             return true;
         }
         return false;

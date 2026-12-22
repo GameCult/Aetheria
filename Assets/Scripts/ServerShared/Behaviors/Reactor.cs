@@ -22,6 +22,12 @@ public class ReactorData : BehaviorData
 
     [Inspectable, JsonProperty("underload"), Key(4), RuntimeInspectable]  
     public PerformanceStat ThrottlingFactor = new PerformanceStat();
+
+    [Inspectable, JsonProperty("visibility"), Key(5), RuntimeInspectable]
+    public PerformanceStat Visibility = new PerformanceStat();
+
+    [Inspectable, JsonProperty("spectrum"), Key(6)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.Core, 1f);
     
     public override Behavior CreateInstance(EquippedItem item)
     {
@@ -64,6 +70,7 @@ public class Reactor : Behavior
         var charge = Generation(dt);
         var efficiency = Evaluate(_data.Efficiency);
         var heat = charge / efficiency;
+        var nominalHeat = efficiency > 0f ? charge / efficiency : 0f;
 
         // Cut 3: PowerBus already decided, for the whole entity, how much demand generation and stored charge
         // could not cover (positive) or how much generation was left over after demand and after topping up
@@ -95,6 +102,10 @@ public class Reactor : Behavior
         }
 
         AddHeat(heat);
+        var visibility = _data.Visibility != null ? Evaluate(_data.Visibility) : 0f;
+        var loadScale = nominalHeat > 0f ? max(heat / nominalHeat, 0f) : 0f;
+        if (visibility > 0f && loadScale > 0f)
+            Entity.SetSignature(this, _data.Spectrum.ShapeOr(SpectralBand.Core) * (visibility * loadScale), null);
         return true;
     }
 }

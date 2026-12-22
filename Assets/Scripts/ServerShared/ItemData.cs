@@ -591,6 +591,9 @@ public class HullData : EquippableItemData
     [Inspectable, JsonProperty("assemblies"), Key(34)]
     public List<AssemblyData> Assemblies = new List<AssemblyData>();
 
+    [Inspectable, JsonProperty("spectrum"), Key(35)]
+    public Spectrum Spectrum = Spectrum.Band(SpectralBand.ThermalLow, 1f);
+
     // The farthest corner of any occupied hull cell from the centre of mass the schematic frame uses, in world
     // units: a true bound on how far the hull reaches from its position (the half-diagonal of the bounding box is not,
     // as FireControl.Detonate's comment records). A cell at (x, y) spans x +/- .5 and y +/- .5.
