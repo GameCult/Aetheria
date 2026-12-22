@@ -26,6 +26,8 @@ public class TextButton : MonoBehaviour, IPointerEnterHandler, IPointerExitHandl
     public void OnPointerEnter(PointerEventData eventData)
     {
         _hovering = true;
+        if (Button != null && Button.interactable && GetComponent<UiControlSfx>() == null && Button.GetComponent<UiControlSfx>() == null)
+            SfxHooks.EmitUi(SfxCue.UiHover);
     }
 
     public void OnPointerExit(PointerEventData eventData)

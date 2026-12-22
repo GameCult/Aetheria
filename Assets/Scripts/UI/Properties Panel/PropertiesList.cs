@@ -28,6 +28,7 @@ public class PropertiesList : PropertiesPanel
 
     public new void Awake()
     {
+        UiSfxBinder.AttachControl(Button, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
         Button.onClick.AddListener(ToggleExpand);
         OnPropertyAdded += go => go.SetActive(_expanded);
         //SetExpanded(true, true);
@@ -41,7 +42,11 @@ public class PropertiesList : PropertiesPanel
         FoldoutIcon.transform.localRotation = Quaternion.Euler(0,0, _foldoutRotation);
     }
 
-    public void ToggleExpand() => SetExpanded(!_expanded, false);
+    public void ToggleExpand()
+    {
+        SfxHooks.EmitUi(SfxCue.UiClick);
+        SetExpanded(!_expanded, false);
+    }
 
     public void SetExpanded(bool expanded, bool force)
     {

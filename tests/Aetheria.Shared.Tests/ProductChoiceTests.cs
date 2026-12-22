@@ -15,16 +15,15 @@ using Random = CultMath.Random;
 public sealed class ProductChoiceTests : IDisposable
 {
     private static readonly int2 HardpointCell = new int2(0, 0);
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-productchoice-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-productchoice-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private int _catalogs;
-
-    public ProductChoiceTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     // One Skiff (made by Alpha only) and one Lamp with a product from each of Alpha and Zeta. Two outfitting factions:
@@ -147,7 +146,7 @@ public sealed class ProductChoiceTests : IDisposable
         return new Rig
         {
             Cache = cache, OutA = outA, OutZ = outZ, OutBoth = cache.GetByName<Faction>("OutBoth"), OutEven = cache.GetByName<Faction>("OutEven"), OutNone = cache.GetByName<Faction>("OutNone"),
-            Items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { }),
+            Items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { }),
             Galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { })
         };
     }
@@ -339,7 +338,7 @@ public sealed class ProductChoiceTests : IDisposable
         int AlphaDraws(Rig rig)
         {
             var log = new List<string>();
-            var items = new ItemManager(1u, rig.Cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), log.Add);
+            var items = new ItemManager(1u, rig.Cache, new ProvenanceLedger(), TestCatalog.TestSettings(), log.Add);
             var lamp = rig.Cache.GetByName<GearData>("Lamp");
             var alpha = Enumerable.Range(1, 1000).Count(i =>
             {

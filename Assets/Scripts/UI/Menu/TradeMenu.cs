@@ -30,8 +30,6 @@ public class TradeMenu : MonoBehaviour
     private (ItemFilter filter, HardpointType type) _hardpointFilter;
     private List<(ItemFilter filter, Type type)> _behaviorFilters = new List<(ItemFilter filter, Type type)>();
     
-    public EquippedCargoBay Inventory { get; set; }
-    
     private void OnEnable()
     {
         if (GameManager.DockedEntity == null) return;
@@ -113,7 +111,7 @@ public class TradeMenu : MonoBehaviour
 
     void Populate()
     {
-        var columns = new List<(string name, int size, Func<(ItemInstance item, ItemData data), Func<string>> output, Func<(ItemInstance item, ItemData data), IComparable> sortKey)>();
+        var columns = new List<(string name, int size, Func<(EquippedCargoBay bay, ItemInstance item, ItemData data), Func<string>> output, Func<(EquippedCargoBay bay, ItemInstance item, ItemData data), IComparable> sortKey)>();
         
         columns.Add(("Name", 3,
             x => () => x.item is CraftedItemInstance craftedItemInstance ? 
@@ -145,8 +143,11 @@ public class TradeMenu : MonoBehaviour
             x => () => $"{x.data.Shape.Width}x{x.data.Shape.Height}", 
             x => x.data.Shape.Width*x.data.Shape.Height));
         
-        var items = (_selling ? _targetCargo : Inventory).Cargo.Keys
-            .Select<ItemInstance, (ItemInstance item, ItemData data)>(ii=>(ii, GameManager.ItemManager.GetData(ii)));
+        var offers = _selling
+            ? _targetCargo.Cargo.Keys.Select(item => (Bay: _targetCargo, Item: item))
+            : StationServices.Offered(GameManager.DockedEntity);
+        var items = offers
+            .Select(entry => (bay: entry.Bay, item: entry.Item, data: GameManager.ItemManager.GetData(entry.Item)));
         
         if (MinimumSizeFilter.gameObject.activeSelf)
             items = items.Where(i =>
@@ -238,10 +239,10 @@ public class TradeMenu : MonoBehaviour
                     switch (i.item)
                     {
                         case ICommodityStack _:
-                            Buy(i.item, 1);
+                            Buy(i.bay, i.item, 1);
                             break;
                         case CraftedItemInstance c:
-                            Buy(c);
+                            Buy(i.bay, c);
                             break;
                     }
 
@@ -270,7 +271,7 @@ public class TradeMenu : MonoBehaviour
                                     q => quantity = StationServices.BuyableQuantity(GameManager.ItemManager, i.item, q, GameManager.Credits));
                                 Dialog.Show(() =>
                                 {
-                                    Buy(i.item, quantity);
+                                    Buy(i.bay, i.item, quantity);
 
                                     Populate();
                                 });
@@ -300,15 +301,17 @@ public class TradeMenu : MonoBehaviour
         // A commodity stack sells by what the station wants and as far as its bays hold (StationServices.TrySellPart).
         if (item is ICommodityStack stack)
         {
-            Report(StationServices.TrySellPart(_targetCargo, GameManager.DockedEntity, stack, ref GameManager.Credits), GameManager.ItemManager.Title(item));
+            Report(StationServices.TrySellPart(_targetCargo, GameManager.DockedEntity, stack, ref GameManager.Credits), GameManager.ItemManager.Title(item), SfxCue.StationSell);
             return;
         }
         if (StationServices.TrySell(_targetCargo, GameManager.DockedEntity, item, ref GameManager.Credits))
         {
+            SfxHooks.EmitUi(SfxCue.StationSell);
             UpdateCreditsLabel();
             Populate();
             return;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = "Unable to sell: Station Cargo Full!";
         Dialog.Show();
@@ -316,10 +319,12 @@ public class TradeMenu : MonoBehaviour
     }
 
     // Refreshes the menu after a commodity sale and says what happened when the station took less than was offered.
-    private void Report(SaleResult result, string good)
+    private void Report(SaleResult result, string good, SfxCue successCue)
     {
         UpdateCreditsLabel();
         Populate();
+        if (result.Sold > 0) SfxHooks.EmitUi(successCue);
+        else SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         if (result.Refusal == SaleRefusal.None) return;
         Dialog.Clear();
         Dialog.Title.text = result.Refusal == SaleRefusal.NotWanted
@@ -331,7 +336,7 @@ public class TradeMenu : MonoBehaviour
 
     // Sells every mined stack of the player's ships' bays the station wants in one step, as far as its bays hold them.
     private void SellOre() =>
-        Report(StationServices.TrySellOre(PlayerBays(), GameManager.DockedEntity, ref GameManager.Credits), "ore");
+        Report(StationServices.TrySellOre(PlayerBays(), GameManager.DockedEntity, ref GameManager.Credits), "ore", SfxCue.StationSellOre);
 
     private IEnumerable<EquippedCargoBay> PlayerBays() =>
         GameManager.CurrentEntity.Parent.Children.Where(e => e is Ship {IsPlayerShip: true}).SelectMany(s => s.CargoBays);
@@ -340,16 +345,18 @@ public class TradeMenu : MonoBehaviour
     {
         if (StationServices.TryRepair(GameManager.CurrentEntity, ref GameManager.Credits))
         {
+            SfxHooks.EmitUi(SfxCue.StationRepair);
             UpdateCreditsLabel();
             return;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = "Unable to repair: Insufficient Credits!";
         Dialog.Show();
         Dialog.MoveToCursor();
     }
 
-    private void Buy(CraftedItemInstance item)
+    private void Buy(EquippedCargoBay bay, CraftedItemInstance item)
     {
         var data = GameManager.ItemManager.GetData(item);
         if (data is HullData hullData && hullData.HullType != HullType.Ship)
@@ -358,17 +365,18 @@ public class TradeMenu : MonoBehaviour
         {
             if (data is HullData)
             {
+                if (bay.Remove(item, 1) == null) return false;
                 GameManager.CommissionShip(item as EquippableItem);
                 return true;
             }
-            return Inventory.TryTransferItem(_targetCargo, item, 1);
+            return bay.TryTransferItem(_targetCargo, item, 1);
         }));
     }
 
-    private void Buy(ItemInstance stock, int quantity)
+    private void Buy(EquippedCargoBay bay, ItemInstance stock, int quantity)
     {
         Bought(StationServices.TryBuyLots(GameManager.ItemManager, stock, quantity, ref GameManager.Credits,
-            lot => Inventory.TryTransferItem(_targetCargo, stock, lot)));
+            lot => bay.TryTransferItem(_targetCargo, stock, lot)));
     }
 
     // Refreshes the credits after a purchase, or tells the player why the station refused it.
@@ -376,9 +384,11 @@ public class TradeMenu : MonoBehaviour
     {
         if (result == BuyResult.Bought)
         {
+            SfxHooks.EmitUi(SfxCue.StationBuy);
             UpdateCreditsLabel();
             return true;
         }
+        SfxHooks.EmitUi(SfxCue.StationTransactionFail);
         Dialog.Clear();
         Dialog.Title.text = result == BuyResult.NoRoom
             ? "Unable to buy: Insufficient Cargo Space!"
@@ -390,6 +400,7 @@ public class TradeMenu : MonoBehaviour
 
     void Start()
     {
+        UiSfxBinder.BindTree(this);
         FoldoutButton.onClick.AddListener(() =>
         {
             ContextMenu.Clear();

@@ -192,18 +192,14 @@ public sealed class EconomyCommandTests
     {
         using var f = EconomyFixture.Healthy();
         // A private scratch root: the temp folder is shared with every parallel test that runs the command, so counting it races.
-        var scratchRoot = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "aetherdb-economy-audit-" + Guid.NewGuid().ToString("N"))).FullName;
-        try
+        using var scratch = new TempDirectory("aetherdb-economy-audit-");
+        foreach (var apply in new[] { false, true })
         {
-            foreach (var apply in new[] { false, true })
-            {
-                Flush(f);
-                var batch = new Lambda(a => Good(f, a, apply ? "tar" : "coal", lore: apply ? "" : "a good"));
-                EconomyCommand.Author(f.CatalogPath, new EconomyBatch[] { batch }, apply, new StringWriter(), TestCatalog.Registry(), scratchRoot);
-            }
-            Assert.Empty(Directory.GetFileSystemEntries(scratchRoot));
+            Flush(f);
+            var batch = new Lambda(a => Good(f, a, apply ? "tar" : "coal", lore: apply ? "" : "a good"));
+            EconomyCommand.Author(f.CatalogPath, new EconomyBatch[] { batch }, apply, new StringWriter(), TestCatalog.Registry(), scratch.Path);
         }
-        finally { Directory.Delete(scratchRoot, true); }
+        Assert.Empty(Directory.GetFileSystemEntries(scratch.Path));
     }
 
     [Fact]

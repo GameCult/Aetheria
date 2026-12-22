@@ -7,7 +7,7 @@ using Xunit;
 
 // Pickup is a capability (aetheria-release cut loot-2), so a ship that can pick things up carries the gear that grants
 // it. Generation is the one place a ship's gear is chosen, so this runs the real catalog through it.
-public sealed partial class RunStartTests
+public sealed class PickupGenerationTests : RunStartFixture
 {
     // The beams a pack carries fitted. A station may stock one in its hold to sell, which is the point of selling it.
     private int PickupGear(EntityPack pack) => pack.Equipment.Select(fitted => fitted.item)

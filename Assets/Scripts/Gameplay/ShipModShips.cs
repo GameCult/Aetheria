@@ -168,6 +168,40 @@ public static class ShipModShips
             return hardpoint;
         }).ToArray();
 
+        void HideSchematicBox(Transform box)
+        {
+            if (box == null) return;
+            foreach (var r in box.GetComponentsInChildren<Renderer>(true))
+                Hide(r, template.Invisible);
+        }
+        void HideDirectSchematicBoxChildren(Transform parent)
+        {
+            if (parent == null) return;
+            for (var i = 0; i < parent.childCount; i++)
+            {
+                var child = parent.GetChild(i);
+                if (child.name.StartsWith("schematic:", StringComparison.Ordinal))
+                    HideSchematicBox(child);
+            }
+        }
+
+        HideDirectSchematicBoxChildren(hullNode);
+        if (plan.Parts != null)
+        {
+            foreach (var part in plan.Parts)
+                HideDirectSchematicBoxChildren(Node(part.Id));
+        }
+        if (plan.SchematicBoxes != null)
+        {
+            foreach (var boxId in plan.SchematicBoxes)
+                HideSchematicBox(Node(boxId));
+        }
+        if (visual.SchematicBoxes != null)
+        {
+            foreach (var box in visual.SchematicBoxes)
+                HideSchematicBox(box);
+        }
+
         var lines = visual.Root.transform.Find("Schematic Lines");
         if (lines != null) lines.gameObject.SetActive(false);
 
@@ -181,7 +215,12 @@ public static class ShipModShips
         instance.ThrusterHardpoints = thrusters;
         instance.WeaponHardpoints = weapons;
         instance.RadiatorHardpoints = radiators;
-        instance.ArticulationPoints = Array.Empty<ArticulationPoint>();
+        if (plan.Joints != null && plan.Joints.Length > 0)
+        {
+            var rigBinder = AddOrGet<RigJointBinder>(visual.Root);
+            rigBinder.Configure(plan.Joints, visual.Joints);
+            instance.RigJointBinder = rigBinder;
+        }
         instance.DestroyEffect = template.DestroyEffect;
         if (instance is ShipInstance flier) flier.TractorBeam = tractor;
         return instance;

@@ -15,7 +15,8 @@ using Xunit;
 // (Cycle 2, one unit) and a field kind that holds those two ores 3 to 1, and steps Zone.Update by SimClock.GameStep.
 public sealed class ExtractionTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-extraction-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-extraction-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly CultRecordKey _oreA, _oreB;
     private readonly FieldKindData _field;
@@ -23,12 +24,7 @@ public sealed class ExtractionTests : IDisposable
 
     public ExtractionTests()
     {
-        Directory.CreateDirectory(_root);
-        var path = Path.Combine(_root, "catalog.cc");
-        File.Copy(TestCatalog.Repo, path);
-        _cache = new CultCache(TestCatalog.Registry());
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(_root, "run.cc")), AetheriaStores.RunTypes);
+        _cache = TestCatalog.OpenCopy(_root);
         AddHull();
 
         var rig = Production.RunList(_cache, Design("Extraction Rig"));
@@ -65,7 +61,7 @@ public sealed class ExtractionTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static Shape Solid(int width, int height)
@@ -240,7 +236,7 @@ public sealed class ExtractionTests : IDisposable
     // named facility and bay.
     private World Build(string facility, int[] beltRocks, FieldKindData[] fields = null, int giants = 0, string bay = "Vault", bool silo = false)
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var sunOrbit = _cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
         var pack = new ZonePack
         {
@@ -255,7 +251,7 @@ public sealed class ExtractionTests : IDisposable
             var belt = new AsteroidBeltData
             {
                 Orbit = new CultRecordRef<OrbitData>(orbit), Kind = _cache.RefOf((fields ?? new[] { _field })[at % (fields ?? new[] { _field }).Length]),
-                Asteroids = Enumerable.Range(0, beltRocks[at]).Select(i => MiningCut3Tests.Rock(100f + 3f * i, (i * .6180339887f) % 1f, .5f)).ToArray()
+                Asteroids = Enumerable.Range(0, beltRocks[at]).Select(i => MiningFixture.Rock(100f + 3f * i, (i * .6180339887f) % 1f, .5f)).ToArray()
             };
             var key = _cache.Upsert(belt).Key;
             pack.Orbits.Add(new CultRecordRef<OrbitData>(orbit));
@@ -268,7 +264,7 @@ public sealed class ExtractionTests : IDisposable
             pack.Orbits.Add(new CultRecordRef<OrbitData>(orbit));
             pack.Planets.Add(new CultRecordRef<BodyData>(_cache.Upsert(new GasGiantData { Orbit = new CultRecordRef<OrbitData>(orbit), Mass = 1f }).Key));
         }
-        var settings = MiningCut3Tests.PlanetSettings();
+        var settings = MiningFixture.PlanetSettings();
         settings.ChunkCompositionVariance = 0f;
         var zone = new Zone(items, settings, pack, new GalaxyZone { Name = "Extraction", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, "Test Yard"), default, new EntitySettings());
@@ -488,10 +484,7 @@ public sealed class ExtractionTests : IDisposable
     [Fact]
     public void ShippedAtmosphereIsTheBatch()
     {
-        var path = Path.Combine(_root, "shipped.cc");
-        File.Copy(TestCatalog.Repo, path);
-        using var shipped = new CultCache(TestCatalog.Registry());
-        shipped.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
+        using var shipped = TestCatalog.OpenCopy(Path.Combine(_root, "shipped"), withRunStore: false);
         Assert.NotNull(shipped.Get<AtmosphereData>(AtmosphereData.KeyOf(Deposits.GasGiantAtmosphere)));
         var author = new EconomyAuthor(shipped);
         new Atmospheres().Author(author);
@@ -522,7 +515,7 @@ public sealed class ExtractionTests : IDisposable
 }
 
 // What a generated region's ground holds, on the zones a run boots (the run-start fixture builds them).
-public sealed partial class RunStartTests
+public sealed class RegionDepositsTests : RegionFixture
 {
     [Fact]
     public void DepositsReadTheZone()

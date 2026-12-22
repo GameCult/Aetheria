@@ -10,18 +10,29 @@ internal static class PlayerStaging
     public const string Narrative = "Narrative";
     public const string Mods = "Mods";
 
+    // Verifies that the required shipped GameData entries exist in <repoRoot>/GameData before any build or staging work.
+    // Throws InvalidOperationException naming the missing entry.
+    public static void Validate(string repoRoot)
+    {
+        var source = Path.Combine(repoRoot, "GameData");
+        var catalog = Path.Combine(source, Catalog);
+        var narrative = Path.Combine(source, Narrative);
+
+        if (!File.Exists(catalog)) throw new InvalidOperationException($"GameData/{Catalog} is missing; a player never ships without its catalog.");
+        if (!Directory.Exists(narrative)) throw new InvalidOperationException($"GameData/{Narrative} is missing.");
+    }
+
     // Replaces <playerDir>/GameData with a copy of the three shipped entries of <repoRoot>/GameData.
     // Throws InvalidOperationException naming the entry when the catalog or Narrative is absent.
     public static void Stage(string repoRoot, string playerDir)
     {
+        Validate(repoRoot);
+
         var source = Path.Combine(repoRoot, "GameData");
         var destination = Path.Combine(playerDir, "GameData");
         var catalog = Path.Combine(source, Catalog);
         var narrative = Path.Combine(source, Narrative);
         var mods = Path.Combine(source, Mods);
-
-        if (!File.Exists(catalog)) throw new InvalidOperationException($"GameData/{Catalog} is missing; a player never ships without its catalog.");
-        if (!Directory.Exists(narrative)) throw new InvalidOperationException($"GameData/{Narrative} is missing.");
 
         if (Directory.Exists(destination)) Directory.Delete(destination, true);
         Directory.CreateDirectory(destination);

@@ -9,10 +9,10 @@ using Xunit;
 // the window by steps agrees with the window by spans.
 public sealed class EconomyDrainTests
 {
-    private static string Root => RunStartTests.FindRepoRoot();
+    private static string Root => TestCatalog.FindRepoRoot();
 
     // The base loop's sorties of seed 1, mined once: the one belt of the seed, capped, 131 units of mixed ore.
-    private static readonly Lazy<LoopSample[]> Seed1 = new Lazy<LoopSample[]>(() => EconomyLoop.Sorties(RunStartTests.FindRepoRoot(), 1, 150).ToArray());
+    private static readonly Lazy<LoopSample[]> Seed1 = new Lazy<LoopSample[]>(() => EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), 1, 150).ToArray());
 
     private static string Printed(DrainSample sample)
     {
@@ -51,16 +51,20 @@ public sealed class EconomyDrainTests
 
     // The sortie rig after Boot was lifted out of it, on the shipped catalog, read at the commit before the extraction; re-read at the authored starter
     // (131/73/58, 1295, 131 mined at the generated one): Light Lasers on the Energy mounts instead of the seed-1 draw. What the refinery buys of the
-    // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays): 23 sold and 97 refused for 895
-    // credits (10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
+    // 120 mined units is its shares of its ingredient bays, in whole cells (cut station-role-bays), and only of the ores its one tooled recipe
+    // takes (cut facility-tooling, ruling demo-refinery-entrance-ore): 50 sold and 67 refused for 220 credits, the 5 cells of the Iron role's one
+    // pooled share at IngredientCycles 4 (20 and 97 for 70 with a share split over the role's fillers, 23 and 97 for 895 with the whole
+    // book drawn, 10 and 110 for 851 on the stock room, 72 sold for 970 with an unbounded intake); the mined units and the sortie's time are the rig's own and did not move.
     [Fact]
     public void SortieOutputUnchangedByBoot()
     {
         var sample = Seed1.Value.Single();
-        Assert.Equal((120, 23, 97), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
-        Assert.Equal(895, sample.SellValue);
+        Assert.Equal((118, 114, 0), (sample.Units, sample.UnitsSold, sample.UnitsRefused));
+        Assert.Equal(537, sample.SellValue);
+        Assert.InRange(sample.Repair, 1, 60);
+        Assert.True(sample.Net > 0, $"seed 1 sortie net {sample.Net}");
         Assert.Equal(150, sample.SimSeconds, 3);
-        Assert.Equal(120, sample.Mined.Sum(m => m.Units));
+        Assert.Equal(118, sample.Mined.Sum(m => m.Units));
     }
 
     // The crew's draw is read apart from the facilities' (finding crew-draw-unmeasured): each station's quarters are stepped through every
@@ -165,12 +169,13 @@ public sealed class EconomyDrainTests
     [Fact]
     public void AFullRefineryIsAStallFault()
     {
-        // The sale fills the stock bay's free cells; the outputs land in the silo, so the ore drains to nothing and the stall is Inputs.
-        var shipped = EconomyDrain.Run(Root, 1, 30, 6, Seed1.Value);
+        // The sale fills the entrance pool (three sorties of ore, drained in 12 sim h); the outputs land in the silo, so the ore drains to nothing and the stall is Inputs.
+        var shipped = EconomyDrain.Run(Root, 1, 30, 24, Seed1.Value);
         var refinery = Station(shipped, "processing");
         Assert.True(refinery.Filled);
         Assert.Contains(refinery.Outputs, pile => pile.Hourly.Any(units => units > 0));
-        Assert.Contains(refinery.Ores, ore => ore.EmptyAt.HasValue);
+        // The ore drains: what the fill brought is run down to less than one cycle of the recipe takes (a residue that cannot start one is no Room).
+        Assert.Contains(refinery.Ores, ore => ore.Hourly.Last() < ore.Hourly.First());
         Assert.Null(refinery.FirstRoomStall);
         Assert.Equal(Stall.Inputs, refinery.Facilities.Single().HorizonEnd);
         // The ore the sale brought lands only to its shares, so goods whose partners the sortie did not bring (Isoferroplatinum without Sperrylite,
@@ -195,13 +200,14 @@ public sealed class EconomyDrainTests
     [Fact]
     public void ASaturatedRefineryIsNamed()
     {
-        var supplied = EconomyDrain.Run(Root, 1, 30, 48, Seed1.Value, supplied: true);
+        var supplied = EconomyDrain.Run(Root, 1, 30, 72, Seed1.Value, supplied: true);
         var refinery = Station(supplied, "processing");
+        // A refinery tooled for one recipe has no other to run beside a full product: its ores stop being bought, and it stalls Room once its
+        // bays' ore is spent with nothing taking the product out (ruling no-market-absorption), which the report names.
         Assert.NotNull(refinery.FirstSaturated);
         Assert.True(refinery.WantedEnd < refinery.WantedStart);
-        Assert.Null(refinery.FirstRoomStall);
-        Assert.NotEqual(Stall.Room, refinery.Facilities.Single().HorizonEnd);
-        Assert.DoesNotContain(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HSaturated);
+        Assert.Equal(Stall.Room, refinery.Facilities.Single().HorizonEnd);
+        Assert.Contains(EconomyDrain.Report(new[] { supplied }), f => f.Invariant == EconomyDrain.HSaturated);
 
         var stalled = new DrainSample { Seed = 1, Supplied = true, HorizonHours = 24, Usable = 1 };
         stalled.Stations.Add(new StationDrain

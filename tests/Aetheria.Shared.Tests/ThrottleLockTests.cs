@@ -15,19 +15,13 @@ using static CultMath.math;
 // through the same ticks; the drive-pair fixture is where the floor shows.
 public sealed class ThrottleLockTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-throttlelock-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-throttlelock-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public ThrottleLockTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        TorqueMultiplier = 1f
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings(s => s.TorqueMultiplier = 1f);
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

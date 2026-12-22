@@ -8,7 +8,9 @@ using GameCult.Caching;
 using MessagePack;
 using UnityEditor;
 using UnityEditor.AddressableAssets;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
 
 // docs/addressables-cut.md §2.5: validates every [CultInspectorAssetGuid] string member stored in
@@ -55,6 +57,7 @@ public static class EngineAssetCheck
 
         var root = Directory.GetParent(Application.dataPath)!.FullName;
         var catalogPath = Path.Combine(root, "GameData", "Aetheria.cc");
+        var checkedPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var cache = AetheriaStores.Open(catalogPath);
         try
         {
@@ -114,9 +117,18 @@ public static class EngineAssetCheck
                     }
 
                     if (!contract(owner, owner.GetType(), asset, out var reason))
+                    {
                         failures.Add($"{label}: {reason}");
+                        continue;
+                    }
+
+                    if (asset is GameObject prefab && checkedPrefabs.Add(path))
+                        CheckRenderers(prefab, path, failures, ref checkedCount);
                 }
             }
+
+            CheckMaterialsUnder("Assets/Materials", failures, ref checkedCount);
+            CheckEnabledScenes(failures, ref checkedCount);
 
             return failures;
         }
@@ -124,6 +136,111 @@ public static class EngineAssetCheck
         {
             cache.Dispose();
         }
+    }
+
+    private const string ErrorShaderName = "Hidden/InternalErrorShader";
+
+    private static void CheckMaterialsUnder(string folder, List<string> failures, ref int checkedCount)
+    {
+        if (!AssetDatabase.IsValidFolder(folder)) return;
+        foreach (var guid in AssetDatabase.FindAssets("t:Material", new[] { folder }))
+        {
+            var path = AssetDatabase.GUIDToAssetPath(guid);
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            checkedCount++;
+            if (material == null)
+            {
+                failures.Add($"Material \"{path}\": failed to load");
+                continue;
+            }
+            if (material.shader == null || string.Equals(material.shader.name, ErrorShaderName, StringComparison.Ordinal))
+                failures.Add($"Material \"{path}\": invalid shader \"{(material.shader != null ? material.shader.name : "(null)")}\"");
+        }
+    }
+
+    private static void CheckEnabledScenes(List<string> failures, ref int checkedCount)
+    {
+        foreach (var sceneEntry in EditorBuildSettings.scenes)
+        {
+            if (!sceneEntry.enabled || string.IsNullOrEmpty(sceneEntry.path)) continue;
+            var existing = SceneManager.GetSceneByPath(sceneEntry.path);
+            var openedHere = false;
+            Scene scene;
+            if (existing.IsValid() && existing.isLoaded)
+            {
+                scene = existing;
+            }
+            else
+            {
+                scene = EditorSceneManager.OpenScene(sceneEntry.path, OpenSceneMode.Additive);
+                openedHere = true;
+            }
+            try
+            {
+                foreach (var rootObject in scene.GetRootGameObjects())
+                    CheckRenderers(rootObject, sceneEntry.path, failures, ref checkedCount);
+            }
+            finally
+            {
+                if (openedHere && scene.IsValid() && scene.isLoaded)
+                    EditorSceneManager.CloseScene(scene, true);
+            }
+        }
+    }
+
+    private static void CheckRenderers(GameObject root, string assetLabel, List<string> failures, ref int checkedCount)
+    {
+        foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+        {
+            if (renderer == null) continue;
+            var owner = $"{assetLabel} -> {HierarchyPath(renderer.transform)} ({renderer.GetType().Name})";
+            if (renderer is ParticleSystemRenderer psr)
+            {
+                if (psr.renderMode != ParticleSystemRenderMode.None)
+                {
+                    checkedCount++;
+                    CheckMaterialSlot(psr.sharedMaterial, $"{owner}[0]", failures);
+                }
+                if (psr.TryGetComponent<ParticleSystem>(out var ps) && ps.trails.enabled)
+                {
+                    checkedCount++;
+                    CheckMaterialSlot(psr.trailMaterial, $"{owner}[trail]", failures);
+                }
+                continue;
+            }
+
+            var materials = renderer.sharedMaterials;
+            if (materials == null || materials.Length == 0)
+            {
+                checkedCount++;
+                failures.Add($"{owner}: has no material slots");
+                continue;
+            }
+            for (var i = 0; i < materials.Length; i++)
+            {
+                checkedCount++;
+                CheckMaterialSlot(materials[i], $"{owner}[{i}]", failures);
+            }
+        }
+    }
+
+    private static void CheckMaterialSlot(Material material, string label, List<string> failures)
+    {
+        if (material == null)
+        {
+            failures.Add($"{label}: missing/null material slot");
+            return;
+        }
+        if (material.shader == null || string.Equals(material.shader.name, ErrorShaderName, StringComparison.Ordinal))
+            failures.Add($"{label}: material \"{material.name}\" has invalid shader \"{(material.shader != null ? material.shader.name : "(null)")}\"");
+    }
+
+    private static string HierarchyPath(Transform transform)
+    {
+        var parts = new Stack<string>();
+        for (var current = transform; current != null; current = current.parent)
+            parts.Push(current.name);
+        return string.Join("/", parts);
     }
 
     private static bool TypeContract<T>(Object asset, out string reason) where T : Object

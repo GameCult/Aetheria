@@ -1,0 +1,33 @@
+patch gain=0.34 soft_clip=true
+
+param path=/human/subglottal default=.78 min=0 max=1.5 step=.001 rate=audio
+param path=/human/fold/opening default=.16 min=0 max=1 step=.001 rate=audio
+param path=/human/fold/tension default=.58 min=0 max=1 step=.001 rate=audio
+param path=/human/tongue/index default=3.3 min=0 max=6 step=.001
+param path=/human/tongue/diameter default=1.25 min=.05 max=3 step=.001
+param path=/human/constriction/index default=4.8 min=0 max=6 step=.001
+param path=/human/constriction/diameter default=.95 min=.02 max=3 step=.001
+param path=/human/lip/opening default=1.2 min=0 max=2 step=.001
+
+curve name=breath_phrase path=/human/subglottal points=0:.05,.08:.80,.72:.76,1.1:.18 mode=blend depth=.9 rate=audio
+curve name=fold_onset path=/human/fold/opening points=0:.02,.06:.18,.88:.14,1.1:.03 mode=blend depth=.8 rate=audio
+curve name=lip_vowel path=/human/lip/opening points=0:.8,.35:1.25,.75:.72,1.1:1.05 mode=blend depth=.65
+gesture name=modal_vowel curves=breath_phrase,fold_onset,lip_vowel depth=1
+
+area_curve name=tracheal_tube length_cm=12 diameters=.32,.46,.58,.66,.70
+area_curve name=oral_vowel length_cm=17 diameters=.55,.72,1.05,1.45,1.58,1.30,.82
+
+path name=trachea area_curve=tracheal_tube loss=.998 loss_model=viscous
+path name=oral area_curve=oral_vowel loss=.997 loss_model=birkholz_2024 tongue_index=@/human/tongue/index tongue_diameter=@/human/tongue/diameter constriction_index=@/human/constriction/index constriction_diameter=@/human/constriction/diameter lip=@/human/lip/opening
+
+source_port name=folds path=trachea kind=glottal law=two_mass position=1 pressure=@/human/subglottal tension=@/human/fold/tension opening=@/human/fold/opening noise=.035 upper_mass=.22 lower_mass=.36 upper_stiffness=.04 lower_stiffness=.06 coupling_stiffness=.09 collision_stiffness=.62 collision_damping=.18 vertical_phase=.24 flow_scale=1.05 tissue_loss=.20 aperture_shape=.48 flow_loss=.40 reservoir_pressure=1 downstream_pressure=.05 load_coupling=.42 rest_opening=.012
+
+terminal name=subglottal_wall path=trachea position=0 kind=closed reflection=.78
+terminal name=trachea_top path=trachea position=1 kind=junction
+terminal name=oral_back path=oral position=0 kind=junction
+connect name=larynx_to_tract terminals=trachea_top,oral_back law=area_scatter coupling=.92
+
+radiation_port name=mouth path=oral kind=lip model=lip_piston position=1 opening=@/human/lip/opening reflection=-.82 loss=.98
+wave_clock name=continuous strategy=linear max_delay=4096 smoothing_ms=3
+acoustic_network name=human_larynx path=oral wave_clock=continuous sources=folds radiation=mouth terminals=subglottal_wall,trachea_top,oral_back connections=larynx_to_tract
+acoustic network=human_larynx freq=145 gain=.18 sustain=1.1 decay=.08

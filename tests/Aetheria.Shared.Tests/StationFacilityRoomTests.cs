@@ -14,7 +14,7 @@ public sealed class StationFacilityRoomTests
     [Fact]
     public void EveryServedKindFitsItsHulls()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         Assert.Empty(StationKinds.FacilityRoomFaults(cache));
     }
 
@@ -39,7 +39,7 @@ public sealed class StationFacilityRoomTests
         var id = (string) manifest["id"];
         Assert.Equal(File.ReadAllBytes(Path.Combine(root, "GameData", "Mods", id, "hull.scad")),
             File.ReadAllBytes(Path.Combine(root, "tools", "blender", "manifests", directory, "hull.scad")));
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var key = ShipModCatalog.HullKey(id);
         var hull = Assert.Single(cache.GetAll<HullData>(), candidate => cache.RefOf(candidate).Key.Equals(key));
         Assert.Equal((string) manifest["name"], hull.Name);
@@ -61,7 +61,7 @@ public sealed class StationFacilityRoomTests
     [Fact]
     public void TheCensusCountsTheCrewQuartersRow()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var zenith = Assert.Single(cache.GetAll<HullData>(), hull => hull.Name == "Zenith");
         Assert.Empty(StationKinds.FacilityRoomFaults(cache));
         var rows = zenith.Hardpoints.Where(row => row.Type == HardpointType.Facility).ToArray();
@@ -77,7 +77,7 @@ public sealed class StationFacilityRoomTests
     [Fact]
     public void ARowlessHullIsNamed()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var zenith = Assert.Single(cache.GetAll<HullData>(), hull => hull.Name == "Zenith");
         Assert.Contains(zenith.Hardpoints, row => row.Type == HardpointType.Facility);
         zenith.Hardpoints.RemoveAll(row => row.Type == HardpointType.Facility);
@@ -91,7 +91,7 @@ public sealed class StationFacilityRoomTests
     [Fact]
     public void EveryStationHullKeepsRoomForDockAndHeater()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var bay = Assert.Single(cache.GetAll<DockingBayData>(), design => design.Name == "Medium Docking Bay");
         var heater = cache.GetAll<GearData>().Where(LoadoutGenerator.IsHeater)
             .OrderBy(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, System.StringComparer.Ordinal).First();

@@ -384,7 +384,10 @@ public class ConsumableItemData : CraftedItemData
     public string Icon;
 
     [Inspectable, JsonProperty("effectiveness"), Key(14)]
-    public BezierCurve Effectiveness;
+    public BezierCurve Effectiveness = new BezierCurve
+    {
+        Keys = new[] { float4(0f, 1f, 0f, 0f), float4(1f, 1f, 0f, 0f) }
+    };
 }
 
 [JsonObject(MemberSerialization.OptIn)]
@@ -552,7 +555,8 @@ public class WeaponItemData : GearData
     public WeaponFuse? Fuse;
 }
 
-[CultDocument("aetheria.hulldata", "1"), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+// CompatibleSchemaIds accepts dropping retired Key(34) (Assemblies) when migrating pre-cut-t6a HullData records.
+[CultDocument("aetheria.hulldata", "1", CompatibleSchemaIds = new[] { "sha256:eca1f67f4a3d2b682f7c5ff0e250229be856d941b38cdaac9a16bb45e60197a4" }), Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class HullData : EquippableItemData
 {
     [Inspectable, JsonProperty("hardpoints"), Key(23)]  
@@ -585,11 +589,22 @@ public class HullData : EquippableItemData
     [Inspectable, JsonProperty("kind"), Key(33)]
     public CultRecordRef<StationKindData> Kind;
 
-    // The hull's actuated assemblies (ruling actuated-assemblies-are-their-own-kind): each a region of cells with its
-    // hinge, yaw limits and slew, authored with the hull. A hardpoint's membership is derived (Assemblies.Of), never
-    // stored. Key 35 is the next free key.
-    [Inspectable, JsonProperty("assemblies"), Key(34)]
-    public List<AssemblyData> Assemblies = new List<AssemblyData>();
+    // Key(34) retired 2026-12-13 (subregion-carving assemblies replaced by per-part Parts at Key(35)). Do not reuse.
+
+    // Independently articulated hull parts (ruling cut-t6-posed-3d-parts-per-part-schematics): each part owns its own
+    // local schematic grid, hardpoints, armor, and canonical projection basis in part-local mesh space.
+    [Inspectable, JsonProperty("parts"), Key(35)]
+    public List<HullPartData> Parts = new List<HullPartData>();
+
+    // Optional explicit canonical projection basis for Core (Parts[0]); when null, derived from Shape.CenterOfMass
+    // and GameplaySettings.SchematicCellSize (+X starboard, +Z bow, +Y up).
+    [Inspectable, JsonProperty("coreBasis"), Key(36)]
+    public PartSchematicBasis CoreBasis;
+
+    // Opt-in two-sided schematic armor/mount layers for Core (ruling cut-t6-two-sided-part-schematics).
+    // False by default on dorsal ships; true for two-sided coronal/mech Core hulls. Key 38 is the next free key.
+    [Inspectable, JsonProperty("coreTwoSided"), Key(37)]
+    public bool CoreTwoSided;
 
     // The farthest corner of any occupied hull cell from the centre of mass the schematic frame uses, in world
     // units: a true bound on how far the hull reaches from its position (the half-diagonal of the bounding box is not,
@@ -621,6 +636,14 @@ public class HullData : EquippableItemData
     private Shape _interiorCells;
 
     [IgnoreMember] public override HardpointType HardpointType => HardpointType.Hull;
+}
+
+// Which face of a two-sided hull part a mount or armor layer belongs to (ruling cut-t6-two-sided-part-schematics).
+// Single-sided parts always resolve to Outer (0).
+public enum PartFace
+{
+    Outer = 0,
+    Inner = 1
 }
 
 [Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
@@ -685,29 +708,42 @@ public class HardpointData
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(8)] [CultElementId] public string Id = "";
+    // Which armor/mount face this hardpoint sits on when its host part is two-sided (defaults to Outer = 0).
+    [Inspectable, JsonProperty("face"), Key(9)] public PartFace Face;
 }
 
-// An actuated assembly: a region of the hull's cells that turns about a hinge (ruling actuated-assemblies-are-their-own-kind).
-// It is its own kind, not a field of HardpointData: the members' own mounts, arcs and gimbals are unchanged and compose
-// on top of the assembly's pose. The slew is the hull's (ruling assembly-slew-hull-authored), never a gear stat. Which
-// hardpoints are members is derived from the region (Assemblies.Of); the rig's assembly-root anchor only draws the joint.
+// Canonical schematic projection frame for a hull part (Core or articulated part), defined in part-local Sim mesh
+// space independently of any 3D hinge/joint pivot axes so skewed hinge axes never foreshorten or mis-project hits
+// onto schematic cells (ruling cut-t6-posed-3d-parts-per-part-schematics).
 [Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
-public class AssemblyData
+public class PartSchematicBasis
 {
-    // The label: unique in the hull, and the Id of the assembly-root anchor that draws it.
-    [Inspectable, JsonProperty("id"), Key(0)] public string Id;
-    [Inspectable, JsonProperty("position"), Key(1)] public int2 Position;
-    [Inspectable, JsonProperty("shape"), Key(2)] public Shape Shape = new Shape();
-    // The hinge in cell space. The schematic and the model are separate spaces, so it is authored, never derived from the model.
-    [Inspectable, JsonProperty("pivot"), Key(3)] public float2 Pivot;
-    // Degrees of yaw from the authored layout: Min <= 0 <= Max, and the span is at most a turn.
-    [Inspectable, JsonProperty("min"), Key(4)] public float Min;
-    [Inspectable, JsonProperty("max"), Key(5)] public float Max;
-    // Degrees per second, above 0.
-    [Inspectable, JsonProperty("slew"), Key(6)] public float Slew;
+    [Inspectable, JsonProperty("origin"), Key(0)] public float3 Origin;
+    [Inspectable, JsonProperty("axisU"), Key(1)] public float3 AxisU = float3(1f, 0f, 0f);
+    [Inspectable, JsonProperty("axisV"), Key(2)] public float3 AxisV = float3(0f, 0f, 1f);
+    [Inspectable, JsonProperty("normal"), Key(3)] public float3 Normal = float3(0f, 1f, 0f);
+    [Inspectable, JsonProperty("cellSize"), Key(4)] public float CellSize = 1f;
+}
 
-    // Element identity, derived from the assembly id so it never changes across rewrites.
+// An independently articulated hull part (such as an Orchid petal): owns its own local schematic grid, hardpoints,
+// armor, slew rate, and canonical part-local projection basis, driven by a hull-part anchor on a 3D ShipJoint chain.
+[Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class HullPartData
+{
+    // The label: unique in the hull, and the Id of the hull-part anchor whose mesh and joint drive this part.
+    [Inspectable, JsonProperty("id"), Key(0)] public string Id;
+    [Inspectable, JsonProperty("shape"), Key(1)] public Shape Shape = new Shape();
+    [Inspectable, JsonProperty("hardpoints"), Key(2)] public List<HardpointData> Hardpoints = new List<HardpointData>();
+    [Inspectable, JsonProperty("armor"), Key(3)] public float Armor;
+    // Degrees per second for joint actuation, above 0.
+    [Inspectable, JsonProperty("slew"), Key(4)] public float Slew = 30f;
+    [Inspectable, JsonProperty("schematicBasis"), Key(5)] public PartSchematicBasis SchematicBasis = new PartSchematicBasis();
+    // Optional UI unfolded-layout placement hint in schematic cells.
+    [Inspectable, JsonProperty("uiOffset"), Key(6)] public int2 UiOffset;
+    // Element identity, derived from the part id so it never changes across rewrites.
     [Key(7)] [CultElementId(nameof(Id))] public string ElementId = "";
+    // Opt-in two-sided armor/mount layers on this part (ruling cut-t6-two-sided-part-schematics); false by default.
+    [Inspectable, JsonProperty("isTwoSided"), Key(8)] public bool IsTwoSided;
 }
 
 // What a PerformanceStat reads to resolve one number: the lot it prices quality against, and the per-context
@@ -875,6 +911,96 @@ public static class StatValidation
                 $"{data.Name}: plateau [{plateauLow}, {plateauHigh}] pokes past its bounds " +
                 $"[{data.MinimumTemperature}, {data.MaximumTemperature}] -- the plateau must clamp to the bounds, " +
                 "not exceed them");
+    }
+
+    // Reject NaN PerformanceStat bounds on any behavior while allowing descending cost stats (Min > Max)
+    // and +PositiveInfinity unauthored fields (e.g. EffectiveRange / Tracking).
+    public static void ValidateStatsFinite(string ownerName, IEnumerable<BehaviorData> behaviors)
+    {
+        foreach (var behavior in behaviors ?? Enumerable.Empty<BehaviorData>())
+        {
+            if (behavior == null) continue;
+            foreach (var field in behavior.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (field.FieldType != typeof(PerformanceStat)) continue;
+                if (!(field.GetValue(behavior) is PerformanceStat stat)) continue;
+                if (float.IsNaN(stat.Min) || float.IsNaN(stat.Max))
+                    throw new InvalidOperationException(
+                        $"{ownerName}: {behavior.GetType().Name}.{field.Name} carries NaN (min {stat.Min}, max {stat.Max})");
+            }
+        }
+    }
+
+    // Weapon MinRange and Range must be non-negative and never invert (MinRange <= Range at both Min and Max).
+    // Descending cost stats such as Guided Missile Launcher MinRange 500..50 <= Range 1650..3500 remain valid.
+    public static void ValidateWeaponRanges(string ownerName, IEnumerable<BehaviorData> behaviors)
+    {
+        foreach (var weapon in (behaviors ?? Enumerable.Empty<BehaviorData>()).OfType<WeaponData>())
+        {
+            if (weapon.MinRange == null || weapon.Range == null) continue;
+            if (weapon.MinRange.Min < 0f || weapon.MinRange.Max < 0f ||
+                weapon.Range.Min < 0f || weapon.Range.Max < 0f)
+                throw new InvalidOperationException(
+                    $"{ownerName}: {weapon.GetType().Name} has negative range bounds " +
+                    $"(MinRange [{weapon.MinRange.Min}, {weapon.MinRange.Max}], Range [{weapon.Range.Min}, {weapon.Range.Max}])");
+            if (weapon.MinRange.Min > weapon.Range.Min || weapon.MinRange.Max > weapon.Range.Max)
+                throw new InvalidOperationException(
+                    $"{ownerName}: {weapon.GetType().Name} MinRange [{weapon.MinRange.Min}, {weapon.MinRange.Max}] " +
+                    $"exceeds Range [{weapon.Range.Min}, {weapon.Range.Max}]");
+        }
+    }
+
+    // Validate ConsumableItemData Effectiveness curve shape when present, and require finite Duration > 0 and
+    // a valid Effectiveness curve whenever any behavior stat declares StatSource.ConsumableProgress.
+    public static void ValidateConsumable(ConsumableItemData consumable)
+    {
+        if (consumable == null) return;
+        if (consumable.Effectiveness != null)
+        {
+            var keys = consumable.Effectiveness.Keys;
+            if (keys == null || keys.Length == 0)
+                throw new InvalidOperationException($"{consumable.Name}: Effectiveness curve has no keys");
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var k = keys[i];
+                if (float.IsNaN(k.x) || float.IsInfinity(k.x) || float.IsNaN(k.y) || float.IsInfinity(k.y))
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} has non-finite position ({k.x}, {k.y})");
+                if (float.IsNaN(k.z) || float.IsNaN(k.w))
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} has NaN tangent ({k.z}, {k.w})");
+                if (i > 0 && k.x < keys[i - 1].x)
+                    throw new InvalidOperationException(
+                        $"{consumable.Name}: Effectiveness key {i} x={k.x} precedes previous key x={keys[i - 1].x}");
+            }
+        }
+
+        var usesProgress = false;
+        foreach (var behavior in consumable.Behaviors ?? Enumerable.Empty<BehaviorData>())
+        {
+            if (behavior == null) continue;
+            foreach (var field in behavior.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (field.FieldType != typeof(PerformanceStat)) continue;
+                if (!(field.GetValue(behavior) is PerformanceStat stat) || stat.Terms == null) continue;
+                if (stat.Terms.Any(t => t.Source == StatSource.ConsumableProgress))
+                {
+                    usesProgress = true;
+                    break;
+                }
+            }
+            if (usesProgress) break;
+        }
+
+        if (usesProgress)
+        {
+            if (float.IsNaN(consumable.Duration) || float.IsInfinity(consumable.Duration) || consumable.Duration <= 0f)
+                throw new InvalidOperationException(
+                    $"{consumable.Name}: declares ConsumableProgress but Duration is {consumable.Duration}");
+            if (consumable.Effectiveness == null)
+                throw new InvalidOperationException(
+                    $"{consumable.Name}: declares ConsumableProgress but Effectiveness curve is null");
+        }
     }
 
     // Cut 2 (docs/stats-and-power-cut.md): a StatReference names its target by (type name, field name) so a

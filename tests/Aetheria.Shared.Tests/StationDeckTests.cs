@@ -9,11 +9,9 @@ using Xunit;
 
 // StationDeck (aetheria-living-world, cut region-chain-deck; ruling demo-chain-spans-the-region): the deal owns which stations every zone of a
 // run holds, per region, and ZoneGenerator seats every card of it.
-public sealed partial class RunStartTests
+public sealed class StationDeckTests : RegionFixture
 {
     private static readonly uint[] DeckSeeds = Enumerable.Range(1, 40).Select(seed => (uint) seed).ToArray();
-
-    private string KeyOf(Faction faction) => faction == null ? "" : _cache.RefOf(faction).Key.Value;
 
     // A deal as a person reads it: each zone's (faction, kind) cards.
     private string[][] Read(StationCard[][] deal) => deal.Select(cards => cards.Select(card => KeyOf(card.Faction) + "/" + card.Kind.Key.Value).ToArray()).ToArray();

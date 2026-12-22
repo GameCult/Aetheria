@@ -19,7 +19,7 @@ using int2 = CultMath.int2;
 // DrawAhead.Carried / Feedback.Cue derive what a presenter draws. The engagement fixtures are FireControl
 // Cut 12.4's (a partial of its class), so every absorb here comes from the production path: Fire, Apply,
 // Detonate, Zone.StepMines.
-public sealed partial class FireControlCut124Tests
+public sealed class ImpactFeedbackTests : CombatFixture
 {
     private static List<AbsorbEvent> Collect(Entity entity, List<IDisposable> subs)
     {

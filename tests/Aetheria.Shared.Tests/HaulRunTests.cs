@@ -13,7 +13,7 @@ using float2 = CultMath.float2;
 // The demo's ore haul (aetheria-living-world, cut ore-haul-run; rulings transit-depots-buy-for-onward-haul, demo-zenith-ore-depot,
 // no-market-absorption, comms-cells-are-zones, docking-is-enclosed-bays): a depot buys only into its silo, and a real hauler ship
 // carries the silo's ore to the refinery under the standing haul order.
-public sealed partial class RunStartTests
+public sealed class HaulRunTests : RegionFixture
 {
     // Finding zenith-keeps-buying-past-its-silo: with the silo full, a sale of order ore sells nothing and the stock bay does not
     // take it; the refinery still takes drawn ore into its one bay.
@@ -44,54 +44,14 @@ public sealed partial class RunStartTests
         Assert.Equal(before, stock.Cargo.Select(held => (held.Key, held.Value)).ToArray());
         Assert.Equal(0, stock.Count(good));
 
-        var drawn = StationWants.Of(refinery).First(key => FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
+        // An ore other than the order's: the order good is still aboard from the refused sale, and a second stack of it would merge into that one.
+        var drawn = StationWants.Of(refinery).OrderBy(key => key.Value, StringComparer.Ordinal).First(key => !key.Equals(good) && FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(key))));
         Assert.Equal(StationWants.RoleBays(refinery, BayRole.Ingredients), StationWants.Bays(refinery, drawn));
         var ore = new SimpleCommodity { Data = new CultRecordRef<ItemData>(drawn), Quantity = 5 };
         Assert.True(hold.TryStore(ore));
         var taken = StationServices.TrySellPart(hold, refinery, ore, ref credits);
         Assert.Equal((5, SaleRefusal.None), (taken.Sold, taken.Refusal));
         Assert.True(credits > 0);
-    }
-
-    private sealed class HaulWorld
-    {
-        public Zone Arena;
-        public OrbitalEntity Zenith, Refinery;
-        public Ship Player, Hauler;
-        public EquippedCargoBay Silo;
-        public HaulOrderData Order;
-        public CultRecordKey Good;
-        public RunStart.Staged Started;
-    }
-
-    // The demo entrance on a seed, with `silo` units of the order's ore sold into Zenith's silo.
-    private HaulWorld HaulStage(uint seed = 1, int silo = 40)
-    {
-        var (_, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
-        var world = new HaulWorld
-        {
-            Arena = arena, Started = staged, Player = staged.Player,
-            Zenith = StationOfKind(arena, "trade-hub"), Refinery = StationOfKind(arena, "processing"),
-            Order = Assert.Single(_cache.GetAll<HaulOrderData>())
-        };
-        world.Hauler = Assert.Single(arena.Entities.OfType<Ship>(), ship => ship.Haul.Key.IsSet());
-        world.Silo = world.Zenith.CargoBays.Single(bay => bay.Data is SiloData);
-        world.Good = world.Order.Goods.Select(good => good.Key).OrderBy(key => key.Value, StringComparer.Ordinal).First();
-        for (var left = silo; left > 0; left -= 10)
-            Assert.True(world.Silo.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(world.Good), Quantity = Math.Min(10, left) }));
-        return world;
-    }
-
-    private static int Units(IEnumerable<EquippedCargoBay> bays, CultRecordKey good) => bays.Sum(bay => bay.Count(good));
-
-    private static void Fly(Zone arena, float seconds, Action each = null)
-    {
-        for (var elapsed = 0f; elapsed < seconds; elapsed += .02f)
-        {
-            arena.Update(.02f);
-            each?.Invoke();
-        }
     }
 
     private static void Emptied(Ship ship)

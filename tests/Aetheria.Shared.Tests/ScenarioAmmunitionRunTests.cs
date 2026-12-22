@@ -7,7 +7,7 @@ using Xunit;
 // this measurement, not to an estimate. A run is RunSeconds of continuous play: the player holds every ammunition-drawing weapon down with its
 // hostile-or-flank hull standing in weapon range, an AI shooter fires on its own, and every hull keeps its armour so no shooter or target leaves
 // the run early. The draw is counted in crates (one reload per crate) and each drawn crate is put back, so the count is not capped by the stock.
-public sealed partial class RunStartTests
+public sealed class ScenarioAmmunitionRunTests : RunStartFixture
 {
     // Ceiling of the window: a shooter holding every gun down dies of heat at ~250-270 s, so the draws are bounded by heat death, not by this.
     public const float RunSeconds = 600f;

@@ -40,6 +40,7 @@ public class MenuPanel : MonoBehaviour
         _current.TabContents.SetActive(true);
         _current.Text.color = ActiveTabColor;
         
+        SfxHooks.EmitUi(SfxCue.UiTabSwitch);
         TabChanged?.Invoke(tab);
     }
 
@@ -49,7 +50,13 @@ public class MenuPanel : MonoBehaviour
         {
             tabButton.gameObject.SetActive(!tabButton.RequireDock || GameManager.DockedEntity != null);
         }
-        _tabs[MenuTab.Local].gameObject.SetActive((GameManager.DockedEntity as OrbitalEntity)?.Story!=null);
+        if (_tabs.TryGetValue(MenuTab.Local, out var localTab)) localTab.gameObject.SetActive(false);
+        SfxHooks.EmitUi(SfxCue.UiMenuOpen);
+    }
+
+    private void OnDisable()
+    {
+        SfxHooks.EmitUi(SfxCue.UiMenuClose);
     }
 
     private void Awake()
@@ -60,7 +67,9 @@ public class MenuPanel : MonoBehaviour
             tabButton.Text.color = InactiveTabColor;
             _tabs.Add(tabButton.Tab, tabButton);
             tabButton.Button.onClick.AddListener(() => ShowTab(tabButton.Tab));
+            UiSfxBinder.AttachControl(tabButton.Button, clickCue: null, hoverCue: SfxCue.UiHover, bindButtonClick: false);
         }
+        UiSfxBinder.BindTree(this);
     }
 
     // void Start()

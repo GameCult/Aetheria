@@ -94,7 +94,12 @@ public class ZoneRenderer : MonoBehaviour
     private Entity _perspectiveEntity;
     private IDisposable[] _perspectiveSubscriptions = new IDisposable[2];
     private List<IDisposable> _zoneSubscriptions = new List<IDisposable>();
+    private GameObject _chunkImpactRoot;
+    private ImpactPresenter _chunkImpacts;
+    private CapabilityPresentationBinder _chunkBinder;
     private PlanetObject[] _suns;
+    private DioramaPlanetBaker _planetBaker;
+    private LeviathanPresenter _leviathans;
 
     public Dictionary<Wormhole, (GameObject gravity, CompassIcon icon)> WormholeInstances = new Dictionary<Wormhole, (GameObject, CompassIcon)>();
     private Dictionary<FloatingItem, ItemPickup> _floatingItems = new Dictionary<FloatingItem, ItemPickup>();
@@ -178,6 +183,8 @@ public class ZoneRenderer : MonoBehaviour
 
     void Awake()
     {
+        if (LODHandler != null)
+            LODHandler.enabled = false;
         Map = new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
             AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
     }
@@ -254,6 +261,21 @@ public class ZoneRenderer : MonoBehaviour
             //Debug.Log($"Unloading entity {e.Value.Name} from zone remove event");
             UnloadEntity(e.Value);
         }));
+
+        // Dedicated leaf host for zone rock impacts so CapabilityPresentationBinder only binds this single
+        // ImpactPresenter and never captures EntityInstance children under ZoneRoot.
+        _chunkImpactRoot = new GameObject("ChunkImpactPresenter");
+        _chunkImpactRoot.transform.SetParent(ZoneRoot != null ? ZoneRoot : transform, false);
+        _chunkImpacts = _chunkImpactRoot.AddComponent<ImpactPresenter>();
+        _chunkImpacts.Entity = null;
+        _chunkImpacts.Zone = zone;
+        _chunkImpacts.ZoneRenderer = this;
+        _chunkBinder = _chunkImpactRoot.AddComponent<CapabilityPresentationBinder>();
+        _chunkBinder.Bind(zone.ChunkCapabilities);
+        _zoneSubscriptions.Add(Disposable.Create(ClearChunkImpacts));
+
+        _leviathans ??= new LeviathanPresenter();
+        _leviathans.Load(zone, ZoneRoot != null ? ZoneRoot : transform);
 
         // Every mine, whoever laid it, is drawn through this one subscription. A mine leaves Zone.Mines only by
         // its blast, so a removal plays the blast; ClearZone below destroys the rest without one.
@@ -342,15 +364,36 @@ public class ZoneRenderer : MonoBehaviour
         WormholeInstances.Add(wormhole, (instance.gameObject, icon));
     }
 
+    private void ClearChunkImpacts()
+    {
+        if (_chunkBinder != null) _chunkBinder.Unbind();
+        if (_chunkImpacts != null)
+        {
+            _chunkImpacts.ClearEffects();
+            _chunkImpacts.Zone = null;
+            _chunkImpacts.ZoneRenderer = null;
+        }
+        if (_chunkImpactRoot != null) Destroy(_chunkImpactRoot);
+        _chunkBinder = null;
+        _chunkImpacts = null;
+        _chunkImpactRoot = null;
+    }
+
     void OnDestroy()
     {
+        ClearChunkImpacts();
+        _leviathans?.Dispose();
+        _leviathans = null;
         _gravityWells?.Release();
         _gravityWells = null;
+        _planetBaker?.Dispose();
+        _planetBaker = null;
     }
 
     public void ClearZone()
     {
         if (Zone == null) return;
+        _leviathans?.Clear();
         _gravityWells?.Release();
         _gravityWells = null;
         foreach (var wormhole in WormholeInstances.Values)
@@ -386,6 +429,8 @@ public class ZoneRenderer : MonoBehaviour
         {
             foreach (var planet in Planets.Values)
             {
+                if (planet == null) continue;
+                planet.ReleaseResources();
                 DestroyImmediate(planet.gameObject);
             }
 
@@ -489,12 +534,11 @@ public class ZoneRenderer : MonoBehaviour
             else
             {
                 planet = Instantiate(Planet, ZoneRoot);
-                var possibleSettings = Settings.BodySettingsCollections
-                    .Where(p => p.MinimumMass < planetData.Mass)
-                    .MaxBy(p => p.MinimumMass).BodySettings;
-                planet.Generator.body = possibleSettings[Random.Range(0, possibleSettings.Length)];
-                //Debug.Log($"Generating planet with {planetData.Mass} mass! Choosing {planet.Generator.body.name} settings!");
-                //planet.Icon.material.mainTexture = planetData.Mass > Context.GlobalData.PlanetMass ? PlanetIcon : PlanetoidIcon;
+                var site = planetData.SiteOr(key);
+                var isPlanetoid = planetData.Mass <= 100f;
+                if (_planetBaker == null)
+                    _planetBaker = new DioramaPlanetBaker();
+                _planetBaker.BakeAndApply(planet, site, planetData.Mass, isPlanetoid);
             }
 
             var planetInstance = Zone.PlanetInstances[key];
@@ -509,8 +553,6 @@ public class ZoneRenderer : MonoBehaviour
                 _root = planet;
             }
         }
-
-        LODHandler.FindPlanets();
     }
 
     void LateUpdate()
@@ -576,6 +618,7 @@ public class ZoneRenderer : MonoBehaviour
         
 
         DrawBelts(lead);
+        _leviathans?.Present(Zone, DrawAhead.Time(Zone, lead), MainCamera != null ? MainCamera : Camera.main);
 
         foreach (var planet in Planets)
         {

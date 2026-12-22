@@ -7,7 +7,7 @@ using System.Linq;
 using Xunit;
 
 // The Pirates record (aetheria-release, cut pirates-record): the shipped catalog's faction of rebrands, named in emoji.
-public sealed partial class RunStartTests
+public sealed class PiratesRecordTests : RunStartFixture
 {
     private Faction ShippedPirates() => _cache.GetAll<Faction>().Single(faction => faction.Name == "Pirates");
 

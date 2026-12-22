@@ -31,6 +31,7 @@ public class LoadoutSlot
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(4)] [CultElementId] public string Id = "";
+    [Key(5)] public string PartId;                 // hull part id; null/empty = Core (partIndex 0)
 }
 
 // Why a faction has no boss Loadout to build; see Loadouts.BossOf.
@@ -61,7 +62,8 @@ public static class Loadouts
                 Position = item.Position,
                 Rotation = item.EquippableItem.Rotation,
                 Design = cache.RefOf(itemManager.GetData(item.EquippableItem)),
-                Product = ProductRef(itemManager, item.EquippableItem)
+                Product = ProductRef(itemManager, item.EquippableItem),
+                PartId = item.PartIndex > 0 && item.PartIndex < entity.Parts.Length ? entity.Parts[item.PartIndex].Id : null
             }).ToList(),
             WeaponGroups = entity.WeaponGroups
                 .Select(group => group.items.Select(item => items.IndexOf(item)).ToArray())
@@ -188,7 +190,8 @@ public static class Loadouts
 
         // The cells fit or they do not whatever brand a design-only slot takes: the shape is the design's. Tried on its own
         // item manager, so nothing is minted into the live ledger and nothing is drawn.
-        var scratch = new ItemManager(ScratchSeed, cache, new ProvenanceLedger(), itemManager.GameplaySettings, _ => { });
+        var scratch = new ItemManager(ScratchSeed, cache, new ProvenanceLedger(), itemManager.GameplaySettings, _ => { }, itemManager.ModsRoot);
+        itemManager.CopyRegisteredHitModelsTo(scratch);
         Assemble(scratch, null, hullData, loadout, Unbranded(scratch, hullSettled), slotsSettled.Select(settled => Unbranded(scratch, settled)).ToArray(), failures, out _);
         if (failures.Count > reported) return null;
 
@@ -210,17 +213,100 @@ public static class Loadouts
         return entity;
     }
 
-    // The crates an entity's weapons reload from: LoadoutGenerator.AmmunitionCrates of each distinct AmmoType, stopping when no hold takes
+    // How many crates of ammoKey an entity starts with: LoadoutGenerator.AmmunitionCrates for light/frigate hulls
+    // (Durability <= 500, preserving starter sortie economics), scaling up for heavier cruiser/capital hulls
+    // (e.g. 4x = 12 crates on a 1000-durability Djinni, capped at 5x = 15 crates on capital hulls like Nakovalnya),
+    // and bounded fairly by the free cargo cells available across all distinct AmmoTypes the entity's weapons draw.
+    public static int AmmunitionCratesFor(Entity entity, CultRecordKey ammoKey)
+    {
+        if (entity == null || !ammoKey.IsSet()) return 0;
+
+        var drawnKeys = entity.Weapons
+            .Select(weapon => weapon.WeaponData.AmmoType)
+            .Where(type => type.IsSet())
+            .Select(type => type.Key)
+            .Distinct()
+            .OrderBy(key => key.Value, StringComparer.Ordinal)
+            .ToList();
+        var targetIndex = drawnKeys.IndexOf(ammoKey);
+        if (targetIndex < 0) return 0;
+
+        var drawnSet = new HashSet<CultRecordKey>(drawnKeys);
+        var availableCells = 0;
+        foreach (var bay in entity.CargoBays)
+        {
+            foreach (var cell in bay.Data.InteriorShape.Coordinates)
+            {
+                var occupant = bay.Occupancy[cell.x, cell.y];
+                if (occupant == null || (occupant is ICommodityStack && drawnSet.Contains(occupant.Data.Key)))
+                    availableCells++;
+            }
+        }
+        if (availableCells <= 0) return 0;
+
+        var itemData = entity.ItemManager?.ItemData;
+        var hull = entity.Hull != null ? entity.ItemManager?.GetData(entity.Hull) as HullData : null;
+        var hullScale = hull != null && hull.Durability > 500f
+            ? Math.Min(5, Math.Max(1, (int)Math.Round(hull.Durability / 250f)))
+            : 1;
+        var desired = LoadoutGenerator.AmmunitionCrates * hullScale;
+
+        var count = drawnKeys.Count;
+        var maxStacks = new int[count];
+        var cellsPerStack = new int[count];
+        var neededCells = new int[count];
+        var allocatedCells = new int[count];
+        for (var i = 0; i < count; i++)
+        {
+            var data = itemData?.Get<ItemData>(drawnKeys[i]);
+            maxStacks[i] = data is SimpleCommodityData commodity && commodity.MaxStack > 0 ? commodity.MaxStack : int.MaxValue;
+            cellsPerStack[i] = Math.Max(1, data?.Shape?.Coordinates.Length ?? 1);
+            var stacksNeeded = maxStacks[i] == int.MaxValue ? 1 : (desired + maxStacks[i] - 1) / maxStacks[i];
+            neededCells[i] = stacksNeeded * cellsPerStack[i];
+        }
+
+        var remainingCells = availableCells;
+        bool progressed;
+        do
+        {
+            progressed = false;
+            for (var i = 0; i < count; i++)
+            {
+                if (allocatedCells[i] < neededCells[i] && remainingCells >= cellsPerStack[i])
+                {
+                    allocatedCells[i] += cellsPerStack[i];
+                    remainingCells -= cellsPerStack[i];
+                    progressed = true;
+                }
+            }
+        } while (progressed);
+
+        var allocatedStacks = allocatedCells[targetIndex] / cellsPerStack[targetIndex];
+        return (int)Math.Min(desired, (long)allocatedStacks * maxStacks[targetIndex]);
+    }
+
+    // The crates an entity's weapons reload from: AmmunitionCratesFor(entity, key) of each distinct AmmoType, stopping when no hold takes
     // another. The one owner of ammunition stock: every path that fits weapons onto a new entity (the generator, a Loadout's Materialize,
     // so a scenario's Fit, a boss, a console-built ship) ends here. A saved or packed entity is never stocked: its cargo is its own.
     // Draws nothing from the random stream, so adding it moves no other roll.
     public static void StockAmmunition(ItemManager itemManager, Entity entity)
     {
-        foreach (var key in entity.Weapons.Select(weapon => weapon.WeaponData.AmmoType).Where(type => type.IsSet()).Select(type => type.Key).Distinct())
+        foreach (var key in entity.Weapons.Select(weapon => weapon.WeaponData.AmmoType).Where(type => type.IsSet()).Select(type => type.Key).Distinct().OrderBy(key => key.Value, StringComparer.Ordinal))
         {
-            var crates = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = LoadoutGenerator.AmmunitionCrates };
-            if (!entity.CargoBays.Any(bay => bay.TryStore(crates)))
-                itemManager.Log($"{entity.Name}: no room for {LoadoutGenerator.AmmunitionCrates} crates of {key.Value}.");
+            var data = itemManager.ItemData.Get<ItemData>(key);
+            var maxStack = data is SimpleCommodityData commodity && commodity.MaxStack > 0 ? commodity.MaxStack : int.MaxValue;
+            var remaining = AmmunitionCratesFor(entity, key) - entity.CountItemsInCargo(key);
+            while (remaining > 0)
+            {
+                var batch = Math.Min(remaining, maxStack);
+                var crates = new SimpleCommodity { Data = new CultRecordRef<ItemData>(key), Quantity = batch };
+                if (!entity.CargoBays.Any(bay => bay.TryStore(crates)))
+                {
+                    itemManager.Log($"{entity.Name}: no room for {remaining} crates of {key.Value}.");
+                    break;
+                }
+                remaining -= batch;
+            }
         }
     }
 
@@ -241,9 +327,27 @@ public static class Loadouts
         for (var i = 0; i < loadout.Slots.Count; i++)
         {
             var slot = loadout.Slots[i];
+            var partIndex = 0;
+            if (!string.IsNullOrEmpty(slot.PartId))
+            {
+                partIndex = -1;
+                for (var p = 0; p < entity.Parts.Length; p++)
+                {
+                    if (string.Equals(entity.Parts[p].Id, slot.PartId, StringComparison.Ordinal))
+                    {
+                        partIndex = p;
+                        break;
+                    }
+                }
+                if (partIndex < 0)
+                {
+                    failures.Add($"{Cell(slot)}: unknown hull part '{slot.PartId}'");
+                    continue;
+                }
+            }
             var unit = (EquippableItem) slotBuilds[i]();
             unit.Rotation = slot.Rotation;
-            if (!entity.TryEquip(unit, slot.Position))
+            if (!entity.TryEquip(unit, partIndex, slot.Position))
             {
                 failures.Add($"{Cell(slot)}: {cache.Get(slot.Design).Name} does not fit");
                 continue;
@@ -343,5 +447,8 @@ public static class Loadouts
         List<string> failures, float? quality = null) where T : CraftedItemData =>
         Build(itemManager, Settle(itemManager, design, product, where, failures), choose, quality, failures);
 
-    private static string Cell(LoadoutSlot slot) => $"slot {slot.Position.x},{slot.Position.y}";
+    private static string Cell(LoadoutSlot slot) =>
+        string.IsNullOrEmpty(slot.PartId)
+            ? $"slot {slot.Position.x},{slot.Position.y}"
+            : $"slot {slot.PartId}:{slot.Position.x},{slot.Position.y}";
 }

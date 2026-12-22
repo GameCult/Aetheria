@@ -15,7 +15,8 @@ using Xunit;
 // is StationServicesTests's: a skiff, a station, a crate, plus one compound design (MaxStack 4) and two lots of it.
 public sealed class CompoundStackTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-compoundstacks-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-compoundstacks-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly Zone _zone;
@@ -28,7 +29,6 @@ public sealed class CompoundStackTests : IDisposable
 
     public CompoundStackTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         var shape = new Shape(5, 5);
@@ -69,7 +69,7 @@ public sealed class CompoundStackTests : IDisposable
         }, RecipeData.KeyOf(_cache.RefOf<ItemData>(bar).Key));
         _cache.FlushAsync().Wait();
 
-        var settings = AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         _items = new ItemManager(1u, _cache, new ProvenanceLedger(), settings, _ => { });
         _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         _lotA = _items.CreateLot(_gem, default, .9f);
@@ -79,7 +79,7 @@ public sealed class CompoundStackTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private EquippableItem Mint(string design)
@@ -124,7 +124,7 @@ public sealed class CompoundStackTests : IDisposable
         var station = new OrbitalEntity(_items, _zone, Mint("Hub"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint("Pantry"), new int2(1, 1)));
         Assert.True(station.TryEquip(Mint("Store")));
-        if (wants) Assert.True(station.TryEquip(Mint("Smelter"), new int2(0, 0)));
+        if (wants) Assert.True(station.TryEquip(TestTooling.Tool(_cache, Mint("Smelter")), new int2(0, 0)));
         return station;
     }
 

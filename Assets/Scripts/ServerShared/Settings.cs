@@ -230,8 +230,8 @@ public class GameplaySettings
     public float WormholeDistanceRatio = .75f;
     public float WormholeAnimationDuration = 4;
     public float WormholeExitCurveStart = .8f;
-    public float ThermalWearExponent = .01f;
-    public float DeltaTempWearExponent = .01f;
+    public float ThermalWearExponent = .0005f;
+    public float DeltaTempWearExponent = .0005f;
     public float QualityWearExponent = 2;
     public int WeaponGroupCount = 6;
     public float WarpDistance = 25;
@@ -260,6 +260,9 @@ public class GameplaySettings
     public ExponentialLerp LockIndicatorFrequency;
     public ExponentialLerp LockSpinSpeed;
     public float TorqueMultiplier;
+    // Reference mass (kg) above which hull rotational authority scales down as (TorqueMassReference / Mass)^0.75,
+    // approximating moment-of-inertia growth so heavy haulers/cruisers turn heavier than light fighters. 0 disables.
+    public float TorqueMassReference = 4500f;
     public float VisibilityDecay;
     // Seconds a reveal's bearing keeps a ship Detected after its last act with no track (Entity.ContactOf).
     public float BearingMemory = 6;

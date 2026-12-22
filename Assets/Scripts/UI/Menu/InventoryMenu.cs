@@ -54,6 +54,7 @@ public class InventoryMenu : MonoBehaviour
 
     void Start()
     {
+        UiSfxBinder.BindTree(this);
         PropertiesPanel.GameManager = GameManager;
         foreach (var panel in InventoryPanels)
         {
@@ -70,13 +71,15 @@ public class InventoryMenu : MonoBehaviour
                             if (otherPanel.CanDropItem(item))
                             {
                                 otherPanel.DropItem(item);
-                                // TODO: SFX: Equip
+                                SfxHooks.EmitUi(SfxCue.InventoryEquip);
                                 cargoEvent.CargoBay.Remove(item);
                                 panel.RefreshCells();
                                 otherPanel.RefreshCells();
                             }
-                            // else
-                            // TODO: SFX: Fail
+                            else
+                            {
+                                SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
+                            }
                         }
                         else
                         {
@@ -85,13 +88,17 @@ public class InventoryMenu : MonoBehaviour
                             _selectedPanel = panel;
                             _selectedItem = item;
                             panel.SetHighlight(item, true);
-                            // TODO: SFX: Success
+                            SfxHooks.EmitUi(SfxCue.UiClick);
                         }
                     }
                 }
                 else if (e.data is InventoryEntityEventData entityEvent)
                 {
-                    var item = entityEvent.Entity.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y];
+                    var part = entityEvent.Entity.Parts != null && entityEvent.PartIndex >= 0 && entityEvent.PartIndex < entityEvent.Entity.Parts.Length
+                        ? entityEvent.Entity.Parts[entityEvent.PartIndex] : null;
+                    var item = part != null
+                        ? part.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y]
+                        : entityEvent.Entity.GearOccupancy[entityEvent.Position.x, entityEvent.Position.y];
                     if (item != null)
                     {
                         if (e.clickCount == 2)
@@ -104,15 +111,23 @@ public class InventoryMenu : MonoBehaviour
                                     if (entityEvent.Entity.TryUnequip(item) != null)
                                     {
                                         otherPanel.DropItem(item.EquippableItem);
-                                        // TODO: SFX: Unequip
+                                        SfxHooks.EmitUi(SfxCue.InventoryUnequip);
                                         panel.RefreshCells();
                                         otherPanel.RefreshCells();
                                     }
-                                    // else
-                                    // TODO: SFX: Fail
+                                    else
+                                    {
+                                        SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
+                                    }
                                 }
-                                // else
-                                // TODO: SFX: Fail
+                                else
+                                {
+                                    SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
+                                }
+                            }
+                            else
+                            {
+                                SfxHooks.EmitUi(SfxCue.InventoryInvalidDrop);
                             }
                         }
                         else
@@ -122,7 +137,7 @@ public class InventoryMenu : MonoBehaviour
                             _selectedPanel = panel;
                             _selectedItem = item.EquippableItem;
                             panel.SetHighlight(_selectedItem, true);
-                            // TODO: SFX: Success
+                            SfxHooks.EmitUi(SfxCue.UiClick);
                         }
                     }
                 }

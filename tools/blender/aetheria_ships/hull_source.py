@@ -55,8 +55,8 @@ FACTIONS_DIR = Path(__file__).with_name("factions")
 HULL_FILE = "hull.scad"
 OPENSCAD_TIMEOUT = 180  # seconds, per part
 SILHOUETTE_CELL = 0.25  # metres, the top-view raster the symmetry check compares
-ANCHOR_ROLES = ("weapon-mount", "weapon-muzzle", "thruster-emitter", "radiator-mesh")
-MESH_ROLES = {"thruster-emitter": "emit:", "radiator-mesh": "rad:"}
+ANCHOR_ROLES = ("weapon-mount", "weapon-muzzle", "thruster-emitter", "radiator-mesh", "hull-part", "schematic-box")
+MESH_ROLES = {"thruster-emitter": "emit:", "radiator-mesh": "rad:", "hull-part": "part:"}
 ECHO_PARTS = ("brief", "lang", "anchors", "lines")  # parts that make no geometry; their ECHO lines are the answer
 LANGUAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 ECHO_LINE = re.compile(r"^ECHO: (\w+) = (.*)$", re.MULTILINE)
@@ -461,6 +461,12 @@ def build(runner, library, hull_type, projector):
     ids = [a.id for a in anchors]
     if len(set(ids)) != len(ids) or any(a.role not in ANCHOR_ROLES for a in anchors):
         raise HullSourceError("The hull source's anchors repeat an id or name a role a hull source does not make")
+    part_ids = {a.id for a in anchors if a.role == "hull-part"}
+    for a in anchors:
+        if a.role == "schematic-box":
+            target = a.parent or (a.id[len("schematic:"):] if a.id.startswith("schematic:") else "")
+            if target != "core" and target not in part_ids:
+                raise HullSourceError("A schematic-box anchor must target core or a declared hull-part")
     anchor_meshes = {a.id: parse_off(runner(MESH_ROLES[a.role] + a.id)[0]) for a in anchors if a.role in MESH_ROLES}
     for a in anchors:
         if a.role == "thruster-emitter":

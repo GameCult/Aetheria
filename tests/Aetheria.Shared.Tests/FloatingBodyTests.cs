@@ -14,15 +14,14 @@ using Random = CultMath.Random;
 // its whole contract.
 public sealed class FloatingBodyTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-floatingbody-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-floatingbody-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public FloatingBodyTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static GameplaySettings Settings(float drag = .05f, float launchDrag = .2f, float gravity = 1f) => new GameplaySettings
@@ -34,12 +33,7 @@ public sealed class FloatingBodyTests : IDisposable
     {
         var cache = AetheriaStores.Open(Path.Combine(_root, Guid.NewGuid().ToString("N") + ".cc"), catalogWritable: true);
         _caches.Add(cache);
-        var settings = new GameplaySettings
-        {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp()
-        };
+        var settings = TestCatalog.TestSettings();
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         return new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
     }
@@ -200,12 +194,7 @@ public sealed class FloatingBodyTests : IDisposable
         foreach (var cell in hullShape.AllCoordinates) hullShape[cell] = true;
         cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = hullShape, Durability = 10, Mass = 1000 });
         cache.FlushAsync().Wait();
-        var settings = new GameplaySettings
-        {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp()
-        };
+        var settings = TestCatalog.TestSettings();
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
         var planets = new PlanetSettings { HeightExaggeration = 10f }; // the tilt reads force / K, which K = 1 would hide
         var pack = new ZonePack { Radius = 1000 };

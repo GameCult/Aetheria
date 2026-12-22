@@ -16,7 +16,7 @@ using float3 = CultMath.float3;
 // thruster's live column to one ThrustAllocator, and a ship flies on what that answers. These tests fly the Duel's
 // Longinus (two mismatched Large Drives forward, a Rugged Drive on each flank) through the real Ship.Update; a test that reads
 // velocity steps the arena, because the zone places the orbits that Ship.Update alone leaves stacked at the spawn.
-public sealed partial class RunStartTests
+public sealed class ThrustAllocationTests : EvasionFixture
 {
     private const float AllocDt = 1f / 60f;
 
@@ -136,7 +136,7 @@ public sealed partial class RunStartTests
     [Fact]
     public void ATinyImbalanceStillHolds()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         RestoredHullsTests.FreeThrusterPower(cache);
         var ship = RestoredHullsTests.BuildThrustedShip(cache, "Longinus");
         var drives = AllocDrives(ship);

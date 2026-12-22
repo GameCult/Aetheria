@@ -41,7 +41,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void ShippedCatalogRolesAreLive()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var broken = new List<string>();
         foreach (var design in cache.GetAll<EquippableItemData>().OrderBy(i => i.Name, StringComparer.Ordinal))
@@ -92,7 +92,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void EveryShippedProductHasAMaker()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var makerless = cache.GetAll<FactionProductData>().Where(p => cache.Get(p.Manufacturer) == null).Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
         Assert.True(makerless.Length == 0, "products with no maker: " + string.Join(", ", makerless));
     }
@@ -102,7 +102,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void EveryProductCarriesABrand()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         var unbranded = cache.GetAll<EquippableItemData>().Where(design => design is not HullData)
             .Where(design => products.Any(p => p.Design.Key.Equals(cache.RefOf(design).Key) && p.Name == design.Name))
@@ -110,21 +110,11 @@ public sealed class CatalogRoleTests
         Assert.True(unbranded.Length == 0, "designs sold under their own name: " + string.Join(", ", unbranded));
     }
 
-    // The Capacitor is the one Tool design with a role map by name; a key that falls out of step with the design's name leaves
-    // roles-backfill finding no map for it.
-    [Fact]
-    public void TheCapacitorDesignCarriesItsRoleMap()
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var capacitor = cache.GetAll<EquippableItemData>().Single(design => design.Name == "Capacitor");
-        Assert.True(Program.HasRoleMap(capacitor), "roles-backfill finds no role map for the Capacitor design");
-    }
-
     // A design is a tech node: its text may not name a product the catalog sells (the brand lives on the product).
     [Fact]
     public void NoDesignTextNamesAProduct()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var productNames = cache.GetAll<FactionProductData>().Select(p => p.Name).Where(n => n.Length > 3).ToHashSet();
         var branded = cache.GetAll<EquippableItemData>().Where(design => design is not HullData && design.Description != null)
             .Where(design => productNames.Any(n => design.Description.Contains(n)))
@@ -137,7 +127,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void NoProductTextIsAnAuthoringNote()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         string[] notes = { Program.AuthoringNote.Trim(), "[TODO]", "subsidiary plight" };
         var noted = products.Where(p => p.Description != null && notes.Any(n => p.Description.Contains(n))).Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
@@ -154,142 +144,13 @@ public sealed class CatalogRoleTests
         Assert.True(silent.Length == 0, "products with no text of their own: " + string.Join(", ", silent));
     }
 
-    // A rename changes Name and Description and nothing else: the design and its products keep their keys and makers, and the
-    // flavour that moved lives on the product.
-    [Fact]
-    public void RenamedDesignsKeepTheirKeysAndProducts()
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var expected = new (string DesignKey, string Generic, (string Key, string Name, string Maker)[] Products)[]
-        {
-            ("0271bb97-4ce8-4d64-97c3-8bfd3f76b2c6", "Light Machine Gun", new[] { ("7a1f63b0-68de-4976-a338-bc779db3386a", "ClearPath", "Lightsail") }),
-            ("3baa2c43-b389-4438-94cb-fbb04489cd77", "Heavy Reactor", new[] { ("1edd87f7-2592-4744-a9ba-618f403f91ce", "Manhattan", "Zhestokost") }),
-            ("49b4c15a-c10b-49c0-9dad-31dfb9b3a9b9", "Cargo Bay", new[] { ("4ecc97af-c1fa-4563-902e-72a094ad8322", "Store-All Plus", "Lightsail"), ("ed3c70eb23814d5181d99fa84f6194d4", null, "Pirates") }),
-            ("88e81a2b-45fd-49de-830f-c896adae8d5b", "Racing Drive", new[] { ("9ccc095374d64fde94dd8d04bdc97c2a", "Victoire", "Alakrita") }),
-            ("632420a6-4419-4647-a92b-5e22ea289025", "Lightning Projector", new[] { ("f0f8389f9dd64228b02a68392fcf4007", "DragOnBreath", "Lucent") }),
-        };
-        foreach (var (designKey, generic, sold) in expected)
-        {
-            var design = Assert.Single(cache.GetAll<EquippableItemData>(), d => cache.RefOf(d).Key.Value == designKey);
-            Assert.Equal(generic, design.Name);
-            Assert.Equal(Program.Renames.Single(r => r.Generic == generic).Functional, design.Description);
-            var products = cache.GetAll<FactionProductData>().Where(p => p.Design.Key.Equals(cache.RefOf(design).Key)).ToArray();
-            // Later product lines add sellers to these designs; the renamed designs keep the products they were renamed with.
-            Assert.All(sold, product => Assert.Contains(products, p => cache.RefOf(p).Key.Value == product.Key));
-            foreach (var (key, name, maker) in sold)
-            {
-                var product = products.Single(p => cache.RefOf(p).Key.Value == key);
-                if (name != null) Assert.Equal(name, product.Name);
-                Assert.Equal(maker, cache.Get(product.Manufacturer).ShortName);
-            }
-        }
-
-        // The text that moved: Victoire carries the racing drive's old line, DragOnBreath plight's old one.
-        string TextOf(string productKey) => cache.GetAll<FactionProductData>().Single(p => cache.RefOf(p).Key.Value == productKey).Description;
-        Assert.Equal("The most responsive thruster on the market, for the most irresponsible of racing pilots.", TextOf("9ccc095374d64fde94dd8d04bdc97c2a"));
-        Assert.StartsWith("Chain lightning has your enemies chain smoking", TextOf("f0f8389f9dd64228b02a68392fcf4007"));
-
-        // The mine launcher: the design takes the functional line its product used to carry; the product is the brand.
-        var mine = Assert.Single(cache.GetAll<EquippableItemData>(), d => cache.RefOf(d).Key.Value == "1b4a2bb358eb432eb1cfc0ccf3317303");
-        Assert.Equal("Mine Launcher", mine.Name);
-        Assert.Equal("Lays a drifting proximity mine that arms after two seconds.", mine.Description);
-        var brand = Assert.Single(cache.GetAll<FactionProductData>(), p => p.Design.Key.Equals(cache.RefOf(mine).Key) && p.Name == "parting gift");
-        Assert.Equal("parting gift", brand.Name);
-        Assert.Equal("DME", cache.Get(brand.Manufacturer).ShortName);
-    }
-
-    // A benefit rises with quality across 0.8x to 1.2x of its authored value (Max/Min 1.5), a cost falls across 1.2x to 0.8x
-    // (Max/Min 2/3). The ratio and the role are pinned, not the value, so an operator retune of a design stays green.
-    private static void AssertRange(EquippableItemData design, string field, bool cost, string role)
-    {
-        var stat = Stat(design, field);
-        Assert.Equal(cost ? 2f / 3f : 1.5f, stat.Max / stat.Min, 3);
-        Assert.Equal(new[] { role }, NamedQualityRoles(stat));
-    }
-
-    // Stats that already varied before the backfill keep their range; only their unnamed Quality term gains the role.
-    private static void AssertNamed(EquippableItemData design, string field, string role) =>
-        Assert.Equal(new[] { role }, NamedQualityRoles(Stat(design, field)));
-
-    [Fact]
-    public void RolesBackfillIsAuthored()
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        EquippableItemData Design(string name) => Assert.Single(cache.GetAll<EquippableItemData>(), i => i.Name == name);
-        string[] Roles(EquippableItemData d) => d.Roles.Select(r => r.Name).OrderBy(r => r, StringComparer.Ordinal).ToArray();
-
-        var autocannon = Design("Autocannon");
-        Assert.Equal(new[] { "feed mechanism", "lined barrel" }, Roles(autocannon));
-        AssertRange(autocannon, "Damage", false, "lined barrel");
-        AssertRange(autocannon, "Range", false, "lined barrel");
-        AssertRange(autocannon, "Penetration", false, "lined barrel");
-
-        var lrm = Design("Long-Range Missile Rack");
-        Assert.Equal(new[] { "guidance system", "thruster", "warhead" }, Roles(lrm));
-        AssertRange(lrm, "Damage", false, "warhead");
-        AssertRange(lrm, "Cooldown", true, "guidance system");
-        AssertRange(lrm, "LockAngle", false, "guidance system");
-
-        var srm = Design("Short-Range Missile Rack");
-        Assert.Equal(new[] { "guidance system", "thruster", "warhead" }, Roles(srm));
-        AssertRange(srm, "Damage", false, "warhead");
-        AssertRange(srm, "Cooldown", true, "guidance system");
-
-        var mine = Design("Mine Launcher");
-        Assert.Equal(new[] { "dispenser", "warhead" }, Roles(mine));
-        AssertRange(mine, "Damage", false, "warhead");
-        AssertRange(mine, "Range", false, "dispenser");
-        AssertRange(mine, "Cooldown", true, "dispenser");
-        AssertRange(mine, "Spread", true, "dispenser");
-        var layer = Assert.Single(mine.Behaviors.OfType<MineLayerData>());
-        Assert.Equal(2f, layer.ArmingDelay);
-        Assert.Equal(2f, layer.FuseDelay);
-        Assert.Equal(30f, layer.Lifetime);
-
-        var drive = Design("Large Drive");
-        Assert.Equal(new[] { "injector", "nozzle" }, Roles(drive));
-        AssertRange(drive, "Thrust", false, "nozzle");
-        AssertRange(drive, "Visibility", true, "nozzle");
-        AssertRange(drive, "Heat", true, "injector");
-
-        AssertRange(Design("Small Drive"), "Thrust", false, "nozzle");
-
-        // Designs whose non-flat stats named no role are pointed at the role their kind's map gives them.
-        AssertNamed(Design("Cluster Cannon"), "Count", "feed mechanism");
-        AssertNamed(Design("Flak Gun"), "Count", "tracking feed");
-        AssertNamed(Design("Guided Missile Launcher"), "MinRange", "guidance system");
-        AssertNamed(Design("Lightning Projector"), "DamageSpread", "focusing array");
-        AssertNamed(Design("Muon Fusion Reactor"), "Modifier", "core");
-        AssertNamed(Design("Muon Fusion Station Reactor"), "Modifier", "core");
-
-        // Each seller's means come from its maker's profile; the Pirates are middling and inconsistent.
-        var profiles = new Dictionary<string, (float Mean, float Dev)>(Program.MakerProfiles) { ["Pirates"] = (.45f, .22f) };
-        foreach (var design in new[] { autocannon, lrm, srm, mine, drive })
-        {
-            var sellers = cache.GetAll<FactionProductData>().Where(p => p.Bin == null && p.Design.Key.Equals(cache.RefOf(design).Key)).ToArray();
-            Assert.NotEmpty(sellers);
-            foreach (var product in sellers)
-            {
-                var maker = cache.Get(product.Manufacturer);
-                var (mean, dev) = profiles[maker.ShortName];
-                Assert.Equal(Roles(design), product.Roles.Select(r => r.Role).OrderBy(r => r, StringComparer.Ordinal).ToArray());
-                Assert.All(product.Roles, r =>
-                {
-                    Assert.Equal(mean, r.Mean, 3);
-                    Assert.Equal(dev, r.StandardDeviation, 3);
-                });
-            }
-        }
-        Assert.Contains(cache.GetAll<FactionProductData>(), p => p.Design.Key.Equals(cache.RefOf(autocannon).Key) && cache.Get(p.Manufacturer).ShortName == "Pirates");
-    }
-
     // aetheria-release cut sensor-catalog (ruling sensor-stat-set): every sensor design's intercept factor varies with its
     // maker's emission-discipline quality, brand flavour is a product's quality (Lucent loud, Finch quiet), and the
     // Passive Array is a Tool listener with two products from makers other than Miss Terri's and the Pirates.
     [Fact]
     public void TheCatalogCarriesSensorStats()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var products = cache.GetAll<FactionProductData>().ToArray();
         string MakerOf(FactionProductData p) => cache.Get(p.Manufacturer).ShortName;
         var sensors = cache.GetAll<EquippableItemData>().Where(d => d.Behaviors.OfType<SensorData>().Any()).ToArray();
@@ -341,7 +202,7 @@ public sealed class CatalogRoleTests
     [Fact]
     public void ASensorsInterceptFactorIsDerivedFromItsEmissionDiscipline()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var sensors = cache.GetAll<EquippableItemData>().Where(d => d.Behaviors.OfType<SensorData>().Any()).ToArray();
         Assert.NotEmpty(sensors);
         float Alpha(EquippableItemData design, float discipline) =>

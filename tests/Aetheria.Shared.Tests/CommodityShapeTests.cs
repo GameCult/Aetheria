@@ -10,10 +10,10 @@ using Xunit;
 // when a stored commodity has none, and held by a cargo bay in the shipped catalog.
 public sealed class CommodityShapeTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-commodityshape-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-commodityshape-");
+    private string _root => _temp.Path;
 
-    public CommodityShapeTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private sealed class Lambda : EconomyBatch
     {
@@ -96,7 +96,7 @@ public sealed class CommodityShapeTests : IDisposable
         cache.Upsert(new HullData { Name = "ShapeSkiff", HullType = HullType.Ship, Shape = shape, Price = 1000, Durability = 10, Armor = 10 });
         cache.Upsert(new CargoBayData { Name = "ShapeBay", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
         cache.FlushAsync().GetAwaiter().GetResult();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.AuthoredGameplaySettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         EquippableItem Mint(string design)
         {

@@ -18,17 +18,14 @@ public sealed class HabitationTests : IDisposable
     private const int Capacity = 20;
     private const float WaterRate = 90f, AirRate = 15f;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-habitation-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-habitation-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly CultRecordKey _water, _air;
 
     public HabitationTests()
     {
-        Directory.CreateDirectory(_root);
-        var path = Path.Combine(_root, "catalog.cc");
-        File.Copy(TestCatalog.Repo, path);
-        _cache = new CultCache(TestCatalog.Registry());
-        _cache.AddBackingStore(new SingleFileMessagePackBackingStore(path), AetheriaStores.CatalogTypes);
+        _cache = TestCatalog.OpenCopy(_root, withRunStore: false);
         _water = Commodity("Test Water");
         _air = Commodity("Test Air");
         _cache.Upsert(new HullData
@@ -48,7 +45,7 @@ public sealed class HabitationTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static Shape Solid(int width, int height)
@@ -219,7 +216,7 @@ public sealed class HabitationTests : IDisposable
     // A station with the test Crew Quarters in its interior and a crate holding 400 of each good.
     private World Build()
     {
-        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        var items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var station = new OrbitalEntity(items, zone, Mint(items, "Test Berth"), default, new EntitySettings());
         Assert.True(station.TryEquip(Mint(items, "Test Crew Quarters"), new int2(2, 2)));
@@ -271,20 +268,20 @@ public sealed class HabitationTests : IDisposable
         Assert.Equal(17, restored.Habitants.Size);
         Assert.Equal(new[] { .25, .5 }, restored.Habitants.Owed);
 
-        // A unit stored before the cut has no key 15: the array ends at 14 and Habitants reads null. The current form's last
-        // element is Habitants, so the older form is the same array without it.
+        // A unit stored before the cut has no key 15: the array ends at 14 and Habitants reads null. The current form ends in Habitants then
+        // Tooling (key 16, unset here), so the older form is the same array without those two elements.
         world.Unit.Habitants = null;
         var current = MessagePackSerializer.Serialize(world.Unit, options);
-        Assert.Equal(new byte[] { 0xdc, 0x00, 0x10 }, current.Take(3));
-        Assert.Equal(0xc0, current[^1]);
-        var precut = new byte[] { 0x9f }.Concat(current.Skip(3).Take(current.Length - 4)).ToArray();
+        Assert.Equal(new byte[] { 0xdc, 0x00, 0x11 }, current.Take(3));
+        Assert.Equal(new byte[] { 0xc0, 0xa0 }, current.TakeLast(2));
+        var precut = new byte[] { 0x9f }.Concat(current.Skip(3).Take(current.Length - 5)).ToArray();
         Assert.Null(MessagePackSerializer.Deserialize<EquippableItem>(precut, options).Habitants);
     }
 }
 
 // Every station is a population (cut habitation-gear): a Crew Quarters in each station's interior, and what it eats is what the
 // station buys. These read the generated region and the demo's arena, so they belong to the run-start fixture.
-public sealed partial class RunStartTests
+public sealed class HabitationRegionTests : RegionFixture
 {
     private static bool IsCrewQuartersUnit(EquippedItem unit) => unit.Behaviors.OfType<Habitation>().Any();
 

@@ -13,7 +13,7 @@ using float2 = CultMath.float2;
 // Damage falloff (aetheria-release, damage-curve-fate-ruled): a weapon's damage is flat to its effective range, then one
 // lerp to DamageAtMaxRange at its Range, and 0 outside [MinRange, Range]. The function, the catalog authored through it,
 // and the fire-time freeze that reads it.
-public sealed class RangeFalloffTests
+public sealed class RangeFalloffTests : CombatFixture
 {
     private static PerformanceStat Span(float min, float max) => new PerformanceStat { Min = min, Max = max };
 
@@ -56,8 +56,8 @@ public sealed class RangeFalloffTests
     [InlineData("Autocannon", false)]
     public void AnUnequippedWeaponsUnauthoredStatsEvaluate(string design, bool unauthored)
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        using var cache = TestCatalog.OpenReadOnly();
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
         var data = cache.GetAll<WeaponItemData>().Single(x => x.Name == design);
         var lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(data), Origin = new Attributed(), Quality = .5f, Roles = new System.Collections.Generic.List<RoleFill>() });
         var item = (EquippableItem) items.CreateInstance(lot);
@@ -72,7 +72,7 @@ public sealed class RangeFalloffTests
     [Fact]
     public void ShippedWeaponsFallOffAsAuthored()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var weapons = cache.GetAll<WeaponItemData>().SelectMany(i => i.Behaviors.OfType<WeaponData>().Select(w => (i.Name, w))).ToArray();
         Assert.Equal(27, weapons.Length);
         var falling = weapons.Where(x => !(x.w is LockWeaponData || x.w is GuidedWeaponData || x.w is MineLayerData)).ToArray();
@@ -89,10 +89,7 @@ public sealed class RangeFalloffTests
             for (var i = 0; i <= 64; i++)
                 Assert.True(weapon.RatedRangeFactor(lerp(weapon.MinRange.Min, weapon.Range.Max, i / 64f)) <= 1f, $"{name}: factor above 1");
     }
-}
 
-public sealed partial class FireControlCut124Tests
-{
     private ShotRecord FreezeAt(float targetRange, float effective = 50f, float weaponRange = 150f, float? damageOverride = null)
     {
         var e = Build(TestSettings(), SolidShape(5, 4), velocity: 0, damage: 100f, weaponRange: weaponRange, targetRange: targetRange,
@@ -184,4 +181,41 @@ public sealed partial class FireControlCut124Tests
     // A beam roll fires through damageOverride: the override is what the factor multiplies.
     [Fact]
     public void ABeamRollCarriesTheFactor() => Assert.Equal(5f, FreezeAt(100f, damageOverride: 10f).Damage, 3);
+
+    [Fact]
+    public void ShippedWeaponsHaveValidRangesAndGuidedMissileLauncherMinRangeNarrowsWithQuality()
+    {
+        using var cache = TestCatalog.OpenReadOnly();
+        var weapons = cache.GetAll<EquippableItemData>()
+            .SelectMany(d => (d.Behaviors ?? Enumerable.Empty<BehaviorData>()).OfType<WeaponData>().Select(w => (Design: d, Weapon: w)))
+            .ToArray();
+        Assert.NotEmpty(weapons);
+
+        foreach (var (design, weapon) in weapons)
+        {
+            Assert.NotNull(weapon.MinRange);
+            Assert.NotNull(weapon.Range);
+            Assert.True(weapon.MinRange.Min >= 0f && weapon.MinRange.Max >= 0f, $"{design.Name} negative MinRange");
+            Assert.True(weapon.Range.Min >= 0f && weapon.Range.Max >= 0f, $"{design.Name} negative Range");
+            Assert.True(weapon.MinRange.Min <= weapon.Range.Min && weapon.MinRange.Max <= weapon.Range.Max,
+                $"{design.Name}: MinRange [{weapon.MinRange.Min}, {weapon.MinRange.Max}] > Range [{weapon.Range.Min}, {weapon.Range.Max}]");
+        }
+
+        var gml = Assert.Single(weapons, x => x.Design.Name == "Guided Missile Launcher").Weapon;
+        Assert.Equal(500f, gml.MinRange.Min);
+        Assert.Equal(50f, gml.MinRange.Max);
+        Assert.True(gml.MinRange.Min > gml.MinRange.Max, "descending cost-stat authoring");
+        for (var i = 0; i <= 10; i++)
+        {
+            var q = i / 10f;
+            var minR = lerp(gml.MinRange.Min, gml.MinRange.Max, q);
+            var maxR = lerp(gml.Range.Min, gml.Range.Max, q);
+            Assert.True(minR <= maxR, $"At quality {q}: MinRange {minR} > Range {maxR}");
+            if (i > 0)
+            {
+                var prevMinR = lerp(gml.MinRange.Min, gml.MinRange.Max, (i - 1) / 10f);
+                Assert.True(minR < prevMinR, "higher quality narrows Guided Missile Launcher MinRange");
+            }
+        }
+    }
 }

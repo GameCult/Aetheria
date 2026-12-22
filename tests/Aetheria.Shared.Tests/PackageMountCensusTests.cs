@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using Xunit;
 
 // A census over every ship package the repo composes: each hardpoint of a package hull takes at least one catalog item of its
@@ -13,13 +12,6 @@ using Xunit;
 // (ruling census-tests-read-the-owners).
 public sealed class PackageMountCensusTests
 {
-    private static CultCache Open(string catalog)
-    {
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog, true), AetheriaStores.CatalogTypes);
-        return cache;
-    }
-
     // Every package hull of a composed catalog, named by ship id. The key format is ShipModCatalog's: a hull record with a mod
     // key is a package's, and the id is what follows the prefix HullKey puts on it.
     private static (string Package, HullData Hull)[] Packages(CultCache cache)
@@ -32,9 +24,11 @@ public sealed class PackageMountCensusTests
             .ToArray();
     }
 
-    // One line per hardpoint no catalog item of its type fits, naming package, row and type.
+    // One line per hardpoint no catalog item of its type fits, naming package, row and type (Core and all HullPartData parts).
     private static string[] Unfilled(IEnumerable<(string Package, HullData Hull)> packages, IReadOnlyCollection<EquippableItemData> items) =>
-        packages.SelectMany(package => package.Hull.Hardpoints
+        packages.SelectMany(package =>
+                (package.Hull.Hardpoints ?? new List<HardpointData>())
+                .Concat((package.Hull.Parts ?? new List<HullPartData>()).SelectMany(part => part.Hardpoints ?? new List<HardpointData>()))
                 .Where(row => items.Any(item => item.HardpointType == row.Type) && !items.Any(row.Takes))
                 .Select(row => $"{package.Package}: row {row.Transform} ({row.Type}) takes no catalog item"))
             .ToArray();
@@ -42,7 +36,7 @@ public sealed class PackageMountCensusTests
     [Fact]
     public void EveryPackageMountTakesSomeGear()
     {
-        using var cache = Open(TestCatalog.Repo);
+        using var cache = TestCatalog.OpenReadOnly();
         var packages = Packages(cache);
         Assert.NotEmpty(packages);
         Assert.Empty(Unfilled(packages, cache.GetAll<EquippableItemData>().ToArray()));
@@ -59,7 +53,7 @@ public sealed class PackageMountCensusTests
     [Fact]
     public void TheCensusNamesAMountNothingFits()
     {
-        using var cache = Open(TestCatalog.Repo);
+        using var cache = TestCatalog.OpenReadOnly();
         var items = cache.GetAll<EquippableItemData>().ToArray();
         using var work = new TempDirectory();
         var hull = StarterHull(work.Path, "probe.census", Like());
@@ -80,6 +74,21 @@ public sealed class PackageMountCensusTests
             }
     }
 
+    [Fact]
+    public void TheCensusNamesAHullPartMountNothingFits()
+    {
+        using var cache = TestCatalog.OpenReadOnly();
+        var items = cache.GetAll<EquippableItemData>().ToArray();
+        using var work = new TempDirectory();
+        var hull = ShipModCatalog.ReadPackage(ShipStarterCommand.Write(Path.Combine(work.Path, "GameData", "Mods"), "probe.articulated", "Probe Articulated", Like(), articulated: true)).Hull;
+        Assert.Empty(Unfilled(new[] { ("probe.articulated", hull) }, items));
+
+        var part = Assert.Single(hull.Parts);
+        var starvedType = items.Where(i => i.Shape.Coordinates.Length > 1).Select(i => i.HardpointType).First(t => items.All(i => i.HardpointType != t || i.Shape.Coordinates.Length > 1));
+        part.Hardpoints.Add(new HardpointData { Type = starvedType, Position = new CultMath.int2(1, 0), Shape = new Shape(1, 1), Transform = "wing.starved" });
+        Assert.Equal(new[] { $"probe.articulated: row wing.starved ({starvedType}) takes no catalog item" }, Unfilled(new[] { ("probe.articulated", hull) }, items));
+    }
+
     // Enumeration reads every package of the composed catalog, not the first: two packages compose, and both are censused.
     [Fact]
     public void TheCensusEnumeratesEveryPackage()
@@ -88,8 +97,8 @@ public sealed class PackageMountCensusTests
         var mods = Path.Combine(work.Path, "GameData", "Mods");
         foreach (var id in new[] { "probe.alpha", "probe.omega" })
             ShipStarterCommand.Write(mods, id, "Probe " + id, Like());
-        var catalog = TestCatalog.Resolve(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"), mods, work.Path);
-        using var cache = Open(catalog);
+        var catalog = TestCatalog.Resolve(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), mods, work.Path);
+        using var cache = TestCatalog.OpenReadOnly(catalog);
         Assert.Equal(new[] { "probe.alpha", "probe.omega" }, Packages(cache).Select(package => package.Package).OrderBy(id => id, StringComparer.Ordinal).ToArray());
     }
 }

@@ -59,6 +59,7 @@ public class DropdownMenu : MonoBehaviour
     {
         var optionButton = Instantiate(OptionPrefab, ContentRoot);
         optionButton.Label.text = text;
+        UiSfxBinder.AttachControl(optionButton.Button, clickCue: SfxCue.UiDropdownSelect, hoverCue: SfxCue.UiHover, bindButtonClick: true);
         optionButton.Button.onClick.AddListener(() =>
         {
             action();
@@ -71,6 +72,7 @@ public class DropdownMenu : MonoBehaviour
 
     public void Show(RectTransform parent)
     {
+        SfxHooks.EmitUi(SfxCue.UiDropdownOpen);
         var rect = transform as RectTransform;
         var pivot = rect.pivot;
         pivot.x = 0;

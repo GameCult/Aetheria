@@ -25,9 +25,44 @@ public static class RunStart
 
     public static ZonePack GenerateArena(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings, Galaxy galaxy, Scenario scenario)
     {
-        SeedItems(itemManager, galaxy, ArenaStep);
-        return galaxy.Entrance.PackedContents = ZoneGenerator.GenerateZone(
-            itemManager, zoneSettings, planetSettings, galaxy, galaxy.Entrance, scenario.EntranceStations, scenario.Ambient);
+        if (!scenario.HasEntrancePreference)
+        {
+            SeedItems(itemManager, galaxy, ArenaStep);
+            return galaxy.Entrance.PackedContents = ZoneGenerator.GenerateZone(
+                itemManager, zoneSettings, planetSettings, galaxy, galaxy.Entrance, scenario.EntranceStations, scenario.Ambient);
+        }
+
+        var initial = galaxy.Entrance;
+        var cache = itemManager.ItemData;
+        GalaxyZone firstCandidate = null;
+        GalaxyZone chosen = null;
+        foreach (var candidate in scenario.EntranceCandidates(galaxy))
+        {
+            if (candidate == null) continue;
+            firstCandidate ??= candidate;
+            var probePack = ZoneGenerator.GenerateZoneBodies(cache, zoneSettings, planetSettings, galaxy, candidate);
+            var probeZone = new Zone(itemManager, planetSettings, probePack, candidate, galaxy);
+            var qualifies = scenario.QualifiesEntrance(galaxy, probeZone, itemManager);
+            foreach (var body in probePack.Planets) cache.Remove(body.Key);
+            foreach (var orbit in probePack.Orbits) cache.Remove(orbit.Key);
+            if (qualifies)
+            {
+                chosen = candidate;
+                break;
+            }
+        }
+
+        var qualified = chosen != null;
+        chosen ??= firstCandidate ?? initial;
+        if (chosen != galaxy.Entrance) galaxy.SetEntrance(chosen);
+
+        var step = chosen == initial ? ArenaStep : RegionStep + (uint) Array.IndexOf(galaxy.Zones, chosen);
+        SeedItems(itemManager, galaxy, step);
+        var pack = ZoneGenerator.GenerateZone(
+            itemManager, zoneSettings, planetSettings, galaxy, chosen, scenario.EntranceStations, scenario.Ambient);
+        if (!qualified)
+            scenario.EnsureEntrance(galaxy, pack, zoneSettings, planetSettings, itemManager);
+        return chosen.PackedContents = pack;
     }
 
     // The arena's live Zone, which staging needs before the rest of the region exists. Idempotent.
@@ -60,11 +95,14 @@ public static class RunStart
         }
     }
 
-    // The region's standing haul legs, seeded once a run is generated and never on Continue (orders are run documents and haulers live in
-    // zone packs): the items stream is the legs' own (LegStep), then RegionLegs writes the orders and admits the haulers.
+    // The region's tooling and standing haul legs, seeded once a run is generated and never on Continue (tooling is saved on the units,
+    // orders are run documents and haulers live in zone packs): the items stream is the legs' own (LegStep); Tooling.Deal tools the
+    // processing units where their faction's mines feed them and fits each station's role bays to it, then RegionLegs writes the
+    // orders and admits the haulers, whose legs follow the tooled Makes and Consumed.
     internal static void SeedLegs(ItemManager itemManager, Galaxy galaxy)
     {
         SeedItems(itemManager, galaxy, LegStep);
+        Tooling.Deal(itemManager, galaxy);
         RegionLegs.Seed(itemManager, galaxy);
     }
 
@@ -76,6 +114,29 @@ public static class RunStart
         zone.Contents = new Zone(itemManager, planetSettings, zone.PackedContents, zone, galaxy);
         zone.PackedContents = null;
         return zone.Contents;
+    }
+
+    // Off-main-thread preparation of a new run: generates and builds the arena, stages the scenario, and materializes
+    // the region when staging succeeds. Writes OrbitData, BodyData, and staged HaulOrderData to itemManager.ItemData
+    // without touching Unity scene objects; MUST run inside RunSave.Replace/Beside (after any live simulation has been
+    // discarded) together with CompleteRunLegs so rollback/replacement owns every written run record.
+    public static Staged PrepareRun(ItemManager itemManager, ZoneGenerationSettings zoneSettings, PlanetSettings planetSettings,
+        Galaxy galaxy, Scenario scenario, string startingHull, List<string> failures)
+    {
+        GenerateArena(itemManager, zoneSettings, planetSettings, galaxy, scenario);
+        var arena = BuildArena(itemManager, planetSettings, galaxy);
+        var staged = Stage(itemManager, arena, scenario, startingHull, failures);
+        if (staged == null) return null;
+        Materialize(itemManager, zoneSettings, planetSettings, galaxy, galaxy.Progress);
+        return staged;
+    }
+
+    // Completion of a prepared run: seeds standing haul legs (writing their run documents to the store)
+    // and emits generation's final "Done!" progress mark. Runs inside the same RunSave.Replace/Beside boundary as PrepareRun.
+    public static void CompleteRunLegs(ItemManager itemManager, Galaxy galaxy)
+    {
+        SeedLegs(itemManager, galaxy);
+        galaxy.Progress?.Invoke("Done!");
     }
 
     // What a new run does, in order, for the game and for tests alike: the arena is generated and given its Zone, `enter`
@@ -125,6 +186,9 @@ public static class RunStart
             failures.Add("player: the scenario places no player");
         if (failures.Count > reported) return null;
         stage.Admit();
+        // The scenario's tooling (the entrance refinery's) decides what the entrance stations need: their bays are fitted here, as Tooling.Deal
+        // fits the rest of the region's.
+        Tooling.FitBays(itemManager, arena.Galaxy, arena.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.Faction != null).ToList(), station => scenario.BuysSorties(station) ? Deposits.RigOf(stage.PlayerShip) : (Deposits.SortieRig?) null);
         return new Staged { Player = stage.PlayerShip, Credits = stage.Credits, Entities = stage.Placed.Select(placed => placed.Entity).ToList() };
     }
 

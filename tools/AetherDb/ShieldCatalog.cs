@@ -26,9 +26,9 @@ public static class ShieldCatalog
     private static readonly Design[] Designs =
     {
         new(Light, "A compact emitter and reservoir that wraps a hull in a field it spends energy to hold. Small enough for any mount.",
-            1, 120f, 100f, 3000, (.05f, .15f), (8f, 4f), (60f, 180f), (8f, 4f), (24f, 12f)),
+            1, 120f, 100f, 3000, (.05f, .15f), (8f, 4f), (165f, 500f), (20f, 10f), (24f, 12f)),
         new(Heavy, "A broad-aperture projector with a deep reservoir: it soaks heavy fire, and takes its time coming back when overwhelmed.",
-            2, 420f, 250f, 34000, (.05f, .2f), (8f, 3f), (180f, 520f), (12f, 5f), (34f, 16f)),
+            2, 420f, 250f, 34000, (.05f, .2f), (8f, 3f), (470f, 1350f), (30f, 15f), (34f, 16f)),
     };
 
     private static readonly (string Name, string Design, string Maker, string Description)[] Products =

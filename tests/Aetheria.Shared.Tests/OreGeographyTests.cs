@@ -16,23 +16,20 @@ using Xunit;
 // the game builds them, from the authored settings and the shipped catalog.
 public sealed class OreGeographyTests : IDisposable
 {
-    private static readonly AuthoredSettings Authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
-    private static readonly CultCache Shared = RestoredHullsTests.OpenCatalog();
+    private static readonly AuthoredSettings Authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
+    private static readonly CultCache Shared = TestCatalog.OpenReadOnly();
     private static readonly Dictionary<(bool, uint), Galaxy> Built = new();
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-oregeography-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory();
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new();
     private int _count;
-
-    public OreGeographyTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
-
-    // ---- fixtures
 
     private (string Catalog, string Run) NewPaths()
     {
@@ -41,7 +38,6 @@ public sealed class OreGeographyTests : IDisposable
         return (Path.Combine(dir, "Aetheria.cc"), Path.Combine(dir, "run.cc"));
     }
 
-    // An empty writable catalog.
     private CultCache Empty()
     {
         var (catalog, run) = NewPaths();
@@ -50,22 +46,12 @@ public sealed class OreGeographyTests : IDisposable
         return cache;
     }
 
-    private static CultCache OpenCopy(string catalog, string run)
-    {
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog, false), AetheriaStores.CatalogTypes);
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(run), AetheriaStores.RunTypes);
-        return cache;
-    }
-
-    // A writable copy of the shipped catalog and a scratch run store.
     private (CultCache Cache, string Catalog, string Run) Shipped()
     {
-        var (catalog, run) = NewPaths();
-        File.Copy(TestCatalog.Repo, catalog);
-        var cache = OpenCopy(catalog, run);
+        var dir = Path.Combine(_root, $"cache{_count++}");
+        var cache = TestCatalog.OpenCopy(dir);
         _caches.Add(cache);
-        return (cache, catalog, run);
+        return (cache, Path.Combine(dir, "Aetheria.cc"), Path.Combine(dir, "run.cc"));
     }
 
     private static CultRecordRef<T> Put<T>(CultCache cache, string key, T document) where T : class
@@ -186,7 +172,7 @@ public sealed class OreGeographyTests : IDisposable
     private (SavedGame Game, SavedZone[] Zones) Capture(CultCache cache, Galaxy galaxy)
     {
         var items = new ItemManager(1u, cache, new ProvenanceLedger(), Authored.Read<GameplaySettings>("GameplaySettings"), _ => { });
-        var zone = new Zone(items, RestoredHullsTests.AuthoredPlanetSettings(), new ZonePack(), galaxy.Entrance, galaxy);
+        var zone = new Zone(items, TestCatalog.AuthoredPlanetSettings(), new ZonePack(), galaxy.Entrance, galaxy);
         LiveRegion.Fill(items, galaxy);
         return RunSave.Capture(cache, galaxy, zone, null, new SavedActionBarBinding[0], 0);
     }
@@ -933,7 +919,7 @@ public sealed class OreGeographyTests : IDisposable
     {
         foreach (var zone in galaxy.Zones.Take(zones))
         {
-            var pack = ZoneGenerator.GenerateZone(items, RestoredHullsTests.TutorialZoneSettings(), RestoredHullsTests.AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
+            var pack = ZoneGenerator.GenerateZone(items, TestCatalog.TutorialZoneSettings(), TestCatalog.AuthoredPlanetSettings(), galaxy, zone, entranceStations: EntranceStationOrder.Any);
             foreach (var belt in pack.Planets.Select(body => cache.Get(body)).OfType<AsteroidBeltData>())
                 yield return (belt, zone, pack);
         }
@@ -1013,7 +999,7 @@ public sealed class OreGeographyTests : IDisposable
             var inProvince = packs[0].First().Zone;
             inProvince.Province = new GalaxyProvince {Seed = inProvince, Type = noA, Zones = new[] {inProvince}};
 
-            var settings = RestoredHullsTests.AuthoredPlanetSettings();
+            var settings = TestCatalog.AuthoredPlanetSettings();
             var loaded = new Zone(items, settings, packs[0].Key, inProvince, galaxy);
             foreach (var key in packs[0].Select(g => cache.RefOf(g.Belt).Key))
                 Assert.Equal(FieldKinds.Assign(((AsteroidBeltData) loaded.Planets[key]).SiteOr(key), cache, noA).Key.Value, ((AsteroidBeltData) loaded.Planets[key]).Kind.Key.Value);
@@ -1044,7 +1030,7 @@ public sealed class OreGeographyTests : IDisposable
             cache.FlushAsync().Wait();
             cache.Dispose();
             _caches.Remove(cache);
-            var reopened = OpenCopy(catalogPath, runPath);
+            var reopened = AetheriaStores.Open(catalogPath, runPath, catalogWritable: true, registry: TestCatalog.Registry());
             _caches.Add(reopened);
             foreach (var key in keys) Assert.Equal(assigned[key.Value], ((AsteroidBeltData) reopened.Get(key)).Kind.Key.Value);
             return;
@@ -1072,7 +1058,7 @@ public sealed class OreGeographyTests : IDisposable
         _caches.Remove(cache);
 
         // Reopened from disk with a type of overwhelming weight added: a saved run keeps what it was dealt.
-        var reopened = OpenCopy(catalog, run);
+        var reopened = AetheriaStores.Open(catalog, run, catalogWritable: true, registry: TestCatalog.Registry());
         _caches.Add(reopened);
         Put(reopened, "province:huge", new ProvinceData {Name = "huge", GenerationWeight = 1000000});
         var restored = new Galaxy(reopened, reopened.GetGlobal<SavedGame>(), _ => { });
@@ -1140,7 +1126,7 @@ public sealed class OreGeographyTests : IDisposable
         _caches.Remove(cache);
 
         // Reopened from disk with a type of overwhelming weight added: a saved run keeps what it was dealt.
-        var reopened = OpenCopy(catalog, run);
+        var reopened = AetheriaStores.Open(catalog, run, catalogWritable: true, registry: TestCatalog.Registry());
         _caches.Add(reopened);
         Put(reopened, "province:huge", new ProvinceData {Name = "huge", GenerationWeight = 1000000});
         var restored = new Galaxy(reopened, reopened.GetGlobal<SavedGame>(), _ => { });
@@ -1187,7 +1173,7 @@ public sealed class OreGeographyTests : IDisposable
         cache.Dispose();
         _caches.Remove(cache);
 
-        var reopened = OpenCopy(catalog, run);
+        var reopened = AetheriaStores.Open(catalog, run, catalogWritable: true, registry: TestCatalog.Registry());
         _caches.Add(reopened);
         var rock = reopened.Get(kind);
         Assert.Equal(new[] {("ore:iron", 1.5f, false), ("ore:gold", 2f, true)}, rock.Yields.Select(y => (y.Commodity.Key.Value, y.Abundance, y.Regional)).ToArray());

@@ -21,15 +21,14 @@ using int2 = CultMath.int2;
 // grab here is run by Zone.Update ticking a ship's own gear: nothing calls the behaviour directly.
 public sealed class PickupTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-pickup-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-pickup-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public PickupTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var c in _caches) c.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
@@ -68,17 +67,23 @@ public sealed class PickupTests : IDisposable
     // it (strength 25), the field a floater layer is read against; without, the zone is flat and nothing pulls on anything.
     private Lab Build(PickupData beam, float lifetime = 30f, bool wells = false)
     {
-        var settings = new GameplaySettings
+        var settings = TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            TargetDetectionInfoThreshold = .1f, TargetGearInfoThreshold = .8f,
-            FiringArc = 170, CommitHorizon = .5f, SchematicCellSize = 1f,
-            UnaidedAccuracy = .05f, UnaidedTracking = 10f, UnaidedPrecision = 2f, AgentMinHitProbability = 0f,
-            LootDropProbability = 0, LootDropVelocity = 25, FloatingItemLifetime = lifetime,
-            ShipLayerHeight = 3f, FloaterLayerHeight = -1.5f
-        };
+            s.TargetDetectionInfoThreshold = .1f;
+            s.TargetGearInfoThreshold = .8f;
+            s.FiringArc = 170;
+            s.CommitHorizon = .5f;
+            s.SchematicCellSize = 1f;
+            s.UnaidedAccuracy = .05f;
+            s.UnaidedTracking = 10f;
+            s.UnaidedPrecision = 2f;
+            s.AgentMinHitProbability = 0f;
+            s.LootDropProbability = 0;
+            s.LootDropVelocity = 25;
+            s.FloatingItemLifetime = lifetime;
+            s.ShipLayerHeight = 3f;
+            s.FloaterLayerHeight = -1.5f;
+        });
         var id = Guid.NewGuid().ToString("N");
         var cache = AetheriaStores.Open(Path.Combine(_root, id + ".cc"), Path.Combine(_root, id + "-run.cc"), catalogWritable: true);
         _caches.Add(cache);

@@ -14,7 +14,7 @@ using float3 = CultMath.float3;
 // a ship lying about its hull and an honest ship of the claimed hull offer the same cycle. Fixtures are LayoutAimTests'
 // (Bay: reactor mount, shield mount, sensors mount; Wing: two sensors mounts). Hardpoints and items are compared with
 // ReferenceEquals, as there.
-public sealed partial class ContactRevealTests
+public sealed class MountCycleTests : ContactRevealFixture
 {
     private static HardpointData[] MountsOf(IEnumerable<AimTarget> cycle) => cycle.Where(a => a.Mount != null).Select(a => a.Mount).ToArray();
 

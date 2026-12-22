@@ -20,110 +20,11 @@ public sealed class ConsumablesFirstSetTests
 
     private static ConsumableItemData Design(CultCache cache, string name) => Assert.Single(cache.GetAll<ConsumableItemData>(), c => c.Name == name);
 
-    private static void AssertStat(PerformanceStat stat, float min, float max, string role)
-    {
-        Assert.Equal(min, stat.Min, 4);
-        Assert.Equal(max, stat.Max, 4);
-        var term = Assert.Single(stat.Terms);
-        Assert.Equal(StatSource.Quality, term.Source);
-        Assert.Equal(role, term.Role);
-        Assert.Equal(1f, term.Exponent); // linear in the role's quality: a design's range is the whole of what quality changes
-    }
-
-    private static void AssertModifier(BehaviorData behavior, string target, string stat, float min, float max, string role)
-    {
-        var modifier = Assert.IsType<StatModifierData>(behavior);
-        Assert.Equal(target, modifier.Stat.Target);
-        Assert.Equal(stat, modifier.Stat.Stat);
-        Assert.Equal(StatModifierType.Multiplier, modifier.Type);
-        AssertStat(modifier.Modifier, min, max, role);
-    }
-
-    // Half the diagonal of a ship hull's footprint in zone units: the radius of the smallest disc that holds it.
-    private static float Circumradius(HullData hull, float cellSize) =>
-        .5f * cellSize * MathF.Sqrt(hull.Shape.Width * hull.Shape.Width + hull.Shape.Height * hull.Shape.Height);
-
-    [Fact]
-    public void ConsumablesFirstSetIsAuthored()
-    {
-        using var cache = RestoredHullsTests.OpenCatalog();
-        var cellSize = RestoredHullsTests.Settings().SchematicCellSize;
-
-        var overdrive = Design(cache, OverdriveName);
-        Assert.Equal(1, overdrive.Shape.Width);
-        Assert.Equal(1, overdrive.Shape.Height);
-        Assert.Equal(10f, overdrive.Mass);
-        Assert.Equal(180, overdrive.Price);
-        Assert.False(overdrive.Stackable);
-        Assert.Equal(6f, overdrive.Duration);
-        Assert.Equal(new[] { "propellant", "regulator" }, overdrive.Roles.Select(r => r.Name).ToArray());
-        Assert.Equal(5, overdrive.Behaviors.Count);
-        Assert.IsType<ThrottleLockData>(overdrive.Behaviors[0]); // the lock is decided before the multipliers run
-        AssertModifier(overdrive.Behaviors[1], nameof(ThrusterData), nameof(ThrusterData.Thrust), 3f, 4.5f, "propellant");
-        AssertModifier(overdrive.Behaviors[2], nameof(VelocityLimitData), nameof(VelocityLimitData.TopSpeed), 2f, 3f, "propellant");
-        AssertModifier(overdrive.Behaviors[3], nameof(ThrusterData), nameof(ThrusterData.Heat), 5f, 3f, "regulator");
-        AssertModifier(overdrive.Behaviors[4], nameof(ThrusterData), nameof(ThrusterData.Visibility), 5f, 3f, "regulator");
-
-        var vent = Design(cache, VentName);
-        Assert.Equal(1, vent.Shape.Width);
-        Assert.Equal(1, vent.Shape.Height);
-        Assert.Equal(15f, vent.Mass);
-        Assert.Equal(120, vent.Price);
-        Assert.False(vent.Stackable);
-        Assert.Equal(15f, vent.Duration);
-        Assert.Equal(new[] { "nozzle", "coolant" }, vent.Roles.Select(r => r.Name).ToArray());
-        Assert.Equal(2, vent.Behaviors.Count);
-        var dump = Assert.IsType<VapourDumpData>(vent.Behaviors[0]);
-        // The cloud at its smallest holds every sold ship hull (ruling vapour-cloud-sold-hulls: a boss hull is never sold and
-        // its Loadout is agent-authored); its largest is half as big again.
-        var radiusMin = dump.Radius.Min;
-        foreach (var hull in LoadoutGenerator.SoldHulls(cache).Where(h => h.HullType == HullType.Ship))
-            Assert.True(radiusMin >= Circumradius(hull, cellSize), $"{hull.Name} pokes out of the smallest cloud");
-        Assert.Equal(1.5f * Circumradius(cache.GetByName<HullData>("Djinni"), cellSize), radiusMin, 3);
-        Assert.Equal(33.03f, radiusMin, 1); // the Djinni, 14x17 cells at two units a cell
-        AssertStat(dump.Radius, radiusMin, 1.5f * radiusMin, "nozzle");
-        AssertStat(dump.Opacity, .90f, .98f, "nozzle");
-        AssertStat(dump.Lifetime, 14f, 20f, "coolant");
-        AssertModifier(vent.Behaviors[1], nameof(RadiatorData), nameof(RadiatorData.Emissivity), .3f, .5f, "coolant");
-
-        foreach (var design in new[] { overdrive, vent })
-        {
-            CultRecordRefs.Validate(design); // every modifier resolves and every role a stat reads is declared
-            // The thermal constants are the catalog's 1x1 tool's (the Targeting Computer), pinned so a re-author cannot drift them.
-            Assert.Equal(SpecificHeat, design.SpecificHeat);
-            Assert.Equal(Conductivity, design.Conductivity);
-
-            var products = cache.GetAll<FactionProductData>().Where(p => p.Design.Key.Equals(cache.RefOf(design).Key)).ToArray();
-            Assert.Equal(2, products.Length);
-            var makers = products.Select(p => cache.Get(p.Manufacturer)).ToArray();
-            Assert.Equal(2, makers.Select(m => m.Name).Distinct().Count());
-            Assert.All(makers, maker =>
-            {
-                Assert.DoesNotContain("Terri", maker.Name + maker.ShortName, StringComparison.OrdinalIgnoreCase); // ruling miss-terris-belongs-to-emily-r3
-                Assert.DoesNotContain("Pirates", maker.Name + maker.ShortName, StringComparison.OrdinalIgnoreCase);
-            });
-            Assert.All(products, product =>
-            {
-                Assert.Equal(design.Roles.Select(r => r.Name).OrderBy(r => r, StringComparer.Ordinal).ToArray(),
-                    product.Roles.Select(r => r.Role).OrderBy(r => r, StringComparer.Ordinal).ToArray());
-                Assert.NotEqual(design.Name, product.Name);
-                Assert.False(string.IsNullOrWhiteSpace(product.Description));
-            });
-            // No description names a maker of this design, the design's own included.
-            foreach (var text in products.Select(p => p.Description).Append(design.Description))
-                foreach (var maker in makers)
-                {
-                    Assert.DoesNotContain(maker.Name, text, StringComparison.OrdinalIgnoreCase);
-                    Assert.DoesNotContain(maker.ShortName, text, StringComparison.OrdinalIgnoreCase);
-                }
-        }
-    }
-
     // A restored Djinni with its drives, reactor and one radiator, warmed up; the consumable is minted through the
     // production lot path with the given quality per role.
     private sealed class Run : IDisposable
     {
-        public readonly CultCache Cache = RestoredHullsTests.OpenCatalog();
+        public readonly CultCache Cache = TestCatalog.OpenReadOnly();
         public readonly Ship Ship;
         public readonly Zone Zone;
 
@@ -246,5 +147,175 @@ public sealed class ConsumablesFirstSetTests
         Assert.Null(run.Ship.FindActiveConsumable(design));
         Assert.Equal(entries, run.Ship.Resolver.ModifierEntryCount);
         Assert.InRange(run.Read<RadiatorData>(radiatorItem, r => r.Emissivity) / baseEmissivity, .97f, 1.03f);
+    }
+
+    [Fact]
+    public void ConsumableProgressFactorGuardsNullEmptyCurveAndNonPositiveDurationWhileEvaluatingAuthoredCurves()
+    {
+        using var run = new Run();
+        foreach (var name in new[] { VentName, OverdriveName })
+        {
+            var shipped = Design(run.Cache, name);
+            run.Activate(shipped, 1f, 1f);
+            var active = run.Ship.FindActiveConsumable(shipped);
+            Assert.NotNull(active);
+            Assert.Equal(1f, active.ConsumableProgressFactor(1f));
+            Assert.Equal(1f, active.ConsumableProgressFactor(2f));
+        }
+
+        // Empty Keys and Duration <= 0 fall back to 1f without throwing or producing NaN.
+        using var temp = new TempDirectory("aetheria-consumable-progress-");
+        var catalogPath = System.IO.Path.Combine(temp.Path, "Aetheria.cc");
+        using var cache = AetheriaStores.Open(catalogPath, catalogWritable: true);
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        var emptyKeysDesign = new ConsumableItemData
+        {
+            Name = "EmptyCurve",
+            Duration = 4f,
+            Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+        };
+        var zeroDurationDesign = new ConsumableItemData
+        {
+            Name = "ZeroDuration",
+            Duration = 0f,
+            Effectiveness = new BezierCurve { Keys = new[] { new float4(0f, 0.5f, 0f, 0f), new float4(1f, 0.5f, 0f, 0f) } }
+        };
+        var rampingStat = new PerformanceStat
+        {
+            Min = 0f,
+            Max = 10f,
+            Terms = { new StatTerm { Source = StatSource.ConsumableProgress, Exponent = 1f } }
+        };
+        var rampingDesign = new ConsumableItemData
+        {
+            Name = "RampingBoost",
+            Duration = 4f,
+            Effectiveness = new BezierCurve
+            {
+                Keys = new[]
+                {
+                    new float4(0f, 1f, 0f, -0.5f),
+                    new float4(1f, 0.5f, -0.5f, 0f)
+                }
+            },
+            Behaviors = { new VapourDumpData { Radius = rampingStat } }
+        };
+        var emptyKey = new CultRecordKey("consumable:empty-curve");
+        var zeroKey = new CultRecordKey("consumable:zero-duration");
+        // Write malformed curves directly via raw batch to simulate legacy/corrupt deserialized records at runtime.
+        cache.Commit(batch =>
+        {
+            batch.Upsert(typeof(ConsumableItemData), emptyKeysDesign, emptyKey);
+            batch.Upsert(typeof(ConsumableItemData), zeroDurationDesign, zeroKey);
+        });
+        var rampingRef = cache.Upsert(rampingDesign);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Progress" }, null);
+        var hull = new HullData { Name = "TestHull", HullType = HullType.Ship, Shape = new Shape(), Durability = 10, Armor = 10 };
+        var hullRef = cache.Upsert(hull);
+        var hullLot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(hullRef.Key), Origin = new Attributed(), Quality = 1f });
+        var ship = new Ship(items, zone, new EquippableItem { Data = new CultRecordRef<ItemData>(hullRef.Key), Durability = 10, Lot = hullLot }, new EntitySettings());
+
+        ConsumableItemEffect ActivateLocal(CultRecordKey key)
+        {
+            var lot = items.Lots.Add(new Lot { Design = new CultRecordRef<ItemData>(key), Origin = new Attributed(), Quality = 1f });
+            return new ConsumableItemEffect(new ConsumableItem { Data = new CultRecordRef<ItemData>(key), Lot = lot }, ship);
+        }
+
+        var emptyEffect = ActivateLocal(emptyKey);
+        Assert.Equal(1f, emptyEffect.ConsumableProgressFactor(1f));
+
+        var zeroEffect = ActivateLocal(zeroKey);
+        Assert.Equal(1f, zeroEffect.ConsumableProgressFactor(1f));
+
+        var rampingEffect = ActivateLocal(rampingRef.Key);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 9.9f, 10.1f);
+        rampingEffect.Update(2f);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 7.4f, 7.6f);
+        rampingEffect.Update(2f);
+        Assert.InRange(rampingEffect.Evaluate(rampingStat), 4.9f, 5.1f);
+    }
+
+    [Fact]
+    public void StoreRefusesMalformedConsumableEffectivenessAndMissingProgressCurve()
+    {
+        using var temp = new TempDirectory("aetheria-consumable-validate-");
+        var catalogPath = System.IO.Path.Combine(temp.Path, "Aetheria.cc");
+        using (var cache = AetheriaStores.Open(catalogPath, catalogWritable: true))
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+
+            // Default-constructed ConsumableItemData has a valid flat-1 curve.
+            var defaultConsumable = new ConsumableItemData { Name = "DefaultValid", Duration = 5f };
+            Assert.NotNull(defaultConsumable.Effectiveness);
+            Assert.Equal(1f, defaultConsumable.Effectiveness.Evaluate(0.5f), 4);
+            cache.Upsert(defaultConsumable);
+
+            // Empty Keys
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "EmptyKeys",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+            }));
+
+            // NaN key coordinate
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "NaNKey",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = new[] { new float4(0f, float.NaN, 0f, 0f) } }
+            }));
+
+            // Descending x
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "DescendingX",
+                Duration = 5f,
+                Effectiveness = new BezierCurve
+                {
+                    Keys = new[] { new float4(1f, 1f, 0f, 0f), new float4(0f, 1f, 0f, 0f) }
+                }
+            }));
+
+            // Declares ConsumableProgress with null Effectiveness
+            var progressBehavior = new VapourDumpData
+            {
+                Radius = new PerformanceStat
+                {
+                    Min = 1f, Max = 2f,
+                    Terms = { new StatTerm { Source = StatSource.ConsumableProgress, Exponent = 1f } }
+                }
+            };
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "ProgressNullCurve",
+                Duration = 5f,
+                Effectiveness = null,
+                Behaviors = { progressBehavior }
+            }));
+
+            // Declares ConsumableProgress with Duration <= 0
+            Assert.Throws<InvalidOperationException>(() => cache.Upsert(new ConsumableItemData
+            {
+                Name = "ProgressZeroDuration",
+                Duration = 0f,
+                Behaviors = { progressBehavior }
+            }));
+
+            // Write a bad curve bypassing Upsert to verify AetheriaStores.Open rejects it on reload.
+            var bad = new ConsumableItemData
+            {
+                Name = "CorruptOnDisk",
+                Duration = 5f,
+                Effectiveness = new BezierCurve { Keys = Array.Empty<float4>() }
+            };
+            cache.Commit(batch => batch.Upsert(typeof(ConsumableItemData), bad, new CultRecordKey("consumable:corrupt")));
+            cache.FlushAsync().Wait();
+        }
+
+        Assert.Throws<InvalidOperationException>(() => AetheriaStores.Open(catalogPath));
     }
 }

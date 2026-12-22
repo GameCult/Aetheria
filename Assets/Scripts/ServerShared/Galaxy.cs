@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using DataStructures.ViliWonka.Heap;
-using Ink.Runtime;
 using UniRx;
 using CultMath;
 using static CultMath.math;
@@ -28,8 +27,20 @@ public class Galaxy
     public SectorBackgroundSettings Background { get; }
     public Faction[] Factions { get; }
     public GalaxyZone[] Zones { get; }
-    public GalaxyZone Entrance { get; }
+    public GalaxyZone Entrance { get; private set; }
     public GalaxyZone Exit { get; private set; }
+
+    // Commits a scenario-selected entrance before Materialize runs: updates Entrance, invalidates any cached exit path,
+    // and resets DiscoveredZones to the new entrance and its jump-1 ring.
+    internal void SetEntrance(GalaxyZone zone)
+    {
+        if (zone == null) throw new ArgumentNullException(nameof(zone));
+        Entrance = zone;
+        _exitPath = null;
+        DiscoveredZones.Clear();
+        DiscoveredZones.Add(Entrance);
+        foreach (var adjacent in Entrance.AdjacentZones) DiscoveredZones.Add(adjacent);
+    }
     public Dictionary<Faction, FactionRelationship> FactionRelationships { get; } = new Dictionary<Faction, FactionRelationship>();
     private Action<string> Log { get; }
 
@@ -347,11 +358,19 @@ public class Galaxy
 
     private GalaxyZone[] GenerateZones(int zoneCount, ref Random random, Action<string> progressCallback = null)
     {
+        if (Background == null)
+            throw new InvalidOperationException("Galaxy.GenerateZones: Background settings are null.");
+        if (zoneCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(zoneCount), zoneCount, "Zone count must be positive.");
         var outputSamples = WeightedSampleElimination.GeneratePoints(zoneCount,
             ref random,
             Background.CloudDensity,
             v => (.2f - lengthsq(v - float2(.5f))) * 4,
             progressCallback);
+        if (outputSamples.Length < zoneCount)
+            throw new InvalidOperationException(
+                $"Galaxy.GenerateZones: unable to place {zoneCount} zones " +
+                $"(CloudAmplitude={Background.CloudAmplitude}, placed={outputSamples.Length}).");
         return outputSamples.Select(v => new GalaxyZone {Position = v}).ToArray();
     }
 
@@ -701,21 +720,12 @@ public class GalaxyProvince
     public GalaxyZone[] Zones;
 }
 
-public class GalaxyQuest
-{
-    public Story Story;
-    public Dictionary<string, LocationStory> KnotLocations = new Dictionary<string, LocationStory>();
-}
-
 public class LocationStory
 {
     public GalaxyZone Zone;
-    public string FileName;
     public string Name;
-    public Story Story;
     public Faction Faction;
     public SecurityLevel Security;
     public LocationType Type;
     public int Turrets;
-    public Dictionary<string, List<GalaxyQuest>> KnotQuests = new Dictionary<string, List<GalaxyQuest>>();
 }

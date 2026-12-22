@@ -28,8 +28,9 @@ public class LoadoutGenerator
     public const float ShipConsumableChance = .1f;
     public const int ShipConsumableUnits = 1;
 
-    // Ammunition-fed weapons reload from cargo (ruling ballistics-real-ammo), so a generated ship carries this many crates of every
-    // distinct AmmoType its weapons draw: enough to fight on past the first magazine, few enough to leave the rest of the hold.
+    // Ammunition-fed weapons reload from cargo (ruling ballistics-real-ammo), so a generated ship carries a base of this many crates
+    // per distinct AmmoType (scaled by hull durability class in Loadouts.AmmunitionCratesFor): enough to fight a full duel
+    // without exhausting the hold mid-fight, few enough to leave cargo space for trade and loot.
     public const int AmmunitionCrates = 3;
 
     public LoadoutGenerator(
@@ -138,7 +139,6 @@ public class LoadoutGenerator
             throw new InvalidLoadoutException("Failed to equip selected heater!");
 
         FillInterior(entity);
-        FitRoleBays(entity);
 
         // The consumable goes in before the gear stock: sixteen gear picks drawn with replacement can fill a real hold,
         // and a roll that hit must leave the entity holding one (the ruled rate is the rule). With no consumable on
@@ -250,7 +250,9 @@ public class LoadoutGenerator
 
     public static bool HasHome(EquippableItemData design, HullData[] hulls) =>
         design.HardpointType == HardpointType.Tool || design.HardpointType == HardpointType.Hull ||
-        hulls.Any(hull => hull.Hardpoints.Any(hardpoint => hardpoint.Takes(design)));
+        hulls.Any(hull =>
+            (hull.Hardpoints != null && hull.Hardpoints.Any(hardpoint => hardpoint.Takes(design))) ||
+            (hull.Parts != null && hull.Parts.Any(part => part.Hardpoints != null && part.Hardpoints.Any(hardpoint => hardpoint.Takes(design)))));
 
     // No galaxy, or no faction, means no allegiance to filter by: every product is on offer. A fixture generates
     // loadouts that way, so a test can exercise placement and products without standing up a whole galaxy; a scenario
@@ -402,26 +404,31 @@ public class LoadoutGenerator
     }
 
     // Fits the ingredient bays then the product bays the station needs (StationWants.Need), one role bay at a time, into the interior
-    // FillInterior left. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
+    // FillInterior left. Called by Tooling.Deal once each station is tooled, because the bays a station needs follow what its units run. The bay is the role's design (the catalog's, its product by InstalledProduct): no Random draw. A bay that does not
     // fit is a hull fault, named.
     //
     // CONJURE (ruling economy-is-never-faked): like EquipFacilities, every station is handed bays from a not-offered product no facility
     // makes. Interim scaffolding, deleted with follow-up conjuring-site-deletions once bays come from production.
-    private void FitRoleBays(Entity entity)
+    internal void FitRoleBays(Entity entity, Deposits.SortieRig? sortieRig = null)
     {
         var hullName = ItemManager.GetData(entity.Hull).Name;
         foreach (var (role, type) in new[] { (BayRole.Ingredients, typeof(IngredientBayData)), (BayRole.Products, typeof(ProductBayData)) })
         {
-            var design = ItemManager.ItemData.GetAll<CargoBayData>().Where(bay => bay.GetType() == type).OrderBy(bay => bay.Name, StringComparer.Ordinal).FirstOrDefault();
-            var need = StationWants.Need(entity, role);
-            while (need > 0 && entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) < need)
+            var designs = ItemManager.ItemData.GetAll<CargoBayData>()
+                .Where(bay => bay.GetType() == type)
+                .OrderByDescending(bay => bay.InteriorShape.Coordinates.Length)
+                .ThenBy(bay => bay.Name, StringComparer.Ordinal)
+                .ToArray();
+            var need = StationWants.Need(entity, role, sortieRig);
+            while (need > 0)
             {
+                var have = entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+                var missing = need - have;
+                if (missing <= 0) break;
+                var design = designs.Length == 0 ? null : designs.LastOrDefault(bay => bay.InteriorShape.Coordinates.Length >= missing) ?? designs[0];
                 var product = design == null ? null : InstalledProduct(design);
                 if (product == null || !entity.TryEquip(ItemManager.CreateInstance(product) as EquippableItem))
-                {
-                    var cells = entity.CargoBays.Where(bay => bay.Data.Role == role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
-                    throw new InvalidLoadoutException($"Station hull '{hullName}' has no room for a {role} bay: needs {need} cells, has {cells}.");
-                }
+                    throw new InvalidLoadoutException($"Station hull '{hullName}' has no room for a {role} bay: needs {need} cells, has {have}.");
             }
         }
     }
@@ -440,7 +447,21 @@ public class LoadoutGenerator
     {
         var hullData = ItemManager.GetData(entity.Hull) as HullData;
         var previousProducts = new List<(FactionProductData product, GearData design)>();
-        foreach (var hardpoint in hullData.Hardpoints.OrderByDescending(h=>h.Shape.Coordinates.Length))
+        var hardpoints = new List<(int partIndex, HardpointData hardpoint)>();
+        if (hullData.Hardpoints != null)
+            foreach (var h in hullData.Hardpoints)
+                hardpoints.Add((0, h));
+        if (hullData.Parts != null)
+        {
+            for (var p = 0; p < hullData.Parts.Count; p++)
+            {
+                var partHardpoints = hullData.Parts[p].Hardpoints;
+                if (partHardpoints == null) continue;
+                foreach (var h in partHardpoints)
+                    hardpoints.Add((p + 1, h));
+            }
+        }
+        foreach (var (partIndex, hardpoint) in hardpoints.OrderByDescending(entry => entry.hardpoint.Shape.Coordinates.Length))
         {
             // A Facility row is filled only by EquipFacilities, from its kind's Facilities; the random fill never does.
             if (hardpoint.Type == HardpointType.Facility) continue;
@@ -451,7 +472,7 @@ public class LoadoutGenerator
                 if (controllerData == null)
                     throw new InvalidLoadoutException("No compatible controller found for entity!");
                 var controller = ItemManager.CreateInstance(controllerProduct) as EquippableItem;
-                if (!entity.TryEquip(controller))
+                if (!TryEquipOnHardpoint(entity, controller, controllerData, partIndex, hardpoint))
                 {
                     throw new InvalidLoadoutException($"Failed to equip selected {Enum.GetName(typeof(HardpointType), hardpoint.Type)}!");
                 }
@@ -470,7 +491,7 @@ public class LoadoutGenerator
                     var item = (previousItem != null
                         ? ItemManager.CreateInstance(previousItem.EquippableItem.Lot)
                         : ItemManager.CreateInstance(entry.product)) as EquippableItem;
-                    if (!entity.TryEquip(item))
+                    if (!TryEquipOnHardpoint(entity, item, entry.design, partIndex, hardpoint))
                     {
                         throw new InvalidLoadoutException($"Failed to equip selected {Enum.GetName(typeof(HardpointType), hardpoint.Type)}!");
                     }
@@ -478,7 +499,20 @@ public class LoadoutGenerator
                 }
             }
         }
+    }
 
+    private static bool TryEquipOnHardpoint(Entity entity, EquippableItem item, EquippableItemData itemData, int partIndex, HardpointData hardpoint)
+    {
+        var turned = hardpoint.Rotation == ItemRotation.Clockwise || hardpoint.Rotation == ItemRotation.CounterClockwise
+            ? new int2(itemData.Shape.Height, itemData.Shape.Width)
+            : new int2(itemData.Shape.Width, itemData.Shape.Height);
+        for (var x = 1 - turned.x; x < hardpoint.Shape.Width; x++)
+        for (var y = 1 - turned.y; y < hardpoint.Shape.Height; y++)
+        {
+            if (entity.TryEquip(item, partIndex, hardpoint.Position + new int2(x, y)))
+                return true;
+        }
+        return false;
     }
 
     // Interior gear may use any free interior cell, including empty hardpoint cells

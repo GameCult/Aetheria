@@ -9,12 +9,8 @@ using int2 = CultMath.int2;
 // The Pursuit scenario (aetheria-release cut scenarios-pursuit): a Mine Launcher fitted, consumables in the hold, and
 // a hostile on the player's tail. Each test launches or stages through the production path, so what it observes is what
 // the menu's button builds. The fixture is RunStartTests'.
-public sealed partial class RunStartTests
+public sealed class PursuitScenarioTests : RunStartFixture
 {
-    private IEnumerable<CraftedItemInstance> Held(Entity entity) => entity.CargoBays.SelectMany(bay => bay.Cargo.Keys).OfType<CraftedItemInstance>();
-
-    private int HeldOf(Entity entity, string design) => Held(entity).Count(item => _items.GetData(item).Name == design);
-
     private static float2 Ground(Entity entity) => float2(entity.Position.x, entity.Position.z);
 
     // The arena the Pursuit button builds stages what the scenario claims: the cast is the demo's, the Mine Launcher is

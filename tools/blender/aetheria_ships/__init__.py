@@ -778,12 +778,27 @@ def _layer_collection(layer, collection):
     return None
 
 
+_ACTUATING_ROLES = ("weapon-mount", "thruster-emitter", "hull-part")
+_PREFLIGHT_MESH_ROLES = ("map-icon", "hull-collider", "thruster-emitter", "radiator-mesh", "hull-part")
+
+
+def _nearest_joint_id(obj):
+    cur = obj.parent
+    while cur is not None:
+        if cur.get("aetheria.joint") or cur.get("aetheria.role") == "joint":
+            joint_id = cur.get("aetheria.id")
+            if isinstance(joint_id, str) and joint_id.strip():
+                return joint_id
+        cur = cur.parent
+    return None
+
+
 def _anchors(collection):
     """One ShipAnchor row per object tagged aetheria.role. Its aetheria.id is both the anchor id and the GLB node id."""
     rows = []
     for obj in sorted(collection.all_objects, key=lambda candidate: candidate.name):
         role = obj.get("aetheria.role")
-        if role is None:
+        if role is None or role == "joint":
             continue
         anchor_id = obj.get("aetheria.id")
         if not isinstance(anchor_id, str) or not anchor_id.strip():
@@ -793,8 +808,64 @@ def _anchors(collection):
             parent = obj.parent.get("aetheria.id") if obj.parent else None
             if not parent:
                 raise ValueError("A weapon-muzzle must be parented to its weapon mount object")
-        rows.append([anchor_id, str(role), anchor_id, parent, int(obj.get("aetheria.order", 0))])
+        elif role == "schematic-box":
+            parent = obj.parent.get("aetheria.id") if obj.parent else None
+            if not parent:
+                raise ValueError("A schematic-box must be parented to its hull collider or hull-part object")
+        joint = _nearest_joint_id(obj) if role in _ACTUATING_ROLES else None
+        rows.append([anchor_id, str(role), anchor_id, parent, int(obj.get("aetheria.order", 0)), joint])
     return rows
+
+
+def _joints(collection):
+    """Collect optional ShipJoint rows from objects tagged with aetheria.joint metadata."""
+    rows = []
+    for obj in sorted(collection.all_objects, key=lambda candidate: candidate.name):
+        if not (obj.get("aetheria.joint") or obj.get("aetheria.role") == "joint"):
+            continue
+        joint_id = obj.get("aetheria.id")
+        if not isinstance(joint_id, str) or not joint_id.strip():
+            raise ValueError("A joint object has no aetheria.id")
+        axes = obj.get("aetheria.joint_axes")
+        lo = obj.get("aetheria.joint_min")
+        hi = obj.get("aetheria.joint_max")
+        if axes is None or lo is None or hi is None:
+            continue
+        rows.append({
+            "id": joint_id,
+            "parent": _nearest_joint_id(obj),
+            "axes": [float(v) for v in axes],
+            "min": [float(v) for v in lo],
+            "max": [float(v) for v in hi],
+        })
+    return rows
+
+
+def _preflight_anchors(collection):
+    """Preflight finite non-empty meshes on mesh-role anchors and positive non-inverted orthogonal scale on shield/schematic-box."""
+    for obj in sorted(collection.all_objects, key=lambda candidate: candidate.name):
+        role = obj.get("aetheria.role")
+        if role in _PREFLIGHT_MESH_ROLES:
+            if obj.type != "MESH" or obj.data is None or len(obj.data.polygons) == 0:
+                raise ValueError(f"{role} anchor '{obj.name}' has no mesh polygons")
+            for v in obj.data.vertices:
+                if not all(math.isfinite(c) for c in v.co):
+                    raise ValueError(f"{role} anchor '{obj.name}' contains non-finite vertex coordinates")
+        if role in ("shield", "schematic-box"):
+            if not all(math.isfinite(s) and s > 0.0 for s in obj.scale):
+                raise ValueError(f"{role} object '{obj.name}' must have finite strictly positive scale")
+            if role == "schematic-box":
+                m = obj.matrix_local
+                if not math.isfinite(m.determinant()) or m.determinant() <= 0.0:
+                    raise ValueError(f"schematic-box object '{obj.name}' has negative or degenerate determinant")
+                cols = [m.col[i].xyz for i in range(3)]
+                lengths = [c.length for c in cols]
+                if any(not math.isfinite(l) or l <= 1e-4 for l in lengths):
+                    raise ValueError(f"schematic-box object '{obj.name}' has degenerate transform scale")
+                axes = [c / l for c, l in zip(cols, lengths)]
+                if (abs(axes[0].dot(axes[1])) > 1e-3 or abs(axes[0].dot(axes[2])) > 1e-3
+                        or abs(axes[1].dot(axes[2])) > 1e-3):
+                    raise ValueError(f"schematic-box object '{obj.name}' has skewed or non-orthogonal transform")
 
 
 DEFAULT_MAX_TEXTURE = 2048
@@ -1731,8 +1802,12 @@ def _build_hull_source(context, collection):
     for zone, mesh in hull.zones.items():
         name = zone.replace(":", ".")
         link(bpy.data.objects.new(name, _hull_mesh(name, mesh, _hull_material(ship_id, name, hull.colours[zone]))))
+    role, anchor_id, name = HULL_COLLIDER
+    collider = link(bpy.data.objects.new(name, _hull_mesh(
+        name, hull.zones[hull.body_zone], _hull_material(ship_id, "collider", (0.5, 0.5, 0.5)))))
+    collider["aetheria.role"], collider["aetheria.id"] = role, anchor_id
     placed, anchors = {}, {a.id: a for a in hull.anchors}
-    for anchor in hull.anchors:  # a muzzle follows its mount in the echo order the source gave
+    for anchor in hull.anchors:  # a muzzle or schematic-box follows its parent in the echo order the source gave
         yaw = math.radians(anchor.yaw)
         if anchor.role in hull_source.MESH_ROLES:
             colour, emissive = (hull.glow, True) if anchor.role == "thruster-emitter" else (hull.radiator, False)
@@ -1743,7 +1818,20 @@ def _build_hull_source(context, collection):
             obj["aetheria.role"], obj["aetheria.id"] = anchor.role, anchor.id
         elif anchor.role == "weapon-mount":
             obj = mark(_make_empty(collection, anchor.id, anchor.role, root, anchor.position, yaw))
-        else:
+        elif anchor.role == "schematic-box":
+            if anchor.parent in ("", "core", None, collider["aetheria.id"]):
+                obj = mark(_make_empty(collection, anchor.id, anchor.role, collider, anchor.position, yaw=yaw))
+            else:
+                if anchor.parent not in placed:
+                    raise ValueError(f"schematic-box '{anchor.id}' references unknown or unplaced parent '{anchor.parent}'")
+                parent_anchor = anchors[anchor.parent]
+                turn = -math.radians(parent_anchor.yaw)
+                dx, dy = anchor.position[0] - parent_anchor.position[0], anchor.position[1] - parent_anchor.position[1]
+                local = (dx * math.cos(turn) - dy * math.sin(turn), dx * math.sin(turn) + dy * math.cos(turn),
+                         anchor.position[2] - parent_anchor.position[2])
+                obj = mark(_make_empty(collection, anchor.id, anchor.role, placed[anchor.parent], local,
+                                       yaw=yaw - math.radians(parent_anchor.yaw)))
+        elif anchor.role == "weapon-muzzle":
             mount = anchors[anchor.parent]
             turn = -math.radians(mount.yaw)
             dx, dy = anchor.position[0] - mount.position[0], anchor.position[1] - mount.position[1]
@@ -1751,11 +1839,9 @@ def _build_hull_source(context, collection):
                      anchor.position[2] - mount.position[2])
             order = 1 + len(_muzzles(placed[anchor.parent]))
             obj = mark(_make_empty(collection, anchor.id, anchor.role, placed[anchor.parent], local, order=order))
+        else:
+            raise ValueError(f"Unsupported anchor role '{anchor.role}'")
         placed[anchor.id] = obj
-    role, anchor_id, name = HULL_COLLIDER
-    collider = link(bpy.data.objects.new(name, _hull_mesh(
-        name, hull.zones[hull.body_zone], _hull_material(ship_id, "collider", (0.5, 0.5, 0.5)))))
-    collider["aetheria.role"], collider["aetheria.id"] = role, anchor_id
     collection[HULL_BUILT] = {obj.name: _fingerprint(obj) for obj in made}
     collection[HULL_MAKER] = hull.languages[hull.brief.faction].maker
     collection[HULL_LINES] = [{"layer": line.layer, "cyclic": line.cyclic, "points": [c for p in line.points for c in p],
@@ -1902,10 +1988,19 @@ class AETHERIA_OT_package_ship(bpy.types.Operator):
             if root is not None:
                 _frame_ship(context, collection, root, path, _parse_footprint(opened["layout"]["grid"])[0])
             anchors = _anchors(collection)
+            _preflight_anchors(collection)
             _export_glb(context, collection, str(Path(path).with_name(MODEL_ASSET)))
+            anchor_rows = []
+            for a in anchors:
+                row = {"id": a[0], "role": a[1], "node": a[2], "parent": a[3], "order": a[4]}
+                if a[5] is not None:
+                    row["joint"] = a[5]
+                anchor_rows.append(row)
             request = {"ship": opened["ship"], "versions": opened["versions"],
-                       "visual": {"model": MODEL_ASSET, "anchors": [
-                           {"id": a[0], "role": a[1], "node": a[2], "parent": a[3], "order": a[4]} for a in anchors]}}
+                       "visual": {"model": MODEL_ASSET, "anchors": anchor_rows}}
+            joints = _joints(collection)
+            if joints:
+                request["joints"] = joints
             lines = _schematic_lines(context, collection)
             if lines is not None:
                 request["lines"] = _line_rows(lines)

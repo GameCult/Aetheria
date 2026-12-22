@@ -10,7 +10,8 @@ using Xunit;
 // else carries a name.
 public sealed class ItemTitleTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-itemtitle-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-itemtitle-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly FactionProductData _panopticon, _zulu, _clapBack, _spiceBlend;
@@ -21,7 +22,6 @@ public sealed class ItemTitleTests : IDisposable
 
     public ItemTitleTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         _array = new GearData { Name = "Array", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 10, Durability = 5 };
@@ -42,13 +42,13 @@ public sealed class ItemTitleTests : IDisposable
         _cache.Commit(batch => batch.Upsert(typeof(FactionProductData), _clapBack, new CultRecordKey("array-lucent")));
         _spiceBlend = new FactionProductData { Name = "Finch Reserve", Design = _cache.RefOf<CraftedItemData>(_spice), Manufacturer = finch };
         _cache.Commit(batch => batch.Upsert(typeof(FactionProductData), _spiceBlend, new CultRecordKey("spice-finch")));
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), _ => { });
+        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     [Fact]

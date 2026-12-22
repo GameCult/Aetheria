@@ -13,7 +13,7 @@ using Xunit;
 // What a hauler remembers of its To station's door (aetheria-living-world, cut region-haul-legs fix batch; ruling hauler-remembers-what-it-saw,
 // findings hauler-reads-to-bays-across-zones, return-and-mixed-hold-unpinned, pace-parity-is-one-crossing): a hauler acts on what it saw
 // itself, dated and saved with it, and never reads another zone's bays.
-public sealed partial class RunStartTests
+public sealed class RegionLegsMemoryTests : RegionFixture
 {
     private static void FillStock(OrbitalEntity station, CultRecordKey filler)
     {

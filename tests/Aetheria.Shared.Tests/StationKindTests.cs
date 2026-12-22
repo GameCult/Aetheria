@@ -31,16 +31,15 @@ internal static class TestStationKinds
 // catalog copied to a temp directory, with Zenith taken off the market so the only station hulls are the ones a test adds.
 public sealed class StationKindTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-stationkinds-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory();
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
     private int _worlds;
-
-    public StationKindTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static CultRecordRef<StationKindData> Kind(string id) => new CultRecordRef<StationKindData>(StationKindData.KeyOf(id));
@@ -57,17 +56,12 @@ public sealed class StationKindTests : IDisposable
 
         public static World Make(StationKindTests host, bool zenithOffered)
         {
-            var dir = Path.Combine(host._root, "world" + host._worlds++);
-            Directory.CreateDirectory(dir);
-            File.Copy(TestCatalog.Repo, Path.Combine(dir, "Aetheria.cc"));
-            var cache = new CultCache(TestCatalog.Registry());
+            var cache = TestCatalog.OpenCopy(Path.Combine(host._temp.Path, "world" + host._worlds++));
             host._caches.Add(cache);
-            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "Aetheria.cc")), AetheriaStores.CatalogTypes);
-            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
             // The shipped catalog stands every faction in on mining (batch OresAndProvinces); these worlds hold only the stand-ins a test adds.
             foreach (var kind in cache.GetAll<StationKindData>().Where(k => k.StandIns.Count > 0).ToArray()) { kind.StandIns.Clear(); cache.Upsert(kind); }
             var world = new World { Cache = cache };
-            world.Items = new ItemManager(1u, cache, new ProvenanceLedger(), RunSaveTests.TestSettings(), world.Log.Add);
+            world.Items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), world.Log.Add);
             world.Zh = cache.GetAll<Faction>().Single(f => f.Name == "Zhestokost");
             world.Au = cache.GetAll<Faction>().Single(f => f.ShortName == "AU");
             world.Lucent = cache.GetAll<Faction>().Single(f => f.ShortName == "Lucent");
@@ -304,7 +298,7 @@ public sealed class StationKindTests : IDisposable
     }
 
     private Galaxy GalaxyOf(World w, uint seed) =>
-        new Galaxy(TestCasts.Wide, AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, seed);
+        new Galaxy(TestCasts.Wide, AuthoredSettings.Load(TestCatalog.FindRepoRoot()).Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, seed);
 
     // The kinds the deal gives a faction outside the entrance, in the region of the first non-entrance zone it holds.
     private string[] DealtOutsideTheEntrance(World w, Faction faction)
@@ -417,7 +411,7 @@ public sealed class StationKindTests : IDisposable
         world.Sell(world.Au, "mining");
         world.Sell(world.Au, "shipyard");
         world.Sell(world.Au, "depot");
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         string[][] Kinds() => StationDeck.Deal(GalaxyOf(world, 3), world.Cache).Select(cards => cards.Select(card => card.Kind.Key.Value).ToArray()).ToArray();
         Assert.Equal(Kinds(), Kinds());
 
@@ -445,7 +439,7 @@ public sealed class StationKindTests : IDisposable
             var w = World.Make(this, zenithOffered: true);
             foreach (var faction in new[] { w.Au, w.Zh, w.Lucent })
                 foreach (var kind in new[] { "mining", "shipyard", "depot", "power" }) w.Sell(faction, kind);
-            var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+            var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
             var galaxy = new Galaxy(TestCasts.Wide,
                 authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, 3);
             return galaxy.Zones.Take(8).SelectMany(zone => ZoneGenerator.GenerateZone(w.Items, authored.Read<ZoneGenerationSettings>("ZoneSettings"),
@@ -465,7 +459,7 @@ public sealed class StationKindTests : IDisposable
         w.Sell(w.Au, "shipyard");
         w.StandIn("depot", w.Lucent, "power");
         w.StandIn("depot", w.Zh, "power");
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         var galaxy = new Galaxy(TestCasts.Wide,
             authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), w.Cache, _ => { }, null, 5);
         var stations = 0;
@@ -539,7 +533,7 @@ public sealed class StationKindTests : IDisposable
             Assert.NotNull(world.Generator(faction).GenerateStationLoadout(kind));
         }
 
-        var authored = AuthoredSettings.Load(RunStartTests.FindRepoRoot());
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
         var galaxy = new Galaxy(TestCasts.Wide,
             authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"), world.Cache, _ => { }, null, 5);
         var entrance = ZoneGenerator.GenerateZone(world.Items, authored.Read<ZoneGenerationSettings>("ZoneSettings"),
@@ -596,7 +590,7 @@ public sealed class StationKindTests : IDisposable
     [Fact]
     public void ShippedCatalogHoldsOneKindList()
     {
-        using var cache = AetheriaStores.Open(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"));
+        using var cache = AetheriaStores.Open(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"));
         var ids = new[]
         {
             "mining", "volatiles", "agriculture", "processing", "fabrication", "shipyard", "depot", "trade-hub", "residential",

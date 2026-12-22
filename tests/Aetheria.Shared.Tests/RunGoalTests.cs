@@ -16,23 +16,10 @@ using Xunit;
 // The demo's goal (aetheria-release, cut boss-gate): the boss zone spawns its faction's boss, and the exit gate opens
 // only when that boss is dead. The boss flies its faction's boss Loadout (cut boss-loadout). Every input is the production one: the demo galaxy, GenerateZone, the Zone death path,
 // and the run save.
-public sealed partial class RunStartTests
+public sealed class RunGoalTests : RegionFixture
 {
-    private ZonePack BossZonePack(Galaxy galaxy, ItemManager items, GalaxyZone zone, bool ambient = true, uint seed = 7)
-    {
-        items.Random = new CultMath.Random(seed);
-        return ZoneGenerator.GenerateZone(items, _zoneSettings, _planetSettings, galaxy, zone, entranceStations: EntranceStationOrder.Any, ambient);
-    }
-
     private Zone ZoneOf(Galaxy galaxy, GalaxyZone zone) =>
         new Zone(_items, _planetSettings, BossZonePack(galaxy, _items, zone), zone, galaxy);
-
-    private static Faction Zhestokost(Galaxy galaxy) => galaxy.Factions.Single(faction => faction.Name == "Zhestokost");
-
-    private ItemManager LoggingItems(List<string> log) =>
-        new ItemManager(1u, _cache, new ProvenanceLedger(), AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"), log.Add);
-
-    private static string HullName(ItemManager items, EntityPack pack) => items.GetData(pack.Hull).Name;
 
     private HullData[] SoldShipHulls() => _cache.GetAll<FactionProductData>()
         .Where(product => product.Manufacturer.IsSet())
@@ -90,14 +77,6 @@ public sealed partial class RunStartTests
         var boss = MakeBossLoadout(BossTestHull(), "Antagonist Boss");
         SetBoss(Zhestokost(galaxy), boss);
         return boss;
-    }
-
-    // What a ship carries, cell by cell, as a Loadout would name it: position, rotation, design, product.
-    private static string[] Cells(ItemManager items, EntityPack pack)
-    {
-        var captured = Loadouts.Capture(items, (Ship) EntitySerializer.Unpack(items, null, pack), "probe");
-        return captured.Slots.OrderBy(slot => slot.Position.x).ThenBy(slot => slot.Position.y)
-            .Select(slot => $"{slot.Position.x},{slot.Position.y},{slot.Rotation},{items.ItemData.Get(slot.Design).Name},{(slot.Product.IsSet() ? items.ItemData.Get(slot.Product).Name : "-")}").ToArray();
     }
 
     private string[] LoadoutCells(Loadout loadout) =>
@@ -566,7 +545,7 @@ public sealed partial class RunStartTests
     [Fact]
     public void Exit_gate_shares_no_point_with_a_wormhole()
     {
-        var gameplay = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var gameplay = TestCatalog.AuthoredGameplaySettings();
         var ratio = gameplay.WormholeDistanceRatio;
         var reach = gameplay.WormholeExitRadius;
         foreach (var seed in DemoSeeds)
@@ -584,7 +563,7 @@ public sealed partial class RunStartTests
     [Fact]
     public void WormholesAreTheZones()
     {
-        var ratio = AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings").WormholeDistanceRatio;
+        var ratio = TestCatalog.AuthoredGameplaySettings().WormholeDistanceRatio;
         Assert.Equal(.75f, ratio);
         foreach (var seed in DemoSeeds)
         {
@@ -755,16 +734,6 @@ public sealed partial class RunStartTests
         Assert.Equal(expected.Random.NextFloat(), next);
     }
 
-    // Everything a generated zone exposes afterwards: the serialized ledger, the roster and the gear of its ships, and
-    // the next draw of the item stream. A faction's generator stream shows in the ships it outfitted, so it is in the pack.
-    private string ZoneFacts(ItemManager items, ZonePack pack)
-    {
-        var options = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
-        var bytes = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(MessagePack.MessagePackSerializer.Serialize(items.Lots, options)));
-        var gear = pack.Entities.Select(entity => $"{HullName(items, entity)}|{(entity.Faction.IsSet() ? entity.Faction.Key.ToString() : "-")}|{(EntitySerializer.Unpack(items, null, entity) is Ship ? string.Join(";", Cells(items, entity)) : "-")}");
-        return $"ledger {bytes} NextLot={items.Lots.NextLot} lots={items.Lots.Lots.Count}\n{string.Join("\n", gear)}\nnext item draw {items.Random.NextFloat():R}";
-    }
-
     // The boss of the named faction, whose Loadout is made unbuildable by unbuild, refuses before anything is minted or drawn: the
     // zone is the zone with no boss in every state it exposes. The faction need not be the zone's nearest.
     private void AssertUnbuildableBossIsAsIfAbsent(string bossFaction, Action<Loadout> unbuild)
@@ -823,7 +792,7 @@ public sealed partial class RunStartTests
         var shipped = Path.Combine(work, "GameData", "Aetheria.cc");
         var mods = Path.Combine(work, "GameData", "Mods");
         Directory.CreateDirectory(mods);
-        File.Copy(Path.Combine(FindRepoRoot(), "GameData", "Aetheria.cc"), shipped);
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), shipped);
         ShipFixture.WritePackage(mods, id, "Removed Boss Hull");
         var installed = TestCatalog.Resolve(shipped, mods, Directory.CreateDirectory(Path.Combine(work, "installed")).FullName);
         Assert.NotEqual(shipped, installed);

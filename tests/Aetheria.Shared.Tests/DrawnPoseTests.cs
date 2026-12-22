@@ -33,15 +33,14 @@ public sealed class DrawnPoseTests : IDisposable
     // The sun's rail is parentless and off-centre, the shape ZoneGenerator gives a cluster root (FixedPosition = cluster centre).
     private static readonly float2 SunCentre = new float2(700f, -300f);
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-drawnpose-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-drawnpose-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public DrawnPoseTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private sealed class World
@@ -84,13 +83,12 @@ public sealed class DrawnPoseTests : IDisposable
         _caches.Add(cache);
         var ledger = new ProvenanceLedger();
         ledger.Lots[1] = new Lot { Origin = new Attributed(), Quality = 1 };
-        var items = new ItemManager(1u, cache, ledger, new GameplaySettings
+        var items = new ItemManager(1u, cache, ledger, TestCatalog.TestSettings(s =>
         {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp(),
-            ShipLayerHeight = ShipLayerHeight, OrbitalLayerHeight = OrbitalLayerHeight, FloaterLayerHeight = FloaterLayerHeight
-        }, _ => { });
+            s.ShipLayerHeight = ShipLayerHeight;
+            s.OrbitalLayerHeight = OrbitalLayerHeight;
+            s.FloaterLayerHeight = FloaterLayerHeight;
+        }), _ => { });
 
         CultRecordKey Orbit(CultRecordKey parent, float distance, float phase, float2 fixedPosition = default)
         {
@@ -572,7 +570,7 @@ public sealed class DrawnPoseTests : IDisposable
     [Fact]
     public void TheRendererAndTheReticleReadTheOneRockHeight()
     {
-        var root = RunStartTests.FindRepoRoot();
+        var root = TestCatalog.FindRepoRoot();
         string Source(string path) => File.ReadAllText(Path.Combine(root, path));
         var renderer = Source("Assets/Scripts/Zone Display/ZoneRenderer.cs");
         var manager = Source("Assets/Scripts/Gameplay/ActionGameManager.cs");

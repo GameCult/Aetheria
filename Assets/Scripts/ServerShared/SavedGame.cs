@@ -200,18 +200,68 @@ public static class RunSave
     private static void RequireLayouts(CultCache cache, SavedGame game)
     {
         var moved = new SortedSet<string>(StringComparer.Ordinal);
+        bool Fits(Shape interiorCells, IReadOnlyList<HardpointData> hardpoints, int2 position, EquippableItem item)
+        {
+            if (item == null || !item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData design))
+                return true;
+            if (design.HardpointType == HardpointType.Hull) return true;
+            return design.HardpointType == HardpointType.Tool
+                ? design.Shape.Coordinates.All(cell => interiorCells[position + design.Shape.Rotate(cell, item.Rotation)])
+                : hardpoints != null && hardpoints.Any(hardpoint => hardpoint.TakesAt(design, position - hardpoint.Position));
+        }
         void Check(EntityPack pack)
         {
-            if (pack.Hull.Data.Key.IsSet() && cache.Get<ItemData>(pack.Hull.Data.Key) is HullData hull)
-                foreach (var (position, item) in pack.Equipment.Concat(pack.CargoBays).Concat(pack.DockingBays))
+            if (pack.Hull != null && pack.Hull.Data.Key.IsSet() && cache.Get<ItemData>(pack.Hull.Data.Key) is HullData hull)
+            {
+                HullPartData FindPart(string partId) =>
+                    hull.Parts?.FirstOrDefault(p => p != null && string.Equals(p.Id, partId, StringComparison.Ordinal));
+                bool CheckBays((int2 position, EquippableItem item)[] bays, string[] partIds)
                 {
-                    if (!item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData design)) continue;
-                    var fits = design.HardpointType == HardpointType.Tool
-                        ? design.Shape.Coordinates.All(cell => hull.InteriorCells[position + design.Shape.Rotate(cell, item.Rotation)])
-                        : hull.Hardpoints.Any(hardpoint => hardpoint.TakesAt(design, position - hardpoint.Position));
-                    if (!fits) moved.Add(hull.Name);
+                    if (bays == null) return true;
+                    for (var i = 0; i < bays.Length; i++)
+                    {
+                        var (position, item) = bays[i];
+                        if (item == null || !item.Data.Key.IsSet() || !(cache.Get<ItemData>(item.Data.Key) is EquippableItemData))
+                            continue;
+                        var partId = partIds != null && i < partIds.Length ? partIds[i] : null;
+                        if (string.IsNullOrEmpty(partId))
+                        {
+                            if (!Fits(hull.InteriorCells, hull.Hardpoints, position, item)) return false;
+                        }
+                        else
+                        {
+                            var part = FindPart(partId);
+                            if (part == null) return false;
+                            if (!Fits((part.Shape ?? new Shape()).Shrink(), part.Hardpoints, position, item)) return false;
+                        }
+                    }
+                    return true;
                 }
-            foreach (var child in pack.Children) Check(child);
+
+                if (pack.Equipment != null)
+                    foreach (var (position, item) in pack.Equipment)
+                        if (!Fits(hull.InteriorCells, hull.Hardpoints, position, item)) moved.Add(hull.Name);
+                if (pack.PartStates != null)
+                    foreach (var partPack in pack.PartStates)
+                    {
+                        if (partPack == null || partPack.Equipment == null || partPack.Equipment.Length == 0) continue;
+                        var part = FindPart(partPack.Id);
+                        if (part == null)
+                        {
+                            if (partPack.Equipment.Any(e => e.item != null && e.item.Data.Key.IsSet() &&
+                                cache.Get<ItemData>(e.item.Data.Key) is EquippableItemData d && d.HardpointType != HardpointType.Hull))
+                                moved.Add(hull.Name);
+                            continue;
+                        }
+                        var partInterior = (part.Shape ?? new Shape()).Shrink();
+                        foreach (var (position, item) in partPack.Equipment)
+                            if (!Fits(partInterior, part.Hardpoints, position, item)) moved.Add(hull.Name);
+                    }
+                if (!CheckBays(pack.CargoBays, pack.CargoBayParts) || !CheckBays(pack.DockingBays, pack.DockingBayParts))
+                    moved.Add(hull.Name);
+            }
+            if (pack.Children != null)
+                foreach (var child in pack.Children) Check(child);
         }
         foreach (var zoneRef in game.Zones ?? Array.Empty<CultRecordRef<SavedZone>>())
             foreach (var pack in cache.Get(zoneRef).Contents?.Entities ?? new List<EntityPack>())
@@ -256,15 +306,16 @@ public static class RunSave
         });
     }
 
-    // Removes every run record (SavedGame, SavedZone, OrbitData, BodyData, ProvenanceLedger) in one Commit.
+    // Removes every run record (SavedGame, SavedZone, OrbitData, BodyData, ProvenanceLedger, HaulOrderData) in one Commit.
     public static void Clear(CultCache cache) => Remove(cache, Records(cache));
 
     // A new run replaces the saved one only once it has started: start runs with the saved run still in the store.
-    // When it returns a value, the saved run's records go. When it returns null or throws, the records it wrote go and
-    // the saved run stays as it was.
+    // When it returns a value, the saved run's untouched records go (while any deterministic key overwritten by the new
+    // run, such as a scenario HaulOrderData, stays). When it returns null or throws, the records it wrote go and any
+    // saved records it overwrote are restored.
     public static T Replace<T>(CultCache cache, Func<T> start) where T : class
     {
-        var saved = Records(cache);
+        var saved = Snapshot(cache);
         T started = null;
         try
         {
@@ -272,7 +323,19 @@ public static class RunSave
         }
         finally
         {
-            Remove(cache, started != null ? saved : Records(cache).Except(saved).ToArray());
+            if (started != null)
+            {
+                var current = Snapshot(cache);
+                var stale = saved.Values
+                    .Where(entry => current.TryGetValue(entry.Key, out var live) && ReferenceEquals(live.Document, entry.Document))
+                    .Select(entry => entry.Key)
+                    .ToArray();
+                Remove(cache, stale);
+            }
+            else
+            {
+                Rollback(cache, saved);
+            }
         }
         return started;
     }
@@ -282,7 +345,7 @@ public static class RunSave
     // value and the Simulation that discards what start wrote come back; the saved run's records are never removed.
     public static (T started, Simulation simulation) Beside<T>(CultCache cache, Func<T> start) where T : class
     {
-        var saved = Records(cache);
+        var saved = Snapshot(cache);
         T started = null;
         try
         {
@@ -290,26 +353,61 @@ public static class RunSave
         }
         finally
         {
-            if (started == null) Remove(cache, Records(cache).Except(saved).ToArray());
+            if (started == null) Rollback(cache, saved);
         }
         return started == null ? (null, null) : (started, new Simulation(saved));
     }
 
-    // The run-record keys stored when a simulation began: everything else in the run store is the simulation's.
+    // The run-record snapshot captured when a simulation began: everything else in the run store is the simulation's.
     public sealed class Simulation
     {
-        private readonly CultRecordKey[] _saved;
+        private readonly Dictionary<CultRecordKey, SavedRecord> _saved;
 
-        internal Simulation(CultRecordKey[] saved) => _saved = saved;
+        internal Simulation(Dictionary<CultRecordKey, SavedRecord> saved) => _saved = saved;
 
-        public void Discard(CultCache cache) => Remove(cache, Records(cache).Except(_saved).ToArray());
+        public void Discard(CultCache cache) => Rollback(cache, _saved);
     }
+
+    internal readonly struct SavedRecord
+    {
+        public readonly CultRecordKey Key;
+        public readonly Type Type;
+        public readonly object Document;
+
+        public SavedRecord(CultRecordKey key, Type type, object document)
+        {
+            Key = key;
+            Type = type;
+            Document = document;
+        }
+    }
+
+    private static Dictionary<CultRecordKey, SavedRecord> Snapshot(CultCache cache) =>
+        cache.AllStoredDocuments
+            .Where(stored => IsRunRecord(stored.Descriptor.DocumentType))
+            .ToDictionary(
+                stored => stored.Key,
+                stored => new SavedRecord(stored.Key, stored.Descriptor.DocumentType, stored.Document));
 
     private static CultRecordKey[] Records(CultCache cache) =>
         cache.AllStoredDocuments
             .Where(stored => IsRunRecord(stored.Descriptor.DocumentType))
             .Select(stored => stored.Key)
             .ToArray();
+
+    private static void Rollback(CultCache cache, Dictionary<CultRecordKey, SavedRecord> saved)
+    {
+        var current = Snapshot(cache);
+        var added = current.Keys.Where(key => !saved.ContainsKey(key)).ToArray();
+        var overwritten = saved.Values
+            .Where(entry => !current.TryGetValue(entry.Key, out var live) || !ReferenceEquals(live.Document, entry.Document))
+            .ToArray();
+        cache.Commit(batch =>
+        {
+            foreach (var key in added) batch.Remove(key);
+            foreach (var entry in overwritten) batch.Upsert(entry.Type, entry.Document, entry.Key);
+        });
+    }
 
     private static void Remove(CultCache cache, CultRecordKey[] records) =>
         cache.Commit(batch =>

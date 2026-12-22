@@ -1,0 +1,594 @@
+﻿{
+    "version":  1,
+    "cues":  {
+                 "WeaponFireLaserPulse":  {
+                                              "patch":  "sfxr/laser.aqua",
+                                              "trim":  0.72,
+                                              "duration":  0.35,
+                                              "polyphony":  4
+                                          },
+                 "WeaponFireRailgun":  {
+                                           "patch":  "808/kick.aqua",
+                                           "trim":  0.85,
+                                           "duration":  0.45,
+                                           "polyphony":  3
+                                       },
+                 "WeaponFireAutocannon":  {
+                                              "patch":  "808/snare.aqua",
+                                              "trim":  0.65,
+                                              "duration":  0.25,
+                                              "polyphony":  4
+                                          },
+                 "WeaponFireLightningArc":  {
+                                                "patch":  "wobble-bass/neuro.aqua",
+                                                "trim":  0.6,
+                                                "duration":  0.35,
+                                                "polyphony":  3
+                                            },
+                 "WeaponFireParticleJet":  {
+                                               "patch":  "wobble-bass/growl.aqua",
+                                               "trim":  0.6,
+                                               "duration":  0.35,
+                                               "polyphony":  3
+                                           },
+                 "WeaponFireMissile":  {
+                                           "patch":  "sfxr/jump.aqua",
+                                           "trim":  0.7,
+                                           "duration":  0.4,
+                                           "polyphony":  3
+                                       },
+                 "WeaponFireMicroMissile":  {
+                                                "patch":  "bfxr/portal-chirp.aqua",
+                                                "trim":  0.55,
+                                                "duration":  0.28,
+                                                "polyphony":  4
+                                            },
+                 "WeaponFireSplitMissile":  {
+                                                "patch":  "sfxr/jump.aqua",
+                                                "trim":  0.75,
+                                                "duration":  0.42,
+                                                "polyphony":  3
+                                            },
+                 "WeaponLayMine":  {
+                                       "patch":  "808/tom.aqua",
+                                       "trim":  0.7,
+                                       "duration":  0.35,
+                                       "polyphony":  2
+                                   },
+                 "WeaponChargeStart":  {
+                                           "patch":  "bfxr/ui-bloom.aqua",
+                                           "trim":  0.5,
+                                           "duration":  0.4,
+                                           "polyphony":  2
+                                       },
+                 "WeaponChargeReady":  {
+                                           "patch":  "fm-bell/chime.aqua",
+                                           "trim":  0.65,
+                                           "duration":  0.4,
+                                           "polyphony":  2
+                                       },
+                 "WeaponChargeFailed":  {
+                                            "patch":  "sfxr/hit.aqua",
+                                            "trim":  0.55,
+                                            "duration":  0.25,
+                                            "polyphony":  2
+                                        },
+                 "WeaponBeamStart":  {
+                                         "patch":  "wobble-bass/yoy.aqua",
+                                         "trim":  0.55,
+                                         "duration":  0.35,
+                                         "polyphony":  2
+                                     },
+                 "WeaponReloadStart":  {
+                                           "patch":  "808/hat.aqua",
+                                           "trim":  0.55,
+                                           "duration":  0.2,
+                                           "polyphony":  2
+                                       },
+                 "WeaponReloadComplete":  {
+                                              "patch":  "808/cowbell.aqua",
+                                              "trim":  0.6,
+                                              "duration":  0.25,
+                                              "polyphony":  2
+                                          },
+                 "WeaponCooldownReady":  {
+                                             "patch":  "bfxr/coin-spark.aqua",
+                                             "trim":  0.45,
+                                             "duration":  0.25,
+                                             "polyphony":  2
+                                         },
+                 "ImpactHitscan":  {
+                                       "patch":  "sfxr/hit.aqua",
+                                       "trim":  0.65,
+                                       "duration":  0.25,
+                                       "polyphony":  4
+                                   },
+                 "ImpactProjectile":  {
+                                          "patch":  "808/clap.aqua",
+                                          "trim":  0.7,
+                                          "duration":  0.28,
+                                          "polyphony":  4
+                                      },
+                 "ImpactBlast":  {
+                                     "patch":  "sfxr/explosion.aqua",
+                                     "trim":  0.85,
+                                     "duration":  0.75,
+                                     "polyphony":  3
+                                 },
+                 "MineDetonate":  {
+                                      "patch":  "sfxr/explosion.aqua",
+                                      "trim":  0.9,
+                                      "duration":  0.85,
+                                      "polyphony":  3
+                                  },
+                 "ShieldAbsorb":  {
+                                      "patch":  "bfxr/shield-pop.aqua",
+                                      "trim":  0.7,
+                                      "duration":  0.35,
+                                      "polyphony":  4
+                                  },
+                 "ShieldBreak":  {
+                                     "patch":  "sfxr/explosion.aqua",
+                                     "trim":  0.8,
+                                     "duration":  0.65,
+                                     "polyphony":  2
+                                 },
+                 "ShieldRestore":  {
+                                       "patch":  "sfxr/powerup.aqua",
+                                       "trim":  0.65,
+                                       "duration":  0.5,
+                                       "polyphony":  2
+                                   },
+                 "ShieldToggleOn":  {
+                                        "patch":  "bfxr/ui-bloom.aqua",
+                                        "trim":  0.6,
+                                        "duration":  0.3,
+                                        "polyphony":  2
+                                    },
+                 "ShieldToggleOff":  {
+                                         "patch":  "808/tom.aqua",
+                                         "trim":  0.55,
+                                         "duration":  0.25,
+                                         "polyphony":  2
+                                     },
+                 "ShieldToggleFail":  {
+                                          "patch":  "sfxr/hit.aqua",
+                                          "trim":  0.55,
+                                          "duration":  0.25,
+                                          "polyphony":  2
+                                      },
+                 "ArmorHitOuter":  {
+                                       "patch":  "sfxr/hit.aqua",
+                                       "trim":  0.75,
+                                       "duration":  0.3,
+                                       "polyphony":  4
+                                   },
+                 "ArmorHitInner":  {
+                                       "patch":  "808/kick.aqua",
+                                       "trim":  0.8,
+                                       "duration":  0.35,
+                                       "polyphony":  4
+                                   },
+                 "ArmorHitPetal":  {
+                                       "patch":  "808/clap.aqua",
+                                       "trim":  0.7,
+                                       "duration":  0.28,
+                                       "polyphony":  4
+                                   },
+                 "ArmorDepleted":  {
+                                       "patch":  "fm-bell/gong.aqua",
+                                       "trim":  0.75,
+                                       "duration":  0.65,
+                                       "polyphony":  2
+                                   },
+                 "ItemDamaged":  {
+                                     "patch":  "sfxr/hit.aqua",
+                                     "trim":  0.65,
+                                     "duration":  0.28,
+                                     "polyphony":  3
+                                 },
+                 "ItemDestroyed":  {
+                                       "patch":  "sfxr/explosion.aqua",
+                                       "trim":  0.75,
+                                       "duration":  0.6,
+                                       "polyphony":  2
+                                   },
+                 "WeaponDestroyed":  {
+                                         "patch":  "sfxr/explosion.aqua",
+                                         "trim":  0.8,
+                                         "duration":  0.65,
+                                         "polyphony":  2
+                                     },
+                 "ShipDestroyed":  {
+                                       "patch":  "sfxr/explosion.aqua",
+                                       "trim":  0.95,
+                                       "duration":  0.95,
+                                       "polyphony":  2
+                                   },
+                 "DockSuccess":  {
+                                     "patch":  "fm-bell/chime.aqua",
+                                     "trim":  0.7,
+                                     "duration":  0.55,
+                                     "polyphony":  2
+                                 },
+                 "DockFail":  {
+                                  "patch":  "sfxr/hit.aqua",
+                                  "trim":  0.6,
+                                  "duration":  0.28,
+                                  "polyphony":  2
+                              },
+                 "UndockSuccess":  {
+                                       "patch":  "bfxr/portal-chirp.aqua",
+                                       "trim":  0.65,
+                                       "duration":  0.45,
+                                       "polyphony":  2
+                                   },
+                 "UndockFail":  {
+                                    "patch":  "sfxr/hit.aqua",
+                                    "trim":  0.6,
+                                    "duration":  0.28,
+                                    "polyphony":  2
+                                },
+                 "WormholeEnter":  {
+                                       "patch":  "bfxr/portal-chirp.aqua",
+                                       "trim":  0.8,
+                                       "duration":  0.7,
+                                       "polyphony":  2
+                                   },
+                 "WormholeExit":  {
+                                      "patch":  "bfxr/ui-bloom.aqua",
+                                      "trim":  0.8,
+                                      "duration":  0.65,
+                                      "polyphony":  2
+                                  },
+                 "JumpGateLocked":  {
+                                        "patch":  "808/cowbell.aqua",
+                                        "trim":  0.6,
+                                        "duration":  0.3,
+                                        "polyphony":  2
+                                    },
+                 "JumpGateInteractFail":  {
+                                              "patch":  "sfxr/hit.aqua",
+                                              "trim":  0.6,
+                                              "duration":  0.28,
+                                              "polyphony":  2
+                                          },
+                 "TractorGrabStart":  {
+                                          "patch":  "bfxr/ui-bloom.aqua",
+                                          "trim":  0.55,
+                                          "duration":  0.3,
+                                          "polyphony":  2
+                                      },
+                 "TractorGrabComplete":  {
+                                             "patch":  "sfxr/pickup.aqua",
+                                             "trim":  0.65,
+                                             "duration":  0.35,
+                                             "polyphony":  2
+                                         },
+                 "PickupCollected":  {
+                                         "patch":  "sfxr/pickup.aqua",
+                                         "trim":  0.65,
+                                         "duration":  0.35,
+                                         "polyphony":  3
+                                     },
+                 "CargoTransferComplete":  {
+                                               "patch":  "fm-bell/coin.aqua",
+                                               "trim":  0.6,
+                                               "duration":  0.35,
+                                               "polyphony":  2
+                                           },
+                 "MiningRockHit":  {
+                                       "patch":  "808/tom.aqua",
+                                       "trim":  0.65,
+                                       "duration":  0.28,
+                                       "polyphony":  4
+                                   },
+                 "OreExtracted":  {
+                                      "patch":  "bfxr/coin-spark.aqua",
+                                      "trim":  0.65,
+                                      "duration":  0.35,
+                                      "polyphony":  3
+                                  },
+                 "HullCollision":  {
+                                       "patch":  "808/kick.aqua",
+                                       "trim":  0.8,
+                                       "duration":  0.4,
+                                       "polyphony":  3
+                                   },
+                 "ContactDetected":  {
+                                         "patch":  "sfxr/blip.aqua",
+                                         "trim":  0.5,
+                                         "duration":  0.22,
+                                         "polyphony":  2
+                                     },
+                 "RadarPingStart":  {
+                                        "patch":  "fm-bell/bell.aqua",
+                                        "trim":  0.55,
+                                        "duration":  0.45,
+                                        "polyphony":  2
+                                    },
+                 "RadarPingReturn":  {
+                                         "patch":  "fm-bell/chime.aqua",
+                                         "trim":  0.6,
+                                         "duration":  0.45,
+                                         "polyphony":  2
+                                     },
+                 "LockOnBegin":  {
+                                     "patch":  "sfxr/blip.aqua",
+                                     "trim":  0.55,
+                                     "duration":  0.22,
+                                     "polyphony":  2
+                                 },
+                 "LockOnAcquired":  {
+                                        "patch":  "fm-bell/bell.aqua",
+                                        "trim":  0.7,
+                                        "duration":  0.4,
+                                        "polyphony":  2
+                                    },
+                 "LockOnLost":  {
+                                    "patch":  "808/hat.aqua",
+                                    "trim":  0.5,
+                                    "duration":  0.2,
+                                    "polyphony":  2
+                                },
+                 "IncomingSearchPaint":  {
+                                             "patch":  "sfxr/blip.aqua",
+                                             "trim":  0.55,
+                                             "duration":  0.22,
+                                             "polyphony":  2
+                                         },
+                 "IncomingLockWarning":  {
+                                             "patch":  "808/cowbell.aqua",
+                                             "trim":  0.75,
+                                             "duration":  0.35,
+                                             "polyphony":  2
+                                         },
+                 "IncomingScanAlert":  {
+                                           "patch":  "bfxr/portal-chirp.aqua",
+                                           "trim":  0.6,
+                                           "duration":  0.3,
+                                           "polyphony":  2
+                                       },
+                 "OverheatWarning":  {
+                                         "patch":  "808/cowbell.aqua",
+                                         "trim":  0.75,
+                                         "duration":  0.35,
+                                         "polyphony":  2
+                                     },
+                 "ItemOverheatShutdown":  {
+                                              "patch":  "wobble-bass/growl.aqua",
+                                              "trim":  0.7,
+                                              "duration":  0.45,
+                                              "polyphony":  2
+                                          },
+                 "ThermalRecovery":  {
+                                         "patch":  "sfxr/powerup.aqua",
+                                         "trim":  0.55,
+                                         "duration":  0.38,
+                                         "polyphony":  2
+                                     },
+                 "PowerBrownout":  {
+                                       "patch":  "wobble-bass/talker.aqua",
+                                       "trim":  0.65,
+                                       "duration":  0.45,
+                                       "polyphony":  2
+                                   },
+                 "PowerRestored":  {
+                                       "patch":  "sfxr/powerup.aqua",
+                                       "trim":  0.6,
+                                       "duration":  0.4,
+                                       "polyphony":  2
+                                   },
+                 "CapacitorLow":  {
+                                      "patch":  "sfxr/blip.aqua",
+                                      "trim":  0.55,
+                                      "duration":  0.22,
+                                      "polyphony":  2
+                                  },
+                 "ConsumableActivated":  {
+                                             "patch":  "sfxr/powerup.aqua",
+                                             "trim":  0.65,
+                                             "duration":  0.4,
+                                             "polyphony":  2
+                                         },
+                 "RunStart":  {
+                                  "patch":  "fm-bell/gong.aqua",
+                                  "trim":  0.7,
+                                  "duration":  0.7,
+                                  "polyphony":  1
+                              },
+                 "RunVictory":  {
+                                    "patch":  "fm-bell/chime.aqua",
+                                    "trim":  0.75,
+                                    "duration":  0.7,
+                                    "polyphony":  1
+                                },
+                 "RunDefeat":  {
+                                   "patch":  "fm-bell/gong.aqua",
+                                   "trim":  0.8,
+                                   "duration":  0.85,
+                                   "polyphony":  1
+                               },
+                 "ObjectiveComplete":  {
+                                           "patch":  "bfxr/coin-spark.aqua",
+                                           "trim":  0.7,
+                                           "duration":  0.45,
+                                           "polyphony":  2
+                                       },
+                 "TacticalViewEnter":  {
+                                           "patch":  "bfxr/ui-bloom.aqua",
+                                           "trim":  0.45,
+                                           "duration":  0.25,
+                                           "polyphony":  2
+                                       },
+                 "TacticalViewExit":  {
+                                          "patch":  "sfxr/blip.aqua",
+                                          "trim":  0.45,
+                                          "duration":  0.2,
+                                          "polyphony":  2
+                                      },
+                 "UiHover":  {
+                                 "patch":  "808/hat.aqua",
+                                 "trim":  0.28,
+                                 "duration":  0.12,
+                                 "polyphony":  3
+                             },
+                 "UiClick":  {
+                                 "patch":  "sfxr/blip.aqua",
+                                 "trim":  0.48,
+                                 "duration":  0.16,
+                                 "polyphony":  3
+                             },
+                 "UiToggleOn":  {
+                                    "patch":  "bfxr/coin-spark.aqua",
+                                    "trim":  0.45,
+                                    "duration":  0.2,
+                                    "polyphony":  2
+                                },
+                 "UiToggleOff":  {
+                                     "patch":  "808/hat.aqua",
+                                     "trim":  0.4,
+                                     "duration":  0.16,
+                                     "polyphony":  2
+                                 },
+                 "UiSliderTick":  {
+                                      "patch":  "sfxr/blip.aqua",
+                                      "trim":  0.35,
+                                      "duration":  0.14,
+                                      "polyphony":  3
+                                  },
+                 "UiIncrement":  {
+                                     "patch":  "sfxr/blip.aqua",
+                                     "trim":  0.42,
+                                     "duration":  0.16,
+                                     "polyphony":  2
+                                 },
+                 "UiMenuOpen":  {
+                                    "patch":  "bfxr/ui-bloom.aqua",
+                                    "trim":  0.45,
+                                    "duration":  0.26,
+                                    "polyphony":  2
+                                },
+                 "UiMenuClose":  {
+                                     "patch":  "808/tom.aqua",
+                                     "trim":  0.4,
+                                     "duration":  0.2,
+                                     "polyphony":  2
+                                 },
+                 "UiTabSwitch":  {
+                                     "patch":  "sfxr/blip.aqua",
+                                     "trim":  0.42,
+                                     "duration":  0.18,
+                                     "polyphony":  2
+                                 },
+                 "UiConfirmAccept":  {
+                                         "patch":  "bfxr/coin-spark.aqua",
+                                         "trim":  0.55,
+                                         "duration":  0.25,
+                                         "polyphony":  2
+                                     },
+                 "UiConfirmCancel":  {
+                                         "patch":  "808/tom.aqua",
+                                         "trim":  0.45,
+                                         "duration":  0.2,
+                                         "polyphony":  2
+                                     },
+                 "InventoryPickup":  {
+                                         "patch":  "sfxr/pickup.aqua",
+                                         "trim":  0.45,
+                                         "duration":  0.22,
+                                         "polyphony":  2
+                                     },
+                 "InventoryEquip":  {
+                                        "patch":  "808/cowbell.aqua",
+                                        "trim":  0.5,
+                                        "duration":  0.24,
+                                        "polyphony":  2
+                                    },
+                 "InventoryUnequip":  {
+                                          "patch":  "808/hat.aqua",
+                                          "trim":  0.45,
+                                          "duration":  0.2,
+                                          "polyphony":  2
+                                      },
+                 "InventoryDrop":  {
+                                       "patch":  "808/tom.aqua",
+                                       "trim":  0.5,
+                                       "duration":  0.22,
+                                       "polyphony":  2
+                                   },
+                 "InventoryInvalidDrop":  {
+                                              "patch":  "sfxr/hit.aqua",
+                                              "trim":  0.5,
+                                              "duration":  0.22,
+                                              "polyphony":  2
+                                          },
+                 "StationBuy":  {
+                                    "patch":  "fm-bell/coin.aqua",
+                                    "trim":  0.6,
+                                    "duration":  0.35,
+                                    "polyphony":  2
+                                },
+                 "StationSell":  {
+                                     "patch":  "bfxr/coin-spark.aqua",
+                                     "trim":  0.6,
+                                     "duration":  0.35,
+                                     "polyphony":  2
+                                 },
+                 "StationSellOre":  {
+                                        "patch":  "fm-bell/coin.aqua",
+                                        "trim":  0.65,
+                                        "duration":  0.4,
+                                        "polyphony":  2
+                                    },
+                 "StationRepair":  {
+                                       "patch":  "sfxr/powerup.aqua",
+                                       "trim":  0.6,
+                                       "duration":  0.45,
+                                       "polyphony":  2
+                                   },
+                 "StationTransactionFail":  {
+                                                "patch":  "sfxr/hit.aqua",
+                                                "trim":  0.55,
+                                                "duration":  0.25,
+                                                "polyphony":  2
+                                            }
+             },
+    "continuous":  {
+                       "Thruster":  {
+                                        "patch":  "thruster/thruster.dsp",
+                                        "trim":  0.45,
+                                        "controlPath":  "/thruster/rpm",
+                                        "minControl":  300,
+                                        "maxControl":  5400
+                                    },
+                       "Rcs":  {
+                                   "patch":  "thruster/thruster.dsp",
+                                   "trim":  0.22,
+                                   "controlPath":  "/thruster/rpm",
+                                   "minControl":  900,
+                                   "maxControl":  3200
+                               },
+                       "Warp":  {
+                                    "patch":  "continuous/warp.dsp",
+                                    "trim":  0.35,
+                                    "controlPath":  "/warp/intensity",
+                                    "minControl":  0,
+                                    "maxControl":  1
+                                },
+                       "Mining":  {
+                                      "patch":  "continuous/mining.dsp",
+                                      "trim":  0.3,
+                                      "controlPath":  "/mining/intensity",
+                                      "minControl":  0,
+                                      "maxControl":  1
+                                  },
+                       "Tractor":  {
+                                       "patch":  "continuous/tractor.dsp",
+                                       "trim":  0.28,
+                                       "controlPath":  "/tractor/intensity",
+                                       "minControl":  0,
+                                       "maxControl":  1
+                                   }
+                   }
+}

@@ -8,6 +8,8 @@
     <CultMathRoot Condition="'$(CultMathRoot)' == ''">$(CultLibRoot)</CultMathRoot>
     <!-- CultMath: cultmath-unity-v0.5.1 in Packages/manifest.json. -->
     <CultMathRevision>f1edfa458dd8e7e107214e9d9884254359475b8c</CultMathRevision>
+    <AquaSynthRoot Condition="'$(AquaSynthRoot)' == '' and '$(AQUASYNTH_ROOT)' != ''">$(AQUASYNTH_ROOT)</AquaSynthRoot>
+    <AquaSynthRoot Condition="'$(AquaSynthRoot)' == ''">$(MSBuildThisFileDirectory)..\AquaSynth</AquaSynthRoot>
     <GitExecutable Condition="'$(GitExecutable)' == '' and Exists('C:\Program Files\Git\cmd\git.exe')">C:\Program Files\Git\cmd\git.exe</GitExecutable>
     <GitExecutable Condition="'$(GitExecutable)' == ''">git</GitExecutable>
   </PropertyGroup>

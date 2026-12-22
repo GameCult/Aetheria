@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Threading.Tasks;
 using GameCult.Caching;
 using Xunit;
 
@@ -68,7 +69,7 @@ public sealed class TestCatalogTests : IDisposable
         // under GameData/Mods, the layout TestCatalog.Repo resolves from.
         var root = Path.Combine(_directory.Path, "repo");
         Directory.CreateDirectory(Path.Combine(root, "GameData"));
-        File.Copy(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Aetheria.cc"), Path.Combine(root, "GameData", "Aetheria.cc"));
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), Path.Combine(root, "GameData", "Aetheria.cc"));
         ShipFixture.WritePackage(Path.Combine(root, "GameData", "Mods"), "mod.skiff", hullName: "FixtureSkiff");
 
         var catalog = TestCatalog.ForRepo(root);
@@ -92,5 +93,16 @@ public sealed class TestCatalogTests : IDisposable
         Assert.Contains("mod.lost", error.Message);
         Assert.Contains("ship.cc", error.Message);
         Assert.DoesNotContain("mod.good", error.Message);
+    }
+
+    [Fact]
+    public async Task ConcurrentAuthoredSettingsReadsRecordUnplacedWithoutRacing()
+    {
+        var authored = AuthoredSettings.Load(TestCatalog.FindRepoRoot());
+        await Task.WhenAll(Enumerable.Range(0, 16)
+            .Select(_ => Task.Run(() => authored.Read<PlanetSettings>("GameplaySettings"))));
+
+        Assert.NotEmpty(authored.Unplaced);
+        Assert.Equal(authored.Unplaced.Count, authored.Unplaced.Distinct().Count());
     }
 }

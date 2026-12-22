@@ -24,9 +24,15 @@ public class ConfirmationDialog : PropertiesPanel
 
     private Action _onCancel;
     private Action _onConfirm;
+    private bool _initialized;
+    private bool _shown;
 
-    private void Start()
+    public void EnsureInitialized()
     {
+        if (_initialized) return;
+        _initialized = true;
+        UiSfxBinder.AttachControl(Cancel, clickCue: SfxCue.UiConfirmCancel, hoverCue: SfxCue.UiHover, bindButtonClick: true);
+        UiSfxBinder.AttachControl(Confirm, clickCue: SfxCue.UiConfirmAccept, hoverCue: SfxCue.UiHover, bindButtonClick: true);
         Cancel.onClick.AddListener(() => End());
         Confirm.onClick.AddListener(() => End(true));
         if (CancelClickCatcher != null)
@@ -40,16 +46,22 @@ public class ConfirmationDialog : PropertiesPanel
             go.SetActive(true);
             go.transform.SetSiblingIndex(Title.transform.GetSiblingIndex() + 1);
         };
-        gameObject.SetActive(false);
+    }
+
+    private void Start()
+    {
+        EnsureInitialized();
+        if (!_shown) gameObject.SetActive(false);
     }
     
     public void End(bool success = false)
     {
-        if(success) _onConfirm?.Invoke();
-        else _onCancel?.Invoke();
+        var callback = success ? _onConfirm : _onCancel;
+        _shown = false;
         CancelClickCatcher?.gameObject.SetActive(false);
         gameObject.SetActive(false);
         ActionGameManager.Instance?.Input.Global.Enable();
+        callback?.Invoke();
     }
 
     public void MoveToCursor()
@@ -59,7 +71,10 @@ public class ConfirmationDialog : PropertiesPanel
 
     public void Show(Action onConfirm = null, Action onCancel = null, string confirmText = "OK", string cancelText = "Cancel")
     {
+        EnsureInitialized();
+        _shown = true;
         gameObject.SetActive(true);
+        SfxHooks.EmitUi(SfxCue.UiConfirmOpen);
         
         _onConfirm = onConfirm;
         Confirm.gameObject.SetActive(onConfirm!=null);

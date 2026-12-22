@@ -9,8 +9,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Cinemachine;
-using Ink;
-using Ink.Runtime;
 using MessagePack;
 using Newtonsoft.Json;
 using TMPro;
@@ -90,6 +88,7 @@ public class ActionGameManager : MonoBehaviour
     public static void SavePlayerSettings()
     {
         var settings = PlayerSettings;
+        SfxRouter.Instance?.ApplySettings(settings.AudioSettings);
         CultCache.Commit(batch => batch.Upsert(settings));
     }
 
@@ -109,8 +108,19 @@ public class ActionGameManager : MonoBehaviour
     // Whether a run is live: a failed start and a finished run both clear the galaxy, and the scene's update paths (this
     // manager's, the renderer's) step and draw nothing without one.
     public static bool RunLive => CurrentGalaxy != null;
-    // The scenario a new run starts from: MainMenu.Launch sets it, and StartGame's new-run branch consumes it once.
-    public static Scenario PendingScenario;
+
+    // Prepared run handoff built off-main-thread by MainMenu before SceneManager.LoadScene("ARPG") and consumed once
+    // by ActionGameManager.Start(). Either Staged (new run) or Saved (Continue) is set, never both.
+    public sealed class PreparedRun
+    {
+        public Galaxy Galaxy;
+        public ItemManager ItemManager;
+        public RunStart.Staged Staged;
+        public SavedGame Saved;
+        public RunSave.Simulation Simulation;
+    }
+
+    public static PreparedRun PendingRun;
 
     public GameSettings Settings;
     //public string StarterShipTemplate = "Longinus";
@@ -205,6 +215,7 @@ public class ActionGameManager : MonoBehaviour
     // Whether the turn axis was last driven by keys; kept while released so the ramp down still applies.
     private bool _turnDigital;
     private TextMeshProUGUI _faceAimMark;
+    private TextMeshProUGUI _targetRockLabel;
     private (HardpointData[] hardpoints, Transform[] barrels, PlaceUIElementWorldspace crosshair)[] _articulationGroups;
     // The outgoing progress indicators on the player's target: one per lock weapon (its Lock, shown only on a hostile target)
     // and one per scanner (its scan Progress, shown on any target: a scan reads no stance).
@@ -268,30 +279,64 @@ public class ActionGameManager : MonoBehaviour
     public DragObject DragObject { get; private set; }
     private Func<DragObject, bool> _endDragCallback;
 
-    private List<Story> _stories = new List<Story>();
+    private bool IsLaunching => MainMenu != null && MainMenu.Launching;
 
     private void OnApplicationQuit()
     {
-        SaveRun();
-        DiscardSimulation();
+        if (!IsLaunching)
+        {
+            SaveRun();
+            DiscardSimulation();
+        }
         SavePlayerSettings();
     }
 
     // The live simulation (Scenario.Saved false), or null while a saved run or nothing is live. Whether the session is
-    // saved is derived from it alone: StartScenario is the only setter and DiscardSimulation the only clearer.
+    // saved is derived from it alone: StartGame consumes the prepared handoff and DiscardLiveSimulation clears it.
     public static RunSave.Simulation Simulation { get; private set; }
 
     // Removes what the simulation wrote to the run store, so the saved run and the next run never see it.
-    private void DiscardSimulation()
+    // Returns true if a live simulation was discarded.
+    public static bool DiscardLiveSimulation()
     {
-        Simulation?.Discard(CultCache);
+        if (Simulation == null) return false;
+        Simulation.Discard(CultCache);
         Simulation = null;
+        return true;
     }
+
+    // Detaches a live simulation whose run-store records were already discarded, leaving Main Menu cleanly in control
+    // if the launch that replaced it later aborts.
+    public void DetachDiscardedSimulation()
+    {
+        _paused = true;
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
+        if (CurrentEntity != null)
+        {
+            UnbindEntity();
+            CurrentEntity = null;
+        }
+        else
+        {
+            DisablePlayerInput();
+        }
+        DockedEntity = null;
+        Zone = null;
+        CurrentGalaxy = null;
+        if (Menu != null) Menu.gameObject.SetActive(false);
+        if (UiRoot != null) UiRoot.SetActive(false);
+        if (MainMenu != null) MainMenu.gameObject.SetActive(true);
+    }
+
+    private void DiscardSimulation() => DiscardLiveSimulation();
 
     // Wormhole arrival and quit save the run; a dead run has no galaxy, so it is not saved, and a simulation never is.
     public void SaveRun()
     {
-        if (Simulation == null && CurrentGalaxy != null)
+        if (IsLaunching) return;
+        if (Simulation == null && CurrentGalaxy != null && Zone != null && (DockedEntity ?? CurrentEntity) != null)
         {
             var (game, zones) = RunSave.Capture(CultCache, CurrentGalaxy, Zone, DockedEntity ?? CurrentEntity,
                 _actionBarSlots.Select(s => s.Save()).ToArray(), Credits);
@@ -299,8 +344,13 @@ public class ActionGameManager : MonoBehaviour
         }
     }
 
+    private ZoneSfxObserver _zoneSfxObserver;
+
     private void OnDisable()
     {
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
         Input.Dispose();
         ConsoleController.ClearCommands();
         EntityInstance.ClearWeaponManagers();
@@ -309,19 +359,27 @@ public class ActionGameManager : MonoBehaviour
     void Start()
     {
         Instance = this;
+        SfxRouter.EnsureInitialized(PlayerSettings.AudioSettings);
         EntityInstance.EffectManagerParent = EffectManagerParent;
         ConsoleController.MessageReceiver = this;
         
-        // A new run mints into an empty ledger; the saved run's stays in the store until the new run has started.
-        // A new run is reseeded by RunStart; Continue's item draws come from the saved run's seed.
-        ItemManager = new ItemManager(
-            CurrentGalaxy == null ? RunStart.NoRunSeed
-                : RunStart.ItemSeed(CurrentGalaxy, PendingScenario != null ? RunStart.ArenaStep : RunStart.ContinueStep),
-            CultCache, PendingScenario != null ? new ProvenanceLedger() : RunSave.Lots(CultCache),
-            Settings.GameplaySettings, Debug.Log);
+        // Adopt the pre-built ItemManager from MainMenu's prepared handoff; keep the NoRunSeed fallback when ARPG.unity
+        // opens directly in Editor with no prepared galaxy.
+        var prepared = PendingRun;
+        PendingRun = null;
+        if (prepared != null)
+        {
+            CurrentGalaxy = prepared.Galaxy;
+            ItemManager = prepared.ItemManager;
+        }
+        else
+        {
+            ItemManager = new ItemManager(
+                RunStart.NoRunSeed,
+                CultCache, RunSave.Lots(CultCache),
+                Settings.GameplaySettings, Debug.Log, modsRoot: ModsPath);
+        }
         ZoneRenderer.ItemManager = ItemManager;
-        
-        // TODO: Process Stories
 
         #region Input Handling
 
@@ -385,7 +443,11 @@ public class ActionGameManager : MonoBehaviour
             if (scroll == 0 || !Flying) return;
             var was = _tactical.Tactical;
             _tactical.Scroll(-Mathf.Sign(scroll));
-            if (_tactical.Tactical != was) EnablePlayerInput();
+            if (_tactical.Tactical != was)
+            {
+                EnablePlayerInput();
+                SfxHooks.EmitUi(_tactical.Tactical ? SfxCue.TacticalViewEnter : SfxCue.TacticalViewExit);
+            }
         });
 
         Bind(Input.Global.ZoneMap, context =>
@@ -404,7 +466,7 @@ public class ActionGameManager : MonoBehaviour
             if (MainMenu.gameObject.activeSelf) return;
             if (CurrentEntity == null)
             {
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.JumpGateInteractFail);
                 Dialog.Clear();
                 Dialog.Title.text = "Can't undock. You dont have a ship!";
                 Dialog.Show();
@@ -429,6 +491,7 @@ public class ActionGameManager : MonoBehaviour
                         // The exit gate leads nowhere: TryWin consults RunGoal and ends the run when the gate is open.
                         if (!TryWin())
                         {
+                            SfxHooks.EmitUi(SfxCue.JumpGateLocked);
                             Dialog.Clear();
                             Dialog.Title.text = $"The exit gate is sealed. {RunGoal.Boss(Zone)?.Name ?? "Its guardian"} holds it shut.";
                             Dialog.Show();
@@ -437,6 +500,7 @@ public class ActionGameManager : MonoBehaviour
                         return;
                     }
                     EnterWormhole(wormhole);
+                    return;
                 }
                 Dock();
             }
@@ -461,11 +525,10 @@ public class ActionGameManager : MonoBehaviour
         });
 
         // The switches and the ping are presses on the entity's command, flipped at the next step.
+        // Outcomes emit through ZoneSfxObserver so simulation remains the single authority.
         Bind(Input.Player.OverrideShutdown, context => CurrentEntity.Command.ToggleOverrideShutdown());
         Bind(Input.Player.Ping, context => CurrentEntity.Command.Ping());
-        // TODO: SFX: Success/Fail
         Bind(Input.Player.ToggleHeatsinks, context => CurrentEntity.Command.ToggleHeatsinks());
-        // TODO: SFX: Success/Fail
         Bind(Input.Player.ToggleShield, context => CurrentEntity.Command.ToggleShield());
 
         // Flips the player's own stance on the current target between hostile and neutral. Going
@@ -479,15 +542,15 @@ public class ActionGameManager : MonoBehaviour
         // The reticle, nearest, next and previous presses each command a verb; the applier chooses through Entity at the
         // next step (mining target-queries cut): the rule lives with the entity, so the player, the test agent and any
         // director pick alike.
-        Bind(Input.Player.TargetReticle, context => CurrentEntity.Command.Verb(TargetVerb.UnderReticle));
-        Bind(Input.Player.TargetNearest, context => CurrentEntity.Command.Verb(TargetVerb.NearestEnemy));
-        Bind(Input.Player.TargetNext, context => CurrentEntity.Command.Verb(TargetVerb.Next));
-        Bind(Input.Player.TargetPrevious, context => CurrentEntity.Command.Verb(TargetVerb.Previous));
+        Bind(Input.Player.TargetReticle, context => { CurrentEntity.Command.Verb(TargetVerb.UnderReticle); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetNearest, context => { CurrentEntity.Command.Verb(TargetVerb.NearestEnemy); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetNext, context => { CurrentEntity.Command.Verb(TargetVerb.Next); SfxHooks.EmitUi(SfxCue.UiClick); });
+        Bind(Input.Player.TargetPrevious, context => { CurrentEntity.Command.Verb(TargetVerb.Previous); SfxHooks.EmitUi(SfxCue.UiClick); });
 
         // Cut 2 (docs/fire-control-cut.md): steps the aim through the target's schematic rows -- every mount this ship
         // has located, empty or not, minus the ones it saw destroyed. Decides nothing: the entity owns the cycle, applied at
         // the next step.
-        Bind(Input.Player.CycleTargetItem, context => CurrentEntity.Command.CycleAim());
+        Bind(Input.Player.CycleTargetItem, context => { CurrentEntity.Command.CycleAim(); SfxHooks.EmitUi(SfxCue.UiClick); });
 
         // The tractor is held while its key is: a press and a release each set it. It is not polled, so a key already down when the
         // flight view returns does nothing until it is pressed again, as with fire; Update releases it while the view is tactical.
@@ -562,7 +625,7 @@ public class ActionGameManager : MonoBehaviour
 
         #endregion
         
-        StartGame();
+        StartGame(prepared);
         
         ConsoleController.AddCommand("revealzones",
             _ =>
@@ -838,9 +901,12 @@ public class ActionGameManager : MonoBehaviour
         };
     }
 
-    // The one way out of a simulation: starts the Terminus run. AL7 puts the pilot pick in front of this call.
+    // The one way out of a simulation: freezes the live simulation and starts the Terminus run. AL7 puts the pilot pick in front of this call.
     public void LeaveSimulation()
     {
+        _paused = true;
+        DisablePlayerInput();
+        if (UiRoot != null) UiRoot.SetActive(false);
         MainMenu.gameObject.SetActive(true); // Launch starts a coroutine on it
         MainMenu.Launch(Scenarios.Terminus);
     }
@@ -871,6 +937,9 @@ public class ActionGameManager : MonoBehaviour
         }
         
         ZoneRenderer.LoadZone(Zone);
+
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = new ZoneSfxObserver(Zone, SfxHooks.LiveSink, () => CurrentEntity, entity => DrawsAt(entity) || entity == CurrentEntity);
         
         if (CurrentEntity != null)
         {
@@ -881,6 +950,7 @@ public class ActionGameManager : MonoBehaviour
 
     private void ToggleFullscreenMenu(GameObject menu)
     {
+        if (IsLaunching) return;
         if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null && EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null) return;
         if (CurrentEntity == null) return;
         if (menu.activeSelf)
@@ -888,6 +958,7 @@ public class ActionGameManager : MonoBehaviour
             _paused = false;
             menu.SetActive(false);
             UiRoot.SetActive(true);
+            SfxHooks.EmitUi(SfxCue.UiMenuClose);
             if (!_menuShown)
             {
                 EnablePlayerInput();
@@ -900,6 +971,7 @@ public class ActionGameManager : MonoBehaviour
             _paused = true;
             menu.SetActive(true);
             UiRoot.SetActive(false);
+            SfxHooks.EmitUi(SfxCue.UiMenuOpen);
             _menuShown = Menu.gameObject.activeSelf;
             if (!_menuShown) DisablePlayerInput();
         }
@@ -927,73 +999,45 @@ public class ActionGameManager : MonoBehaviour
         GameplayUI.gameObject.SetActive(false);
     }
 
-    private void StartGame()
+    // Enters a run prepared off-main-thread by MainMenu: binds scene state, populates the entry zone, queues map reveal,
+    // restores action bar on Continue, and emits RunStart. Heavy generation and Materialize never run here.
+    private void StartGame(PreparedRun prepared)
     {
-        DiscardSimulation(); // a run's Replace never sees simulation records
-        if (CurrentGalaxy != null)
+        if (prepared == null) return;
+        Simulation = prepared.Simulation;
+        if (prepared.Staged != null)
         {
-            if (PendingScenario != null) StartScenario();
+            Credits = prepared.Staged.Credits;
+            PopulateLevel(CurrentGalaxy.Entrance);
+            SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
+            BindToEntity(prepared.Staged.Player);
+            SfxHooks.EmitAlert(SfxCue.RunStart);
+        }
+        else if (prepared.Saved != null)
+        {
+            var saved = prepared.Saved;
+            Credits = saved.Credits;
+            foreach (var group in CurrentGalaxy.DiscoveredZones
+                .GroupBy(dz => dz.Distance[CurrentGalaxy.Entrance]))
+                SectorMap.QueueZoneReveal(group);
+            PopulateLevel(CurrentGalaxy.Zones[saved.CurrentZone]);
+            var targetEntity = Zone.Entities[saved.CurrentZoneEntity];
+            if (targetEntity is OrbitalEntity orbitalEntity)
+            {
+                CurrentEntity = targetEntity.Children.First(c => c is Ship { IsPlayerShip: true });
+                DoDock(orbitalEntity, orbitalEntity.DockingBays.First());
+            }
             else
             {
-                var saved = CultCache.GetGlobal<SavedGame>();
-                Credits = saved.Credits;
-                foreach(var group in CurrentGalaxy.DiscoveredZones
-                    .GroupBy(dz=>dz.Distance[CurrentGalaxy.Entrance]))
-                    SectorMap.QueueZoneReveal(group);
-                RunStart.Materialize(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy);
-                PopulateLevel(CurrentGalaxy.Zones[saved.CurrentZone]);
-                var targetEntity = Zone.Entities[saved.CurrentZoneEntity];
-                if (targetEntity is OrbitalEntity orbitalEntity)
-                {
-                    CurrentEntity = targetEntity.Children.First(c => c is Ship {IsPlayerShip: true});
-                    DoDock(orbitalEntity, orbitalEntity.DockingBays.First());
-                }
-                else
-                {
-                    BindToEntity(targetEntity);
-                }
-        
-                for (var i = 0; i < _actionBarSlots.Count; i++)
-                {
-                    _actionBarSlots[i].Restore(saved.ActionBarBindings[i], CurrentEntity);
-                }
+                BindToEntity(targetEntity);
             }
-        }
-    }
 
-    // RunStart owns what a new run starts with (docs/scenarios-cut.md, R.4); this enters and binds. The saved run is
-    // replaced only once the scenario has staged; a simulation starts beside it and never replaces it. A start that fails leaves the saved run as it was and says why on
-    // the main menu, where Continue still resumes the saved run.
-    private void StartScenario()
-    {
-        var scenario = PendingScenario;
-        PendingScenario = null;
-        var failures = new List<string>();
-        RunSave.Simulation simulation = null;
-        Func<RunStart.Staged> start = () =>
-        {
-            return RunStart.Begin(ItemManager, Settings.ZoneSettings, Settings.PlanetSettings, CurrentGalaxy, scenario,
-                Settings.StartingHullName, failures, () => PopulateLevel(CurrentGalaxy.Entrance));
-        };
-        var staged = RunStart.Launch(() =>
-        {
-            if (scenario.Saved) return RunSave.Replace(CultCache, start);
-            var (started, begun) = RunSave.Beside(CultCache, start);
-            simulation = begun;
-            return started;
-        }, failures, Debug.LogException);
-
-        if (staged == null)
-        {
-            CurrentGalaxy = null;
-            MainMenu.gameObject.SetActive(true);
-            MainMenu.Refuse($"{scenario.Name} could not start", string.Join("\n", failures));
-            return;
+            for (var i = 0; i < _actionBarSlots.Count; i++)
+            {
+                _actionBarSlots[i].Restore(saved.ActionBarBindings[i], CurrentEntity);
+            }
+            SfxHooks.EmitAlert(SfxCue.RunStart);
         }
-        Simulation = simulation;
-        Credits = staged.Credits;
-        SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
-        BindToEntity(staged.Player);
     }
 
     public void Dock()
@@ -1011,12 +1055,11 @@ public class ActionGameManager : MonoBehaviour
                     {
                         UnbindEntity();
                         DoDock(entity, bay);
-                        // TODO: SFX: Docking
-                        //AkSoundEngine.PostEvent("Dock", gameObject);
                         return;
                     }
                 }
             }
+            SfxHooks.EmitUi(SfxCue.DockFail);
         }
     }
 
@@ -1031,7 +1074,6 @@ public class ActionGameManager : MonoBehaviour
 
     private void DoDock(Entity entity, EquippedDockingBay dockingBay)
     {
-        TradeMenu.Inventory = entity.CargoBays.First();
         DockedEntity = entity;
         ZoneRenderer.PerspectiveEntity = DockedEntity;
         DockingBay = dockingBay;
@@ -1060,7 +1102,7 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing cockpit component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.GetBehavior<Thruster>() == null)
             {
@@ -1068,7 +1110,7 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing thruster component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.GetBehavior<Reactor>() == null)
             {
@@ -1076,19 +1118,18 @@ public class ActionGameManager : MonoBehaviour
                 Dialog.Title.text = "Can't undock. Missing reactor component!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
             else if (CurrentEntity.Parent.TryUndock(ship))
             {
                 BindToEntity(ship);
-                // TODO: SFX: Undock
             }
             else
             {
                 Dialog.Title.text = "Can't undock. Must empty docking bay!";
                 Dialog.Show();
                 Dialog.MoveToCursor();
-                // TODO: SFX: Fail
+                SfxHooks.EmitUi(SfxCue.UndockFail);
             }
         }
     }
@@ -1412,16 +1453,64 @@ public class ActionGameManager : MonoBehaviour
     {
         TargetIndicator.gameObject.SetActive(!target.IsNone);
         TargetShipPanel.gameObject.SetActive(target.Entity != null);
+        if (TargetShieldsBackground != null && TargetShieldsBackground.transform.parent != null)
+            TargetShieldsBackground.transform.parent.gameObject.SetActive(target.Entity != null);
         if (target.Entity != null)
         {
             TargetShipPanel.Display(target.Entity, true);
             TargetSchematicDisplay.ShowShip(target.Entity, CurrentEntity);
+            ShowTargetRockLabel(null);
         }
+        else if (target.Chunk is ChunkId chunk && CurrentEntity != null)
+        {
+            UpdateRockTargetReadout(chunk);
+        }
+        else
+        {
+            ShowTargetRockLabel(null);
+        }
+    }
+
+    private void UpdateRockTargetReadout(ChunkId chunk)
+    {
+        var readout = CurrentEntity.ChunkReadout(chunk);
+        TargetVisibilityFill.fillAmount = lerp(.25f, .75f, readout.VisibilityFraction);
+        TargetHitpointsFill.fillAmount = lerp(.25f, .75f, readout.HealthFraction);
+        VisibilityToTargetFill.fillAmount = 0f;
+        TargetShieldsFill.fillAmount = 0f;
+        ShowTargetRockLabel(readout.FormatLabel());
+    }
+
+    // Lazily builds the rock readout label under TargetIndicator on first rock target (no scene or prefab edit).
+    private void ShowTargetRockLabel(string text)
+    {
+        var show = !string.IsNullOrEmpty(text);
+        if (_targetRockLabel == null)
+        {
+            if (!show || TargetIndicator == null) return;
+            var child = new GameObject("RockReadoutLabel", typeof(RectTransform));
+            child.transform.SetParent(TargetIndicator.transform, false);
+            _targetRockLabel = child.AddComponent<TextMeshProUGUI>();
+            _targetRockLabel.fontSize = 14;
+            _targetRockLabel.alignment = TextAlignmentOptions.Top;
+            _targetRockLabel.raycastTarget = false;
+            var rect = _targetRockLabel.rectTransform;
+            rect.anchorMin = rect.anchorMax = new Vector2(.5f, 0f);
+            rect.pivot = new Vector2(.5f, 1f);
+            rect.anchoredPosition = new Vector2(0f, -6f);
+            rect.sizeDelta = new Vector2(220f, 40f);
+        }
+        _targetRockLabel.gameObject.SetActive(show);
+        if (show && _targetRockLabel.text != text) _targetRockLabel.text = text;
     }
 
     // The one way a run ends, won or lost: the run is cleared and the main menu returns.
     private void EndRun()
     {
+        if (IsLaunching) return;
+        _zoneSfxObserver?.Dispose();
+        _zoneSfxObserver = null;
+        SfxHooks.UpdateFlight(default);
         UnbindEntity();
         CurrentEntity = null;
         Menu.gameObject.SetActive(false);
@@ -1437,6 +1526,7 @@ public class ActionGameManager : MonoBehaviour
     private bool TryWin()
     {
         if (!RunGoal.ExitOpen(Zone)) return false;
+        SfxHooks.EmitAlert(SfxCue.RunVictory);
         EndRun();
         Dialog.Clear();
         Dialog.Title.text = "You have escaped the Terminus. This was the demo; the whole of it is yet to come.";
@@ -1448,6 +1538,7 @@ public class ActionGameManager : MonoBehaviour
     private void Die(CauseOfDeath cause)
     {
         var deathTime = Time.time;
+        SfxHooks.EmitAlert(SfxCue.RunDefeat);
         EndRun();
         Observable.EveryUpdate()
             .TakeWhile(_ => Time.time - deathTime < DeathPostTransitionTime)
@@ -1556,7 +1647,8 @@ public class ActionGameManager : MonoBehaviour
         var blend = TacticalBlend();
         ShowTactical(blend);
         if (!RunLive) return;
-        if(!_paused)
+        var paused = _paused || IsLaunching;
+        if (!paused)
         {
             _time += Time.deltaTime;
             _hitMarkerTime -= Time.deltaTime;
@@ -1604,7 +1696,8 @@ public class ActionGameManager : MonoBehaviour
 
                 UpdateMusic();
                 UpdateFireControlDebug(CurrentEntity.Target.Value);
-                var target = CurrentEntity.Target.Value.Entity;
+                var currentTarget = CurrentEntity.Target.Value;
+                var target = currentTarget.Entity;
                 if (target != null)
                 {
                     var threshold = Settings.GameplaySettings.TargetDetectionInfoThreshold;
@@ -1612,6 +1705,10 @@ public class ActionGameManager : MonoBehaviour
                     VisibilityToTargetFill.fillAmount = lerp(.25f, .75f, saturate(CurrentEntity.Visibility / OwnSignatureFullScale));
                     TargetHitpointsFill.fillAmount = lerp(.25f, .75f, target.Hull.Durability / target.EquippedHull.Data.Durability);
                     TargetShieldsFill.fillAmount = target.Shield == null ? 0 : lerp(.25f, .75f, target.Shield.Progress);
+                }
+                else if (currentTarget.Chunk is ChunkId targetChunk)
+                {
+                    UpdateRockTargetReadout(targetChunk);
                 }
 
                 if (!Live(Input.Player.TractorBeam)) CurrentEntity.Command.Tractor = 0;
@@ -1623,16 +1720,26 @@ public class ActionGameManager : MonoBehaviour
         EnterNewZone();
         var steppedZone = Zone;
         Clock.Rate = _tactical.TimeRate(blend);
-        Clock.Advance(_paused ? 0f : Time.deltaTime, delta =>
+        Clock.Advance(paused ? 0f : Time.deltaTime, delta =>
         {
             if (Zone != steppedZone) return;
             RegionClock.Step(steppedZone, delta);
+            _zoneSfxObserver?.SampleState();
             // A warning lives one tick, so sweeps are collected per tick, never read per frame.
             if (CurrentEntity != null && CurrentEntity.Zone == steppedZone)
                 foreach (var warning in CurrentEntity.IncomingPaints)
                     if (warning.Mode == PaintMode.Search) _pendingSweeps.Add((warning.Bearing, steppedZone.Time));
         });
         EnterNewZone();
+        if (SfxRouter.Instance != null)
+        {
+            var cam = Camera.main;
+            Vector3 listenerPos = CurrentEntity != null
+                ? new Vector3(CurrentEntity.Position.x, CurrentEntity.Position.y, CurrentEntity.Position.z)
+                : (cam != null ? cam.transform.position : Vector3.zero);
+            Vector3 listenerRight = cam != null ? cam.transform.right : Vector3.right;
+            SfxRouter.Instance.UpdateListenerPose(listenerPos, listenerRight);
+        }
     }
 
     private static string ResultLabel(ShotResult result) => result switch

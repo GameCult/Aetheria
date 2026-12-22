@@ -7,7 +7,7 @@ using float3 = CultMath.float3;
 
 // A staged Approach states what its pilot already knows (ruling stage-states-pilot-knowledge): the anchor is a sensor
 // track from the first step, and the pilot follows it only as long as the sensors keep it.
-public sealed partial class RunStartTests
+public sealed class ApproachKnowledgeTests : EvasionFixture
 {
     private (Zone arena, Ship east, Ship west) StagedApproach(float westX = -450f)
     {

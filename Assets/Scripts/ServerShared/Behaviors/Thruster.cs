@@ -49,13 +49,45 @@ public class Thruster : Behavior, IPowerConsumer
     // Thrust at a full grant, the same stat read without the power-supply term: what a column promises. Live, like Thrust.
     public float NominalThrust => EvaluateNominalPower(_data.Thrust);
     // GameplaySettings.ThrustScale scales the push alone: it tunes how hard ships fight gravity, and turning does not.
-    public float Torque => Item == null ? 0f : -dot(normalize(_hullCenter - _itemCenter), Item.Orient(float2(1, 0)));
+    public float Torque
+    {
+        get
+        {
+            if (Item == null) return 0f;
+            float2 lever;
+            if (Item.PartIndex > 0 && Entity.HitModel != null && Item.PartIndex < Entity.HitModel.Parts.Length &&
+                Item.InsetShape != null && Item.InsetShape.Coordinates.Length > 0)
+            {
+                var frame = Entity.HitModel.Parts[Item.PartIndex].Frame;
+                var coords = Item.InsetShape.Coordinates;
+                var localSum = float3(0f, 0f, 0f);
+                for (var i = 0; i < coords.Length; i++) localSum += frame.CellCenterLocal(coords[i]);
+                var shipPos = GlbFrame.TransformPoint(localSum / coords.Length, Entity.PartToShip(Item.PartIndex));
+                lever = -float2(shipPos.x, shipPos.z);
+            }
+            else
+            {
+                lever = _hullCenter - _itemCenter;
+            }
+            return lengthsq(lever) > 1e-12f ? -dot(normalize(lever), Item.Orient(float2(1, 0))) : 0f;
+        }
+    }
 
     // Placement, fixed at construction: the hull's centre of mass and the item's own centre, both in cell space. The
     // lever (the direction from one to the other) and the facing it is dotted with are derived on every Torque read,
     // so a later change to where the item sits or which way it faces moves the torque without a second owner.
     private readonly float2 _hullCenter;
     private readonly float2 _itemCenter;
+
+    // Scales yaw authority down for heavy hulls above TorqueMassReference (approximating moment-of-inertia growth
+    // I ~ M * R^2 vs linear thrust ~ M) so heavy haulers turn noticeably heavier than light fighters while keeping
+    // crisp kinematic aiming. Shared by Column (allocator/envelope) and Execute (rotation step).
+    public static float HullTorqueScale(Entity entity)
+    {
+        var refMass = entity?.ItemManager?.GameplaySettings?.TorqueMassReference ?? 0f;
+        if (refMass <= 0f || entity.Mass <= refMass) return 1f;
+        return pow(refMass / entity.Mass, 0.75f);
+    }
 
     // This thruster's effect per unit throttle at the given thrust, in the body frame: xy is the push (x starboard, y
     // forward), z the clockwise yaw rate in rad/s. Zero when the item is absent or offline. The one geometry owner for
@@ -64,7 +96,8 @@ public class Thruster : Behavior, IPowerConsumer
     {
         if (Item == null || !Item.Active.Value) return default;
         var push = -Item.Orient(float2(0, 1)) * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass;
-        return float3(push.x, push.y, Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier / Entity.Mass);
+        var yaw = Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier * HullTorqueScale(Entity) / Entity.Mass;
+        return float3(push.x, push.y, yaw);
     }
 
     public float Axis
@@ -88,8 +121,9 @@ public class Thruster : Behavior, IPowerConsumer
         _data = data;
         var hullData = ItemManager.GetData(Entity.Hull) as HullData;
         _hullCenter = hullData.Shape.CenterOfMass;
-        var itemData = ItemManager.GetData(item.EquippableItem);
-        _itemCenter = hullData.Shape.Inset(itemData.Shape, item.Position, item.EquippableItem.Rotation).CenterOfMass;
+        _itemCenter = item.InsetShape != null && item.InsetShape.Coordinates.Length > 0
+            ? item.InsetShape.CenterOfMass
+            : (float2)item.Position;
     }
 
     public Thruster(ThrusterData data, ConsumableItemEffect item) : base(data, item)
@@ -122,7 +156,7 @@ public class Thruster : Behavior, IPowerConsumer
         {
             var thrust = Thrust;
             Entity.Velocity -= Direction.xz * _input * thrust * ItemManager.GameplaySettings.ThrustScale / Entity.Mass * dt;
-            var turnRate = _input * Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier / Entity.Mass;
+            var turnRate = _input * Torque * thrust * ItemManager.GameplaySettings.TorqueMultiplier * HullTorqueScale(Entity) / Entity.Mass;
             Entity.Direction = mul(Entity.Direction, CultMath.float2x2.Rotate(turnRate * dt));
             Entity.TurnRate += turnRate;
             AddHeat(_input * Evaluate(_data.Heat) * dt);

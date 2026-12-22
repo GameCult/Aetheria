@@ -101,6 +101,8 @@ public static class CultRecordRefs
         if (document is EquippableItemData data)
         {
             StatValidation.ValidateHeatResponse(data);
+            StatValidation.ValidateStatsFinite(data.Name, data.Behaviors);
+            StatValidation.ValidateWeaponRanges(data.Name, data.Behaviors);
             StatValidation.ValidateStatModifiers(data.Name, data.Behaviors);
             StatValidation.ValidateMunitionParts(data.Name, data.Behaviors);
             StatValidation.ValidateMineLayerFlat(data.Name, data.Behaviors);
@@ -108,6 +110,9 @@ public static class CultRecordRefs
         }
         if (document is ConsumableItemData consumable)
         {
+            StatValidation.ValidateStatsFinite(consumable.Name, consumable.Behaviors);
+            StatValidation.ValidateWeaponRanges(consumable.Name, consumable.Behaviors);
+            StatValidation.ValidateConsumable(consumable);
             StatValidation.ValidateStatModifiers(consumable.Name, consumable.Behaviors);
             StatValidation.ValidateMunitionParts(consumable.Name, consumable.Behaviors);
             StatValidation.ValidateMineLayerFlat(consumable.Name, consumable.Behaviors);

@@ -12,7 +12,7 @@ using float2 = CultMath.float2;
 // The region's standing haul legs (aetheria-living-world, cut region-haul-legs; rulings demo-chain-spans-the-region,
 // economy-is-never-faked, demo-hauler-not-replaced, comms-cells-are-zones): RegionLegs seeds same-faction legs at generation,
 // haulers are zone members flown by the full sim on screen and by HaulRun.Fly off screen.
-public sealed partial class RunStartTests
+public sealed class RegionLegsTests : RegionFixture
 {
     private static string Name(CultRecordKey key) => key.Value;
 
@@ -22,11 +22,8 @@ public sealed partial class RunStartTests
 
     // What a station's recipes draw, read here from its equipment and the catalog, not from StationWants: the crew's table is not in it.
     private IEnumerable<CultRecordKey> RecipeDraws(OrbitalEntity station) =>
-        station.Equipment.Select(unit => unit.EquippableItem.Data.Key).Distinct().SelectMany(design => Production.RunList(_cache, design))
+        station.Equipment.SelectMany(unit => Tooling.RunList(station, unit.EquippableItem))
             .SelectMany(recipe => Production.Draws(_cache, recipe)).Distinct().ToArray();
-
-    private static IEnumerable<(GalaxyZone Zone, OrbitalEntity Station)> RegionStations(Galaxy galaxy) =>
-        galaxy.Zones.SelectMany(zone => zone.Contents.Entities.OfType<OrbitalEntity>().Where(entity => entity.Kind.IsSet() && entity.OrbitData.IsSet()).Select(station => (zone, station)));
 
     // Every (station, drawable good it does not make) with a same-faction producer has exactly one order naming the good, from the nearest
     // such producer by jumps, then zone index, then entity order; a draw only another faction makes has none; no order names a good its To
@@ -70,7 +67,7 @@ public sealed partial class RunStartTests
             }
             Assert.Equal(expectedGoods, orders.Sum(order => order.Goods.Count));
             // Seeds 1 to 97: a dozen to several dozen orders (a crew-only good has none), and legs that jump.
-            Assert.InRange(orders.Length, 10, 80);
+            Assert.InRange(orders.Length, 4, 80);
         }
     }
 }

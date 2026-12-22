@@ -6,23 +6,99 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using CultMath;
 using GameCult.Caching;
+using GameCult.Caching.MessagePack;
 
 // The catalog the game boots, for tests: ShipModCatalog.ResolveCatalog over GameData/Mods, the call ActionGameManager
 // makes. The game skips a broken package so a player still boots; a test never does, so an exclusion throws here and
 // a broken first-party package fails the suite instead of vanishing from it.
 internal static class TestCatalog
 {
-    private static readonly Lazy<string> Shared = new Lazy<string>(() => ForRepo(RunStartTests.FindRepoRoot()));
+    private static readonly Lazy<string> Shared = new Lazy<string>(() => ForRepo(FindRepoRoot()));
 
     // The repo's catalog with its first-party packages composed in, resolved once per test process.
     public static string Repo => Shared.Value;
 
-    private static readonly Lazy<string> SharedWithFixtures = new Lazy<string>(() => ForRepoWithFixtures(RunStartTests.FindRepoRoot()));
+    private static readonly Lazy<string> SharedWithFixtures = new Lazy<string>(() => ForRepoWithFixtures(FindRepoRoot()));
 
     // The repo's catalog with its first-party packages and the test fixture packages (tests/fixtures/mods) composed in. For a
     // test whose subject is a fixture package; Repo is the catalog the game ships.
     public static string RepoWithFixtures => SharedWithFixtures.Value;
+
+    public static string FindRepoRoot()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+            if (File.Exists(Path.Combine(dir.FullName, "Aetheria.Shared", "Aetheria.Shared.csproj")))
+                return dir.FullName;
+        throw new DirectoryNotFoundException("Run from inside the Aetheria repository.");
+    }
+
+    public static CultCache OpenReadOnly(string catalogPath = null) => OpenReadOnly(catalogPath ?? Repo, out _);
+
+    public static CultCache OpenReadOnly(string catalogPath, out SingleFileMessagePackBackingStore store)
+    {
+        var cache = new CultCache(Registry());
+        store = new SingleFileMessagePackBackingStore(catalogPath, true);
+        cache.AddBackingStore(store, AetheriaStores.CatalogTypes);
+        return cache;
+    }
+
+    public static CultCache OpenCopy(string dir, bool withRunStore = true, string sourceCatalog = null)
+    {
+        Directory.CreateDirectory(dir);
+        var catalog = Path.Combine(dir, "Aetheria.cc");
+        File.Copy(sourceCatalog ?? Repo, catalog, true);
+        var cache = new CultCache(Registry());
+        cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalog), AetheriaStores.CatalogTypes);
+        if (withRunStore)
+            cache.AddBackingStore(new SingleFileMessagePackBackingStore(Path.Combine(dir, "run.cc")), AetheriaStores.RunTypes);
+        return cache;
+    }
+
+    public static GameplaySettings AuthoredGameplaySettings() => AuthoredSettings.Load(FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+
+    public static GameplaySettings Settings() => PinnedFlight(AuthoredGameplaySettings());
+
+    public static GameplaySettings TestSettings(Action<GameplaySettings> configure = null)
+    {
+        var settings = new GameplaySettings
+        {
+            DefaultEntitySettings = new EntitySettings(),
+            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
+            QualityPriceModifier = new ExponentialLerp()
+        };
+        configure?.Invoke(settings);
+        return settings;
+    }
+
+    public static GameplaySettings PinnedFlight(GameplaySettings settings)
+    {
+        settings.ThrustScale = 1f;
+        return settings;
+    }
+
+    public static PlanetSettings AuthoredPlanetSettings() => AuthoredSettings.Load(FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
+
+    public static ZoneGenerationSettings TutorialZoneSettings() => new ZoneGenerationSettings
+    {
+        MassFloor = 1, SunMass = 5000, GasGiantMass = 1000, PlanetMass = 100,
+        SatellitePasses = 5, SatelliteCreationMassFloor = 100, SatelliteCreationProbability = .25f,
+        BinaryCreationProbability = .1f, RosetteProbability = .1f,
+        ZoneRadius = new ExponentialLerp { Exponent = 1.5f, Minimum = 1000, Maximum = 10000 },
+        ZoneMass = new ExponentialLerp { Exponent = 1.5f, Minimum = 10000, Maximum = 500000 },
+        SubZoneCount = new ExponentialLerp { Exponent = 1.5f, Minimum = 0, Maximum = 8 },
+        ZoneBoundaryRadius = .9f, BeltProbability = .25f, BeltMassCeiling = 500,
+        AsteroidBeltWidth = new ExponentialCurve { Exponent = .666f, Multiplier = 5, Constant = 50 },
+        AsteroidCount = new ExponentialCurve { Exponent = .5f, Multiplier = 1, Constant = 11 },
+        AsteroidRotationSpeed = new ExponentialLerp { Exponent = 2, Minimum = .1f, Maximum = .5f },
+        SunColorSaturation = .85f, SunSecondaryColorDistance = .33f, SunLightSaturation = .5f, SunFogTintSaturation = .55f,
+        GasGiantBandCount = new ExponentialLerp { Exponent = 2, Minimum = 5, Maximum = 8 },
+        GasGiantBandColorSeparation = .25f, GasGiantBandAltColorChance = .25f,
+        GasGiantBandSaturation = new ExponentialLerp { Exponent = .5f, Minimum = 0, Maximum = .8f },
+        GasGiantBandBrightness = new ExponentialLerp { Exponent = .25f, Minimum = .25f, Maximum = 1 },
+        NameData = new string[0],
+    };
 
     // The shipped assembly's own [CultDocument] types and nothing the test assembly registers (CultDocumentRegistry.ForTypes
     // does not re-scan the AppDomain), so this assembly's fixture documents never become catalog globals the real catalog

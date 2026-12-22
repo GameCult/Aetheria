@@ -15,29 +15,23 @@ using float3 = CultMath.float3;
 public sealed class PotentialOwnerTests : IDisposable
 {
     private const float PackRadius = 1000f;
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-potential-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-potential-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
 
     public PotentialOwnerTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "pot.cc"), Path.Combine(_root, "pot-run.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         _cache.FlushAsync().Wait();
-        var settings = new GameplaySettings
-        {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp()
-        };
-        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), settings, _ => { });
+        _items = new ItemManager(1u, _cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
     }
 
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     // The authored curves of the shipped Settings.asset: strength c = 45.08 m^.2, Roche limit and core R = 7.32 m^.25.
@@ -153,7 +147,7 @@ public sealed class PotentialOwnerTests : IDisposable
     public void ThePeakDrawnSlopeStaysAndTheFunnelDrawsSteeper()
     {
         const float oldCoreMultiplier = 3f, oldExaggeration = 10f;
-        var planets = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
+        var planets = TestCatalog.AuthoredPlanetSettings();
         foreach (var mass in new[] { 29.2f, 273.9f, 14152.4f })
         {
             var zone = ZoneOf(planets, (mass, float2.zero));
@@ -174,7 +168,7 @@ public sealed class PotentialOwnerTests : IDisposable
     [Fact]
     public void TheAuthoredCurvesBuildAtEveryMass()
     {
-        var planets = AuthoredSettings.Load(RunStartTests.FindRepoRoot()).Read<PlanetSettings>("PlanetSettings");
+        var planets = TestCatalog.AuthoredPlanetSettings();
         Assert.True(planets.WellStrength.Evaluate(100f) > 0f && planets.RocheLimit.Evaluate(100f) > 0f, "the authored asset carries a well");
         for (var exponent10 = -3f; exponent10 <= 8f; exponent10 += .25f)
             ZoneOf(planets, (pow(10f, exponent10), float2.zero));

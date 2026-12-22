@@ -10,14 +10,14 @@ using Xunit;
 // the docked trade, the sale and the give all go through. Fixture as StationServicesTests: authored settings, Ore.
 public sealed class CargoTransferTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-cargotransfer-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-cargotransfer-");
+    private string _root => _temp.Path;
     private readonly CultCache _cache;
     private readonly ItemManager _items;
     private readonly Zone _zone;
 
     public CargoTransferTests()
     {
-        Directory.CreateDirectory(_root);
         _cache = AetheriaStores.Open(Path.Combine(_root, "Aetheria.cc"), catalogWritable: true);
         _cache.Upsert(new VerseGrammar { Revision = 1 });
         var shape = new Shape(5, 5);
@@ -43,7 +43,7 @@ public sealed class CargoTransferTests : IDisposable
         _cache.Upsert(new GearData { Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Price = 400, Durability = 8 });
         _cache.FlushAsync().Wait();
 
-        var settings = AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         _items = new ItemManager(1u, _cache, new ProvenanceLedger(), settings, _ => { });
         _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
     }
@@ -51,7 +51,7 @@ public sealed class CargoTransferTests : IDisposable
     public void Dispose()
     {
         _cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private EquippableItem Mint(string design)
@@ -894,7 +894,7 @@ public sealed class CargoTransferTests : IDisposable
     public void ARestoredBayDropsAStackBelowOneAndLogsWhy()
     {
         var log = new List<string>();
-        var settings = AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var items = new ItemManager(1u, _cache, _items.Lots, settings, log.Add);
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var ship = ShipWith("Crate");
@@ -916,7 +916,7 @@ public sealed class CargoTransferTests : IDisposable
     private (Ship restored, List<string> log) RestoreWithOversize(string[] bays, int oversize, int filler)
     {
         var log = new List<string>();
-        var settings = AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings");
+        var settings = TestCatalog.AuthoredGameplaySettings();
         var items = new ItemManager(1u, _cache, _items.Lots, settings, log.Add);
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         var ship = new Ship(_items, _zone, Mint("Skiff"), new EntitySettings());

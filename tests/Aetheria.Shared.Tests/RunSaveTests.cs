@@ -12,14 +12,14 @@ using Random = CultMath.Random;
 // The run lifecycle over all three stores: a save is one commit with stable zone keys, and a clear removes every run record.
 public sealed class RunSaveTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-runsave-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-runsave-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private string Run => Path.Combine(_root, "run.cc");
     private string Player => Path.Combine(_root, "player.cc");
 
     public RunSaveTests()
     {
-        Directory.CreateDirectory(_root);
         using var cache = AetheriaStores.Open(Catalog, catalogWritable: true);
         cache.Commit(batch =>
         {
@@ -28,7 +28,7 @@ public sealed class RunSaveTests : IDisposable
         });
     }
 
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private CultCache Open() => AetheriaStores.Open(Catalog, Run, Player);
 
@@ -102,7 +102,7 @@ public sealed class RunSaveTests : IDisposable
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             var ledger = new ProvenanceLedger();
             for (var i = 1; i <= 2; i++) ledger.Lots[i] = new Lot { Origin = new Attributed(), Quality = 1 };
-            var items = new ItemManager(1u, cache, ledger, TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, ledger, TestCatalog.TestSettings(), _ => { });
             var zone = new Zone(items, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             galaxy.Zones[0].Contents = zone;
             Ship Make(string hull, int lot) => new Ship(items, zone, new EquippableItem
@@ -136,7 +136,7 @@ public sealed class RunSaveTests : IDisposable
         using (var cache = Open())
         {
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
-            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
@@ -181,7 +181,7 @@ public sealed class RunSaveTests : IDisposable
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             Assert.NotEqual(galaxy.Factions, galaxy.HomeZones.Keys);
             foreach (var faction in galaxy.Factions) galaxy.FactionRelationships[faction] = expected[faction.Name];
-            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
@@ -205,7 +205,7 @@ public sealed class RunSaveTests : IDisposable
         using (var cache = Open())
         {
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
-            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             LiveRegion.Fill(itemManager, galaxy);
             var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 4242);
@@ -232,7 +232,7 @@ public sealed class RunSaveTests : IDisposable
         {
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             Assert.Equal(0xC0FFEE42u, galaxy.Seed);
-            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             // The zone's drop dice are its name's seed mixed with the run's.
             Assert.Equal("Zone 0".StableHash() ^ SimulationDice.Mix(0xC0FFEE42u), galaxy.Zones[0].Contents.DropSeed);
@@ -245,6 +245,30 @@ public sealed class RunSaveTests : IDisposable
         using (var cache = Open())
             Assert.Equal(0xC0FFEE42u, cache.GetGlobal<SavedGame>().Seed);
 
+        // An odd, high-bit run seed pins both bit 0 and bit 31 through Zone.DropSeed and RunSave.Capture.
+        using (var cache = Open())
+        {
+            var game = Game(cache);
+            game.Seed = 0x80000001u;
+            RunSave.Commit(cache, game, Zones(2, StageZoneContents(cache), 0), new ProvenanceLedger());
+        }
+
+        using (var cache = Open())
+        {
+            var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
+            Assert.Equal(0x80000001u, galaxy.Seed);
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+            galaxy.Zones[0].Contents = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
+            Assert.Equal("Zone 0".StableHash() ^ SimulationDice.Mix(0x80000001u), galaxy.Zones[0].Contents.DropSeed);
+            LiveRegion.Fill(itemManager, galaxy);
+            var (game, zones) = RunSave.Capture(cache, galaxy, galaxy.Zones[0].Contents, null, new SavedActionBarBinding[0], 0);
+            Assert.Equal(0x80000001u, game.Seed);
+            RunSave.Commit(cache, game, zones, RunSave.Lots(cache));
+        }
+
+        using (var cache = Open())
+            Assert.Equal(0x80000001u, cache.GetGlobal<SavedGame>().Seed);
+
         // A save written before run-seed holds no seed, and continues on name-only drops.
         using (var cache = Open())
             RunSave.Commit(cache, Game(cache), Zones(2, StageZoneContents(cache), 0), new ProvenanceLedger());
@@ -254,7 +278,7 @@ public sealed class RunSaveTests : IDisposable
             Assert.Equal(0u, cache.GetGlobal<SavedGame>().Seed);
             var galaxy = new Galaxy(cache, cache.GetGlobal<SavedGame>(), _ => { });
             Assert.Equal(0u, galaxy.Seed);
-            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             var zone = new Zone(itemManager, new PlanetSettings(), new ZonePack(), galaxy.Zones[0], galaxy);
             Assert.Equal("Zone 0".StableHash(), zone.CombatSeed);
             Assert.Equal(zone.CombatSeed, zone.DropSeed);
@@ -544,7 +568,7 @@ public sealed class RunSaveTests : IDisposable
         using (var cache = Open())
         {
             var random = new Random(7);
-            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
             var generator = new LoadoutGenerator(ref random, items, null, null, null, .5f);
             pack = generator.GenerateShipLoadout(candidate => candidate.Name == "Runabout");
             Assert.NotNull(pack);
@@ -910,14 +934,6 @@ public sealed class RunSaveTests : IDisposable
     // once, from an independent transcription of CultMath's pcg over the UTF-8 bytes.
     [Fact]
     public void StableHashIsNotProcessRandomized() => Assert.Equal(2427892944u, "Adrasteia".StableHash());
-
-    // As in AetherDb's loadout command: the settings an ItemManager needs to build units, and nothing authored.
-    internal static GameplaySettings TestSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
 
     // What a start that fails leaves behind: a record of its own, which the saved run does not hold.
     private static void WriteAnOrbitTheSavedRunLacks(CultCache cache) => cache.Upsert(new OrbitData { Distance = 99 });

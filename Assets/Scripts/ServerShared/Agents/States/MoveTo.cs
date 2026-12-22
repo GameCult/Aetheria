@@ -7,8 +7,9 @@ using float2 = CultMath.float2;
 
 public abstract class MoveToState : BaseState
 {
-    private VelocityLimit _velocityLimit;
     protected abstract float2 TargetPosition { get; }
+    protected virtual float2 TargetVelocity => float2.zero;
+    protected virtual bool MatchTargetVelocity => false;
     public float Distance { get; private set; }
 
     protected MoveToState(Agent agent) : base(agent)
@@ -18,13 +19,14 @@ public abstract class MoveToState : BaseState
     public override void Update(float delta)
     {
         var diff = TargetPosition - _agent.Ship.Position.xz;
-        var dir = normalize(diff);
         Distance = length(diff);
-        
-        // We want to go top speed in the direction of our target
-        var desiredVelocity = dir * _agent.TopSpeed;
+        var dir = Distance > 1e-4f ? diff / Distance : normalize(_agent.Ship.Direction);
+
+        var desiredVelocity = OrbitalNavigation.DesiredVelocity(
+            _agent.Ship, TargetPosition, TargetVelocity, _agent.TopSpeed, MatchTargetVelocity);
+        var turnHeading = lengthsq(desiredVelocity) > 1e-4f ? normalize(desiredVelocity) : dir;
         _agent.Ship.Command.Aim = float3(dir.x, 0, dir.y);
-        _agent.Ship.Command.Turn = TurnCommand.Toward(dir);
+        _agent.Ship.Command.Turn = TurnCommand.Toward(turnHeading);
         _agent.Accelerate(desiredVelocity);
     }
 }
@@ -35,6 +37,11 @@ public class MoveToOrbitState : MoveToState
     public MoveToOrbitState(Agent agent) : base(agent) { }
 
     protected override float2 TargetPosition => _agent.Ship.Zone.GetOrbitPosition(Orbit);
+    protected override float2 TargetVelocity =>
+        _agent.Ship.Zone != null && _agent.Ship.Zone.Orbits.TryGetValue(Orbit, out var orbit)
+            ? orbit.Velocity
+            : float2.zero;
+    protected override bool MatchTargetVelocity => true;
 }
 
 public class MoveToPointState : MoveToState

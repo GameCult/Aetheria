@@ -12,7 +12,7 @@ public sealed class GravityShaderTests
     [Fact]
     public void TheCommittedShaderIsTheGeneratedOne()
     {
-        var path = Path.Combine(RunStartTests.FindRepoRoot(), GravityShader.Path);
+        var path = Path.Combine(TestCatalog.FindRepoRoot(), GravityShader.Path);
         if (Environment.GetEnvironmentVariable("AETHERIA_REGENERATE_GRAVITY_CGINC") == "1")
             File.WriteAllText(path, GravityShader.Source());
         var generated = GravityShader.Source();

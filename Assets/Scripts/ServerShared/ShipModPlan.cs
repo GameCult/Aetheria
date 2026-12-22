@@ -20,11 +20,20 @@ public sealed class ShipModPlan
     // Presentation only: the assembler rigs these and nothing here reaches the simulation.
     public (string Joint, string[] Chain, string LeadMount, string LeadMuzzle)[] Rigs;
 
+    // One entry per articulated hull part in HullData.Parts order: the part id, its driving joint, and that joint's
+    // chain root-first. Shared by Unity presentation and headless sim so both follow the exact same rig plan.
+    public (string Id, string Joint, string[] Chain)[] Parts;
+    public ShipJoint[] Joints;
+    public string[] SchematicBoxes;
+
     // Maps a pair Validate accepts; every rule about which anchor may play which part is Validate's, so this refuses nothing.
     public static ShipModPlan Build(HullData hull, ShipAuthoring visual)
     {
         ShipAuthoringStore.Validate(hull, visual);
-        var hardpoints = hull.Hardpoints ?? new List<HardpointData>();
+        var partList = hull.Parts ?? new List<HullPartData>();
+        var hardpoints = (hull.Hardpoints ?? new List<HardpointData>())
+            .Concat(partList.SelectMany(part => part.Hardpoints ?? new List<HardpointData>()))
+            .ToList();
         string Only(string wanted) => visual.Anchors.Single(anchor => anchor.Role == wanted).Id;
         string[] Mounts(HardpointType type) => hardpoints.Where(hardpoint => hardpoint.Type == type).Select(hardpoint => hardpoint.Transform).ToArray();
         var muzzles = visual.Anchors.Where(anchor => anchor.Role == "weapon-muzzle")
@@ -35,6 +44,9 @@ public sealed class ShipModPlan
             .ToDictionary(drive => drive.Anchor.Id, drive => drive.Joint, StringComparer.Ordinal);
         var leads = hardpoints.Where(hardpoint => jointOf.ContainsKey(hardpoint.Transform)).GroupBy(hardpoint => jointOf[hardpoint.Transform], StringComparer.Ordinal)
             .Select(group => (Joint: group.Key, Lead: group.First().Transform));
+
+        var partAnchors = visual.Anchors.Where(anchor => anchor.Role == "hull-part")
+            .ToDictionary(anchor => anchor.Id, StringComparer.Ordinal);
 
         return new ShipModPlan
         {
@@ -48,7 +60,14 @@ public sealed class ShipModPlan
                 hardpoint.Transform,
                 muzzles.Where(muzzle => muzzle.ParentId == hardpoint.Transform).Select(muzzle => muzzle.Id).ToArray())).ToArray(),
             Rigs = leads.Select(rig => (rig.Joint, RigChains.Chain(visual, rig.Joint), rig.Lead,
-                muzzles.First(muzzle => muzzle.ParentId == rig.Lead).Id)).ToArray()
+                muzzles.First(muzzle => muzzle.ParentId == rig.Lead).Id)).ToArray(),
+            Parts = partList.Select(part =>
+            {
+                var anchor = partAnchors[part.Id];
+                return (part.Id, anchor.Joint, RigChains.Chain(visual, anchor.Joint));
+            }).ToArray(),
+            Joints = (visual.Joints ?? new List<ShipJoint>()).ToArray(),
+            SchematicBoxes = visual.Anchors.Where(anchor => anchor.Role == "schematic-box").Select(anchor => anchor.Id).ToArray()
         };
     }
 }

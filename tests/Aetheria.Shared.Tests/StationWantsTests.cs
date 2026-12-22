@@ -12,7 +12,7 @@ using float2 = CultMath.float2;
 // What a station buys on the shipped catalog (aetheria-living-world, cut station-sale-by-wants; rulings
 // installed-gear-decides-what-a-station-buys, transit-depots-buy-for-onward-haul, demo-zenith-ore-depot, no-market-absorption):
 // a recipe facility's draws, a silo's haul order, the silo as a bay, the order as a run record, and the room generated stock leaves.
-public sealed partial class RunStartTests
+public sealed class StationWantsTests : RegionFixture
 {
     // A hold that holds `units` of every design but the excluded ones.
     private sealed class FullHold : IProductionHold
@@ -66,17 +66,22 @@ public sealed partial class RunStartTests
         var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         var refinery = StationOfKind(arena, "processing");
-        var design = refinery.Equipment.Select(equipped => _items.GetData(equipped.EquippableItem)).Single(data => StationKinds.IsRecipeFacility(data));
-        var key = _cache.RefOf(design).Key;
-        var run = Production.RunList(_cache, key);
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem)));
+        var key = unit.EquippableItem.Data.Key;
+        var run = Tooling.RunList(refinery, unit.EquippableItem);
+        Assert.Single(run);
         var drawn = new HashSet<CultRecordKey>(run.SelectMany(recipe => Production.Draws(_cache, recipe)));
-        Assert.Equal(drawn.OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(refinery).OrderBy(good => good.Value, StringComparer.Ordinal));
+        // What it wants is what its tooled recipe draws and what its crew eats, and nothing of the rest of the book.
+        var crew = refinery.Equipment.SelectMany(equipped => equipped.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
+            .SelectMany(habitation => habitation.Table.Where(row => row.Commodity.IsSet()).Select(row => row.Commodity.Key));
+        var wantsCrew = crew.ToArray();
+        Assert.Equal(drawn.Union(crew).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Of(refinery).OrderBy(good => good.Value, StringComparer.Ordinal));
 
         var skipped = Recipes.RunOn(_cache, key).Except(run).ToArray();
         Assert.NotEmpty(skipped);
         var onlySkipped = skipped.SelectMany(recipe => Production.Draws(_cache, recipe)).Where(good => !drawn.Contains(good)).ToArray();
         Assert.NotEmpty(onlySkipped);
-        Assert.Empty(StationWants.Of(refinery).Intersect(onlySkipped));
+        Assert.Empty(StationWants.Of(refinery).Except(wantsCrew).Intersect(onlySkipped));
     }
 
     private OrbitalEntity DemoStation(string kind, uint seed = 1)
@@ -106,8 +111,9 @@ public sealed partial class RunStartTests
         var iron = new CultRecordKey("commodity:iron");
         var before = StationWants.Allocation(refinery, iron);
         OrderFrom(refinery, steel);
-        var slots = Production.RunList(_cache, _cache.RefOf<ItemData>(_cache.GetByName<GearData>("Refinery")).Key).Select(r => r.Output.Key).Union(new[] { steel }).Count();
-        var share = 64 / slots * _cache.Get<SimpleCommodityData>(steel).MaxStack;
+        var slots = refinery.Equipment.SelectMany(unit => Tooling.RunList(refinery, unit.EquippableItem)).Select(r => r.Output.Key).Union(new[] { steel }).Count();
+        var cells = StationWants.RoleBays(refinery, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+        var share = cells / slots * _cache.Get<SimpleCommodityData>(steel).MaxStack;
         Assert.Equal(share, StationWants.Allocation(refinery, steel));
         Assert.Equal(StationWants.Allocation(refinery, steel), StationWants.Allocation(refinery, iron));
         Assert.True(StationWants.Allocation(refinery, iron) <= before);
@@ -115,7 +121,7 @@ public sealed partial class RunStartTests
         var hold = staged.Player.CargoBays[0];
         var credits = 0;
         var sold = 0;
-        for (var stack = 0; stack < 8; stack++)
+        for (var stack = 0; stack < share / _cache.Get<SimpleCommodityData>(steel).MaxStack + 2; stack++)
         {
             var offered = new SimpleCommodity { Data = new CultRecordRef<ItemData>(steel), Quantity = _cache.Get<SimpleCommodityData>(steel).MaxStack };
             if (!hold.TryStore(offered)) break;
@@ -255,21 +261,27 @@ public sealed partial class RunStartTests
     private int MaxStack(CultRecordKey good) => _cache.Get<SimpleCommodityData>(good).MaxStack;
 
     // Every slot of the station's recipe facilities, read again from the catalog and not from StationWants: its rate (count over the sum of the
-    // run list's cycles), its count and the goods that fill it.
+    // run list's cycles), its count and the goods that fill it; slots of the same goods are one (rates add, the count is the most).
     private List<(double Rate, int Count, CultRecordKey[] Goods)> SlotsOf(Entity station)
     {
-        var slots = new List<(double, int, CultRecordKey[])>();
+        var slots = new List<(double Rate, int Count, CultRecordKey[] Goods)>();
+        void Add(double rate, int count, CultRecordKey[] goods)
+        {
+            var at = slots.FindIndex(slot => slot.Goods.OrderBy(good => good.Value, StringComparer.Ordinal).SequenceEqual(goods.OrderBy(good => good.Value, StringComparer.Ordinal)));
+            if (at < 0) slots.Add((rate, count, goods));
+            else slots[at] = (slots[at].Rate + rate, Math.Max(slots[at].Count, count), slots[at].Goods);
+        }
         foreach (var unit in station.Equipment)
         {
             var design = _items.GetData(unit.EquippableItem);
             if (!StationKinds.IsRecipeFacility(design)) continue;
-            var run = Production.RunList(_cache, _cache.RefOf(design).Key);
+            var run = Tooling.RunList(station, unit.EquippableItem);
             var cycles = run.Sum(recipe => (double) recipe.Cycle);
             foreach (var recipe in run)
             {
-                foreach (var input in recipe.Inputs) slots.Add((input.Count / cycles, input.Count, new[] { input.Commodity.Key }));
-                foreach (var upkeep in recipe.Upkeep) slots.Add((upkeep.Count / cycles, upkeep.Count, new[] { upkeep.Commodity.Key }));
-                foreach (var role in Recipes.RoleInputsOf(_cache, recipe)) slots.Add((role.Count / cycles, role.Count, Recipes.Fillers(_cache, role.Name)));
+                foreach (var input in recipe.Inputs) Add(input.Count / cycles, input.Count, new[] { input.Commodity.Key });
+                foreach (var upkeep in recipe.Upkeep) Add(upkeep.Count / cycles, upkeep.Count, new[] { upkeep.Commodity.Key });
+                foreach (var role in Recipes.RoleInputsOf(_cache, recipe)) Add(role.Count / cycles, role.Count, Recipes.Fillers(_cache, role.Name));
             }
         }
         return slots;
@@ -278,28 +290,33 @@ public sealed partial class RunStartTests
     // A ratio of whole numbers that is 8 to the last digit floors to 8.
     private static int Floored(double share) => (int) Math.Floor(share + 1e-9);
 
-    // A good's floor (the largest count of a slot it fills) and its weight (the slots' rates, each shared by the slot's fillers), from the slots above.
-    private static (int Floor, double Weight) FloorAndWeight(List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good)
-    {
-        var fills = slots.Where(slot => slot.Goods.Contains(good)).ToArray();
-        return (fills.Max(slot => slot.Count), fills.Sum(slot => slot.Rate / slot.Goods.Length));
-    }
+    private int SlotStack((double Rate, int Count, CultRecordKey[] Goods) slot) => slot.Goods.Min(MaxStack);
+
+    private int SlotFloorCells((double Rate, int Count, CultRecordKey[] Goods) slot) => Math.Max(1, (int) Math.Ceiling(slot.Count / (double) SlotStack(slot)));
+
+    // The largest count of a slot the good fills.
+    private static int FloorOf(List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good) =>
+        slots.Where(slot => slot.Goods.Contains(good)).Max(slot => slot.Count);
 
     private int FloorCells(CultRecordKey good, int floor) => Math.Max(1, (int) Math.Ceiling(floor / (double) MaxStack(good)));
 
     private static int IngredientCells(Entity station) => StationWants.RoleBays(station, BayRole.Ingredients).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
 
-    // What a good holds by the rule, worked out here from the catalog: the cells of its floor, and its weight's part of the cells the floors
-    // and the crew's goods leave, times its stack.
-    private int Expected(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good)
+    private int CrewOnly(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots) =>
+        station.Equipment.SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
+            .SelectMany(data => data.Table.Select(row => row.Commodity.Key)).Distinct().Count(crew => !slots.Any(slot => slot.Goods.Contains(crew)));
+
+    // What a slot holds by the rule, worked out here from the catalog: the cells of its floor, and its rate's part of the cells the floors and the
+    // crew's goods leave, times its stack.
+    private int ShareOf(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, (double Rate, int Count, CultRecordKey[] Goods) slot)
     {
-        var goods = slots.SelectMany(slot => slot.Goods).Distinct().ToArray();
-        var crewOnly = station.Equipment.SelectMany(unit => unit.Behaviors.Select(behavior => behavior.Data).OfType<HabitationData>())
-            .SelectMany(data => data.Table.Select(row => row.Commodity.Key)).Distinct().Count(crew => !goods.Contains(crew));
-        var left = IngredientCells(station) - goods.Sum(other => FloorCells(other, FloorAndWeight(slots, other).Floor)) - crewOnly;
-        var (floor, weight) = FloorAndWeight(slots, good);
-        return (FloorCells(good, floor) + (left > 0 ? Floored(left * weight / slots.Sum(slot => slot.Rate)) : 0)) * MaxStack(good);
+        var left = IngredientCells(station) - slots.Sum(SlotFloorCells) - CrewOnly(station, slots);
+        return (SlotFloorCells(slot) + (left > 0 ? Floored(left * slot.Rate / slots.Sum(other => other.Rate)) : 0)) * SlotStack(slot);
     }
+
+    // What a good holds with the bays empty: the most of the slots it fills.
+    private int Expected(Entity station, List<(double Rate, int Count, CultRecordKey[] Goods)> slots, CultRecordKey good) =>
+        slots.Where(slot => slot.Goods.Contains(good)).Max(slot => ShareOf(station, slots, slot));
 
     // Puts exactly `units` of the good in the station's ingredient bays, after taking out what is there.
     private static void Hold(Entity station, CultRecordKey good, int units)
@@ -326,14 +343,28 @@ public sealed partial class RunStartTests
         return sold;
     }
 
+    // The entrance refinery retooled to a recipe, its role bays refitted to it: the demo's own staging, as a test sets another tooling.
+    private void Retool(Galaxy galaxy, OrbitalEntity refinery, string good)
+    {
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        unit.Run = null;
+        TestTooling.Tool(_cache, unit, good);
+        Tooling.FitBays(_items, galaxy, new[] { refinery });
+    }
+
+    // The first ore by key the station draws.
+    private CultRecordKey DrawnOre(OrbitalEntity station) =>
+        StationWants.Of(station).Where(good => FieldKinds.IsOre(_cache, _cache.Get(new CultRecordRef<ItemData>(good)))).OrderBy(good => good.Value, StringComparer.Ordinal).First();
+
     // Eighty of one input stop at its share, so one ore arriving first cannot fill the bay and starve its partners: the rest stays with the
-    // seller and the partner is still taken.
+    // seller and the partner is still taken. Steel takes two explicit inputs, so each is a slot of its own.
     [Fact]
     public void AnIngredientStopsAtItsShare()
     {
-        var (_, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        var (galaxy, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         var refinery = StationOfKind(arena, "processing");
+        Retool(galaxy, refinery, "commodity:steel");
         var regolith = GoodNamed("Regolith");
         var partner = GoodNamed("Nickel-Iron");
         var share = StationWants.Holding(refinery)[regolith];
@@ -350,6 +381,49 @@ public sealed partial class RunStartTests
         Assert.Equal(SaleRefusal.NoRoom, StationServices.TrySellPart(hold, refinery, left, ref credits).Refusal);
     }
 
+    // A role slot is one pool (ruling ores-fill-metal-roles): a station tooled for Iron and fed only Nickel-Iron holds the role's whole share of
+    // it, and what fills the role (Nickel-Iron and Troilite together) never exceeds the one share; the shares of all the slots fit the cells.
+    [Fact]
+    public void ARoleSlotIsOnePool()
+    {
+        var refinery = DemoStation("processing");
+        var nickelIron = GoodNamed("Nickel-Iron");
+        var troilite = GoodNamed("Troilite");
+        var role = StationWants.Shares(refinery).Single(slot => slot.Goods.Contains(nickelIron));
+        Assert.Contains(troilite, role.Goods);
+        Assert.True(role.Goods.Count > 2, "the role has fillers beyond the two");
+        Hold(refinery, nickelIron, 0);
+        Assert.Equal(role.Share, StationWants.Landing(refinery, nickelIron).Sum(landing => landing.Room));
+        Hold(refinery, nickelIron, role.Share);
+        Assert.Equal(0, StationWants.Landing(refinery, nickelIron).Sum(landing => landing.Room));
+        Assert.Equal(0, StationWants.Landing(refinery, troilite).Sum(landing => landing.Room));
+        Hold(refinery, nickelIron, role.Share / 2);
+        Assert.Equal(role.Share - role.Share / 2, StationWants.Landing(refinery, troilite).Sum(landing => landing.Room));
+        Assert.True(StationWants.Shares(refinery).Sum(slot => slot.Share / slot.Goods.Min(MaxStack)) <= IngredientCells(refinery));
+    }
+
+    // A role's fillers do not take a partner input's share (ruling stations-buy-ingredients-to-target-share): a refinery whose Iron recipe also
+    // takes Nickel-Iron as an explicit input (the catalog is edited) has the iron role's slot and Nickel-Iron's own; Troilite held at the role's
+    // whole share leaves Nickel-Iron's explicit room untouched.
+    [Fact]
+    public void RoleFillersDoNotTakeAPartnerShare()
+    {
+        var nickelIron = GoodNamed("Nickel-Iron");
+        var troilite = GoodNamed("Troilite");
+        var recipe = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:iron")));
+        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(nickelIron), Count = 5 });
+        _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        var refinery = DemoStation("processing");
+        var shares = StationWants.Shares(refinery);
+        var iron = shares.Single(slot => slot.Goods.Count > 1 && slot.Goods.Contains(troilite));
+        var explicitSlot = shares.Single(slot => slot.Goods.Count == 1 && slot.Goods[0].Equals(nickelIron));
+        Assert.Contains(nickelIron, iron.Goods);
+        Hold(refinery, troilite, iron.Share);
+        Assert.Equal(0, StationWants.Landing(refinery, troilite).Sum(landing => landing.Room));
+        Assert.Equal(explicitSlot.Share, StationWants.Landing(refinery, nickelIron).Sum(landing => landing.Room));
+        Assert.Contains(nickelIron, StationWants.Takable(refinery, new[] { nickelIron }));
+    }
+
     // The split is by the rate the installed recipes consume each slot at: after its one-cycle floor, every drawn good holds its slots' part of what
     // the floors leave of the target, so the ore Steel takes three to one over the others holds more of it, and a role's fillers share the role's part.
     [Fact]
@@ -360,19 +434,27 @@ public sealed partial class RunStartTests
         // given every ingredient bay its hull has room for.
         var refinery = (OrbitalEntity) EntitySerializer.Unpack(_items, shipped.Zone, EntitySerializer.Pack(shipped));
         var bay = _cache.GetAll<FactionProductData>().First(product => _cache.Get(product.Design) is IngredientBayData);
+        // The copy is retooled for steel, whose slots (iron, and the ore beside it) are not one role's, so the split is uneven.
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        unit.Run = null;
+        Tooling.Tool(_cache, unit, _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:steel"))));
         while (refinery.TryEquip(_items.CreateInstance(bay) as EquippableItem)) { }
         Assert.True(IngredientCells(refinery) > IngredientCells(shipped) + 8);
         var slots = SlotsOf(refinery);
         var holding = StationWants.Holding(refinery);
-        Assert.Equal(slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal), holding.Keys.OrderBy(good => good.Value, StringComparer.Ordinal));
-        foreach (var good in holding.Keys) Assert.Equal(Expected(refinery, slots, good), holding[good]);
-        var extra = holding.Keys.ToDictionary(good => good, good => holding[good] / MaxStack(good) - FloorCells(good, FloorAndWeight(slots, good).Floor));
+        // The goods only the crew's table names hold one cell each; every other good holds by the slots.
+        var slotGoods = slots.SelectMany(slot => slot.Goods).Distinct().OrderBy(good => good.Value, StringComparer.Ordinal).ToArray();
+        Assert.Equal(slotGoods, holding.Keys.Where(slotGoods.Contains).OrderBy(good => good.Value, StringComparer.Ordinal));
+        Assert.All(holding.Keys.Except(slotGoods), good => Assert.Equal(MaxStack(good), holding[good]));
+        foreach (var good in slotGoods) Assert.Equal(Expected(refinery, slots, good), holding[good]);
+        var extra = slotGoods.ToDictionary(good => good, good => holding[good] / MaxStack(good) - FloorCells(good, FloorOf(slots, good)));
         Assert.True(extra.Values.Max() > extra.Values.Min(), "the split is even");
     }
 
-    // A role slot is one slot, not one per filler: the fillers of a role that fill nothing else hold the same, each its even part of the slot's rate.
+    // A role slot is one slot, not one per filler: every filler of a role holds the role's whole share, and the shares of the slots together fit
+    // the ingredient cells.
     [Fact]
-    public void ARoleFillerHoldsItsPartOfTheRole()
+    public void ARoleFillerHoldsTheRolesShare()
     {
         var refinery = DemoStation("processing");
         var slots = SlotsOf(refinery);
@@ -383,41 +465,44 @@ public sealed partial class RunStartTests
             var alone = slot.Goods.Where(good => slots.Count(other => other.Goods.Contains(good)) == 1).ToArray();
             if (alone.Length < 2) continue;
             checkedRoles++;
-            Assert.All(alone, good => Assert.Equal(holding[alone[0]], holding[good]));
-            Assert.Equal(Expected(refinery, slots, alone[0]), holding[alone[0]]);
+            Assert.All(alone, good => Assert.Equal(ShareOf(refinery, slots, slot), holding[good]));
         }
         Assert.True(checkedRoles > 0, "no role slot has two fillers that fill nothing else");
     }
 
     // Every slot can start a cycle: a good holds at least the most any slot it fills takes, and on the shipped refinery the target leaves so
-    // little over the floors that some goods sit at theirs.
+    // little over the floors that some goods sit at theirs. A good only the crew's table names holds one stack.
     [Fact]
     public void AShareIsAtLeastOneCycle()
     {
         var refinery = DemoStation("processing");
         var slots = SlotsOf(refinery);
         var holding = StationWants.Holding(refinery);
-        foreach (var good in holding.Keys)
-            Assert.True(holding[good] >= FloorAndWeight(slots, good).Floor, $"{_cache.Get<ItemData>(good).Name}: {holding[good]} held for a slot of {FloorAndWeight(slots, good).Floor}");
+        Assert.NotEmpty(slots);
+        foreach (var good in holding.Keys.Where(good => slots.Any(slot => slot.Goods.Contains(good))))
+            Assert.True(holding[good] >= FloorOf(slots, good), $"{_cache.Get<ItemData>(good).Name}: {holding[good]} held for a slot of {FloorOf(slots, good)}");
         Assert.All(holding.Keys, good => Assert.Equal(0, holding[good] % MaxStack(good)));
+        Assert.All(holding.Keys.Where(good => !slots.Any(slot => slot.Goods.Contains(good))), good => Assert.Equal(MaxStack(good), holding[good]));
     }
 
-    // Whole cells (pin SharesAreWholeCells): every drawn good holds at least one cell, each share is whole cells of its stack, and the cells of the
-    // shares together are at most the ingredient bays' cells: the first goods to arrive cannot fill a bay the shares overcommit.
+    // Whole cells (pin SharesAreWholeCells): every slot holds at least one cell, each share is whole cells of its stack, and the cells of the
+    // slots' shares together are at most the ingredient bays' cells: the first goods to arrive cannot fill a bay the shares overcommit.
     [Fact]
     public void SharesAreWholeCells()
     {
         var refinery = DemoStation("processing");
-        var holding = StationWants.Holding(refinery);
+        var shares = StationWants.Shares(refinery);
         var slots = SlotsOf(refinery);
-        foreach (var share in holding)
+        foreach (var slot in shares)
         {
-            Assert.True(share.Value >= MaxStack(share.Key), $"{_cache.Get<ItemData>(share.Key).Name} holds under a cell");
-            Assert.Equal(0, share.Value % MaxStack(share.Key));
+            var stack = slot.Goods.Min(MaxStack);
+            Assert.True(slot.Share >= stack, $"{string.Join("/", slot.Goods.Select(good => _cache.Get<ItemData>(good).Name))} holds under a cell");
+            Assert.Equal(0, slot.Share % stack);
         }
-        var cells = holding.Sum(share => share.Value / MaxStack(share.Key));
+        var cells = shares.Sum(slot => slot.Share / slot.Goods.Min(MaxStack));
         Assert.True(cells <= IngredientCells(refinery), $"{cells} cells of shares in {IngredientCells(refinery)}");
-        Assert.True(slots.SelectMany(slot => slot.Goods).Distinct().All(good => holding.ContainsKey(good)));
+        Assert.True(slots.SelectMany(slot => slot.Goods).Distinct().All(good => shares.Any(slot => slot.Goods.Contains(good))));
+        Assert.Equal(slots.Count, shares.Count(slot => slots.Any(own => own.Goods.OrderBy(good => good.Value, StringComparer.Ordinal).SequenceEqual(slot.Goods.OrderBy(good => good.Value, StringComparer.Ordinal)))));
     }
 
     // A hull whose one-cycle floors exceed its ingredient cells cannot start a cycle of every slot at once: FloorCells reads the excess, and the
@@ -428,13 +513,13 @@ public sealed partial class RunStartTests
         var refinery = DemoStation("processing");
         Assert.True(StationWants.FloorCells(refinery) <= IngredientCells(refinery), $"the shipped refinery's floors take {StationWants.FloorCells(refinery)} of {IngredientCells(refinery)} cells");
         var design = refinery.Equipment.Select(unit => _items.GetData(unit.EquippableItem)).Single(data => StationKinds.IsRecipeFacility(data));
-        var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
+        var recipe = Tooling.RunList(refinery, refinery.Equipment.Single(unit => StationKinds.IsRecipeFacility(_items.GetData(unit.EquippableItem))).EquippableItem).Single();
         recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 400 });
         _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
         Assert.True(StationWants.FloorCells(refinery) > IngredientCells(refinery));
         var slots = SlotsOf(refinery);
         Assert.All(StationWants.Holding(refinery).Where(share => slots.Any(slot => slot.Goods.Contains(share.Key))), share =>
-            Assert.Equal(FloorCells(share.Key, FloorAndWeight(slots, share.Key).Floor) * MaxStack(share.Key), share.Value));
+            Assert.Equal(slots.Where(slot => slot.Goods.Contains(share.Key)).Max(slot => SlotFloorCells(slot) * SlotStack(slot)), share.Value));
     }
 
     // One cap for every buyer: at its share a good is refused by the player's sale, the ore sale, a hauler's delivery and the hauler's door
@@ -446,7 +531,7 @@ public sealed partial class RunStartTests
         var station = world.Refinery;
         var good = world.Good;
         var share = StationWants.Holding(station)[good];
-        Assert.InRange(share, 1, 70);
+        Assert.InRange(share, 177, 353); // the entrance pool: three sorties of seed 1 (EntranceSorties), 250 units; the bounds are the geometric means of 250 with the 125 and 500 of a pool halved or doubled
         var hold = world.Player.CargoBays[0];
         var credits = 0;
         void Carry(EquippedCargoBay bay, int units)
@@ -584,7 +669,7 @@ public sealed partial class RunStartTests
         var (_, arena, staged, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         var refinery = StationOfKind(arena, "processing");
-        var regolith = GoodNamed("Regolith");
+        var regolith = DrawnOre(refinery);
         Assert.All(StationWants.Bays(refinery, regolith), bay => Assert.Equal(BayRole.Ingredients, bay.Data.Role));
         Assert.NotEmpty(StationWants.Bays(refinery, regolith));
         var sold = SoldFrom(staged.Player.CargoBays[0], refinery, regolith, 30);
@@ -615,12 +700,209 @@ public sealed partial class RunStartTests
     public void AHullWithoutRoomFailsByName()
     {
         var design = _cache.GetAll<GearData>().Single(data => data.Name == "Refinery");
-        var recipe = Production.RunList(_cache, _cache.RefOf(design).Key).First(candidate => candidate.Inputs.Count > 0);
-        recipe.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 4000 });
-        _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        // Every slot of every recipe of the book: the demo refinery is tooled for the one its ground feeds, whichever that is.
+        foreach (var recipe in Production.RunList(_cache, _cache.RefOf(design).Key))
+        {
+            foreach (var input in recipe.Inputs) input.Count = 4000;
+            foreach (var role in Recipes.RoleInputsOf(_cache, recipe)) role.Count = 4000;
+            _cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        }
         var error = Assert.Throws<InvalidLoadoutException>(() => Launch(new DemoTerminus(), Inputs(() => 1)));
         Assert.Contains("Ingredients", error.Message);
         Assert.Contains("needs", error.Message);
+    }
+
+    // The entrance refinery is tooled for the metal of an ore its ground feeds (ruling demo-refinery-entrance-ore): its recipe takes an ore in a
+    // role, every slot of it is on the arena's ground, and Regolith (an explicit input, a filler of no role) is never the pick. Ores are ranked
+    // by what a sortie mines (ruling entrance-tooling-by-sortie-yield), not by rock mass: every seed is tooled for Iron (seed 3's anorthite is
+    // its largest ore by mass, 111 over 84 ilmenite, but a sortie brings back magnetite, which fills the iron role).
+    [Fact]
+    public void EntranceToolsAGroundFedMetalOre()
+    {
+        var iron = new CultRecordKey("commodity:iron");
+        var regolith = GoodNamed("Regolith");
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
+            Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
+            var refinery = StationOfKind(arena, "processing");
+            var ground = Deposits.Of(arena, _cache).Where(held => held.amount > 0f).Select(held => held.design).ToHashSet();
+            var recipes = refinery.Equipment.Where(unit => StationKinds.IsRecipeFacility(_items.GetData(unit.EquippableItem)))
+                .SelectMany(unit => Tooling.RunList(refinery, unit.EquippableItem)).ToArray();
+            Assert.NotEmpty(recipes);
+            foreach (var recipe in recipes)
+            {
+                var roles = Recipes.RoleInputsOf(_cache, recipe);
+                Assert.True(roles.Any(role => Recipes.Fillers(_cache, role.Name).Any(ground.Contains)), $"seed {seed}: the tooled recipe takes no ore of the ground in a role");
+                Assert.All(recipe.Inputs.Concat(recipe.Upkeep), input => Assert.Contains(input.Commodity.Key, ground));
+                Assert.All(roles, role => Assert.Contains(Recipes.Fillers(_cache, role.Name), ground.Contains));
+                Assert.DoesNotContain(recipe.Inputs, input => input.Commodity.Key.Equals(regolith));
+                Assert.Equal(iron, recipe.Output.Key);
+            }
+        }
+    }
+
+    // The entrance sells what its first sorties bring back (rulings demo-refinery-entrance-ore, entrance-tooling-by-sortie-yield): flown through
+    // the balance harness's own sortie, the ores of the tooled recipe's roles average at least 1.67 units a sortie on every seed (readings: 4.0
+    // on seed 2 at the shipped pick, its 8 units over two belts of which the harness cannot fly the second, 0.7 on seed 3 when it was tooled for the
+    // largest ore by mass; the bound is their geometric mean).
+    [Fact]
+    public void EntranceIsToolledForOreASortieMines()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var (_, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => seed));
+            Assert.True(failures.Count == 0, $"seed {seed}: " + string.Join("; ", failures));
+            var refinery = StationOfKind(arena, "processing");
+            var fillers = refinery.Equipment.Where(unit => StationKinds.IsRecipeFacility(_items.GetData(unit.EquippableItem)))
+                .SelectMany(unit => Tooling.RunList(refinery, unit.EquippableItem)).SelectMany(recipe => Recipes.RoleInputsOf(_cache, recipe))
+                .SelectMany(role => Recipes.Fillers(_cache, role.Name)).ToHashSet();
+            var sorties = EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), seed, EconomyLoop.DefaultCap);
+            var mined = sorties.SelectMany(sortie => sortie.Mined).Where(ore => fillers.Contains(ore.Ore)).Sum(ore => ore.Units) / (double) sorties.Count;
+            Assert.True(mined >= 1.67, $"seed {seed}: a sortie brings back {mined:F1} units of the ores the entrance refinery takes");
+        }
+    }
+
+    // The sortie model that tools and sizes the entrance is the harness's sortie, belt by belt: Deposits.SortieOf over the staged ship's rig is
+    // the one function the generator reads and the harness reports beside the sortie it flies (LoopSample.Modeled), and the units it expects a
+    // belt to give are within a factor of 2.08 of what the harness's sortie mined there, on every belt of every seed (shipped readings 0.70
+    // to 1.41 of the harness; the wear shares scaled by 2.25 either way read down to 0.29 and up to 3.02; the bound is the geometric mean of the
+    // shipped worst and the least of those). The hold it assumes is the cargo cells at the ore's stack, 160 units, above the 132 the harness's
+    // full hold took on seed 3 (a ceiling at most 1.66 times it, the geometric mean of the shipped 1.21 and the 2.27 of a hold of 300).
+    // And the rig is the live player's: the info a rock gives at the holding distance and the targeting computer's resolution.
+    [Fact]
+    public void TheSortieModelIsTheHarnessesSortie()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            using var demo = EconomyLoop.Boot(TestCatalog.FindRepoRoot(), seed);
+            var keys = demo.Arena.Planets.Where(body => body.Value is AsteroidBeltData).Select(body => body.Key).ToArray();
+            var rig = Deposits.RigOf(demo.Player);
+            var samples = EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), seed, EconomyLoop.DefaultCap);
+            Assert.Equal(keys.Length, samples.Count);
+            for (var belt = 0; belt < keys.Length; belt++)
+            {
+                var model = samples[belt].Modeled;
+                Assert.Equal(Deposits.SortieOf(demo.Arena, keys[belt], demo.Cache, demo.Items.GameplaySettings, rig).Sum(ore => ore.units), model);
+                var ratio = (model + 1) / (samples[belt].Units + 1);
+                Assert.True(ratio < 2.08 && ratio > 1 / 2.08, $"seed {seed} belt {belt + 1}: the model expects {model:F1} units, the harness mined {samples[belt].Units}");
+                if (samples[belt].Outcome == LoopOutcome.Full)
+                {
+                    var hold = rig.Cells * 10;
+                    Assert.True(hold >= samples[belt].Units && hold <= samples[belt].Units * 1.66, $"seed {seed} belt {belt + 1}: the rig holds {hold} units, the harness's hold filled at {samples[belt].Units}");
+                }
+            }
+            var player = demo.Player;
+            for (var tick = 0; tick < 50; tick++) demo.Arena.Update(.02f);
+            var rock = new ChunkId(keys[0], 3);
+            var at = demo.Arena.ChunkPose(rock.Field, rock.Index).xy;
+            player.Position = new CultMath.float3(at.x, player.Position.y, at.y - Deposits.SortieHoldDistance);
+            player.Velocity = CultMath.float2.zero;
+            player.Direction = new CultMath.float2(0, 1);
+            player.Aim = new CultMath.float3(0, 0, 1);
+            demo.Arena.Update(.02f);
+            demo.Arena.Update(.02f);
+            Assert.Equal(Math.Min(1f, demo.Arena.ChunkVisibility(rock) * Deposits.SortieInfoPerVisibility), player.ChunkInfo(rock), .02f);
+            Assert.Equal(rig.Resolution, FireControl.Resolution(player));
+        }
+    }
+
+    // The hold is the cargo cells at the ore's stack and clamps a sortie: a rig of three cells mines 30 units of seed 1's rich belt, whatever its guns.
+    [Fact]
+    public void TheModelsHoldClampsTheSortie()
+    {
+        using var demo = EconomyLoop.Boot(TestCatalog.FindRepoRoot(), 1);
+        var rig = Deposits.RigOf(demo.Player);
+        var key = demo.Arena.Planets.First(body => body.Value is AsteroidBeltData).Key;
+        double Units(Deposits.SortieRig of) => Deposits.SortieOf(demo.Arena, key, demo.Cache, demo.Items.GameplaySettings, of).Sum(ore => ore.units);
+        Assert.Equal(30, Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 3)), 6);
+        Assert.True(Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 16)) > Units(new Deposits.SortieRig(rig.LaserDps, rig.MissileDps, rig.Resolution, 3)));
+    }
+
+    // The entrance is sized to hold a few sorties of what its ground yields (rulings station-intake-few-sorties, entrance-tooling-by-sortie-yield):
+    // with the 2-cell Small Ingredient Bay closing odd cell needs, flown through the harness, its pool fills in 3 to 6 sorties on all 5 seeds.
+    [Fact]
+    public void TheEntranceFillsInAFewSorties()
+    {
+        foreach (var seed in new uint[] { 1, 2, 3, 69, 97 })
+        {
+            var drain = EconomyDrain.Run(TestCatalog.FindRepoRoot(), seed, 600f, 24f, EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), seed, EconomyLoop.DefaultCap));
+            var entrance = drain.Stations.Single(station => station.Role == "processing");
+            Assert.True(entrance.Filled, $"seed {seed}: the entrance never fills in the sorties flown");
+            Assert.InRange(entrance.Sorties.Count, 3, 6);
+        }
+    }
+
+    // A recipe that takes the ore in a role but needs what the ground lacks is passed over for one the ground feeds (the original
+    // Steel/Regolith fault): the ground-fed check is what makes the pick a recipe the ground feeds, not the first recipe that takes the ore.
+    // No shipped role recipe has an explicit input, so the aluminium recipe is given one the ground does not supply.
+    [Fact]
+    public void ToolForRankedSkipsARecipeTheGroundDoesNotFeed()
+    {
+        var refinery = DemoStation("processing");
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        var aluminium = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:aluminium")));
+        aluminium.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(GoodNamed("Regolith")), Count = 1 });
+        _cache.Upsert(typeof(RecipeData), aluminium, RecipeData.KeyOf(aluminium.Output.Key));
+        unit.Run = null;
+        unit.Tooling = default;
+        Assert.Equal(1, Tooling.ToolForRanked(refinery, new[] { new CultRecordKey("commodity:anorthite"), new CultRecordKey("commodity:magnetite") }));
+        Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:iron")), unit.Tooling.Key);
+    }
+
+    // A good a recipe takes as an input and as upkeep is one slot whose floor is the most one cycle takes, not the last count read.
+    [Fact]
+    public void AMergedSlotFloorIsTheMostOneCycleTakes()
+    {
+        var refinery = DemoStation("processing");
+        var unit = refinery.Equipment.Single(equipped => StationKinds.IsRecipeFacility(_items.GetData(equipped.EquippableItem))).EquippableItem;
+        var iron = _cache.Get<RecipeData>(RecipeData.KeyOf(new CultRecordKey("commodity:iron")));
+        var regolith = GoodNamed("Regolith");
+        iron.Inputs.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(regolith), Count = 3 });
+        iron.Upkeep.Add(new CommodityCount { Commodity = new CultRecordRef<ItemData>(regolith), Count = 1 });
+        _cache.Upsert(typeof(RecipeData), iron, RecipeData.KeyOf(iron.Output.Key));
+        Assert.Equal(3, StationWants.Shares(refinery).Single(slot => slot.Goods.Count == 1 && slot.Goods[0].Equals(regolith)).Floor);
+    }
+
+    // A station whose role cells meet Need is not stood down or refitted: it stays active, its cargo revision does not move and the behaviours
+    // Activate would set up again are the ones it had.
+    [Fact]
+    public void FitBaysLeavesAFittedStationUp()
+    {
+        var (galaxy, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        var refinery = StationOfKind(arena, "processing");
+        foreach (var role in new[] { BayRole.Ingredients, BayRole.Products })
+            Assert.True(StationWants.RoleBays(refinery, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length) >= StationWants.Need(refinery, role));
+        Assert.True(refinery.Active);
+        var revision = refinery.CargoRevision;
+        var presence = refinery.PresencePermitted;
+        Tooling.FitBays(_items, galaxy, new[] { refinery });
+        Assert.True(refinery.Active);
+        Assert.Equal(revision, refinery.CargoRevision);
+        Assert.Same(presence, refinery.PresencePermitted);
+    }
+
+    // After Stage the entrance's cells meet Need of its staged tooling, and the region's Deal after it does not churn them: its cargo
+    // revision does not move.
+    [Fact]
+    public void StageFitsTheEntrance()
+    {
+        var (galaxy, arena, _, failures) = Launch(new DemoTerminus(), Inputs(() => 1));
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        var refinery = StationOfKind(arena, "processing");
+        foreach (var role in new[] { BayRole.Ingredients, BayRole.Products })
+        {
+            var cells = StationWants.RoleBays(refinery, role).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+            Assert.True(cells >= StationWants.Need(refinery, role) && cells > 0, $"{role}: {cells} cells, needs {StationWants.Need(refinery, role)}");
+        }
+        var revision = refinery.CargoRevision;
+        var presence = refinery.PresencePermitted;
+        galaxy.Entrance.Contents = arena;
+        galaxy.Entrance.PackedContents = null;
+        RunStart.Materialize(_items, _zoneSettings, _planetSettings, galaxy);
+        Assert.Equal(revision, refinery.CargoRevision);
+        Assert.Same(presence, refinery.PresencePermitted);
     }
 
     // Generated gear lands only in the Stock bays and stops at StationStockShare of their cells.

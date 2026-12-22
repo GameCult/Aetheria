@@ -3,8 +3,7 @@
     "rootNamespace": "",
     "references": [
         "GameCult.CultLib",
-        "UniRx",
-        "Ink"
+        "UniRx"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

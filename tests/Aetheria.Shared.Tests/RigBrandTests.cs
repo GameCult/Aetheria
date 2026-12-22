@@ -4,7 +4,7 @@ using Xunit;
 
 // Ruling loadout-product-optional-context-chooses: a rig whose test reads stats names the brand it was measured on, and
 // staging builds exactly that brand whatever the stage's seed draws for open designs. The fixture is RunStartTests'.
-public sealed partial class RunStartTests
+public sealed class RigBrandTests : RunStartFixture
 {
     private string ProductOf(EquippableItem item) => _items.Brand(item).Product.Name;
 

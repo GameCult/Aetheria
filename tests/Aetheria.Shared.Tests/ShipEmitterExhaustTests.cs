@@ -64,7 +64,7 @@ public sealed class ShipEmitterExhaustTests : IDisposable
     [Fact]
     public void TheShippedAndFixturePackagesPass()
     {
-        var root = RunStartTests.FindRepoRoot();
+        var root = TestCatalog.FindRepoRoot();
         foreach (var ship in new[] { Path.Combine("GameData", "Mods", "aetheria.nakovalnya"), Path.Combine("tests", "fixtures", "mods", "aetheria.wren") })
             Assert.NotNull(ShipModCatalog.ReadPackage(Path.Combine(root, ship, "ship.cc")));
     }

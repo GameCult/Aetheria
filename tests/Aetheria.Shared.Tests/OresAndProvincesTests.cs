@@ -10,10 +10,10 @@ using Xunit;
 // priced and sold, and MunitionsFeed leaves the recipes the batch owns.
 public sealed class OresAndProvincesTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-ores-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-ores-");
+    private string _root => _temp.Path;
 
-    public OresAndProvincesTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     private CultCache Shipped()
     {
@@ -35,7 +35,7 @@ public sealed class OresAndProvincesTests : IDisposable
         cache.Upsert(new HullData { Name = "OreSkiff", HullType = HullType.Ship, Shape = shape, Price = 1000, Durability = 10, Armor = 10 });
         cache.Upsert(new CargoBayData { Name = "OreBay", Shape = new Shape(), InteriorShape = bay, Price = 20, Durability = 4 });
         cache.FlushAsync().GetAwaiter().GetResult();
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), AuthoredSettings.Load(RestoredHullsTests.FindRepoRoot()).Read<GameplaySettings>("GameplaySettings"), _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.AuthoredGameplaySettings(), _ => { });
         var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Test Zone", Owner = null }, null);
         EquippableItem Mint(string design)
         {
@@ -73,7 +73,7 @@ public sealed class OresAndProvincesTests : IDisposable
     public void MunitionsFeedDryRunSucceedsAtHeadAndChangesNothing()
     {
         var path = Path.Combine(_root, "Feed.cc");
-        File.Copy(Path.Combine(RestoredHullsTests.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
         var before = File.ReadAllBytes(path);
         var output = new StringWriter();
         Assert.Equal(0, EconomyCommand.Author(path, new List<EconomyBatch> { new MunitionsFeed() }, false, output, TestCatalog.Registry(), _root));
@@ -88,7 +88,7 @@ public sealed class OresAndProvincesTests : IDisposable
     public void MunitionsFeedLeavesTheBatchRecipes()
     {
         var path = Path.Combine(_root, "Leaves.cc");
-        File.Copy(Path.Combine(RestoredHullsTests.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Aetheria.cc"), path);
         string[] Names = { "Regolith", "Nickel-Iron", "Gold", "Potassium" };
 
         List<string> Read()

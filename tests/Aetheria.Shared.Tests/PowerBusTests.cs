@@ -17,19 +17,14 @@ using Xunit;
 // draws is closed; see InputCapacitorTests.cs and mutation_tests_stats_power_cut4.py instead.
 public sealed class PowerBusTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-powerbus-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-powerbus-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
     private static readonly int2 HullOrigin = new int2(0, 0);
 
-    public PowerBusTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings();
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

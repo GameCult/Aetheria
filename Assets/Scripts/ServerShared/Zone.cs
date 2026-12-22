@@ -62,8 +62,8 @@ public class Zone
     // the entities, and one provider per belt. The reticle, cycling and any range query over rocks go through it;
     // nothing else scans a belt.
     public readonly TargetingIndex Targets = new TargetingIndex();
-    // Mining cut 4a: the receiver of every rock impact FireControl.Detonate publishes. Notification only: a presenter
-    // subscribes once per zone, and nothing in ServerShared reads it.
+    // Mining cut 4a: the receiver of every rock impact FireControl.Publish publishes (ApplyRockHit and DetonateAt).
+    // Notification only: a presenter subscribes once per zone, and nothing in ServerShared reads it.
     public readonly CapabilityEvents ChunkCapabilities = new CapabilityEvents();
     private readonly List<Sun> _suns = new List<Sun>();
 
@@ -77,8 +77,8 @@ public class Zone
     private readonly Dictionary<object, Flight> _flights = new Dictionary<object, Flight>();
     public IEnumerable<Flight> Flights => _flights.Values;
 
-    // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists and
-    // ChunkRadius are the only readers besides the pack/unpack round trip below.
+    // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists,
+    // ChunkRadius and ChunkHealthFraction are the only readers besides the pack/unpack round trip below.
     private Dictionary<ChunkId, ChunkWear> _wear = new Dictionary<ChunkId, ChunkWear>();
 
     // Cut 3 (docs/fire-control-cut.md, 0b table): Zone owns the pending-shot collection and the ShotId
@@ -92,6 +92,10 @@ public class Zone
     public Subject<ContactEvent> Contacted = new Subject<ContactEvent>();
     // Published by FireControl.Extract and TryPickUp once ore or an item enters (or is offered to) a hold; read by presentations only.
     public Subject<CargoGain> CargoGained = new Subject<CargoGain>();
+    // Published by FireControl.DetonateAt once per area blast after hit entities and chunks are resolved.
+    public Subject<BlastDetonation> BlastDetonated = new Subject<BlastDetonation>();
+    // Published by CargoTransfer when units move or a give order closes cleanly.
+    public Subject<(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)> CargoTransferred = new Subject<(Entity, Entity, ItemData, int, GiveEnd?)>();
     private int _nextShotId;
     public int NextShotId() => ++_nextShotId;
 
@@ -606,7 +610,7 @@ public class Zone
             var fused = mine.TriggeredAt + mine.FuseDelay <= _time;
             if (!fused && mine.LaidAt + mine.Lifetime > _time) continue;
             Mines.Remove(mine);
-            FireControl.Detonate(this, mine.Body.Position, mine.BlastRadius, mine.Damage, mine.DamageType);
+            FireControl.Detonate(this, mine.Body.Position, mine.BlastRadius, mine.Damage, mine.DamageType, isMine: true);
         }
     }
 
@@ -758,6 +762,45 @@ public class Zone
 
         _wear[chunk] = new ChunkWear { Damage = newDamage, BrokenUntil = null };
         return damage;
+    }
+
+    // Maximum hitpoints of a chunk from its authored size and Settings.AsteroidHitpoints; 0 when missing.
+    public float ChunkMaxHitpoints(ChunkId chunk)
+    {
+        if (Settings == null) return 0f;
+        if (!(Planets.TryGetValue(chunk.Field, out var body) && body is AsteroidBeltData beltData))
+            return 0f;
+        if (chunk.Index < 0 || chunk.Index >= beltData.Asteroids.Length)
+            return 0f;
+        return Settings.AsteroidHitpoints.Evaluate(beltData.Asteroids[chunk.Index].Size);
+    }
+
+    // Remaining integrity fraction of a chunk in [0, 1], derived from _wear and Settings.AsteroidHitpoints; 0 when broken or missing.
+    public float ChunkHealthFraction(ChunkId chunk)
+    {
+        if (!ChunkExists(chunk)) return 0f;
+        var maxHitpoints = ChunkMaxHitpoints(chunk);
+        if (!(maxHitpoints > 0f)) return 0f;
+        if (!_wear.TryGetValue(chunk, out var wear)) return 1f;
+        return saturate((maxHitpoints - wear.Damage) / maxHitpoints);
+    }
+
+    // Per-rock ore weights derived from FieldKinds.Yield and ChunkCompositionVariance; empty when missing or barren.
+    public (CultRecordRef<SimpleCommodityData> Commodity, float Weight)[] ChunkOreWeights(ChunkId chunk, CultCache catalog)
+    {
+        if (catalog == null || Settings == null || !AsteroidBelts.TryGetValue(chunk.Field, out var belt))
+            return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+        if (chunk.Index < 0 || chunk.Index >= belt.Data.Asteroids.Length)
+            return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+        var ores = FieldKinds.Yield(belt.Data.Kind, GalaxyZone?.Province?.Type ?? default, catalog);
+        if (ores.Length == 0) return Array.Empty<(CultRecordRef<SimpleCommodityData>, float)>();
+
+        var raw = new (CultRecordKey Key, float Amount)[ores.Length];
+        for (var i = 0; i < ores.Length; i++) raw[i] = (ores[i].Commodity.Key, ores[i].Amount);
+        var weights = Deposits.RockWeights(this, chunk.Field, chunk.Index, raw);
+        var result = new (CultRecordRef<SimpleCommodityData> Commodity, float Weight)[ores.Length];
+        for (var i = 0; i < ores.Length; i++) result[i] = (ores[i].Commodity, weights[i]);
+        return result;
     }
 
     // Cut 1 (docs/mining-cut.md): a chunk's pose is a pure function of zone time, computed when asked. No stored
@@ -1014,6 +1057,41 @@ public class AsteroidBelt
 // Cut 2 (docs/mining-cut.md): a chunk is (field, index). "Field" is deliberate, not "belt" -- the operator's
 // ruling generalizes chunks to other kinds of debris field later; only AsteroidBelt/AsteroidBeltData, the one
 // live field kind, keep their existing names.
+public readonly struct BlastDetonation
+{
+    public readonly float2 Center;
+    public readonly float Radius;
+    public readonly float Damage;
+    public readonly DamageType DamageType;
+    public readonly bool IsMine;
+    public readonly Entity Source;
+    public readonly Entity Target;
+    public readonly IReadOnlyList<Entity> AffectedEntities;
+    public readonly IReadOnlyList<ChunkId> AffectedChunks;
+
+    public BlastDetonation(
+        float2 center,
+        float radius,
+        float damage,
+        DamageType damageType,
+        bool isMine,
+        Entity source,
+        Entity target,
+        IReadOnlyList<Entity> affectedEntities,
+        IReadOnlyList<ChunkId> affectedChunks)
+    {
+        Center = center;
+        Radius = radius;
+        Damage = damage;
+        DamageType = damageType;
+        IsMine = isMine;
+        Source = source;
+        Target = target;
+        AffectedEntities = affectedEntities;
+        AffectedChunks = affectedChunks;
+    }
+}
+
 public readonly struct ChunkId : IEquatable<ChunkId>
 {
     public readonly CultRecordKey Field;

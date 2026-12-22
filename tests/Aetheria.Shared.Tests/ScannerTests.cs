@@ -17,45 +17,8 @@ using float3 = CultMath.float3;
 // its track on the target at .5 each tick (above the detection gate, below the one at which gear is resolved, so
 // Sense neither loses the track nor perceives a destruction). Every fixture drives the production path, ticking inside
 // Zone.Update.
-public sealed partial class ContactRevealTests
+public sealed class ScannerTests : ContactRevealFixture
 {
-    private const float ScanStep = .125f;
-
-    private static ScannerData ScannerBehavior(float range, float scanTime, float? interceptFactor = null) => new ScannerData
-    {
-        Range = Const(range), ScanTime = Const(scanTime),
-        InterceptFactor = interceptFactor.HasValue ? Const(interceptFactor.Value) : null
-    };
-
-    private static Scanner ScannerOf(Entity e) => e.Equipment.SelectMany(i => i.Behaviors).OfType<Scanner>().Single();
-
-    private static EquippedItem ScannerItemOf(Entity e) => e.Equipment.Single(i => i.Behaviors.Any(b => b is Scanner));
-
-    // A scanner ship at the origin, with the named scanner and no sensor (an AI ship with a sensor pings once it loses its
-    // track, which would paint the target beside the scan), tracking and targeting a ship `distance`
-    // ahead that carries a reactor, a radiator and a suppressor, none of which ever acts.
-    private (Ship scanner, Ship target) ScanOn(string scanner = "Scanner", float distance = 100f, float info = .5f, string[] targetMounts = null)
-    {
-        var target = Add(float3(0, 0, distance), targetMounts, tools: new[] { "Reactor", "Radiator", "SuppressorCold" });
-        var s = Add(float3(0, 0, 0), tools: new[] { scanner });
-        s.EntityInfoGathered[target] = info;
-        s.SetTarget(target);
-        Assert.True(ReferenceEquals(target, s.Target.Value.Entity), "fixture: the scanner's ship targets the ship it scans"); // not Assert.Same: a failing Entity argument is formatted as a graph and overflows the test host
-        return (s, target);
-    }
-
-    // Ticks `ticks` steps, holding the observer's track on each of `tracked` at `info` before each.
-    private void Hold(Entity observer, int ticks, float info, params Entity[] tracked)
-    {
-        for (var i = 0; i < ticks; i++)
-        {
-            foreach (var t in tracked) observer.EntityInfoGathered[t] = info;
-            Tick(ScanStep);
-        }
-    }
-
-    private void Hold(Entity observer, int ticks, params Entity[] tracked) => Hold(observer, ticks, .5f, tracked);
-
     private static EquippedItem[] FittedBesidesTheHull(Entity e) => e.Equipment.Where(i => i != e.EquippedHull).ToArray();
 
     // ---- AScanRevealsQuietGear ----

@@ -59,6 +59,9 @@ namespace Aetheria.FaunaDisplay
         public int substeps;
         public float step, scale, frac, blend;
         public bool reset;
+        public FlowField.FlowParameters flow;
+        public float2 flowScroll;
+        public float flowDrag;
 
         public void Execute(int c)
         {
@@ -72,8 +75,11 @@ namespace Aetheria.FaunaDisplay
             int root = chainBone[start];
             float3 headPos0 = bonePos[root];
             quaternion headRest0 = boneRot[root];
+            bool applyFlow = flowDrag > 0f && flow.GlobalAmplitude != 0f && flow.GlobalScale > 0f;
+            var scroll = new CultMath.float2(flowScroll.x, flowScroll.y);
 
             // The fixed steps: the VRM SpringBone step per joint, head to tip, against the body as posed this frame.
+            // Every bone in chainBone is a non-body tendril bone (!isBody), already simulated in world space.
             for (int s = 0; s < substeps; s++)
             {
                 float3 headPos = headPos0;
@@ -86,9 +92,18 @@ namespace Aetheria.FaunaDisplay
                     float seg = math.length(restPos[bone]) * scale;
                     float3 axis = math.normalizesafe(restPos[bone], new float3(0, -1, 0));
                     float3 target = headPos + math.mul(headRest, restPos[bone] * scale);
+                    float3 flowPush = float3.zero;
+                    if (applyFlow)
+                    {
+                        var sampled = FlowField.Global(flow, new CultMath.float3(p.x, p.y, p.z), scroll);
+                        var candidate = new float3(sampled.x, sampled.y, sampled.z) * (flowDrag * step);
+                        if (math.all(math.isfinite(candidate)))
+                            flowPush = candidate;
+                    }
                     float3 np = p + (p - simPrev[bone]) * (1f - jp.DragForce)               // inertia
                                 + (target - p) * math.saturate(jp.Stiffness * step)         // pull to the rest direction from the parent's current rotation
-                                + jp.GravityDir * (jp.GravityPower * step * scale);         // gravity
+                                + jp.GravityDir * (jp.GravityPower * step * scale)          // gravity
+                                + flowPush;                                                  // volumetric flow drag (tendrils only)
                     np = Reproject(headPos, np, seg, math.mul(headRest, axis));
                     float hit = jp.HitRadius * scale;
                     int cs = chainColStart[c], cn = chainColLen[c];

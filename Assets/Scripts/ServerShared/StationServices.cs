@@ -9,6 +9,15 @@ using GameCult.Caching;
 // durabilities exactly as they were.
 public static class StationServices
 {
+    // Every item the station offers for sale paired with the bay that holds it: gear, hulls and consumables in
+    // Stock bays plus manufactured goods in Products bays. Ingredients bays are excluded.
+    public static IEnumerable<(EquippedCargoBay Bay, ItemInstance Item)> Offered(Entity station) =>
+        station == null
+            ? Enumerable.Empty<(EquippedCargoBay, ItemInstance)>()
+            : StationWants.RoleBays(station, BayRole.Stock)
+                .Concat(StationWants.RoleBays(station, BayRole.Products))
+                .SelectMany(bay => bay.Cargo.Keys.Select(item => (Bay: bay, Item: item)));
+
     // What the station charges for the item, or for `quantity` units of a commodity, simple or compound (a crafted item
     // is one unit). The number TradeMenu shows, checks against the run's credits and charges.
     public static int BuyPrice(ItemManager items, ItemInstance item, int quantity = 1)
@@ -60,16 +69,36 @@ public static class StationServices
     private static double RepairFraction(ItemManager items) =>
         Math.Max(items.GameplaySettings.RepairFraction, items.GameplaySettings.SellFraction);
 
-    // The worn share of the entity's armour, 0 when it is whole or has none.
+    // The worn share of the entity's armour across Core and all articulated hull parts, 0 when whole or none.
     private static double ArmourWear(Entity entity)
     {
         double max = 0, worn = 0;
-        for (var x = 0; x < entity.MaxArmor.GetLength(0); x++)
-            for (var y = 0; y < entity.MaxArmor.GetLength(1); y++)
+        var parts = entity.Parts;
+        if (parts != null)
+        {
+            for (var p = 0; p < parts.Length; p++)
             {
-                max += entity.MaxArmor[x, y];
-                worn += Math.Max(0, entity.MaxArmor[x, y] - entity.Armor[x, y]);
+                var maxArmor = parts[p].MaxArmor;
+                var armor = parts[p].Armor;
+                for (var x = 0; x < maxArmor.GetLength(0); x++)
+                    for (var y = 0; y < maxArmor.GetLength(1); y++)
+                    {
+                        max += maxArmor[x, y];
+                        worn += Math.Max(0, maxArmor[x, y] - armor[x, y]);
+                    }
+                if (parts[p].IsTwoSided && parts[p].InnerArmor != null && parts[p].MaxInnerArmor != null)
+                {
+                    var maxInner = parts[p].MaxInnerArmor;
+                    var inner = parts[p].InnerArmor;
+                    for (var x = 0; x < maxInner.GetLength(0); x++)
+                        for (var y = 0; y < maxInner.GetLength(1); y++)
+                        {
+                            max += maxInner[x, y];
+                            worn += Math.Max(0, maxInner[x, y] - inner[x, y]);
+                        }
+                }
             }
+        }
         return max > 0 ? worn / max : 0;
     }
 
@@ -249,7 +278,13 @@ public static class StationServices
         foreach (var gear in Gear(entity))
             if (items.GetData(gear) is EquippableItemData design && design.Durability > 0)
                 gear.Durability = design.Durability;
-        Array.Copy(entity.MaxArmor, entity.Armor, entity.MaxArmor.Length);
+        if (entity.Parts != null)
+            for (var p = 0; p < entity.Parts.Length; p++)
+            {
+                Array.Copy(entity.Parts[p].MaxArmor, entity.Parts[p].Armor, entity.Parts[p].MaxArmor.Length);
+                if (entity.Parts[p].IsTwoSided && entity.Parts[p].InnerArmor != null && entity.Parts[p].MaxInnerArmor != null)
+                    Array.Copy(entity.Parts[p].MaxInnerArmor, entity.Parts[p].InnerArmor, entity.Parts[p].MaxInnerArmor.Length);
+            }
         credits -= cost;
         return true;
     }

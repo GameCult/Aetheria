@@ -15,72 +15,8 @@ using int2 = CultMath.int2;
 // production path (Fire, CommitProbability, SchematicRows, TrySelectTargetItem, the AI's Combat state inside Zone.Update).
 // Entities and items are compared with ReferenceEquals: a failing xunit assertion formats its arguments, and an Entity's
 // graph overflows the test host.
-public sealed partial class ContactRevealTests
+public sealed class LayoutAimTests : ContactRevealFixture
 {
-    private const float Identify = .8f;
-
-    // A Bay at `position`: its reactor on the reactor mount, a gun on the weapon mount when asked (with the targeting system
-    // and reactor tool it needs to fire), and `tools` on free cells.
-    private Ship NewShip(string hull)
-    {
-        var hullRef = _items.ItemData.RefOf<ItemData>(_items.ItemData.GetByName<HullData>(hull));
-        return new Ship(_items, _zone, new EquippableItem { Data = hullRef, Durability = 1000000, Lot = _nextLot++ }, new EntitySettings())
-            { Faction = new Faction { Name = "F" + Guid.NewGuid().ToString("N") } };
-    }
-
-    private Ship Place(Ship ship, float3 position)
-    {
-        _zone.Admit(ship, piloted: false);
-        ship.Position = position;
-        ship.Aim = float3(0, 0, 1);
-        _zone.Update(0f);
-        return ship;
-    }
-
-    private Ship AddBay(float3 position, bool gun = false, string[] tools = null)
-    {
-        var ship = NewShip("Bay");
-        Assert.True(ship.TryEquip(Make("BayReactor"), new int2(3, 3)));
-        if (gun) Assert.True(ship.TryEquip(Make("Gun"), new int2(0, 3)));
-        foreach (var name in (tools ?? new string[0]).Concat(gun ? new[] { "Targeting", "Reactor" } : new string[0]))
-        {
-            var item = Make(name);
-            Assert.True(ship.TryFindSpace(item, out var at));
-            Assert.True(ship.TryEquip(item, at));
-        }
-        return Place(ship, position);
-    }
-
-    // A Wing at `position` with a gun on each of its two Sensors mounts: gunA on the mount at (0,0), gunB at (2,3).
-    private (Ship wing, EquippedItem gunA, EquippedItem gunB) AddWing(float3 position)
-    {
-        var ship = NewShip("Wing");
-        Assert.True(ship.TryEquip(Make("Gun"), new int2(0, 0)));
-        Assert.True(ship.TryEquip(Make("Gun"), new int2(2, 3)));
-        Place(ship, position);
-        var gunA = ship.Equipment.Single(i => i.Data.Name == "Gun" && i.Position.x == 0);
-        var gunB = ship.Equipment.Single(i => i.Data.Name == "Gun" && i.Position.x == 2);
-        Assert.True(gunA.Hardpoint != null && gunB.Hardpoint != null && !ReferenceEquals(gunA.Hardpoint, gunB.Hardpoint), "fixture: each gun sits on its own mount");
-        return (ship, gunA, gunB);
-    }
-
-    private static EquippedItem Fitted(Entity e, string design) => e.Equipment.Single(i => i.Data.Name == design);
-
-    // An observer at the origin that identifies a Bay 100 ahead (nothing revealed, nothing targeted).
-    private (Ship bay, Ship observer, EquippedItem reactor) Identified(float info = 1f)
-    {
-        var bay = AddBay(float3(0, 0, 100));
-        var observer = Add(float3(0, 0, 0));
-        observer.EntityInfoGathered[bay] = info;
-        return (bay, observer, Fitted(bay, "BayReactor"));
-    }
-
-    private static void Target(Entity observer, Entity subject)
-    {
-        observer.SetTarget(subject);
-        Assert.True(ReferenceEquals(subject, observer.Target.Value.Entity), "fixture: the observer targets the ship");
-    }
-
     // ---- AnIdentifiedHullShowsItsMounts ----
 
     // At the identify threshold the observer's layout of the ship is its hull's hardpoints; just below it is empty.

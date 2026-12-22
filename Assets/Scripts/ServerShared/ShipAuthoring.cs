@@ -45,7 +45,7 @@ public sealed class ShipAnchor
     // Stable semantic identity. HullData.Hardpoints[].Transform names this ID for mounts.
     [Key(0)] public string Id;
     // One of: map-icon, hull-collider, shield, tractor, thruster-emitter, weapon-mount,
-    // weapon-muzzle, radiator-mesh, or assembly-root.
+    // weapon-muzzle, radiator-mesh, or hull-part.
     [Key(1)] public string Role;
     // Stable node ID in the compiled model, never a Blender display name.
     [Key(2)] public string ModelNodeId;
@@ -81,7 +81,7 @@ public static class ShipAuthoringStore
     // ShipAnchor.Role's vocabulary.
     private static readonly HashSet<string> Roles = new HashSet<string>(StringComparer.Ordinal)
     {
-        "map-icon", "hull-collider", "shield", "tractor", "thruster-emitter", "weapon-mount", "weapon-muzzle", "radiator-mesh", "assembly-root"
+        "map-icon", "hull-collider", "shield", "tractor", "thruster-emitter", "weapon-mount", "weapon-muzzle", "radiator-mesh", "hull-part", "schematic-box"
     };
 
     // The anchor role a visible hardpoint's mount plays, or null for an internal hardpoint, which has no anchor.
@@ -122,8 +122,8 @@ public static class ShipAuthoringStore
 
     // A new mod hull that flies like a shipped one. Every member of the reference is copied through the type's own
     // MessagePack round trip, so a member added to HullData later is copied too; then the eight that are the shipped ship's
-    // own body and layout are reset: Name, Shape (one occupied cell, so the record loads), Hardpoints, Assemblies, Prefab,
-    // Schematic, Kind, and Visual, which names this mod's visual record.
+    // own body and layout are reset: Name, Shape (one occupied cell, so the record loads), Hardpoints, Parts, CoreBasis,
+    // Prefab, Schematic, Kind, and Visual, which names this mod's visual record.
     public static HullData HullLike(HullData reference, string name, string shipId)
     {
         var options = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
@@ -131,7 +131,9 @@ public static class ShipAuthoringStore
         hull.Name = name;
         hull.Shape = new Shape();
         hull.Hardpoints = new List<HardpointData>();
-        hull.Assemblies = new List<AssemblyData>();
+        hull.Parts = new List<HullPartData>();
+        hull.CoreBasis = null;
+        hull.CoreTwoSided = false;
         hull.Prefab = null;
         hull.Schematic = null;
         // A station's kind is its own fact, written by ship-authoring kind; a like hull's is never copied.
@@ -314,46 +316,20 @@ public static class ShipAuthoringStore
                 throw new InvalidOperationException($"{ship.Id}: exactly one {role} anchor is required.");
 
         var mounts = new Dictionary<string, HardpointData>(StringComparer.Ordinal);
-        var occupiedHardpointCells = new HashSet<(int x, int y)>();
-        foreach (var hardpoint in hull.Hardpoints ?? new List<HardpointData>())
+        var hardpointPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        var hullColliderId = anchors.Single(a => a.Role == "hull-collider").Id;
+        var partIds = new HashSet<string>(
+            (hull.Parts ?? new List<HullPartData>()).Where(p => p != null && !string.IsNullOrWhiteSpace(p.Id)).Select(p => p.Id),
+            StringComparer.Ordinal);
+        var schematicBoxTargets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var anchor in anchors.Where(a => a.Role == "schematic-box"))
         {
-            if (hardpoint == null || string.IsNullOrWhiteSpace(hardpoint.Transform) || mounts.ContainsKey(hardpoint.Transform))
-                throw new InvalidOperationException($"{ship.Id}: hardpoint IDs must be present and unique.");
-            mounts.Add(hardpoint.Transform, hardpoint);
-            if (!Enum.IsDefined(typeof(HardpointType), hardpoint.Type))
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has an unknown type {(int)hardpoint.Type}.");
-            if (!Enum.IsDefined(typeof(ItemRotation), hardpoint.Rotation))
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has an unknown rotation {(int)hardpoint.Rotation}.");
-            if (!float.IsFinite(hardpoint.Armor) || hardpoint.Armor < 0 || !float.IsFinite(hardpoint.FiringArc) || hardpoint.FiringArc < 0)
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} armor and firing arc must be finite and not negative.");
-            // A thruster's gimbal range is the judge's alone, a row of one included: no thruster swings further than a turn.
-            if (hardpoint.Type == HardpointType.Thruster && hardpoint.FiringArc > 360f)
-                throw new InvalidOperationException($"{ship.Id}: thruster hardpoint {hardpoint.Transform} firing arc may be at most 360 degrees.");
-            if (!string.IsNullOrEmpty(hardpoint.Row) && hardpoint.Type != HardpointType.Thruster)
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} is a {hardpoint.Type} hardpoint, and only a Thruster hardpoint may state a row.");
-            if (hardpoint.Shape?.Cells == null || !hardpoint.Shape.Cells.Cast<bool>().Any(occupied => occupied))
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has no cells.");
-            for (var cellX = 0; cellX < hardpoint.Shape.Width; cellX++)
-            for (var cellY = 0; cellY < hardpoint.Shape.Height; cellY++)
-            {
-                if (!hardpoint.Shape.Cells[cellX, cellY]) continue;
-                var x = hardpoint.Position.x + cellX;
-                var y = hardpoint.Position.y + cellY;
-                if (x < 0 || y < 0 || x >= hull.Shape.Width || y >= hull.Shape.Height || !hull.Shape.Cells[x, y])
-                    throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} lies outside the hull schematic.");
-                if (!occupiedHardpointCells.Add((x, y)))
-                    throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} overlaps another hardpoint.");
-            }
-            // Only a hardpoint that shows on the model has a mount anchor, and its type fixes the role that anchor plays.
-            var mountAnchor = anchors.FirstOrDefault(anchor => anchor.Id == hardpoint.Transform);
-            var mountRole = MountRole(hardpoint.Type);
-            if (mountRole == null && mountAnchor != null)
-                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} is internal, so no anchor may take its id.");
-            if (mountRole != null && mountAnchor == null)
-                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} has no model anchor.");
-            if (mountRole != null && mountAnchor.Role != mountRole)
-                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} needs a {mountRole} anchor of that id.");
+            var target = ResolveSchematicBoxTarget(ship.Id, anchor, hullColliderId, partIds);
+            if (!schematicBoxTargets.Add(target))
+                throw new InvalidOperationException($"{ship.Id}: duplicate schematic-box anchor {anchor.Id} targeting {target}.");
         }
+        ValidateHardpoints(ship, hull.Hardpoints, hull.Shape, null, hull.CoreTwoSided, anchors, mounts, hardpointPart);
+        ValidateParts(hull, ship, anchors, mounts, hardpointPart, schematicBoxTargets);
         foreach (var row in mounts.Values.Where(hardpoint => hardpoint.Type == HardpointType.Thruster && !string.IsNullOrEmpty(hardpoint.Row))
                      .GroupBy(hardpoint => hardpoint.Row, StringComparer.Ordinal))
         {
@@ -364,14 +340,13 @@ public static class ShipAuthoringStore
             if (!(lead.FiringArc > 0f))
                 throw new InvalidOperationException($"{ship.Id}: thruster row {row.Key} must state a gimbal FiringArc above 0.");
         }
-        ValidateAssemblies(hull, ship, anchors);
         foreach (var anchor in anchors)
         {
-            if (!string.IsNullOrEmpty(anchor.ParentId) && !mounts.ContainsKey(anchor.ParentId))
+            if (anchor.Role != "schematic-box" && !string.IsNullOrEmpty(anchor.ParentId) && !mounts.ContainsKey(anchor.ParentId))
                 throw new InvalidOperationException($"{ship.Id}: anchor {anchor.Id} has unknown hardpoint parent {anchor.ParentId}.");
             // A mount-role anchor is the mount of a hardpoint of its type, never a loose node. The hardpoint loop above has
             // already refused one whose id names a hardpoint of another type, so here it only has to name a hardpoint.
-            if ((RigChains.Actuates(anchor.Role) && anchor.Role != "assembly-root" || anchor.Role == "radiator-mesh") && !mounts.ContainsKey(anchor.Id))
+            if ((RigChains.Actuates(anchor.Role) && anchor.Role != "hull-part" || anchor.Role == "radiator-mesh") && !mounts.ContainsKey(anchor.Id))
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} must be the mount of a hardpoint of its type.");
             if (anchor.Role == "weapon-muzzle" &&
                 (string.IsNullOrEmpty(anchor.ParentId) || !IsWeapon(mounts[anchor.ParentId].Type)))
@@ -380,7 +355,7 @@ public static class ShipAuthoringStore
         foreach (var hardpoint in mounts.Values.Where(hardpoint => IsWeapon(hardpoint.Type)))
             if (!anchors.Any(anchor => anchor.Role == "weapon-muzzle" && anchor.ParentId == hardpoint.Transform))
                 throw new InvalidOperationException($"{ship.Id}: weapon hardpoint {hardpoint.Transform} needs at least one muzzle anchor.");
-        ValidateRig(hull, ship, anchors, mounts, nodeIds);
+        ValidateRig(hull, ship, anchors, mounts, hardpointPart, nodeIds);
 
         foreach (var line in ship.SchematicLines ?? new List<ShipPolyline>())
         {
@@ -401,58 +376,134 @@ public static class ShipAuthoringStore
         }
     }
 
-    // The assembly rules (ruling actuated-assemblies-are-their-own-kind): the one judge of HullData.Assemblies. The rig side,
-    // that a root's joint reaches its arc and that members' chains pass only their own root joint, is ValidateRig's.
-    private static void ValidateAssemblies(HullData hull, ShipAuthoring ship, List<ShipAnchor> anchors)
+    internal static string ResolveSchematicBoxTarget(string shipId, ShipAnchor anchor, string hullColliderId, HashSet<string> partIds)
     {
-        var assemblies = hull.Assemblies ?? new List<AssemblyData>();
-        var owner = new Dictionary<(int x, int y), string>();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var assembly in assemblies)
+        if (!string.IsNullOrEmpty(anchor.ParentId))
         {
-            if (assembly == null || string.IsNullOrWhiteSpace(assembly.Id) || !ids.Add(assembly.Id))
-                throw new InvalidOperationException($"{ship.Id}: assembly IDs must be present and unique.");
-            if (assembly.Shape?.Cells == null || !assembly.Shape.Cells.Cast<bool>().Any(occupied => occupied))
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} has no cells.");
-            foreach (var cell in Assemblies.Cells(assembly.Position, assembly.Shape))
+            if (string.Equals(anchor.ParentId, "core", StringComparison.Ordinal) ||
+                string.Equals(anchor.ParentId, hullColliderId, StringComparison.Ordinal))
+                return "core";
+            if (partIds.Contains(anchor.ParentId))
+                return anchor.ParentId;
+            throw new InvalidOperationException($"{shipId}: schematic-box anchor {anchor.Id} has unknown parent {anchor.ParentId}.");
+        }
+        if (anchor.Id.StartsWith("schematic:", StringComparison.Ordinal))
+        {
+            var suffix = anchor.Id.Substring("schematic:".Length);
+            if (string.Equals(suffix, "core", StringComparison.Ordinal) ||
+                string.Equals(suffix, hullColliderId, StringComparison.Ordinal))
+                return "core";
+            if (partIds.Contains(suffix))
+                return suffix;
+            throw new InvalidOperationException($"{shipId}: schematic-box anchor {anchor.Id} has unknown target {suffix}.");
+        }
+        return "core";
+    }
+
+    private static void ValidateHardpoints(ShipAuthoring ship, List<HardpointData> hardpoints, Shape hostShape, string partId, bool hostIsTwoSided,
+        List<ShipAnchor> anchors, Dictionary<string, HardpointData> mounts, Dictionary<string, string> hardpointPart)
+    {
+        var occupiedHardpointCells = new HashSet<(int x, int y)>();
+        var hostLabel = partId == null ? "the hull schematic" : $"hull part {partId} schematic";
+        foreach (var hardpoint in hardpoints ?? new List<HardpointData>())
+        {
+            if (hardpoint == null || string.IsNullOrWhiteSpace(hardpoint.Transform) || mounts.ContainsKey(hardpoint.Transform))
+                throw new InvalidOperationException($"{ship.Id}: hardpoint IDs must be present and unique.");
+            mounts.Add(hardpoint.Transform, hardpoint);
+            if (partId != null) hardpointPart[hardpoint.Transform] = partId;
+            if (!Enum.IsDefined(typeof(HardpointType), hardpoint.Type))
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has an unknown type {(int)hardpoint.Type}.");
+            if (!Enum.IsDefined(typeof(ItemRotation), hardpoint.Rotation))
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has an unknown rotation {(int)hardpoint.Rotation}.");
+            if (!Enum.IsDefined(typeof(PartFace), hardpoint.Face))
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has an unknown face {(int)hardpoint.Face}.");
+            if (hardpoint.Face == PartFace.Inner && !hostIsTwoSided)
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} targets PartFace.Inner on one-sided {hostLabel}.");
+            if (!float.IsFinite(hardpoint.Armor) || hardpoint.Armor < 0 || !float.IsFinite(hardpoint.FiringArc) || hardpoint.FiringArc < 0)
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} armor and firing arc must be finite and not negative.");
+            // A thruster's gimbal range is the judge's alone, a row of one included: no thruster swings further than a turn.
+            if (hardpoint.Type == HardpointType.Thruster && hardpoint.FiringArc > 360f)
+                throw new InvalidOperationException($"{ship.Id}: thruster hardpoint {hardpoint.Transform} firing arc may be at most 360 degrees.");
+            if (!string.IsNullOrEmpty(hardpoint.Row) && hardpoint.Type != HardpointType.Thruster)
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} is a {hardpoint.Type} hardpoint, and only a Thruster hardpoint may state a row.");
+            if (hardpoint.Shape?.Cells == null || !hardpoint.Shape.Cells.Cast<bool>().Any(occupied => occupied))
+                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} has no cells.");
+            for (var cellX = 0; cellX < hardpoint.Shape.Width; cellX++)
+            for (var cellY = 0; cellY < hardpoint.Shape.Height; cellY++)
             {
-                if (cell.x < 0 || cell.y < 0 || cell.x >= hull.Shape.Width || cell.y >= hull.Shape.Height || !hull.Shape.Cells[cell.x, cell.y])
-                    throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} lies outside the hull schematic.");
-                if (owner.TryGetValue(cell, out var other))
-                    throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} overlaps assembly {other}.");
-                owner.Add(cell, assembly.Id);
+                if (!hardpoint.Shape.Cells[cellX, cellY]) continue;
+                var x = hardpoint.Position.x + cellX;
+                var y = hardpoint.Position.y + cellY;
+                if (x < 0 || y < 0 || x >= hostShape.Width || y >= hostShape.Height || !hostShape.Cells[x, y])
+                    throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} lies outside {hostLabel}.");
+                if (!occupiedHardpointCells.Add((x, y)))
+                    throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} overlaps another hardpoint.");
             }
-            if (!float.IsFinite(assembly.Pivot.x) || !float.IsFinite(assembly.Pivot.y))
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} pivot must be finite.");
-            if (!float.IsFinite(assembly.Min) || !float.IsFinite(assembly.Max) || assembly.Min > 0f || assembly.Max < 0f)
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} yaw limits must be finite with Min <= 0 <= Max.");
-            if (!(assembly.Max - assembly.Min > 0f) || assembly.Max - assembly.Min > 360f)
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} yaw span must be above 0 and at most 360 degrees.");
-            if (!float.IsFinite(assembly.Slew) || !(assembly.Slew > 0f))
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} slew must be finite and above 0.");
-            var root = anchors.FirstOrDefault(anchor => anchor.Role == "assembly-root" && anchor.Id == assembly.Id);
-            if (root == null)
-                throw new InvalidOperationException($"{ship.Id}: assembly {assembly.Id} needs an assembly-root anchor of that id.");
-            if (string.IsNullOrEmpty(root.Joint))
-                throw new InvalidOperationException($"{ship.Id}: assembly-root anchor {root.Id} must name a joint.");
+            // Only a hardpoint that shows on the model has a mount anchor, and its type fixes the role that anchor plays.
+            var mountAnchor = anchors.FirstOrDefault(anchor => anchor.Id == hardpoint.Transform);
+            var mountRole = MountRole(hardpoint.Type);
+            if (mountRole == null && mountAnchor != null)
+                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} is internal, so no anchor may take its id.");
+            if (mountRole != null && mountAnchor == null)
+                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} has no model anchor.");
+            if (mountRole != null && mountAnchor.Role != mountRole)
+                throw new InvalidOperationException($"{ship.Id}: {hardpoint.Type} hardpoint {hardpoint.Transform} needs a {mountRole} anchor of that id.");
         }
-        foreach (var anchor in anchors.Where(anchor => anchor.Role == "assembly-root"))
-            if (!ids.Contains(anchor.Id))
-                throw new InvalidOperationException($"{ship.Id}: assembly-root anchor {anchor.Id} must be the root of an assembly of that id.");
-        foreach (var hardpoint in hull.Hardpoints ?? new List<HardpointData>())
+    }
+
+    // Per-part schematic and anchor rules (ruling cut-t6-posed-3d-parts-per-part-schematics): each articulated part owns
+    // its own local schematic grid, hardpoints, and orthonormal canonical projection basis independent of its 3D joint axes.
+    private static void ValidateParts(HullData hull, ShipAuthoring ship, List<ShipAnchor> anchors,
+        Dictionary<string, HardpointData> mounts, Dictionary<string, string> hardpointPart, HashSet<string> schematicBoxTargets)
+    {
+        if (hull.CoreBasis != null && !PartSchematicFrame.ValidateBasis(hull.CoreBasis, out var coreBasisError))
+            throw new InvalidOperationException($"{ship.Id}: core schematic basis is invalid: {coreBasisError}.");
+
+        var parts = hull.Parts ?? new List<HullPartData>();
+        var coreAnchorId = anchors.FirstOrDefault(a => a.Role == "hull-collider")?.Id;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in parts)
         {
-            var homes = Assemblies.Cells(hardpoint.Position, hardpoint.Shape).Select(cell => owner.TryGetValue(cell, out var id) ? id : null).Distinct().ToArray();
-            if (homes.Length > 1)
-                throw new InvalidOperationException($"{ship.Id}: hardpoint {hardpoint.Transform} straddles the edge of an assembly.");
+            if (part == null || string.IsNullOrWhiteSpace(part.Id) || !ids.Add(part.Id))
+                throw new InvalidOperationException($"{ship.Id}: hull part IDs must be present and unique.");
+            if (string.Equals(part.Id, "core", StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(coreAnchorId) && string.Equals(part.Id, coreAnchorId, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"{ship.Id}: hull part ID '{part.Id}' collides with the hull core.");
+            if (part.Shape?.Cells == null || !part.Shape.Cells.Cast<bool>().Any(occupied => occupied))
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} has no cells.");
+            if (!float.IsFinite(part.Armor) || part.Armor < 0f)
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} armor must be finite and not negative.");
+            if (!float.IsFinite(part.Slew) || !(part.Slew > 0f))
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} slew must be finite and above 0.");
+            if (part.SchematicBasis != null)
+            {
+                if (!PartSchematicFrame.ValidateBasis(part.SchematicBasis, out var basisError))
+                    throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} schematic basis is invalid: {basisError}.");
+            }
+            else if (!schematicBoxTargets.Contains(part.Id))
+            {
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} schematic basis is invalid: basis is null.");
+            }
+
+            var root = anchors.FirstOrDefault(anchor => anchor.Role == "hull-part" && anchor.Id == part.Id);
+            if (root == null)
+                throw new InvalidOperationException($"{ship.Id}: hull part {part.Id} needs a hull-part anchor of that id.");
+            if (string.IsNullOrEmpty(root.Joint))
+                throw new InvalidOperationException($"{ship.Id}: hull-part anchor {root.Id} must name a joint.");
+
+            ValidateHardpoints(ship, part.Hardpoints, part.Shape, part.Id, part.IsTwoSided, anchors, mounts, hardpointPart);
         }
+        foreach (var anchor in anchors.Where(anchor => anchor.Role == "hull-part"))
+            if (!ids.Contains(anchor.Id))
+                throw new InvalidOperationException($"{ship.Id}: hull-part anchor {anchor.Id} must match a hull part of that id.");
     }
 
     // A degree of freedom counts as yaw when its axis lies within 5 degrees of Ship Root up (glTF +Y).
     private static readonly float YawAxisCos = MathF.Cos(5f * MathF.PI / 180f);
 
-    // The joints, which anchors ride them, and whether each driven joint's chain can sweep the arc its guns state. The
-    // joints are presentation, so this judges only that the rig could point the gun where the hardpoint says it may fire.
-    private static void ValidateRig(HullData hull, ShipAuthoring ship, List<ShipAnchor> anchors, Dictionary<string, HardpointData> mounts, HashSet<string> nodeIds)
+    // The joints, which anchors ride them, and whether each driven joint's chain can sweep the arc its guns state.
+    private static void ValidateRig(HullData hull, ShipAuthoring ship, List<ShipAnchor> anchors, Dictionary<string, HardpointData> mounts,
+        Dictionary<string, string> hardpointPart, HashSet<string> nodeIds)
     {
         var joints = ship.Joints ?? new List<ShipJoint>();
         var byId = new Dictionary<string, ShipJoint>(StringComparer.Ordinal);
@@ -499,17 +550,17 @@ public static class ShipAuthoringStore
             if (anchor.Role == "radiator-mesh")
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} may not ride a joint.");
             if (!RigChains.Actuates(anchor.Role))
-                throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} may not name a joint; only a weapon mount, a thruster emitter or an assembly root rides one.");
+                throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} may not name a joint; only a weapon mount, a thruster emitter or a hull part rides one.");
             if (!byId.ContainsKey(anchor.Joint))
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} names an unknown joint.");
         }
 
-        // A joint has one driver (ruling one-joint-one-driver): a member's own mount, or the assembly whose root it is.
+        // A joint has one driver (ruling one-joint-one-driver): a member's own mount, or the hull part whose root it is.
         // RigChains.Drives is the only place that says what drives a joint: a joint carrying two actuators, or whose reach
         // passes through a joint another actuator drives, is refused here, whatever the two actuators are. The one
-        // exception is a member whose chain passes through its own assembly's root joint, which the assembly drives.
+        // exception is a member whose chain passes through its own hull part's root joint, which the part drives.
         var all = RigChains.Drives(ship).ToArray();
-        string ActuatorOf(ShipAnchor anchor) => anchor.Role == "assembly-root" ? RigChains.Actuator(anchor) : RigChains.Actuator(mounts[anchor.Id]);
+        string ActuatorOf(ShipAnchor anchor) => anchor.Role == "hull-part" ? RigChains.Actuator(anchor) : RigChains.Actuator(mounts[anchor.Id]);
         foreach (var onJoint in all.GroupBy(drive => drive.Joint, StringComparer.Ordinal))
         {
             var lead = onJoint.First().Anchor;
@@ -518,24 +569,17 @@ public static class ShipAuthoringStore
                 throw new InvalidOperationException($"{ship.Id}: joint {onJoint.Key} carries more than one actuator ({lead.Id} and {other.Id}); a joint has one actuator.");
         }
         var driven = RigChains.Driven(ship);
-        // The root joint of the assembly a hardpoint belongs to, or null for a hardpoint outside every assembly.
-        string RootJointOf(HardpointData hardpoint) => Assemblies.Of(hull, hardpoint) is { } home
-            ? all.FirstOrDefault(drive => drive.Anchor.Role == "assembly-root" && drive.Anchor.Id == home.Id).Joint : null;
+        // The root joint of the hull part a hardpoint belongs to, or null for a Core hardpoint.
+        string RootJointOf(HardpointData hardpoint) => hardpointPart.TryGetValue(hardpoint.Transform, out var partId)
+            ? all.FirstOrDefault(drive => drive.Anchor.Role == "hull-part" && drive.Anchor.Id == partId).Joint : null;
         foreach (var (joint, anchor) in all)
         {
-            var own = anchor.Role == "assembly-root" ? null : RootJointOf(mounts[anchor.Id]);
+            var own = anchor.Role == "hull-part" ? null : RootJointOf(mounts[anchor.Id]);
             var through = RigChains.Chain(ship, joint).SkipLast(1).FirstOrDefault(step => driven.Contains(step) && step != own);
             if (through != null)
                 throw new InvalidOperationException($"{ship.Id}: joint {joint} reaches through joint {through}, which another actuator drives; a joint has one actuator.");
         }
-        foreach (var (joint, anchor) in all.Where(drive => drive.Anchor.Role == "assembly-root"))
-        {
-            var assembly = hull.Assemblies.Single(candidate => candidate.Id == anchor.Id);
-            var (low, high) = YawRange(ship, joint, null);
-            if (low > assembly.Min || high < assembly.Max)
-                throw new InvalidOperationException($"{ship.Id}: joint {joint} chain sweeps yaw {low} to {high}, short of the {assembly.Min} to {assembly.Max} arc of assembly {assembly.Id}.");
-        }
-        var drives = all.Where(drive => drive.Anchor.Role != "assembly-root").Select(drive => (drive.Joint, Hardpoint: mounts[drive.Anchor.Id])).ToArray();
+        var drives = all.Where(drive => drive.Anchor.Role != "hull-part").Select(drive => (drive.Joint, Hardpoint: mounts[drive.Anchor.Id])).ToArray();
 
         var ridden = drives.Where(drive => IsWeapon(drive.Hardpoint.Type)).ToArray();
         foreach (var (_, hardpoint) in ridden)
@@ -596,13 +640,13 @@ public static class ShipAuthoringStore
     }
 }
 
-// A rig's actuators and the joints they drive. An actuator is a weapon mount, a thruster emitter or an assembly root that names
-// a joint; a gun group (every gun on a joint) or a thruster row is one actuator, an assembly is its own, and a joint has one
+// A rig's actuators and the joints they drive. An actuator is a weapon mount, a thruster emitter or a hull part that names
+// a joint; a gun group (every gun on a joint) or a thruster row is one actuator, a hull part is its own, and a joint has one
 // driver (ruling one-joint-one-driver). This is the only place that says which anchors are actuators, so the judge, the binder
 // and the plan all follow it.
 public static class RigChains
 {
-    public static bool Actuates(string role) => role == "weapon-mount" || role == "thruster-emitter" || role == "assembly-root";
+    public static bool Actuates(string role) => role == "weapon-mount" || role == "thruster-emitter" || role == "hull-part";
 
     // Every actuator anchor that names a joint, with the joint it drives.
     public static IEnumerable<(string Joint, ShipAnchor Anchor)> Drives(ShipAuthoring ship) =>
@@ -615,8 +659,8 @@ public static class RigChains
     public static string Actuator(HardpointData hardpoint) =>
         ShipAuthoringStore.IsWeapon(hardpoint.Type) ? "weapon" : string.IsNullOrEmpty(hardpoint.Row) ? "thruster:" + hardpoint.Transform : "row:" + hardpoint.Row;
 
-    // An assembly drives its root joint: its own actuator, distinct from every member's (ruling actuated-assemblies-are-their-own-kind).
-    public static string Actuator(ShipAnchor assemblyRoot) => "assembly:" + assemblyRoot.Id;
+    // A hull part drives its root joint: its own actuator, distinct from every member's.
+    public static string Actuator(ShipAnchor hullPartAnchor) => "part:" + hullPartAnchor.Id;
 
     // The joint and its ancestors, root-first. The judge refuses a driven joint whose ancestors another actuator drives,
     // so for an accepted ship this is the whole chain the actuator's reach is summed over.
@@ -628,29 +672,5 @@ public static class RigChains
             chain.Add(parent);
         chain.Reverse();
         return chain.ToArray();
-    }
-}
-
-// Which hardpoints belong to which assembly. Membership is derived, never stored (ruling actuated-assemblies-are-their-own-kind):
-// a hardpoint belongs to the assembly whose region holds every one of its cells.
-public static class Assemblies
-{
-    // The hull cells a placed shape occupies.
-    public static IEnumerable<(int x, int y)> Cells(int2 position, Shape shape)
-    {
-        for (var x = 0; x < shape.Width; x++)
-            for (var y = 0; y < shape.Height; y++)
-                if (shape.Cells[x, y]) yield return (position.x + x, position.y + y);
-    }
-
-    // The assembly holding the whole hardpoint, or null for one outside every assembly (the judge refuses a straddling one).
-    public static AssemblyData Of(HullData hull, HardpointData hardpoint)
-    {
-        var cells = Cells(hardpoint.Position, hardpoint.Shape).ToArray();
-        return cells.Length == 0 ? null : (hull.Assemblies ?? new List<AssemblyData>()).FirstOrDefault(assembly =>
-        {
-            var region = new HashSet<(int x, int y)>(Cells(assembly.Position, assembly.Shape));
-            return cells.All(region.Contains);
-        });
     }
 }

@@ -24,6 +24,7 @@ public class EntityInstance : MonoBehaviour
     public ThrusterHardpoint[] ThrusterHardpoints;
     public WeaponHardpoint[] WeaponHardpoints;
     public ArticulationPoint[] ArticulationPoints;
+    public RigJointBinder RigJointBinder;
 
     public GameObject DestroyEffect;
     
@@ -46,10 +47,6 @@ public class EntityInstance : MonoBehaviour
     private Sensor _sensor;
     private Transform _influenceInstance;
 
-    //private List<(GameObject source, EquippedItem item)> _audioSources = new List<(GameObject source, EquippedItem item)>();
-    // private (Reactor reactor, GameObject sfxSource) _reactor;
-    // private Dictionary<Radiator, GameObject> _radiatorSfx = new Dictionary<Radiator, GameObject>();
-    
     private static Dictionary<InstantWeaponData, InstantWeaponEffectManager> _instantWeaponManagers = new Dictionary<InstantWeaponData, InstantWeaponEffectManager>();
     private static Dictionary<ConstantWeaponData, ConstantWeaponEffectManager> _constantWeaponManagers = new Dictionary<ConstantWeaponData, ConstantWeaponEffectManager>();
 
@@ -271,7 +268,10 @@ public class EntityInstance : MonoBehaviour
                 }
             }
         }
-        foreach (var hp in hullData.Hardpoints)
+        var allHardpoints = entity.Parts != null
+            ? entity.Parts.SelectMany(part => part.HardpointList ?? Enumerable.Empty<HardpointData>())
+            : (hullData.Hardpoints ?? Enumerable.Empty<HardpointData>());
+        foreach (var hp in allHardpoints)
         {
             if(hp.Type == HardpointType.Ballistic || hp.Type == HardpointType.Energy || hp.Type == HardpointType.Launcher)
             {
@@ -293,13 +293,20 @@ public class EntityInstance : MonoBehaviour
         LookAtPoint = new GameObject($"{entity.Name} Look Point").transform;
 
         // One aim point per articulation group, placed each LateUpdate where the group's first weapon aims.
+        // ArticulationPoint is kept only for legacy Unity-prefab ships; GLB mod ships drive joints via RigJointBinder.
         _groupAims = new Dictionary<int, Transform>();
-        foreach (var articulationPoint in ArticulationPoints)
+        if (ArticulationPoints != null)
         {
-            if (!_groupAims.TryGetValue(articulationPoint.Group, out var aim))
-                _groupAims[articulationPoint.Group] = aim = new GameObject($"{entity.Name} Aim {articulationPoint.Group}").transform;
-            articulationPoint.Target = aim;
+            foreach (var articulationPoint in ArticulationPoints)
+            {
+                if (!_groupAims.TryGetValue(articulationPoint.Group, out var aim))
+                    _groupAims[articulationPoint.Group] = aim = new GameObject($"{entity.Name} Aim {articulationPoint.Group}").transform;
+                articulationPoint.Target = aim;
+            }
         }
+
+        if (RigJointBinder != null)
+            RigJointBinder.Apply(entity.JointPoses);
 
         _subscriptions.Add(Entity.HullDamage.Subscribe(_ =>
         {
@@ -405,6 +412,8 @@ public class EntityInstance : MonoBehaviour
         // The drawn pose first: the camera's LookAt and the barrels read this frame's pose, not the last frame's.
         var drawn = DrawAhead.Position(Entity, ActionGameManager.Clock.Lead);
         LocalSpace.localPosition = transform.position = drawn.ToUnity();
+        if (RigJointBinder != null)
+            RigJointBinder.Apply(Entity.JointPoses);
         var aimDistance = !Entity.Target.Value.IsNone
             ? max(Entity.TargetRange, Entity.ItemManager.GameplaySettings.ConvergenceMinimumDistance)
             : 10000;

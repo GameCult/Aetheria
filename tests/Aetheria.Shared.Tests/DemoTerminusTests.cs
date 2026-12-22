@@ -10,12 +10,8 @@ using Xunit;
 
 // The demo scenario (aetheria-release, cut demo-galaxy): a galaxy of a fixed cast whose antagonist's home is the
 // boss zone and the exit. The cast, the Pirates included, is in the shipped catalog.
-public sealed partial class RunStartTests
+public sealed class DemoTerminusTests : RegionFixture
 {
-    private static readonly uint[] DemoSeeds = { 1, 2, 3, 4, 5 };
-
-    private Galaxy DemoGalaxy(uint seed) => RunStart.Generate(new DemoTerminus(), Inputs(() => seed));
-
     [Fact]
     public void DemoTerminus_fixed_cast()
     {
@@ -254,4 +250,58 @@ public sealed partial class RunStartTests
     // Measured at seed 1 under CultMath 0.3.0 (cultmath-unity-v0.3.0); the noise kernel changed there, which re-rolled the galaxy.
     private const string WideCastSeed1 =
         "Miss Terri’s Sugariffic Snack Company,Zhestokost,Lucent Media,Adrasteia,Aeronautics Unlimited,Finch Cybernetics | homes 3,44,40,19,0,30 | entrance 12 | zones 64 | owners AU,AU,Finch,Miss Terri's,Lucent,Zhestokost,-,Lucent,AU,AU,Lucent,Adrasteia,-,Finch,Zhestokost,-,Adrasteia,-,AU,Adrasteia,AU,Zhestokost,Miss Terri's,-,AU,Finch,Miss Terri's,-,Zhestokost,-,Finch,-,-,AU,-,-,-,-,Miss Terri's,AU,Lucent,-,Finch,-,Zhestokost,AU,-,Zhestokost,Adrasteia,Adrasteia,AU,Miss Terri's,Finch,AU,Finch,-,Lucent,Zhestokost,-,AU,Miss Terri's,Zhestokost,-,Lucent";
+
+    // DemoTerminus selects a qualifying opening entrance (unowned, safe jump-1 ring, >=1 lit belt yielding >=20 units/sortie of
+    // starter-refinable metal role ore, 0 pitch-dark belts) across seeds 1..42 (including previously failing seeds 2, 4, 5, 7, 8, 10, 32, 39),
+    // while leaving already-qualifying defaults (seeds 1 and 3) untouched.
+    [Fact]
+    public void DemoTerminusEntranceSelectsQualifyingZoneAcross42Seeds()
+    {
+        var scenario = new DemoTerminus();
+        for (uint seed = 1; seed <= 42; seed++)
+        {
+            var galaxy = RunStart.Generate(scenario, Inputs(() => seed));
+            var initialEntrance = galaxy.Entrance;
+            RunStart.GenerateArena(_items, _zoneSettings, _planetSettings, galaxy, scenario);
+            var arena = RunStart.BuildArena(_items, _planetSettings, galaxy);
+
+            Assert.Null(galaxy.Entrance.Owner);
+            Assert.NotSame(galaxy.Exit, galaxy.Entrance);
+            Assert.DoesNotContain(galaxy.Entrance, galaxy.HomeZones.Values);
+            Assert.DoesNotContain(galaxy.Entrance, galaxy.BossZones.Values);
+            Assert.All(galaxy.Entrance.AdjacentZones, n =>
+            {
+                Assert.NotEqual(galaxy.Antagonist, n.Owner);
+                Assert.DoesNotContain(n, galaxy.BossZones.Values);
+                Assert.NotSame(galaxy.Exit, n);
+            });
+            Assert.Contains(galaxy.Entrance, galaxy.DiscoveredZones);
+            Assert.All(galaxy.Entrance.AdjacentZones, n => Assert.Contains(n, galaxy.DiscoveredZones));
+            Assert.True(scenario.QualifiesEntrance(galaxy, arena, _items), $"seed {seed}: chosen entrance {galaxy.Entrance.Name} did not qualify");
+            if (seed == 1 || seed == 3)
+                Assert.Same(initialEntrance, galaxy.Entrance);
+        }
+    }
+
+    // When BeltProbability=0 (no natural belts anywhere in the galaxy), RunStart.GenerateArena falls back through
+    // DemoTerminus.EnsureEntrance and places a sun-lit Metallic belt on the chosen entrance.
+    [Fact]
+    public void DemoTerminusEnsureEntranceFallbackPlacesSunLitMetallicBeltWhenBeltProbabilityIsZero()
+    {
+        var scenario = new DemoTerminus();
+        var noBelts = Authored.Read<ZoneGenerationSettings>("ZoneSettings");
+        noBelts.BeltProbability = 0f;
+        noBelts.TrojanProbability = 0f;
+        noBelts.LaneProbability = 0f;
+
+        var galaxy = RunStart.Generate(scenario, Inputs(() => 2));
+        RunStart.GenerateArena(_items, noBelts, _planetSettings, galaxy, scenario);
+        var arena = RunStart.BuildArena(_items, _planetSettings, galaxy);
+
+        var belt = Assert.Single(arena.AsteroidBelts.Values);
+        var kind = _cache.Get(belt.Data.Kind);
+        Assert.NotNull(kind);
+        Assert.Equal("Metallic", kind.Name);
+        Assert.True(scenario.QualifiesEntrance(galaxy, arena, _items), "EnsureEntrance fallback belt must satisfy QualifiesEntrance");
+    }
 }

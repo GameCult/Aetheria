@@ -12,7 +12,7 @@ public sealed class AssemblyFromMakerCatalogTests
     [Fact]
     public void ShippedCatalogCarriesAssembly()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var makers = cache.GetAll<FactionProductData>().Where(p => p.Roles.Count > 0).Select(p => p.Manufacturer.Key).Distinct().ToArray();
         Assert.Equal(15, makers.Length);
         foreach (var key in makers)

@@ -43,19 +43,13 @@ using static CultMath.math;
 // every other IPowerConsumer does.
 public sealed class BrownoutTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-brownout-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-brownout-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public BrownoutTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
-    private static GameplaySettings Settings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp(),
-        ThrustScale = 1f // these pin a thruster's authored push, not the global flight tuning
-    };
+    private static GameplaySettings Settings() => TestCatalog.TestSettings(s => s.ThrustScale = 1f); // these pin a thruster's authored push, not the global flight tuning
 
     private static PerformanceStat Constant(float v) => new PerformanceStat { Min = v, Max = v };
 

@@ -81,7 +81,7 @@ public sealed class ShipAuthoringPushTests : IDisposable
     {
         var copy = Path.Combine(_root.Path, "nakovalnya");
         Directory.CreateDirectory(copy);
-        foreach (var file in Directory.GetFiles(Path.Combine(RunStartTests.FindRepoRoot(), "GameData", "Mods", "aetheria.nakovalnya")))
+        foreach (var file in Directory.GetFiles(Path.Combine(TestCatalog.FindRepoRoot(), "GameData", "Mods", "aetheria.nakovalnya")))
             File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
         foreach (var path in new[] { Package(), Path.Combine(copy, "ship.cc") })
         {
@@ -99,6 +99,51 @@ public sealed class ShipAuthoringPushTests : IDisposable
                 Assert.Equal(files, Listing(path));
             }
         }
+    }
+
+    [Fact]
+    public void ArticulatedStarterOpenPushRoundTripsAndDiffsWhileNonArticulatedOmitsT6Keys()
+    {
+        // Non-articulated open JSON omits optional t6 keys for byte compatibility.
+        var plainJson = JObject.Parse(Open(Package()));
+        Assert.Null(plainJson["coreTwoSided"]);
+        Assert.Null(plainJson["coreBasis"]);
+        Assert.Null(plainJson["parts"]);
+        Assert.Null(plainJson["joints"]);
+
+        // Articulated starter opens with parts, joints, and anchor joint, round-trips with zero diff, and diffs edits cleanly.
+        var mods = Path.Combine(_root.Path, "ModsArticulated");
+        var like = new HullData { Name = "Like", HullType = HullType.Ship, Mass = 1000, Behaviors = { new VelocityLimitData() } };
+        var path = ShipStarterCommand.Write(mods, "mod.articulated", "Articulated Starter", like, articulated: true);
+
+        var openedText = Open(path);
+        var opened = JObject.Parse(openedText);
+        Assert.NotNull(opened["parts"]);
+        Assert.Single(opened["parts"]);
+        Assert.NotNull(opened["joints"]);
+        Assert.Single(opened["joints"]);
+        Assert.Equal("joint.wing.port", (string)opened["visual"]["anchors"].First(a => (string)a["id"] == "wing.port")["joint"]);
+
+        var (codeNoop, changesNoop, outcomeNoop) = Push(path, openedText, apply: false);
+        Assert.Equal(0, codeNoop);
+        Assert.Empty(changesNoop);
+        Assert.Equal("dry-run", (string)outcomeNoop["outcome"]);
+
+        // Edit coreTwoSided and part armor, push apply, and verify persistence.
+        var edited = Edit(openedText, json =>
+        {
+            json["coreTwoSided"] = true;
+            json["parts"][0]["armor"] = 140;
+        });
+        var (codeApply, changesApply, outcomeApply) = Push(path, edited, apply: true);
+        Assert.Equal(0, codeApply);
+        Assert.Equal("applied", (string)outcomeApply["outcome"]);
+        Assert.Contains(changesApply, line => line.Contains("coreTwoSided: false -> true"));
+        Assert.Contains(changesApply, line => line.Contains("part[wing.port] updated"));
+
+        var reopened = JObject.Parse(Open(path));
+        Assert.True((bool)reopened["coreTwoSided"]);
+        Assert.Equal(140f, (float)reopened["parts"][0]["armor"]);
     }
 
     [Fact]

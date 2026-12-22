@@ -12,7 +12,7 @@ using Xunit;
 
 // The demo loop on the shipped catalog (aetheria-release, mining 5a): the player's own gun breaks a rock
 // through the trigger, the ore lands in the hold, the Pirates' refinery buys it and repairs the hull, and Zenith, Aeronautics Unlimited's trade hub, sells a unit back.
-public sealed partial class RunStartTests
+public sealed class DemoLoopTests : RegionFixture
 {
     [Fact]
     public void DemoLoop_mine_sell_repair_buy()
@@ -103,7 +103,9 @@ public sealed partial class RunStartTests
         // Zenith's smallest piece may need an empty hold: the player jettisons what the hold still carries, then buys it.
         var hold = player.CargoBays[0];
         foreach (var leftover in hold.Cargo.Keys.ToArray()) hold.Remove(leftover);
-        var stock = zenith.CargoBays.SelectMany(bay => bay.Cargo.Keys.OfType<CraftedItemInstance>().Select(piece => (bay, piece)))
+        var stock = StationServices.Offered(zenith)
+            .Where(offer => offer.Item is CraftedItemInstance)
+            .Select(offer => (bay: offer.Bay, piece: (CraftedItemInstance) offer.Item))
             .MinBy(held => _items.GetData(held.piece).Shape.Cells.Cast<bool>().Count(occupied => occupied));
         credits = StationServices.BuyPrice(_items, stock.piece);
         Assert.Equal(BuyResult.Bought, StationServices.TryBuy(_items, stock.piece, 1, ref credits,
@@ -122,10 +124,6 @@ public sealed partial class RunStartTests
     // design-bills (V 282.149, repair 55404, cheapest authored price 15500; the price re-read at station-sale-by-wants as 2500, since generated stock stops at half the bay and the smaller, cheaper pieces then fit where the full bay refused them, and at region-chain-deck as 8000, the deal's removal of the zone's count draw having moved Zenith's stock draw), and the band is 1/sqrt(10) to sqrt(10) of each, the
     // geometric midpoint between the shipped reading and the least mutant this test claims to catch (a divisor of ten on either side, a
     // ratio of 10 or 0.1): the shipped reading and that mutant each sit 3.16x from a bound.
-    // The one station of a kind in the arena: the demo's two stations are told apart by what they are for, never by hull.
-    private static OrbitalEntity StationOfKind(Zone arena, string kind) =>
-        arena.Entities.OfType<OrbitalEntity>().Single(entity => entity.Kind.Key.Equals(StationKindData.KeyOf(kind)));
-
     private const double BaseRepairRatio = 0.0050925, BaseBuyRatio = 0.035269;
     private static readonly double Margin = Math.Sqrt(10);
 
@@ -145,11 +143,24 @@ public sealed partial class RunStartTests
                 player.Armor[x, y] = 0;
         var repair = StationServices.RepairCost(_items, player);
         var zenith = StationOfKind(arena, "trade-hub");
-        var cheapest = zenith.CargoBays.SelectMany(bay => bay.Cargo.Keys.OfType<CraftedItemInstance>()).Min(piece => _items.GetData(piece).Price);
+        var cheapest = StationServices.Offered(zenith)
+            .Select(offer => offer.Item)
+            .OfType<CraftedItemInstance>()
+            .Min(piece => _items.GetData(piece).Price);
         Assert.True(repair > 0 && cheapest > 0);
 
         var measured = $"belt {kind.Name}: V {value:0.###} per cell, repair {repair}, cheapest authored price {cheapest}, V/repair {value / repair:0.######}, V/buy {value / cheapest:0.######}";
         Assert.True(value / repair >= BaseRepairRatio / Margin && value / repair <= BaseRepairRatio * Margin, measured);
         Assert.True(value / cheapest >= BaseBuyRatio / Margin && value / cheapest <= BaseBuyRatio * Margin, measured);
+    }
+
+    // Tuned thermal wear exponents (0.0005f) keep 150s starter mining repair around ~27 cr (vs ~425 cr prior),
+    // yielding net-positive starter mining income without bypassing StationServices.RepairFraction.
+    [Fact]
+    public void StarterSortieNetsPositiveWithTunedThermalWear()
+    {
+        var sample = EconomyLoop.Sorties(TestCatalog.FindRepoRoot(), 1, EconomyLoop.DefaultCap).Single();
+        Assert.InRange(sample.Repair, 1, 60);
+        Assert.True(sample.Net > 0, $"seed 1 net {sample.Net} (sell {sample.SellValue}, repair {sample.Repair})");
     }
 }

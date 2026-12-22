@@ -21,15 +21,14 @@ public sealed class PopulatedRadiusTests : IDisposable
     private const float BeltOrbitDistance = 77f;
     private const float FarthestAsteroid = 1000f;
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-populated-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-populated-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public PopulatedRadiusTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
     private static ExponentialCurve Flat(float v) => new ExponentialCurve { Constant = v };
@@ -61,12 +60,7 @@ public sealed class PopulatedRadiusTests : IDisposable
         var cache = AetheriaStores.Open(Path.Combine(dir, "Aetheria.cc"), Path.Combine(dir, "run.cc"), catalogWritable: true);
         _caches.Add(cache);
         cache.Upsert(new VerseGrammar { Revision = 1 });
-        var items = new ItemManager(1u, cache, new ProvenanceLedger(), new GameplaySettings
-        {
-            DefaultEntitySettings = new EntitySettings(),
-            Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-            QualityPriceModifier = new ExponentialLerp()
-        }, _ => { });
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
 
         var rootOrbit = cache.Upsert(new OrbitData { FixedPosition = RootAt }).Key;
         var planetOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(rootOrbit), Distance = PlanetDistance, Phase = .1f }).Key;

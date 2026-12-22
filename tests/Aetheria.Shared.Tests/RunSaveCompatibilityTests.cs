@@ -9,19 +9,17 @@ using Xunit;
 // A player's save outlives the runtime that wrote it, so the current runtime must open it as compatible drift.
 public sealed class RunSaveCompatibilityTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-runcompat-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-runcompat-");
+    private string _root => _temp.Path;
 
-    public RunSaveCompatibilityTests() => Directory.CreateDirectory(_root);
-
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     [Fact]
     public void ARunWrittenByCultLib1060OpensWithEveryZoneAndFactionResolving()
     {
         var run = Path.Combine(_root, "run.cc");
-        File.Copy(Path.Combine(RunStartTests.FindRepoRoot(), "tests", "vectors", "cultlib-1.0.60", "run.cc"), run);
-        using var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(TestCatalog.Repo, true), AetheriaStores.CatalogTypes);
+        File.Copy(Path.Combine(TestCatalog.FindRepoRoot(), "tests", "vectors", "cultlib-1.0.60", "run.cc"), run);
+        using var cache = TestCatalog.OpenReadOnly();
         cache.AddBackingStore(new SingleFileMessagePackBackingStore(run), AetheriaStores.RunTypes);
         var saved = cache.GetGlobal<SavedGame>();
         Assert.NotNull(saved);

@@ -709,6 +709,34 @@ class RefusalTests(unittest.TestCase):
             with self.assertRaises(hs.HullSourceError):
                 hs.read_languages(echo("lang", raw))
 
+    def test_hull_part_and_schematic_box_anchor_roles_are_admitted_and_validated(self):
+        fixture = Fixture()
+        fixture.parts["anchors"] = ("",
+            echo("anchor", ["wing.port", "hull-part", [2, 0, 0], 0, ""]) +
+            echo("anchor", ["schematic:wing.port", "schematic-box", [2, 0, 0], 0, "wing.port"]) +
+            echo("anchor", ["schematic:core", "schematic-box", [0, 0, 0], 0, "core"]))
+        fixture.parts["part:wing.port"] = (box(-1, 1, -2, 2, -0.2, 0.2), "")
+        built = fixture.build()
+        self.assertIn("wing.port", built.anchor_meshes)
+        self.assertTrue(built.anchor_meshes["wing.port"].triangles)
+        self.assertTrue(any(c.ok for c in built.checks if "anchor has a mesh" in c.name))
+
+        # Invalid schematic-box target is refused:
+        bad_parent = Fixture()
+        bad_parent.parts["anchors"] = ("",
+            echo("anchor", ["schematic:ghost", "schematic-box", [0, 0, 0], 0, "ghost"]))
+        with self.assertRaises(hs.HullSourceError):
+            bad_parent.build()
+
+        # Hull-part with empty mesh fails the mesh check:
+        empty_part = Fixture()
+        empty_part.parts["anchors"] = ("",
+            echo("anchor", ["wing.port", "hull-part", [2, 0, 0], 0, ""]))
+        empty_part.parts["part:wing.port"] = ("", "")
+        checked = empty_part.build()
+        mesh_check = [c for c in checked.checks if "anchor has a mesh" in c.name]
+        self.assertTrue(mesh_check and not mesh_check[0].ok)
+
     def test_the_maker_is_the_eighth_element_of_a_language_echo(self):
         self.assertEqual(hs.read_languages(language(maker="K1"))[0].maker, "K1")
         raw = ["zhestokost", [["primary", [1, 1, 1]]], "primary", [1, 1, 1], [1, 1, 1], [], ["bilateral", 1]]

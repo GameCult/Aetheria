@@ -6,7 +6,8 @@ using Xunit;
 // A player directory's GameData is exactly the catalog, Narrative/** and (when the repo has them) Mods/**.
 public sealed class PlayerStagingTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-staging-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-staging-");
+    private string _root => _temp.Path;
     private string Repo => Path.Combine(_root, "repo");
     private string Player => Path.Combine(_root, "player");
     private string Source(string relative) => Path.Combine(Repo, "GameData", relative);
@@ -23,7 +24,7 @@ public sealed class PlayerStagingTests : IDisposable
         Directory.CreateDirectory(Player);
     }
 
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     [Fact]
     public void StagesTheCatalogAndNarrativeFileForFile()
@@ -45,8 +46,35 @@ public sealed class PlayerStagingTests : IDisposable
         Write(Source("Mods/ship-a/mesh/hull.glb"), "hull");
         PlayerStaging.Stage(Repo, Player);
 
+        var staged = Directory.GetFileSystemEntries(Path.Combine(Player, "GameData")).Select(Path.GetFileName).OrderBy(name => name).ToArray();
+        Assert.Equal(new[] { "Aetheria.cc", "Mods", "Narrative" }, staged);
         Assert.Equal("ship", File.ReadAllText(Staged("Mods/ship-a/ship.cc")));
         Assert.Equal("hull", File.ReadAllText(Staged("Mods/ship-a/mesh/hull.glb")));
+
+        Directory.Delete(Source("Mods/ship-a"), true);
+        Write(Source("Mods/ship-b/ship.cc"), "ship-b");
+        PlayerStaging.Stage(Repo, Player);
+
+        Assert.False(Directory.Exists(Staged("Mods/ship-a")));
+        Assert.Equal("ship-b", File.ReadAllText(Staged("Mods/ship-b/ship.cc")));
+    }
+
+    [Fact]
+    public void ValidateSucceedsWhenRequiredEntriesExistAndRefusesMissingOnesWithoutTouchingOutput()
+    {
+        PlayerStaging.Validate(Repo);
+        Assert.False(Directory.Exists(Path.Combine(Player, "GameData")));
+
+        File.Delete(Source("Aetheria.cc"));
+        var catalogError = Assert.Throws<InvalidOperationException>(() => PlayerStaging.Validate(Repo));
+        Assert.Contains("GameData/Aetheria.cc", catalogError.Message);
+        Assert.False(Directory.Exists(Path.Combine(Player, "GameData")));
+
+        Write(Source("Aetheria.cc"), "catalog-bytes");
+        Directory.Delete(Source("Narrative"), true);
+        var narrativeError = Assert.Throws<InvalidOperationException>(() => PlayerStaging.Validate(Repo));
+        Assert.Contains("GameData/Narrative", narrativeError.Message);
+        Assert.False(Directory.Exists(Path.Combine(Player, "GameData")));
     }
 
     [Fact]

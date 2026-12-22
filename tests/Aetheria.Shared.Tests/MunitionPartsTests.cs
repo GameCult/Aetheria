@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using GameCult.Caching;
-using GameCult.Caching.MessagePack;
 using CultMath;
 using Newtonsoft.Json;
 using Xunit;
@@ -12,11 +11,11 @@ using Xunit;
 // behaviours on the launcher design. The shipped catalog is the oracle for what the migration copied and authored.
 public sealed class MunitionPartsTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "munition-parts-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("munition-parts-");
+    private string _root => _temp.Path;
     private string Catalog => Path.Combine(_root, "Aetheria.cc");
 
-    public MunitionPartsTests() => Directory.CreateDirectory(_root);
-    public void Dispose() => Directory.Delete(_root, true);
+    public void Dispose() => _temp.Dispose();
 
     // The flight stats of the five designs that carried LauncherData or GuidedWeaponData at b6262467 (Thrust, MissileVelocity
     // and DodgeFrequency), read from that revision's catalog before the fields were retired. All five read role thruster on
@@ -98,7 +97,7 @@ public sealed class MunitionPartsTests : IDisposable
     [Fact]
     public void MigrationCopiesTheFlightStats()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         foreach (var (name, thrustMin, thrustMax, speedMin, speedMax, dodge) in Golden)
         {
             var design = cache.GetByName<WeaponItemData>(name);
@@ -120,7 +119,7 @@ public sealed class MunitionPartsTests : IDisposable
     [Fact]
     public void EveryLauncherCarriesAuthoredParts()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var munitions = cache.GetAll<EquippableItemData>()
             .Where(d => d.Behaviors.Any(b => b is LauncherData || b is GuidedWeaponData)).ToArray();
         Assert.Equal(Golden.Select(g => g.Design).OrderBy(n => n, StringComparer.Ordinal), munitions.Select(m => m.Name).OrderBy(n => n, StringComparer.Ordinal));
@@ -192,17 +191,16 @@ public sealed class MunitionPartsTests : IDisposable
     // bare-cache tool writes), for the production load path to meet.
     private string Forged<T>(Func<T, bool> pick, Action<T> edit) where T : ItemData
     {
-        var path = Path.Combine(_root, "forged-" + Guid.NewGuid().ToString("N") + ".cc");
-        File.Copy(TestCatalog.Repo, path);
-        var cache = new CultCache(TestCatalog.Registry());
-        cache.AddBackingStore(new SingleFileMessagePackBackingStore(path, false), AetheriaStores.CatalogTypes);
-        var design = cache.GetAll<T>().First(pick);
-        edit(design);
-        var key = cache.RefOf(design).Key;
-        cache.Commit(batch => batch.Upsert(design.GetType(), design, key));
-        cache.FlushAsync().Wait();
-        cache.Dispose();
-        return path;
+        var dir = Path.Combine(_root, "forged-" + Guid.NewGuid().ToString("N"));
+        using (var cache = TestCatalog.OpenCopy(dir, withRunStore: false))
+        {
+            var design = cache.GetAll<T>().First(pick);
+            edit(design);
+            var key = cache.RefOf(design).Key;
+            cache.Commit(batch => batch.Upsert(design.GetType(), design, key));
+            cache.FlushAsync().Wait();
+        }
+        return Path.Combine(dir, "Aetheria.cc");
     }
 
     [Fact]
@@ -253,7 +251,7 @@ public sealed class MunitionPartsTests : IDisposable
         var hull = cache.GetByName<HullData>("Longinus");
         var gt = cache.GetByName<WeaponItemData>("Guided Missile Launcher");
         var hardpoint = hull.Hardpoints.First(h => h.Type == HardpointType.Launcher && h.IsFilledBy(gt));
-        var settings = RestoredHullsTests.Settings();
+        var settings = TestCatalog.Settings();
         var ledger = new ProvenanceLedger();
         ledger.Lots[1] = new Lot { Origin = new Attributed(), Quality = .5f };
         ledger.Lots[2] = new Lot { Origin = new Attributed(), Quality = .5f, Roles = new List<RoleFill> { new RoleFill { Role = "thruster", Quality = thrusterQuality } } };
@@ -279,7 +277,7 @@ public sealed class MunitionPartsTests : IDisposable
     [Fact]
     public void PartsReadThroughTheItem()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var design = cache.GetByName<WeaponItemData>("Guided Missile Launcher");
         var poor = Fit(cache, .2f, out var poorShip);
         var good = Fit(cache, .9f, out _);
@@ -323,7 +321,7 @@ public sealed class MunitionPartsTests : IDisposable
     [Fact]
     public void ShipSumsIgnoreTheFittedMunitionParts()
     {
-        using var cache = RestoredHullsTests.OpenCatalog();
+        using var cache = TestCatalog.OpenReadOnly();
         var design = cache.GetByName<WeaponItemData>("Guided Missile Launcher");
         var part = Part<MunitionThrusterData>(design);
         var item = Fit(cache, .5f, out var ship);

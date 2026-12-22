@@ -5,6 +5,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using GameCult.Caching;
 using CultMath;
@@ -26,8 +27,11 @@ public class ItemManager
     public ProvenanceLedger Lots { get; }
 
     public GameplaySettings GameplaySettings { get; }
+    public string ModsRoot { get; }
 
-    public ItemManager(uint seed, CultCache itemData, ProvenanceLedger lots, GameplaySettings settings, Action<string> logger)
+    private readonly Dictionary<HullData, HullHitModel> _hitModels = new Dictionary<HullData, HullHitModel>();
+
+    public ItemManager(uint seed, CultCache itemData, ProvenanceLedger lots, GameplaySettings settings, Action<string> logger, string modsRoot = null)
     {
         if (seed == 0) throw new ArgumentOutOfRangeException(nameof(seed), "an item stream needs a nonzero seed");
         Random = new Random(seed);
@@ -35,6 +39,46 @@ public class ItemManager
         Lots = lots;
         GameplaySettings = settings;
         _logger = logger;
+        ModsRoot = modsRoot;
+    }
+
+    public void RegisterHitModel(HullData hull, HullHitModel model)
+    {
+        if (hull == null) throw new ArgumentNullException(nameof(hull));
+        if (model == null) throw new ArgumentNullException(nameof(model));
+        _hitModels[hull] = model;
+    }
+
+    internal void CopyRegisteredHitModelsTo(ItemManager target)
+    {
+        foreach (var kvp in _hitModels)
+            target._hitModels[kvp.Key] = kvp.Value;
+    }
+
+    public HullHitModel GetHitModel(HullData hull)
+    {
+        if (hull == null) return null;
+        if (_hitModels.TryGetValue(hull, out var cached)) return cached;
+
+        HullHitModel built = null;
+        if (hull.Visual.IsSet() && !string.IsNullOrEmpty(ModsRoot))
+        {
+            var visual = ItemData.Get(hull.Visual);
+            if (visual != null && !string.IsNullOrWhiteSpace(visual.Id) && !string.IsNullOrWhiteSpace(visual.ModelAsset))
+            {
+                var modelPath = Path.GetFullPath(Path.Combine(ModsRoot, visual.Id, visual.ModelAsset));
+                if (File.Exists(modelPath))
+                {
+                    var rawNodes = ShipModCatalog.ReadNodeIds(modelPath);
+                    var nodeIndices = rawNodes.ToDictionary(n => n.Key, n => n.Value.Index, StringComparer.Ordinal);
+                    built = ShipModCatalog.BuildHitModel(hull, visual, modelPath, nodeIndices, GameplaySettings.SchematicCellSize);
+                }
+            }
+        }
+
+        built ??= HullHitModel.BuildFallback(hull, GameplaySettings.SchematicCellSize);
+        _hitModels[hull] = built;
+        return built;
     }
 
     // A restore point over everything building items draws or mints: the item stream and the lot ledger, which a run save

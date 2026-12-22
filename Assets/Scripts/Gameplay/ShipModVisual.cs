@@ -13,6 +13,8 @@ public static class ShipModVisual
     {
         public GameObject Root;
         public IReadOnlyDictionary<string, Transform> Anchors;
+        public IReadOnlyDictionary<string, Transform> Joints;
+        public Transform[] SchematicBoxes = Array.Empty<Transform>();
         public Mesh LineMesh;
         public Material LineMaterial;
 
@@ -52,6 +54,14 @@ public static class ShipModVisual
                 nodes.Get(package.NodeIndices[anchor.ModelNodeId]) ??
                 throw new InvalidOperationException($"{ship.Id}: GLB scene omitted node {anchor.ModelNodeId}."),
                 StringComparer.Ordinal);
+            result.Joints = (ship.Joints ?? new List<ShipJoint>()).ToDictionary(joint => joint.Id, joint =>
+                nodes.Get(package.NodeIndices[joint.Id]) ??
+                throw new InvalidOperationException($"{ship.Id}: GLB scene omitted joint node {joint.Id}."),
+                StringComparer.Ordinal);
+            result.SchematicBoxes = (package.SchematicBoxNodeIndices ?? Array.Empty<uint>())
+                .Select(index => nodes.Get(index))
+                .Where(transform => transform != null)
+                .ToArray();
             result.LineMesh = BuildLineMesh(ship.SchematicLines);
             if (result.LineMesh != null)
             {

@@ -12,7 +12,7 @@ using static CultMath.math;
 // An equipped item knows the one hardpoint it occupies (EquippedItem.Hardpoint), decided once by the placement rule at
 // equip. Its origin cell need not lie in that hardpoint: these are Soul's scenarios batch-4 P30 fixtures, where reading
 // the hardpoint from the origin cell found nothing, or found a neighbour.
-public sealed partial class RunStartTests
+public sealed class HardpointOwnershipTests : RunStartFixture
 {
     // A 2x2 L whose origin cell (0, 0) is empty.
     private static Shape LShape()
@@ -22,25 +22,6 @@ public sealed partial class RunStartTests
         l[int2(0, 1)] = true;
         l[int2(1, 1)] = true;
         return l;
-    }
-
-    // A 2x1 design whose only cell is (1, 0): its origin lies one cell left of wherever it is placed.
-    private static Shape EdgeShape()
-    {
-        var edge = new Shape(2, 1);
-        edge[int2(1, 0)] = true;
-        return edge;
-    }
-
-    private static HardpointData Mount(HardpointType type, int x, int y, Shape shape = null, float arc = 0,
-        ItemRotation rotation = ItemRotation.None) =>
-        new HardpointData { Type = type, Position = int2(x, y), Shape = shape ?? new Shape(), FiringArc = arc, Rotation = rotation };
-
-    private GearData ScratchGear(string name, HardpointType type, Shape shape)
-    {
-        var design = ScratchGear(name, type, 1, 1);
-        design.Shape = shape;
-        return design;
     }
 
     private static bool InHardpoint(HardpointData hardpoint, int2 hullCell) => hardpoint.Shape[hullCell - hardpoint.Position];

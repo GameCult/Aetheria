@@ -18,23 +18,17 @@ public sealed class ZonePlacedAtBuildTests : IDisposable
     private const float Distance = 400f;
     private const float SunStrength = 100f; // the root's body: the planet circles in its field
 
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "aetheria-zoneplaced-" + Guid.NewGuid().ToString("N"));
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-zoneplaced-");
+    private string _root => _temp.Path;
     private readonly List<CultCache> _caches = new List<CultCache>();
-
-    public ZonePlacedAtBuildTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
         foreach (var cache in _caches) cache.Dispose();
-        Directory.Delete(_root, true);
+        _temp.Dispose();
     }
 
-    private static GameplaySettings GameSettings() => new GameplaySettings
-    {
-        DefaultEntitySettings = new EntitySettings(),
-        Tiers = new[] { new RarityTier { Name = "Common", Quality = .5f, Color = new float3(1, 1, 1) } },
-        QualityPriceModifier = new ExponentialLerp()
-    };
+    private static GameplaySettings GameSettings() => TestCatalog.TestSettings();
 
     private static ExponentialCurve Flat(float v) => new ExponentialCurve { Constant = v };
 

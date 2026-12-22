@@ -196,7 +196,7 @@ public sealed class LanedBeltTests : IClassFixture<LanedBeltTests.Samples>
     {
         var root = new GeneratorPlanet { Mass = 1e5f };
         var child = ChildrenWithinReachTests.Body(root, 10f);
-        var planetSettings = ChildrenWithinReachTests.AuthoredPlanetSettings();
+        var planetSettings = TestCatalog.AuthoredPlanetSettings();
         ZoneGenerator.Place(root, planetSettings, 1e6f, 1e5f);
         var lane = _samples.Authored.Settings.LaneBodyRadii * planetSettings.BodyRadius.Evaluate(child.Mass);
         _out.WriteLine($"only child at {child.Distance}, slot [{child.SlotInner}, {child.SlotOuter}], lane half-width {lane}");

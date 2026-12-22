@@ -7,7 +7,7 @@ using static CultMath.math;
 // aetheria-release, cut scenarios-smoke-rounds: the Fused Rounds and AI Fused Discipline arenas flown, stepped through
 // Zone.Update with the production fire path (Activate, the weapons' Execute, FireControl.Step), each against a control that
 // shows the harness fires when the rule allows it. SmokeRoundsScenarioTests reads what the arenas stage; this reads what they do.
-public sealed partial class RunStartTests
+public sealed class SmokeRoundsSteppedTests : EvasionFixture
 {
     private const float SteppedDt = .05f;
 
