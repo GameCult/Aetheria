@@ -1,0 +1,872 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using CultMath;
+using GameCult.Einherjar;
+using static CultMath.math;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
+
+// Host-side IEinheri adapter over Aetheria's Ship and PilotView.
+// Observe() emits zero-live-ref EinheriObservation; Execute() writes only Ship.Command.
+public sealed class AetheriaEinheriAdapter : IEinheri
+{
+    private const float ArrivalTolerance = 10f;
+    private const float ThrustDeltaThreshold = 1f;
+    private const ulong OtherActorClaimId = 0xFFFFFFFFu;
+
+    private enum TargetKind
+    {
+        None,
+        HostileContact,
+        Station,
+        Facility,
+        Loot,
+        Mine
+    }
+
+    private readonly struct TargetEntry
+    {
+        public readonly TargetKind Kind;
+        public readonly PilotView.ContactId Contact;
+        public readonly OrbitalEntity Station;
+        public readonly EquippedItem FacilityItem;
+        public readonly Facility Facility;
+        public readonly FloatingItem Loot;
+        public readonly Mine Mine;
+
+        private TargetEntry(
+            TargetKind kind,
+            PilotView.ContactId contact = default,
+            OrbitalEntity station = null,
+            EquippedItem facilityItem = null,
+            Facility facility = null,
+            FloatingItem loot = null,
+            Mine mine = null)
+        {
+            Kind = kind;
+            Contact = contact;
+            Station = station;
+            FacilityItem = facilityItem;
+            Facility = facility;
+            Loot = loot;
+            Mine = mine;
+        }
+
+        public static TargetEntry ForContact(PilotView.ContactId contact) =>
+            new TargetEntry(TargetKind.HostileContact, contact: contact);
+
+        public static TargetEntry ForStation(OrbitalEntity station) =>
+            new TargetEntry(TargetKind.Station, station: station);
+
+        public static TargetEntry ForFacility(OrbitalEntity station, EquippedItem item, Facility facility) =>
+            new TargetEntry(TargetKind.Facility, station: station, facilityItem: item, facility: facility);
+
+        public static TargetEntry ForLoot(FloatingItem loot) =>
+            new TargetEntry(TargetKind.Loot, loot: loot);
+
+        public static TargetEntry ForMine(Mine mine) =>
+            new TargetEntry(TargetKind.Mine, mine: mine);
+    }
+
+    private sealed class ReferenceIdentityComparer : IEqualityComparer<object>
+    {
+        public static readonly ReferenceIdentityComparer Instance = new ReferenceIdentityComparer();
+        public new bool Equals(object x, object y) => ReferenceEquals(x, y);
+        public int GetHashCode(object obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+
+    private readonly Ship _ship;
+    private readonly PilotView _view;
+    private readonly AetheriaEinheriMotionModel _motionModel;
+    private readonly uint _actorId;
+    private readonly uint _teamId;
+
+    private readonly Dictionary<PilotView.ContactId, ulong> _contactHandles = new Dictionary<PilotView.ContactId, ulong>();
+    private readonly Dictionary<object, ulong> _objectHandles = new Dictionary<object, ulong>(ReferenceIdentityComparer.Instance);
+    private readonly Dictionary<ulong, TargetEntry> _targets = new Dictionary<ulong, TargetEntry>();
+    private readonly List<EinheriContact> _contacts = new List<EinheriContact>();
+
+    private ulong _nextHandle = 1;
+    private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
+
+    public AetheriaEinheriAdapter(Ship ship, PilotView view = null, uint actorId = 0, uint teamId = 0)
+    {
+        _ship = ship ?? throw new ArgumentNullException(nameof(ship));
+        _view = view ?? new PilotView(ship);
+        _motionModel = new AetheriaEinheriMotionModel(ship);
+
+        if (actorId != 0)
+        {
+            _actorId = actorId;
+        }
+        else
+        {
+            var agent = ship.Zone?.Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
+            _actorId = agent != null && agent.Id > 0 ? agent.Id : 1u;
+        }
+
+        _teamId = teamId != 0 ? teamId : StableTeamId(ship.Faction);
+    }
+
+    public Ship Ship => _ship;
+    public PilotView View => _view;
+    public EinheriExecutionFeedback LastFeedback => _lastFeedback;
+
+    public EinheriCapabilities Capabilities =>
+        EinheriCapabilities.StandardGround |
+        (AetheriaEinheriMotionModel.HasWormholes(_ship.Zone)
+            ? EinheriCapabilities.DiscontinuousJump
+            : EinheriCapabilities.None);
+
+    public IEinheriMotionModel MotionModel => _motionModel;
+
+    public bool TryGetHandle(object target, out ulong handle)
+    {
+        if (target == null)
+        {
+            handle = 0;
+            return false;
+        }
+        return _objectHandles.TryGetValue(target, out handle);
+    }
+
+    public bool TryGetContactHandle(PilotView.ContactId contact, out ulong handle) =>
+        _contactHandles.TryGetValue(contact, out handle);
+
+    public EinheriObservation Observe()
+    {
+        var zone = _ship.Zone;
+        var dt = SimClock.GameStep;
+        var elapsed = zone != null ? (float)zone.ExactTime : 0f;
+        var tickNumber = dt > 0f ? (uint)Math.Max(0L, (long)Math.Round((zone?.ExactTime ?? 0.0) / dt)) : 0u;
+        var matchSeed = zone != null ? unchecked((int)zone.CombatSeed) : 0;
+
+        var tick = new EinheriTickContext(tickNumber, dt, elapsed, _actorId, _teamId, matchSeed);
+        var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+        var selfVel = new Vector3(_ship.Velocity.x, 0f, _ship.Velocity.y);
+        var fwd2 = SafeNormalize(_ship.Direction);
+        var selfFwd = new Vector3(fwd2.x, 0f, fwd2.y);
+
+        var topSpeed = Agent.TopSpeedOf(_ship);
+        var maxAccel = _ship.Envelope.Forward > 0f && float.IsFinite(_ship.Envelope.Forward) ? _ship.Envelope.Forward : 0f;
+        var turnRate = max(_ship.Envelope.Clockwise, _ship.Envelope.CounterClockwise);
+        if (!float.IsFinite(turnRate) || turnRate <= 1e-4f) turnRate = MathF.PI;
+
+        ComputeWeaponEnvelope(out var maxRange, out var preferredRange, out var projectileSpeed, out var canFire);
+
+        var armorRatio = ArmorRatioOf(_ship);
+        var shieldRatio = _ship.Shield != null && _ship.Shield.Broken ? 0f : 1f;
+        var heatLoad = clamp(_ship.Heatstroke, 0f, 1f);
+        var caps = Capabilities;
+
+        var self = new EinheriSelfState(
+            position: selfPos,
+            velocity: selfVel,
+            forward: selfFwd,
+            healthRatio: armorRatio,
+            shieldOrArmorRatio: shieldRatio,
+            heatOrResourceLoad: heatLoad,
+            maxSpeed: topSpeed,
+            maxAccel: maxAccel,
+            turnRateRadPerSec: turnRate,
+            maxWeaponRange: maxRange,
+            preferredRange: preferredRange,
+            projectileSpeed: projectileSpeed,
+            is3D: false,
+            canFire: canFire,
+            capabilities: caps);
+
+        _contacts.Clear();
+        _targets.Clear();
+
+        var picture = _view.Picture();
+        for (var i = 0; i < picture.Count; i++)
+        {
+            var contactId = picture[i];
+            var ownTrack = _view.TrackOf(_ship, contactId);
+            var sideTrack = ownTrack ?? _view.SideTrack(contactId);
+            if (sideTrack == null) continue;
+
+            var track = sideTrack.Value;
+            var pos = AetheriaEinheriMotionModel.ToVector3(track.Position);
+            var vel = new Vector3(track.Velocity.x, 0f, track.Velocity.y);
+
+            EinheriContactFlags flags;
+            float uncertainty;
+            if (ownTrack != null)
+            {
+                var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
+                flags = EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.IsThreatening |
+                        (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
+                uncertainty = 0f;
+            }
+            else
+            {
+                flags = EinheriContactFlags.BearingOnly | EinheriContactFlags.IsThreatening;
+                uncertainty = float.PositiveInfinity;
+            }
+
+            var handle = GetOrAddContactHandle(contactId);
+            _targets[handle] = TargetEntry.ForContact(contactId);
+            _contacts.Add(new EinheriContact(
+                handleId: handle,
+                kind: EinheriContactKind.HostileCombatant,
+                flags: flags,
+                position: pos,
+                velocity: vel,
+                aimPosition: pos,
+                healthRatio: 1f,
+                threatScore: 0.75f,
+                valueScore: 0.5f,
+                positionUncertaintyM: uncertainty,
+                isLiveSensed: true));
+        }
+
+        var haulOrder = _ship.Haul.IsSet() && _ship.ItemManager != null
+            ? HaulRun.OrderOf(_ship.ItemManager, _ship.Haul.Key)
+            : null;
+        var haulWaypoint = haulOrder != null && zone != null
+            ? HaulRun.Waypoint(_ship, haulOrder)
+            : default;
+
+        for (var i = 0; i < _ship.VisibleEntities.Count; i++)
+        {
+            if (!(_ship.VisibleEntities[i] is OrbitalEntity station)) continue;
+            if (_ship.VisibleEnemies.Contains(station)) continue;
+
+            var pos = new Vector3(station.Position.x, station.LayerHeight, station.Position.z);
+            var vel = new Vector3(station.Velocity.x, 0f, station.Velocity.y);
+            var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
+            var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
+            var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
+
+            var hasFacilities = false;
+            for (var e = 0; e < station.Equipment.Count; e++)
+            {
+                var eq = station.Equipment[e];
+                var facility = eq.Behaviors?.OfType<Facility>().FirstOrDefault();
+                if (facility == null) continue;
+                hasFacilities = true;
+
+                var facHandle = GetOrAddObjectHandle(eq);
+                var facSnap = AetheriaSmartObjects.SnapshotOf(eq, facility);
+                _targets[facHandle] = TargetEntry.ForFacility(station, eq, facility);
+                _contacts.Add(new EinheriContact(
+                    handleId: facHandle,
+                    kind: EinheriContactKind.Objective,
+                    flags: baseFlags,
+                    position: pos,
+                    velocity: vel,
+                    aimPosition: pos,
+                    healthRatio: ArmorRatioOf(station),
+                    valueScore: 0.5f,
+                    smartObject: facSnap));
+            }
+
+            if (station.DockingBays.Count > 0 || !hasFacilities)
+            {
+                var stationHandle = GetOrAddObjectHandle(station);
+                var stationSnap = station.DockingBays.Count > 0
+                    ? AetheriaSmartObjects.SnapshotOf(station)
+                    : SmartObjectSnapshot.Empty;
+                var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
+                var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
+
+                _targets[stationHandle] = TargetEntry.ForStation(station);
+                _contacts.Add(new EinheriContact(
+                    handleId: stationHandle,
+                    kind: EinheriContactKind.Objective,
+                    flags: stationFlags,
+                    position: pos,
+                    velocity: vel,
+                    aimPosition: pos,
+                    healthRatio: ArmorRatioOf(station),
+                    valueScore: valueScore,
+                    smartObject: stationSnap));
+            }
+        }
+
+        if (zone != null)
+        {
+            var floaterY = _ship.ItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+
+            for (var i = 0; i < zone.FloatingItems.Count; i++)
+            {
+                var floating = zone.FloatingItems[i];
+                var handle = GetOrAddObjectHandle(floating);
+                var pos = new Vector3(floating.Body.Position.x, floaterY, floating.Body.Position.y);
+                var vel = new Vector3(floating.Body.TotalVelocity.x, 0f, floating.Body.TotalVelocity.y);
+                var claimed = floating.Holder == null
+                    ? 0ul
+                    : (ReferenceEquals(floating.Holder, _ship) ? _actorId : OtherActorClaimId);
+
+                _targets[handle] = TargetEntry.ForLoot(floating);
+                _contacts.Add(new EinheriContact(
+                    handleId: handle,
+                    kind: EinheriContactKind.LootDrop,
+                    flags: EinheriContactFlags.Visible,
+                    position: pos,
+                    velocity: vel,
+                    aimPosition: pos,
+                    valueScore: 0.6f,
+                    lootCategory: ClassifyLoot(floating.Item),
+                    claimedByActorId: claimed));
+            }
+
+            for (var i = 0; i < zone.Mines.Count; i++)
+            {
+                var mine = zone.Mines[i];
+                if (!mine.Triggers(_ship)) continue;
+
+                var handle = GetOrAddObjectHandle(mine);
+                var pos = new Vector3(mine.Body.Position.x, floaterY, mine.Body.Position.y);
+                var vel = new Vector3(mine.Body.TotalVelocity.x, 0f, mine.Body.TotalVelocity.y);
+                var armed = mine.Armed(zone.ExactTime);
+                var flags = EinheriContactFlags.Visible | (armed ? EinheriContactFlags.IsThreatening : EinheriContactFlags.None);
+
+                _targets[handle] = TargetEntry.ForMine(mine);
+                _contacts.Add(new EinheriContact(
+                    handleId: handle,
+                    kind: EinheriContactKind.OrdnanceThreat,
+                    flags: flags,
+                    position: pos,
+                    velocity: vel,
+                    aimPosition: pos,
+                    threatScore: armed ? 1.0f : 0.5f));
+            }
+        }
+
+        var zonePressure = BuildZonePressure(zone);
+        var span = _contacts.Count == 0
+            ? ReadOnlySpan<EinheriContact>.Empty
+            : new ReadOnlySpan<EinheriContact>(_contacts.ToArray());
+
+        return new EinheriObservation(tick, self, span, zonePressure, _lastFeedback, _motionModel, AetheriaSmartObjects.Ontology);
+    }
+
+    public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
+    {
+        var obs = Observe();
+        return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
+    }
+
+    public EinheriExecutionFeedback Execute(in TacticalIntent intent)
+    {
+        _lastFeedback = ExecuteCore(in intent);
+        return _lastFeedback;
+    }
+
+    private EinheriExecutionFeedback ExecuteCore(in TacticalIntent intent)
+    {
+        if (_targets.Count == 0) Observe();
+
+        switch (intent.Kind)
+        {
+            case TacticalIntentKind.Hold:
+                ReleaseAllWeapons();
+                _ship.Command.Movement = float2.zero;
+                _ship.Command.Turn = IsFinite(intent.TargetPosition) && lengthsq(XzOf(intent.TargetPosition) - _ship.Position.xz) > 1e-4f
+                    ? TurnCommand.Toward(XzOf(intent.TargetPosition) - _ship.Position.xz)
+                    : TurnCommand.OfRate(0f);
+                return EinheriExecutionFeedback.Accepted(TacticalIntentKind.Hold);
+
+            case TacticalIntentKind.MoveTo:
+                return ExecuteMoveTo(in intent);
+
+            case TacticalIntentKind.RetreatAndRepair:
+                return ExecuteRetreatAndRepair(in intent);
+
+            case TacticalIntentKind.EngageTarget:
+            case TacticalIntentKind.AttackStructure:
+            case TacticalIntentKind.OrbitOrFlank:
+                return ExecuteCombat(in intent);
+
+            case TacticalIntentKind.LootNearest:
+                return ExecuteLoot(in intent);
+
+            case TacticalIntentKind.InteractObjective:
+                return ExecuteInteractObjective(in intent);
+
+            case TacticalIntentKind.RawOverride:
+                ApplyRawOverride(in intent.RawInput);
+                return EinheriExecutionFeedback.Accepted(TacticalIntentKind.RawOverride);
+
+            default:
+                return new EinheriExecutionFeedback(
+                    intent.Kind,
+                    EinheriIntentStatus.Unsupported,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.UnsupportedCapability,
+                    isTerminal: true);
+        }
+    }
+
+    private EinheriExecutionFeedback ExecuteMoveTo(in TacticalIntent intent)
+    {
+        var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+        var reach = _motionModel.EstimateReach(selfPos, intent.TargetPosition);
+        if (!reach.IsReachable)
+        {
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.MoveTo,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.Unreachable,
+                isTerminal: true);
+        }
+
+        if (intent.TargetHandle != 0 && _targets.TryGetValue(intent.TargetHandle, out var entry))
+        {
+            var snap = SnapshotOfEntry(entry);
+            if (snap.HasArchetype && (AetheriaSmartObjects.Ontology.GetWorldEffects(snap) & SmartObjectWorldEffects.BlocksNavigation) != 0)
+            {
+                return BlockedByObstacle(TacticalIntentKind.MoveTo, intent.TargetHandle, intent.TargetHandle, intent.TargetPosition);
+            }
+        }
+
+        ReleaseAllWeapons();
+
+        var targetXz = XzOf(intent.TargetPosition);
+        if (TryCommandWormholeJumpIfTarget(targetXz))
+            return EinheriExecutionFeedback.Completed(TacticalIntentKind.MoveTo, intent.TargetHandle);
+
+        CommandOrbitalVelocity(targetXz, float2.zero, intent.SpeedScale, matchTargetVelocity: true);
+        var dist = length(targetXz - _ship.Position.xz);
+        return dist <= ArrivalTolerance
+            ? EinheriExecutionFeedback.Completed(TacticalIntentKind.MoveTo, intent.TargetHandle)
+            : new EinheriExecutionFeedback(TacticalIntentKind.MoveTo, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private EinheriExecutionFeedback ExecuteRetreatAndRepair(in TacticalIntent intent)
+    {
+        var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+        if (!_motionModel.EstimateReach(selfPos, intent.TargetPosition).IsReachable)
+        {
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.RetreatAndRepair,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.Unreachable,
+                isTerminal: true);
+        }
+
+        ReleaseAllWeapons();
+        if (_ship.Heatstroke > 0.1f && !_ship.HasActiveConsumable(b => b is VapourDumpData))
+        {
+            var vent = _ship.FirstCarriedConsumable(b => b is VapourDumpData);
+            if (vent != null) _ship.Command.Use(vent);
+        }
+
+        var targetXz = XzOf(intent.TargetPosition);
+        CommandOrbitalVelocity(targetXz, float2.zero, intent.SpeedScale, matchTargetVelocity: true);
+        var dist = length(targetXz - _ship.Position.xz);
+        return dist <= ArrivalTolerance
+            ? EinheriExecutionFeedback.Completed(TacticalIntentKind.RetreatAndRepair, intent.TargetHandle)
+            : new EinheriExecutionFeedback(TacticalIntentKind.RetreatAndRepair, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private EinheriExecutionFeedback ExecuteCombat(in TacticalIntent intent)
+    {
+        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.HostileContact)
+            return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+
+        var track = _view.TrackOf(_ship, entry.Contact);
+        if (track == null)
+        {
+            ReleaseAllWeapons();
+            return EinheriExecutionFeedback.Blocked(
+                intent.Kind,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
+        }
+
+        _view.Designate(_ship, entry.Contact);
+
+        var moveGoal = intent.Kind == TacticalIntentKind.OrbitOrFlank
+            ? intent.TargetPosition
+            : intent.SecondaryPosition;
+        var aimPos = intent.Kind == TacticalIntentKind.OrbitOrFlank
+            ? intent.SecondaryPosition
+            : intent.TargetPosition;
+
+        if (!IsFinite(moveGoal)) moveGoal = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
+        if (!IsFinite(aimPos)) aimPos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
+
+        var goalXz = XzOf(moveGoal);
+        CommandOrbitalVelocity(goalXz, track.Value.Velocity, intent.SpeedScale, matchTargetVelocity: false, faceTarget: XzOf(aimPos));
+
+        if (intent.FirePolicy == EinheriFirePolicy.HoldFire)
+        {
+            ReleaseAllWeapons();
+        }
+        else
+        {
+            _ship.Command.Aim = new float3(aimPos.X, aimPos.Y, aimPos.Z);
+            foreach (var weapon in _ship.Weapons)
+            {
+                if (weapon.Item == null || !weapon.Item.Online.Value)
+                {
+                    _ship.Command.Release(weapon);
+                    continue;
+                }
+
+                var shouldFire = _view.Designated(_ship, weapon, entry.Contact) && !_view.Refuses(_ship, weapon, entry.Contact);
+                if (shouldFire)
+                    _ship.Command.Pull(weapon);
+                else
+                    _ship.Command.Release(weapon);
+            }
+        }
+
+        return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private EinheriExecutionFeedback ExecuteLoot(in TacticalIntent intent)
+    {
+        FloatingItem loot = null;
+        if (intent.TargetHandle != 0)
+        {
+            if (!_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.Loot)
+                return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.LootNearest, intent.TargetHandle);
+            loot = entry.Loot;
+        }
+        else if (_ship.Zone != null)
+        {
+            var bestDistSq = float.PositiveInfinity;
+            foreach (var item in _ship.Zone.FloatingItems)
+            {
+                if (item.Holder != null && !ReferenceEquals(item.Holder, _ship)) continue;
+                if (intent.LootFilter != EinheriLootFilter.Any && (ClassifyLoot(item.Item) & intent.LootFilter) == 0) continue;
+                var dSq = lengthsq(item.Body.Position - _ship.Position.xz);
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    loot = item;
+                }
+            }
+        }
+
+        if (loot == null)
+        {
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.LootNearest,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
+        }
+
+        if (loot.Holder != null && !ReferenceEquals(loot.Holder, _ship))
+        {
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.LootNearest,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.ClaimedByOther);
+        }
+
+        ReleaseAllWeapons();
+        CommandOrbitalVelocity(loot.Body.Position, loot.Body.TotalVelocity, intent.SpeedScale, matchTargetVelocity: true);
+        var dist = length(loot.Body.Position - _ship.Position.xz);
+        return dist <= ArrivalTolerance
+            ? EinheriExecutionFeedback.Completed(TacticalIntentKind.LootNearest, intent.TargetHandle)
+            : new EinheriExecutionFeedback(TacticalIntentKind.LootNearest, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private EinheriExecutionFeedback ExecuteInteractObjective(in TacticalIntent intent)
+    {
+        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry))
+            return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+
+        if (entry.Kind != TargetKind.Station && entry.Kind != TargetKind.Facility)
+            return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+
+        var station = entry.Station;
+        var snap = SnapshotOfEntry(entry);
+        var worldEffects = snap.HasArchetype ? AetheriaSmartObjects.Ontology.GetWorldEffects(snap) : SmartObjectWorldEffects.None;
+
+        if (intent.Affordance.IsValid)
+        {
+            var reason = EinheriFailureReason.InvalidTarget;
+            if (!snap.HasArchetype || !AetheriaSmartObjects.Ontology.CanExecute(snap, intent.Affordance, Capabilities, default, out reason))
+            {
+                if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+                    return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+
+                return EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.InteractObjective,
+                    intent.TargetHandle,
+                    failureReason: reason,
+                    isTerminal: true);
+            }
+        }
+        else if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+        {
+            return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+        }
+
+        ReleaseAllWeapons();
+
+        var stationXz = station.Position.xz;
+        var dockingDist = _ship.ItemManager?.GameplaySettings?.DockingDistance ?? 60f;
+        var dist = length(stationXz - _ship.Position.xz);
+
+        if (dist > dockingDist)
+        {
+            CommandOrbitalVelocity(stationXz, station.Velocity, intent.SpeedScale, matchTargetVelocity: true);
+            return new EinheriExecutionFeedback(TacticalIntentKind.InteractObjective, EinheriIntentStatus.InProgress, intent.TargetHandle);
+        }
+
+        if (entry.Kind == TargetKind.Station &&
+            (!intent.Affordance.IsValid || intent.Affordance == AetheriaSmartObjects.DockStation.ToHandle()))
+        {
+            var order = _ship.Haul.IsSet() && _ship.ItemManager != null
+                ? HaulRun.OrderOf(_ship.ItemManager, _ship.Haul.Key)
+                : null;
+            if (order != null && HaulRun.CanCall(_ship, station, order))
+            {
+                _ship.Command.Call(station.OrbitData);
+                return EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+            }
+
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.InteractObjective,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.PreconditionNotMet,
+                isTerminal: true);
+        }
+
+        CommandOrbitalVelocity(stationXz, station.Velocity, intent.SpeedScale, matchTargetVelocity: true);
+        return EinheriExecutionFeedback.Accepted(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+    }
+
+    private void ApplyRawOverride(in EinheriRawInput raw)
+    {
+        _ship.Command.Movement = new float2(clamp(raw.MoveAxis.X, -1f, 1f), clamp(raw.MoveAxis.Z, -1f, 1f));
+        if (raw.HasAimDirection && IsFinite(raw.AimDirection))
+        {
+            var aimDir = new float2(raw.AimDirection.X, raw.AimDirection.Z);
+            if (lengthsq(aimDir) > 1e-6f)
+                _ship.Command.Turn = TurnCommand.Toward(aimDir);
+            _ship.Command.Aim = new float3(raw.AimDirection.X, raw.AimDirection.Y, raw.AimDirection.Z);
+        }
+
+        foreach (var weapon in _ship.Weapons)
+        {
+            if (raw.PrimaryFire > 0.5f && weapon.Item != null && weapon.Item.Online.Value)
+                _ship.Command.Pull(weapon);
+            else
+                _ship.Command.Release(weapon);
+        }
+    }
+
+    private bool TryCommandWormholeJumpIfTarget(float2 targetXz)
+    {
+        var zone = _ship.Zone;
+        if (zone == null || zone.GalaxyZone == null || _ship.WormholeAnimationInProgress)
+            return false;
+
+        var exitRadius = _ship.ItemManager?.GameplaySettings?.WormholeExitRadius ?? 50f;
+        var ratio = _ship.ItemManager?.GameplaySettings?.WormholeDistanceRatio;
+        foreach (var adjacent in zone.GalaxyZone.AdjacentZones)
+        {
+            if (!AetheriaEinheriMotionModel.TryGetWormholePosition(zone, adjacent, out var gatePos, ratio))
+                continue;
+            if (length(targetXz - gatePos) > 5f)
+                continue;
+            if (length(_ship.Position.xz - gatePos) >= exitRadius)
+                continue;
+
+            var reach = _motionModel.EstimateReachToZone(adjacent);
+            if (reach.IsReachable && reach.UsesDiscontinuousJump)
+            {
+                _ship.Command.Jump(adjacent);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CommandOrbitalVelocity(float2 targetXz, float2 targetVelXz, float speedScale, bool matchTargetVelocity, float2? faceTarget = null)
+    {
+        var topSpeed = Agent.TopSpeedOf(_ship) * clamp(float.IsFinite(speedScale) ? speedScale : 1f, 0f, 1f);
+        var desiredVelocity = OrbitalNavigation.DesiredVelocity(_ship, targetXz, targetVelXz, topSpeed, matchTargetVelocity);
+        var deltaV = desiredVelocity - _ship.Velocity;
+        var deltaVMag = length(deltaV);
+
+        if (deltaVMag <= ThrustDeltaThreshold)
+        {
+            _ship.Command.Movement = float2.zero;
+            if (faceTarget is float2 face && lengthsq(face - _ship.Position.xz) > 1e-4f)
+                _ship.Command.Turn = TurnCommand.Toward(face - _ship.Position.xz);
+            else
+                _ship.Command.Turn = TurnCommand.OfRate(0f);
+            return;
+        }
+
+        var deltaDir = deltaV / deltaVMag;
+        var forward = SafeNormalize(_ship.Direction);
+        var right = forward.Rotate(ItemRotation.Clockwise);
+        _ship.Command.Movement = new float2(dot(right, deltaDir), dot(forward, deltaDir));
+        _ship.Command.Turn = TurnCommand.Toward(faceTarget is float2 look && lengthsq(look - _ship.Position.xz) > 1e-4f
+            ? look - _ship.Position.xz
+            : deltaDir);
+    }
+
+    private void ReleaseAllWeapons()
+    {
+        foreach (var weapon in _ship.Weapons)
+            _ship.Command.Release(weapon);
+    }
+
+    private EinheriExecutionFeedback BlockedByObstacle(TacticalIntentKind kind, ulong targetHandle, ulong blockerHandle, Vector3 blockerPos)
+    {
+        var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+        var delta = blockerPos - selfPos;
+        delta.Y = 0f;
+        var dist = delta.Length();
+        var dir = dist > 1e-4f ? delta / dist : Vector3.UnitX;
+        return EinheriExecutionFeedback.Blocked(
+            kind,
+            targetHandle,
+            failureReason: EinheriFailureReason.Obstructed,
+            blockerDirection: dir,
+            blockerDistanceM: dist,
+            blockerHandle: blockerHandle);
+    }
+
+    private static SmartObjectSnapshot SnapshotOfEntry(in TargetEntry entry)
+    {
+        switch (entry.Kind)
+        {
+            case TargetKind.Facility:
+                return AetheriaSmartObjects.SnapshotOf(entry.FacilityItem, entry.Facility);
+            case TargetKind.Station:
+                return entry.Station.DockingBays.Count > 0
+                    ? AetheriaSmartObjects.SnapshotOf(entry.Station)
+                    : SmartObjectSnapshot.Empty;
+            default:
+                return SmartObjectSnapshot.Empty;
+        }
+    }
+
+    private EinheriZonePressure BuildZonePressure(Zone zone)
+    {
+        if (zone?.Pack == null || zone.Pack.Radius <= 0f)
+            return EinheriZonePressure.None;
+
+        var safeRadius = zone.Pack.Radius;
+        var posXz = _ship.Position.xz;
+        var dist = length(posXz);
+        var signedDist = safeRadius - dist;
+        var urgency = signedDist >= 0f ? 0f : clamp(-signedDist / max(1f, safeRadius * 0.1f), 0f, 2f);
+        var escapeDir = dist > 1e-4f ? new Vector3(-posXz.x / dist, 0f, -posXz.y / dist) : Vector3.UnitX;
+        return new EinheriZonePressure(true, new Vector3(0f, _ship.LayerHeight, 0f), safeRadius, signedDist, urgency, escapeDir);
+    }
+
+    private void ComputeWeaponEnvelope(out float maxRange, out float preferredRange, out float projectileSpeed, out bool canFire)
+    {
+        maxRange = 0f;
+        var speedSum = 0f;
+        var speedCount = 0;
+        canFire = false;
+
+        foreach (var weapon in _ship.Weapons)
+        {
+            if (weapon.Item == null || !weapon.Item.Online.Value) continue;
+            canFire = true;
+            if (weapon.Range > maxRange) maxRange = weapon.Range;
+            if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
+            {
+                speedSum += weapon.Velocity;
+                speedCount++;
+            }
+        }
+
+        preferredRange = maxRange > 0f ? maxRange * 0.65f : 0f;
+        projectileSpeed = speedCount > 0 ? speedSum / speedCount : 250f;
+    }
+
+    private static float ArmorRatioOf(Entity entity)
+    {
+        if (entity?.Parts == null) return 1f;
+        double current = 0;
+        double maxTotal = 0;
+        for (var p = 0; p < entity.Parts.Length; p++)
+        {
+            var part = entity.Parts[p];
+            if (part.MaxOuterArmor != null && part.OuterArmor != null)
+            {
+                for (var x = 0; x < part.MaxOuterArmor.GetLength(0); x++)
+                    for (var y = 0; y < part.MaxOuterArmor.GetLength(1); y++)
+                    {
+                        maxTotal += part.MaxOuterArmor[x, y];
+                        current += Math.Max(0f, part.OuterArmor[x, y]);
+                    }
+            }
+            if (part.IsTwoSided && part.MaxInnerArmor != null && part.InnerArmor != null)
+            {
+                for (var x = 0; x < part.MaxInnerArmor.GetLength(0); x++)
+                    for (var y = 0; y < part.MaxInnerArmor.GetLength(1); y++)
+                    {
+                        maxTotal += part.MaxInnerArmor[x, y];
+                        current += Math.Max(0f, part.InnerArmor[x, y]);
+                    }
+            }
+        }
+        return maxTotal > 0 ? clamp((float)(current / maxTotal), 0f, 1f) : 1f;
+    }
+
+    private static EinheriLootFilter ClassifyLoot(ItemInstance item)
+    {
+        if (item == null) return EinheriLootFilter.Salvage;
+        if (item is ConsumableItem) return EinheriLootFilter.AmmoOrEnergy;
+        if (item is EquippableItem eq)
+        {
+            var key = eq.Data.Key.Value ?? string.Empty;
+            if (key.Contains("weapon", StringComparison.OrdinalIgnoreCase)) return EinheriLootFilter.Weapon;
+            if (key.Contains("hull", StringComparison.OrdinalIgnoreCase)) return EinheriLootFilter.ChassisOrHull;
+            return EinheriLootFilter.Module;
+        }
+        return EinheriLootFilter.Salvage;
+    }
+
+    private ulong GetOrAddContactHandle(PilotView.ContactId contact)
+    {
+        if (!_contactHandles.TryGetValue(contact, out var handle))
+        {
+            handle = _nextHandle++;
+            _contactHandles[contact] = handle;
+        }
+        return handle;
+    }
+
+    private ulong GetOrAddObjectHandle(object obj)
+    {
+        if (!_objectHandles.TryGetValue(obj, out var handle))
+        {
+            handle = _nextHandle++;
+            _objectHandles[obj] = handle;
+        }
+        return handle;
+    }
+
+    private static uint StableTeamId(Faction faction)
+    {
+        if (faction == null || string.IsNullOrEmpty(faction.Name)) return 0u;
+        return EinheriAffordanceId.ComputeFnv1a(faction.Name);
+    }
+
+    private static float2 SafeNormalize(float2 v) =>
+        lengthsq(v) > 1e-8f ? normalize(v) : new float2(0f, 1f);
+
+    private static float2 XzOf(Vector3 v) => new float2(v.X, v.Z);
+
+    private static bool IsFinite(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+}
