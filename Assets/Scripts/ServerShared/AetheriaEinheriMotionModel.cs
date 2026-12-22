@@ -67,6 +67,9 @@ public sealed class AetheriaEinheriMotionModel : IEinheriMotionModel
         if (ReferenceEquals(targetZone, zone.GalaxyZone))
             return EinheriReachEstimate.Reachable(0f, riskCost: 0f, usesDiscontinuousJump: false);
 
+        if (targetZone.Contents == null)
+            return EinheriReachEstimate.Unreachable;
+
         if (!TryGetWormholePosition(zone, targetZone, out var gatePos2, _ship.ItemManager?.GameplaySettings?.WormholeDistanceRatio))
             return EinheriReachEstimate.Unreachable;
 

@@ -93,6 +93,29 @@ public sealed class AetheriaEinheriTests : IDisposable
         });
         cache.Upsert(new GearData
         {
+            Name = "TestSensor",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 1,
+            MinimumTemperature = -100,
+            MaximumTemperature = 1000,
+            OptimalTemperature = 280,
+            PlateauWidth = 500,
+            Behaviors =
+            {
+                new SensorData
+                {
+                    Sensitivity = new PerformanceStat { Min = 1f, Max = 1f },
+                    SensitivityCurve = new BezierCurve { Keys = new[] { new float4(0f, 1f, 0f, 0f), new float4(1f, 1f, 0f, 0f) } },
+                    PingBoost = new PerformanceStat { Min = 1f, Max = 1f },
+                    PingEnergy = new PerformanceStat { Min = 0f, Max = 0f },
+                    PingRange = new PerformanceStat { Min = 300f, Max = 300f },
+                    PingCooldown = new PerformanceStat { Min = 4f, Max = 4f }
+                }
+            }
+        });
+        cache.Upsert(new GearData
+        {
             Name = "TestDrive",
             Hardpoint = HardpointType.Thruster,
             Shape = new Shape(),
@@ -179,7 +202,7 @@ public sealed class AetheriaEinheriTests : IDisposable
         };
     }
 
-    private static Ship SpawnShip(CultCache cache, ItemManager items, Zone zone, Faction faction = null, bool equipGun = true, bool equipCargo = false)
+    private static Ship SpawnShip(CultCache cache, ItemManager items, Zone zone, Faction faction = null, bool equipGun = true, bool equipCargo = false, bool equipSensor = false)
     {
         var ship = new Ship(items, zone, MakeEquippable(items, cache, "TestSkiff"), new EntitySettings())
         {
@@ -189,6 +212,7 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestDrive"), new int2(1, 0)));
         if (equipGun) Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestGun"), new int2(0, 0)));
         if (equipCargo) Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestCargoBay"), new int2(1, 1)));
+        if (equipSensor) Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestSensor")));
         zone.Admit(ship, piloted: false);
         return ship;
     }
@@ -255,6 +279,29 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.True(bayOk);
         Assert.Equal(1, bayLen);
         Assert.Equal(AetheriaSmartObjects.ClearBayCargo.ToHandle(), plan[0]);
+
+        // RetoolFacility must NOT clear Inputs, Room, or Barren stalls, nor run while Offline (kills P5_RetoolWithoutOnline).
+        foreach (var nonUnrunnable in new[] { FacilityStall.Inputs, FacilityStall.Room, FacilityStall.Barren })
+        {
+            var snap = AetheriaSmartObjects.SnapshotOf(FacilityPower.Online, FacilityTooling.Untooled, nonUnrunnable);
+            var cleared = AetheriaSmartObjects.Ontology.TryPlanClearEffect(
+                snap,
+                SmartObjectWorldEffects.BlocksNavigation,
+                EinheriCapabilities.StandardGround,
+                default,
+                plan,
+                out var nonUnrunnableLen);
+            for (var i = 0; i < (cleared ? nonUnrunnableLen : 0); i++)
+                Assert.NotEqual(AetheriaSmartObjects.RetoolFacility.ToHandle(), plan[i]);
+        }
+
+        Assert.False(AetheriaSmartObjects.Ontology.CanExecute(
+            stalledFacility,
+            AetheriaSmartObjects.RetoolFacility,
+            EinheriCapabilities.StandardGround,
+            default,
+            out var retoolReason));
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, retoolReason);
     }
 
     [Fact]
@@ -262,11 +309,14 @@ public sealed class AetheriaEinheriTests : IDisposable
     {
         var origin = new GalaxyZone { Name = "Origin", Position = float2.zero };
         var adjacent = new GalaxyZone { Name = "Adjacent", Position = new float2(100f, 0f) };
+        var uninstantiated = new GalaxyZone { Name = "Uninstantiated", Position = new float2(0f, 100f) };
         var distant = new GalaxyZone { Name = "Distant", Position = new float2(500f, 500f) };
         origin.AdjacentZones.Add(adjacent);
+        origin.AdjacentZones.Add(uninstantiated);
 
-        var (_, items, zone) = CreateZone(galaxyZone: origin);
-        var ship = SpawnShip(items.ItemData, items, zone);
+        var (cache, items, zone) = CreateZone(galaxyZone: origin);
+        adjacent.Contents = new Zone(items, new PlanetSettings(), new ZonePack { Radius = 1000f }, adjacent, null);
+        var ship = SpawnShip(cache, items, zone);
         ship.Position = new float3(0f, ship.LayerHeight, 0f);
 
         var motion = new AetheriaEinheriMotionModel(ship);
@@ -276,8 +326,20 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.True(hopReach.UsesDiscontinuousJump);
         Assert.True(hopReach.EstimatedTimeSec > 0f);
 
+        Assert.False(motion.EstimateReachToZone(uninstantiated).IsReachable);
+
         var badHop = motion.EstimateReachToZone(distant);
         Assert.False(badHop.IsReachable);
+
+        // Moving to a gate whose target GalaxyZone.Contents is null must block with PreconditionNotMet, never Completed.
+        Assert.True(AetheriaEinheriMotionModel.TryGetWormholePosition(zone, uninstantiated, out var badGatePos, items.GameplaySettings.WormholeDistanceRatio));
+        ship.Position = new float3(badGatePos.x, ship.LayerHeight, badGatePos.y);
+        var jumpAdapter = new AetheriaEinheriAdapter(ship);
+        var nullJumpFb = jumpAdapter.Execute(TacticalIntent.MoveTo(new Vector3(badGatePos.x, ship.LayerHeight, badGatePos.y)));
+        Assert.Equal(EinheriIntentStatus.Blocked, nullJumpFb.Status);
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, nullJumpFb.FailureReason);
+        Assert.Null(ship.Command.JumpVerb);
+        ship.Position = new float3(0f, ship.LayerHeight, 0f);
 
         var from = new Vector3(0f, ship.LayerHeight, 0f);
         var to = new Vector3(200f, ship.LayerHeight, 0f);
@@ -433,6 +495,16 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.Equal(facHandle, unblockIntent.TargetHandle);
         Assert.Equal(AetheriaSmartObjects.RestorePower.ToHandle(), unblockIntent.Affordance);
 
+        // Unimplemented affordance returns Unsupported (never Accepted), breaking any infinite replan loop.
+        var unblockFeedback = adapter.Execute(in unblockIntent);
+        Assert.Equal(EinheriIntentStatus.Unsupported, unblockFeedback.Status);
+        Assert.Equal(EinheriFailureReason.UnsupportedCapability, unblockFeedback.FailureReason);
+        Assert.True(unblockFeedback.IsTerminal);
+
+        var postUnblockObs = adapter.Observe();
+        var postUnblockIntent = brain.Decide(in postUnblockObs);
+        Assert.False(postUnblockIntent.Kind == TacticalIntentKind.InteractObjective && postUnblockIntent.TargetHandle == facHandle);
+
         // Part 2: Dockable hauler station emits approach movement outside DockingDistance, then CallVerb inside DockingDistance.
         hauler.VisibleEntities.Clear();
         var dockStation = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), fromOrbitKey, new EntitySettings())
@@ -447,8 +519,25 @@ public sealed class AetheriaEinheriTests : IDisposable
         dockStation.Position = new float3(dockingDist + 120f, dockStation.LayerHeight, 0f);
         Assert.True(dockStation.CargoBays.Last().TryStore(new SimpleCommodity { Data = ironKey, Quantity = 5 }));
 
-        hauler.Haul = new CultRecordRef<HaulOrderData>(orderKey);
         hauler.VisibleEntities.Add(dockStation);
+
+        // Without a HaulOrderData, HaulRun.CanCall is false so docking inside range returns Blocked/PreconditionNotMet (kills P4_BypassHaulRunCanCall).
+        var savedHaulerPos = hauler.Position;
+        hauler.Position = new float3(dockStation.Position.x - dockingDist * 0.5f, hauler.LayerHeight, 0f);
+        var noOrderAdapter = new AetheriaEinheriAdapter(hauler);
+        noOrderAdapter.Observe();
+        Assert.True(noOrderAdapter.TryGetHandle(dockStation, out var dockHandle));
+        var noOrderDockFb = noOrderAdapter.Execute(TacticalIntent.InteractObjective(
+            dockHandle,
+            new Vector3(dockStation.Position.x, dockStation.LayerHeight, dockStation.Position.z),
+            affordance: AetheriaSmartObjects.DockStation.ToHandle(),
+            desiredRange: dockingDist));
+        Assert.Equal(EinheriIntentStatus.Blocked, noOrderDockFb.Status);
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, noOrderDockFb.FailureReason);
+        Assert.False(hauler.Command.CallVerb.IsSet());
+        hauler.Position = savedHaulerPos;
+
+        hauler.Haul = new CultRecordRef<HaulOrderData>(orderKey);
 
         // Reset adapter feedback & brain so the dockable station is evaluated cleanly.
         var dockAdapter = new AetheriaEinheriAdapter(hauler);
@@ -474,5 +563,80 @@ public sealed class AetheriaEinheriTests : IDisposable
         var nearFeedback = dockAdapter.Execute(in nearIntent);
         Assert.Equal(EinheriIntentStatus.Completed, nearFeedback.Status);
         Assert.Equal(fromOrbitKey, hauler.Command.CallVerb);
+    }
+
+    [Fact]
+    public void Adapter_GatesMinesBySensorAndObscurationAndChecksWeaponActiveAndShield()
+    {
+        var (cache, items, zone) = CreateZone();
+        var ship = SpawnShip(cache, items, zone, equipGun: true, equipSensor: true);
+        ship.Position = new float3(0f, ship.LayerHeight, 0f);
+
+        // Tick once so Equipment items settle Online.Value = true.
+        zone.Update(SimClock.GameStep);
+
+        var adapter = new AetheriaEinheriAdapter(ship);
+
+        // Unshielded ship reports ShieldOrArmorRatio = 0f.
+        var baseObs = adapter.Observe();
+        Assert.Equal(0f, baseObs.Self.ShieldOrArmorRatio);
+        Assert.True(baseObs.Self.CanFire);
+        Assert.True(baseObs.Self.MaxWeaponRange > 0f);
+
+        // Disabled-but-online weapon is neither advertised as fireable nor pulled.
+        var gunEquipped = ship.Weapons.Single().Item;
+        Assert.True(gunEquipped.Online.Value);
+        gunEquipped.Enabled.Value = false;
+        Assert.False(gunEquipped.Active.Value);
+
+        var enemy = SpawnShip(cache, items, zone, faction: new Faction { Name = "Raiders" }, equipGun: false);
+        enemy.Position = new float3(100f, enemy.LayerHeight, 0f);
+        ship.VisibleEntities.Add(enemy);
+        ship.VisibleEnemies.Add(enemy);
+
+        var disabledWeaponObs = adapter.Observe();
+        Assert.False(disabledWeaponObs.Self.CanFire);
+        Assert.Equal(0f, disabledWeaponObs.Self.MaxWeaponRange);
+        Assert.True(adapter.TryGetContactHandle(adapter.View.Picture()[0], out var enemyHandle));
+        adapter.Execute(TacticalIntent.EngageTarget(enemyHandle, new Vector3(100f, enemy.LayerHeight, 0f), new Vector3(60f, ship.LayerHeight, 0f)));
+        Assert.False(ship.Command.Pulls(ship.Weapons.Single()));
+        adapter.Execute(TacticalIntent.RawOverride(new EinheriRawInput(Vector3.UnitX, primaryFire: 1f)));
+        Assert.False(ship.Command.Pulls(ship.Weapons.Single()));
+
+        // Mine detection is sensor + LOS gated: close unobstructed mine is detected; far mine behind 0.99 VapourCloud is hidden.
+        var visibleMine = new Mine
+        {
+            Id = new FloatingBodyId(1),
+            Body = new KinematicBody { Position = new float2(15f, 0f) },
+            ArmingDelay = 0f,
+            FuseDelay = 1f,
+            Lifetime = 100f
+        };
+        var obscuredMine = new Mine
+        {
+            Id = new FloatingBodyId(2),
+            Body = new KinematicBody { Position = new float2(3000f, 0f) },
+            ArmingDelay = 0f,
+            FuseDelay = 1f,
+            Lifetime = 100f
+        };
+        zone.Lay(visibleMine);
+        zone.Lay(obscuredMine);
+        zone.Vent(new VapourCloud
+        {
+            Body = new KinematicBody { Position = new float2(1500f, 0f) },
+            Radius = 500f,
+            Opacity = 0.99f,
+            Lifetime = 100f
+        });
+
+        var mineObs = adapter.Observe();
+        var mines = new List<EinheriContact>();
+        for (var i = 0; i < mineObs.Contacts.Length; i++)
+            if (mineObs.Contacts[i].Kind == EinheriContactKind.OrdnanceThreat)
+                mines.Add(mineObs.Contacts[i]);
+
+        Assert.Single(mines);
+        Assert.Equal(15f, mines[0].Position.X);
     }
 }

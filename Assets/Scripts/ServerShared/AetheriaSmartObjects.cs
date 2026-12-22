@@ -111,7 +111,7 @@ public static class AetheriaSmartObjects
 
         RetoolFacility = FacilityArchetype.AddAffordance(
             FacilityVerb.RetoolFacility,
-            when: FacilityPowerVar.Is(FacilityPower.Online) & FacilityToolingVar.Is(FacilityTooling.Untooled),
+            when: FacilityPowerVar.Is(FacilityPower.Online) & FacilityToolingVar.Is(FacilityTooling.Untooled) & FacilityStallVar.Is(FacilityStall.Unrunnable),
             then: FacilityToolingVar.Set(FacilityTooling.Tooled) | FacilityStallVar.Set(FacilityStall.None));
 
         DeliverInputs = FacilityArchetype.AddAffordance(
