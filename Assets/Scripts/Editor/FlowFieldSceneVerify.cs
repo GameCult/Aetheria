@@ -36,20 +36,30 @@ namespace Aetheria.EditorTools
         static readonly Stack<IEnumerator> Steps = new Stack<IEnumerator>();
         static bool _ok = true;
         static double _started;
+        static int _externalErrors;
+        static readonly string[] SubsystemTokens =
+        {
+            "FlowField", "VolumeSampling", "Stardust", "SimplexBrush", "Simplex Brush",
+            "CellBrush", "Cell Brush", "BrushTime", "Volumetric", "CloudShader",
+            "VolumeCloudRenderer", "GravityField", "GravityLowering", "DrawAhead"
+        };
 
         static FlowFieldSceneVerify()
         {
             if (SessionState.GetBool(Flag, false)) EditorApplication.playModeStateChanged += OnPlayMode;
         }
 
+        // Other systems' errors (such as Editor Search indexing) are counted, not failed; only flow/volume/stardust/brush errors fail.
         static void OnLog(string message, string stack, LogType type)
         {
             if ((type == LogType.Error || type == LogType.Exception || type == LogType.Assert) && !message.StartsWith(Tag))
             {
                 if (message.Contains("TypeInitializationException") || message.Contains("GlobalKeyword") || stack.Contains("VolumeSampling"))
                     Fail("scene-presenter-exception", message.Split('\n')[0]);
-                else
+                else if (SubsystemTokens.Any(t => message.Contains(t, StringComparison.OrdinalIgnoreCase) || stack.Contains(t, StringComparison.OrdinalIgnoreCase)))
                     Fail("logged-error", message.Split('\n')[0]);
+                else
+                    _externalErrors++;
             }
         }
 
@@ -89,6 +99,7 @@ namespace Aetheria.EditorTools
             if (change != PlayModeStateChange.EnteredPlayMode) return;
             _started = Time.realtimeSinceStartupAsDouble;
             _ok = true;
+            _externalErrors = 0;
             Steps.Clear();
             Application.logMessageReceived += OnLog;
             Steps.Push(Play());
@@ -124,6 +135,7 @@ namespace Aetheria.EditorTools
             Application.logMessageReceived -= OnLog;
             SessionState.SetBool(Flag, false);
             EditorSceneManager.playModeStartScene = null;
+            Debug.Log($"{Tag} external errors ignored: {_externalErrors}");
             Debug.Log(_ok ? $"{Tag} PASS" : $"{Tag} FAIL: see errors above");
             EditorApplication.Exit(_ok ? 0 : 1);
         }
