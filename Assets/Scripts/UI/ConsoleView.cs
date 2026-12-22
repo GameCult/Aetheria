@@ -48,13 +48,16 @@ public class ConsoleView : MonoBehaviour {
 		ConsoleController.Instance.VisibilityChanged += OnVisibilityChanged;
         ConsoleController.Instance.LogChanged += OnLogChanged;
 		
-		Keyboard.current.onTextInput += c =>
+		if (Keyboard.current != null)
 		{
-			// Text input also delivers control characters (backspace as '\b', enter as '\r'); editing keys are
-			// handled in Update, so only printable characters are text.
-			if (!Visible || c == '`' || char.IsControl(c)) return;
-			InputString += c;
-		};
+			Keyboard.current.onTextInput += c =>
+			{
+				// Text input also delivers control characters (backspace as '\b', enter as '\r'); editing keys are
+				// handled in Update, so only printable characters are text.
+				if (!Visible || c == '`' || char.IsControl(c)) return;
+				InputString += c;
+			};
+		}
 		InputString = "";
 		
 		ConsoleController.AddCommand("echo", Echo);
@@ -76,6 +79,7 @@ public class ConsoleView : MonoBehaviour {
 	void Update()
 	{
 		var keyboard = Keyboard.current;
+		if (keyboard == null) return;
 		//Toggle visibility when tilde key pressed
 		if (keyboard.backquoteKey.wasPressedThisFrame) {
 			ToggleVisibility();
