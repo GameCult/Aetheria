@@ -1172,4 +1172,142 @@ public sealed class WeaponAndPilotControlTests : CombatFixture
         Run(r, 30f);
         Assert.True(shots > 4);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DeactivateOnOfflineOrOverheatedChargingWeaponClearsChargeAndQueuesNoShots(bool overheat)
+    {
+        var r = BuildRig(charged: true, canFireEarly: true, chargeTime: 1f, chargeHeat: 0f, damage: 100f, targetRange: 60f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var rounds = 0;
+        weapon.OnFire += _ => rounds++;
+        var burstField = typeof(InstantWeapon).GetField("_burstRemaining", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        if (overheat)
+        {
+            var combat = CombatOf(r);
+            combat.Update(0.1f);
+            r.Zone.Update(0.4f);
+            Assert.True(IsCharging(weapon));
+            Assert.True(weapon.Charge > 0.3f);
+
+            r.Gun.Item.AddHeat(50000f, ignoreThermalMass: true);
+            r.Zone.Update(0.05f);
+            Assert.False(r.Gun.Item.Active.Value);
+
+            combat.OnExitState();
+            r.Zone.Update(0.05f);
+            Assert.Equal(0f, weapon.Charge);
+            Assert.False(IsCharging(weapon));
+            Assert.False(weapon.Firing);
+            Assert.Equal(0, (int) burstField.GetValue(weapon));
+
+            var temps = r.Shooter.Parts[0].Temperature;
+            for (var x = 0; x < temps.GetLength(0); x++)
+                for (var y = 0; y < temps.GetLength(1); y++)
+                    temps[x, y] = Entity.StartingCellTemperature;
+            r.Zone.Update(0.2f);
+            Assert.True(r.Gun.Item.Active.Value);
+            Assert.Equal(0, rounds);
+        }
+        else
+        {
+            weapon.Activate();
+            r.Zone.Update(0.5f);
+            Assert.True(IsCharging(weapon));
+            Assert.Equal(0.5f, weapon.Charge, 3);
+
+            r.Gun.Item.Enabled.Value = false;
+            Assert.False(r.Gun.Item.Active.Value);
+            weapon.Deactivate();
+
+            Assert.Equal(0f, weapon.Charge);
+            Assert.False(IsCharging(weapon));
+            Assert.False(weapon.Firing);
+            Assert.Equal(0, (int) burstField.GetValue(weapon));
+
+            r.Gun.Item.Enabled.Value = true;
+            r.Zone.Update(0.2f);
+            Assert.True(r.Gun.Item.Active.Value);
+            Assert.Equal(0, rounds);
+        }
+    }
+
+    [Fact]
+    public void TriggerRejectsOfflineAndCoolingDownAndChargedActivateRefusesOfflineItem()
+    {
+        var triggerMethod = typeof(InstantWeapon).GetMethod("Trigger", BindingFlags.Instance | BindingFlags.NonPublic);
+        var burstField = typeof(InstantWeapon).GetField("_burstRemaining", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        var rInstant = BuildRig(cooldown: 1f, targetRange: 60f);
+        var instant = (InstantWeapon) rInstant.Gun.Weapon;
+        var instantRounds = 0;
+        instant.OnFire += _ => instantRounds++;
+
+        rInstant.Gun.Item.Enabled.Value = false;
+        Assert.False(rInstant.Gun.Item.Active.Value);
+        Assert.False((bool) triggerMethod.Invoke(instant, null));
+        Assert.Equal(0, (int) burstField.GetValue(instant));
+
+        // Activate while offline still sets level-button _firing = true without latching a burst.
+        instant.Activate();
+        Assert.True(instant.Firing);
+        Assert.Equal(0, (int) burstField.GetValue(instant));
+        rInstant.Gun.Item.Enabled.Value = true;
+        rInstant.Zone.Update(0.1f);
+        Assert.Equal(0, instantRounds);
+        instant.Deactivate();
+
+        // Fire once so _coolingDown == true, then Trigger() must return false.
+        instant.Activate();
+        instant.Deactivate();
+        rInstant.Zone.Update(0.05f);
+        Assert.Equal(1, instantRounds);
+        Assert.False(instant.CanFire);
+        Assert.False((bool) triggerMethod.Invoke(instant, null));
+        Assert.Equal(0, (int) burstField.GetValue(instant));
+
+        // ChargedWeapon.Activate() refuses to charge while !Item.Active.Value.
+        var rCharged = BuildRig(charged: true, chargeTime: 1f, chargeHeat: 0f, targetRange: 60f);
+        var charged = (ChargedWeapon) rCharged.Gun.Weapon;
+        var starts = 0;
+        charged.OnStartCharging += () => starts++;
+
+        rCharged.Gun.Item.Enabled.Value = false;
+        Assert.False(rCharged.Gun.Item.Active.Value);
+        charged.Activate();
+        rCharged.Zone.Update(0.2f);
+        Assert.Equal(0, starts);
+        Assert.False(IsCharging(charged));
+        Assert.False(charged.Firing);
+        Assert.Equal(0f, charged.Charge);
+    }
+
+    [Fact]
+    public void ChargedWeaponWithCanFireEarlyFalseResetsPartialChargeOnDeactivate()
+    {
+        var r = BuildRig(charged: true, canFireEarly: false, chargeTime: 1f, chargeHeat: 0f, targetRange: 60f);
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var rounds = 0;
+        weapon.OnFire += _ => rounds++;
+
+        weapon.Activate();
+        r.Zone.Update(0.5f);
+        Assert.Equal(0.5f, weapon.Charge, 3);
+
+        weapon.Deactivate();
+        Assert.Equal(0f, weapon.Charge);
+        r.Zone.Update(0.05f);
+
+        weapon.Activate();
+        r.Zone.Update(0.6f);
+        Assert.True(weapon.Charge < 1f, $"expected fresh partial charge < 1.0, got {weapon.Charge}");
+        Assert.Equal(0.6f, weapon.Charge, 3);
+
+        weapon.Deactivate();
+        r.Zone.Update(0.1f);
+        Assert.Equal(0, rounds);
+        Assert.Equal(0f, weapon.Charge);
+    }
 }

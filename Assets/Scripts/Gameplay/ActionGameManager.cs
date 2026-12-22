@@ -907,7 +907,6 @@ public class ActionGameManager : MonoBehaviour
         _paused = true;
         DisablePlayerInput();
         if (UiRoot != null) UiRoot.SetActive(false);
-        MainMenu.gameObject.SetActive(true); // Launch starts a coroutine on it
         MainMenu.Launch(Scenarios.Terminus);
     }
 

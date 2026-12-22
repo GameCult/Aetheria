@@ -51,7 +51,6 @@ public class MainMenu : MonoBehaviour
     private void EnsureInitialized()
     {
         if (_initialized) return;
-        _initialized = true;
 
         _panelPosition = PanelPrototype.transform.position;
 
@@ -70,6 +69,7 @@ public class MainMenu : MonoBehaviour
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
         SfxRouter.EnsureInitialized(ActionGameManager.PlayerSettings.AudioSettings);
         UiSfxBinder.BindTree(this);
+        _initialized = true;
     }
 
     void Start()
@@ -295,10 +295,12 @@ public class MainMenu : MonoBehaviour
     public void Launch(Scenario scenario)
     {
         if (Launching) return;
-        EnsureInitialized();
+        var wasActive = gameObject.activeSelf;
         Launching = true;
         try
         {
+            if (!wasActive) gameObject.SetActive(true);
+            EnsureInitialized();
             var generatorState = "Loading Database Contents";
             var phases = new ConcurrentQueue<string>();
 
@@ -317,6 +319,15 @@ public class MainMenu : MonoBehaviour
         {
             Launching = false;
             if (Dialog != null) Dialog.LockDialog = false;
+            if (_initialized && gameObject.activeSelf)
+            {
+                ShowMain();
+                Fade(false);
+            }
+            else if (!wasActive && gameObject.activeSelf)
+            {
+                gameObject.SetActive(false);
+            }
             throw;
         }
     }

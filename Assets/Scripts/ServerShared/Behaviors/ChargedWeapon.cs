@@ -176,7 +176,7 @@ public class ChargedWeapon : InstantWeapon
         // CanFire holds a weapon before its burst's first round starts the cooldown, and _burstRemaining == 0 holds a
         // released burst whose Cooldown < BurstTime so a new charge cannot clobber _releaseCharge mid-burst.
         // A refused weapon never starts charging: it would pay charge heat and audio for a shot Trigger drops.
-        if(!_charging && _burstRemaining == 0 && CanFire && !FireControl.Refuses(this, Entity))
+        if(!_charging && _burstRemaining == 0 && CanFire && (Item == null || Item.Active.Value) && !FireControl.Refuses(this, Entity))
         {
             OnStartCharging?.Invoke();
             _charging = true;
@@ -190,11 +190,12 @@ public class ChargedWeapon : InstantWeapon
     {
         if (_charging)
         {
-            if (_data.CanFireEarly || _charge > 1)
+            if ((Item == null || Item.Active.Value) && (_data.CanFireEarly || _charge > 1))
             {
                 if (Trigger()) _releaseCharge = saturate(_charge);
-                _charge = 0;
             }
+            _charge = 0;
+            _charged = false;
             OnStopCharging?.Invoke();
             _charging = false;
         }

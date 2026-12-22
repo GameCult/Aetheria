@@ -27,12 +27,13 @@ public sealed class IffAndCombatTests : IDisposable
         foreach (var cell in hullShape.AllCoordinates) hullShape[cell] = true;
         cache.Upsert(new HullData
         {
-            Name = "Skiff", HullType = HullType.Ship, Shape = hullShape, Durability = 1,
+            Name = "Skiff", HullType = HullType.Ship, Shape = hullShape, Durability = 1, Mass = 100,
             Hardpoints = { new HardpointData { Type = HardpointType.Sensors, Position = HardpointCell, Shape = new Shape() } }
         });
         cache.Upsert(new GearData
         {
             Name = "Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = 0, MaximumTemperature = 500, OptimalTemperature = 280, PlateauWidth = 100,
             Behaviors = { new InstantWeaponData { Count = new PerformanceStat { Min = 1, Max = 1 }, Cooldown = new PerformanceStat { Min = 1, Max = 1 } } }
         });
         cache.FlushAsync().Wait();
@@ -338,7 +339,8 @@ public sealed class IffAndCombatTests : IDisposable
         shooter.SetTarget(target);
         shooter.SetIff(target, false); // explicitly neutral
 
-        weapon.Execute(.01f); // resolves the gun's stats: a burst has no rounds before the first tick
+        zone.Update(.01f); // bring Gun online and resolve initial stats
+        Assert.True(weapon.Item.Active.Value);
         weapon.Activate();
         weapon.Execute(.01f);
 
@@ -356,7 +358,8 @@ public sealed class IffAndCombatTests : IDisposable
         shooter.SetTarget(target);
         shooter.SetIff(target, true);
 
-        weapon.Execute(.01f); // resolves the gun's stats: a burst has no rounds before the first tick
+        zone.Update(.01f); // bring Gun online and resolve initial stats
+        Assert.True(weapon.Item.Active.Value);
         weapon.Activate();
         weapon.Execute(.01f);
 
@@ -371,7 +374,8 @@ public sealed class IffAndCombatTests : IDisposable
         var shooter = NewShip(items, zone, new Faction { Name = "Shooter" }, equipGun: true);
         var weapon = (InstantWeapon) shooter.Equipment.Single(e => e.Behaviors.Any(b => b is Weapon)).Behaviors.Single(b => b is Weapon);
 
-        weapon.Execute(.01f); // resolves the gun's stats: a burst has no rounds before the first tick
+        zone.Update(.01f); // bring Gun online and resolve initial stats
+        Assert.True(weapon.Item.Active.Value);
         weapon.Activate();
         weapon.Execute(.01f);
 
