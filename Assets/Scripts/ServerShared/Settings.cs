@@ -235,7 +235,7 @@ public class GameplaySettings
     public float QualityWearExponent = 2;
     public int WeaponGroupCount = 6;
     public float WarpDistance = 25;
-    public float DockingDistance = 25;
+    public float DockingDistance = 60;
     // Units per second one pilot gives to a ship within DockingDistance; a commodity unit or one crafted item.
     public float TransferRate = 2;
     public float ProductionPersonalityLerp = .05f;
@@ -326,7 +326,7 @@ public class GameplaySettings
     // layer (loot, mines): orbitals above ships and floaters below them, so no ship ever touches either (ruling
     // aetheria-gravity:orbitals-above-floaters-below).
     public float ShipLayerHeight = 3f;
-    public float OrbitalLayerHeight = 15f;
+    public float OrbitalLayerHeight = 40f;
     public float FloaterLayerHeight = 0f;
 
     // The floor an AI's own predicted hit probability (FireControl.HitProbability) must clear before it counts

@@ -19,6 +19,7 @@ Shader "Aetheria/DioramaPlanet"
         _RimColor ("Atmosphere Rim Color", Color) = (0.45, 0.72, 1.0, 1)
         _RimPower ("Atmosphere Rim Power", Range(1, 8)) = 3.2
         _RimIntensity ("Atmosphere Rim Intensity", Range(0, 2)) = 0.42
+        _NebulaLightStrength ("Nebula Light Strength", Range(0, 20)) = 10.0
     }
 
     SubShader
@@ -30,6 +31,9 @@ Shader "Aetheria/DioramaPlanet"
         #include "UnityCG.cginc"
         #include "UnityPBSLighting.cginc"
         #include "AutoLight.cginc"
+        #if !defined(UNITY_PASS_SHADOWCASTER)
+        #include "Volumetric.cginc"
+        #endif
 
         samplerCUBE _AlbedoCube;
         samplerCUBE _DisplacementCube;
@@ -49,6 +53,7 @@ Shader "Aetheria/DioramaPlanet"
         fixed4 _RimColor;
         half _RimPower;
         half _RimIntensity;
+        half _NebulaLightStrength;
 
         struct AppData
         {
@@ -238,7 +243,8 @@ Shader "Aetheria/DioramaPlanet"
 
             float ndotv = saturate(dot(nWorld, viewDir));
             float rim = pow(1.0 - ndotv, _RimPower) * _RimIntensity;
-            o.Emission = _RimColor.rgb * rim;
+            half3 nebulaLight = VolumeSampleColorSimple(IN.worldPos, nWorld).rgb;
+            o.Emission = _RimColor.rgb * rim + nebulaLight * o.Albedo * o.Occlusion * _NebulaLightStrength;
             o.Alpha = 1.0;
             return o;
         }
@@ -283,6 +289,9 @@ Shader "Aetheria/DioramaPlanet"
             #pragma fragment fragBase
             #pragma multi_compile_fwdbase
             #pragma multi_compile_fog
+            #pragma multi_compile __ FLOW_GLOBAL
+            #pragma multi_compile __ FLOW_SLOPE
+            #pragma multi_compile __ NOISE_SLOPE
 
             fixed4 fragBase(v2f IN) : SV_Target
             {
@@ -352,6 +361,9 @@ Shader "Aetheria/DioramaPlanet"
             #pragma domain domainMain
             #pragma fragment fragDeferred
             #pragma multi_compile_prepassfinal
+            #pragma multi_compile __ FLOW_GLOBAL
+            #pragma multi_compile __ FLOW_SLOPE
+            #pragma multi_compile __ NOISE_SLOPE
 
             void fragDeferred(
                 v2f IN,

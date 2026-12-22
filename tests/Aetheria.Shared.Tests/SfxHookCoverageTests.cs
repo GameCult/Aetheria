@@ -2482,4 +2482,73 @@ public sealed class SfxHookCoverageTests : IDisposable
         Assert.Equal(0, sink.Count(SfxCue.MiningRockHit));
         Assert.Equal(0, sink.Count(SfxCue.ImpactBlast));
     }
+
+    [Fact]
+    public void HullCollisionGatesGrazingScalesIntensityAndEnforcesCooldown()
+    {
+        using var cache = OpenCatalog("contacts-sfx");
+        var hull = new HullData
+        {
+            Name = "Ship",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Hardpoints = new List<HardpointData>()
+        };
+        cache.Upsert(hull);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(29u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack { Radius = 0f }, new GalaxyZone { Name = "ContactSfx" }, null);
+
+        var a = CreateShip(cache, items, zone, hull, isPlayer: true);
+        var b = CreateShip(cache, items, zone, hull, isPlayer: false);
+        var c = CreateShip(cache, items, zone, hull, isPlayer: false);
+        zone.Admit(a, piloted: false);
+        zone.Admit(b, piloted: false);
+        zone.Admit(c, piloted: false);
+
+        Entity currentListener = a;
+        var sink = new RecordingSink();
+        var observer = new ZoneSfxObserver(zone, sink, () => currentListener);
+
+        // 1. Grazing contact below minimum closing speed is skipped and does not arm cooldown.
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 0.5f));
+        Assert.Equal(0, sink.Count(SfxCue.HullCollision));
+
+        // 2. Real impact emits with scaled intensity (< 1 for moderate speed).
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 10f));
+        var first = Assert.Single(sink.Events);
+        Assert.Equal(SfxCue.HullCollision, first.Cue);
+        Assert.InRange(first.Intensity, 0.35f, 0.45f);
+
+        // 3. Repeated contacts within 0.25s (including reversed B/A order) are suppressed.
+        zone.Update(0.10f);
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 20f));
+        zone.Update(0.10f);
+        zone.Contacted.OnNext(new ContactEvent(b, a, float2(5f, 0f), float2(-1f, 0f), closingSpeed: 20f));
+        Assert.Equal(1, sink.Count(SfxCue.HullCollision));
+
+        // 4. Independent pair (a, c) is not suppressed by (a, b)'s cooldown; high speed clamps intensity to 1.
+        zone.Contacted.OnNext(new ContactEvent(a, c, float2(5f, 0f), float2(1f, 0f), closingSpeed: 40f));
+        Assert.Equal(2, sink.Count(SfxCue.HullCollision));
+        Assert.Equal(1f, sink.Events[1].Intensity, 4);
+
+        // 5. Once >= 0.25s elapses from the first (a, b) impact (0.10 + 0.10 + 0.06 = 0.26s), (a, b) emits again.
+        zone.Update(0.06f);
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 15f));
+        Assert.Equal(3, sink.Count(SfxCue.HullCollision));
+
+        // 6. Listener swap clears cooldowns immediately so (a, b) can emit again without waiting.
+        currentListener = b;
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 15f));
+        Assert.Equal(4, sink.Count(SfxCue.HullCollision));
+
+        // 7. Dispose stops further emissions.
+        observer.Dispose();
+        zone.Update(0.50f);
+        zone.Contacted.OnNext(new ContactEvent(a, b, float2(5f, 0f), float2(1f, 0f), closingSpeed: 25f));
+        Assert.Equal(4, sink.Count(SfxCue.HullCollision));
+    }
 }

@@ -6,6 +6,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using CultMath;
 using UniRx;
 using static CultMath.math;
@@ -268,6 +269,38 @@ public sealed class ZoneSfxObserver : IDisposable
 {
     private const float CapacitorLowThreshold = 0.2f;
     private const float CapacitorRecoveryThreshold = 0.3f;
+    private const float ContactCooldownSeconds = 0.25f;
+    private const float MinContactClosingSpeed = 1f;
+    private const float FullContactClosingSpeed = 25f;
+
+    private readonly struct ContactPair : IEquatable<ContactPair>
+    {
+        public readonly Entity First;
+        public readonly Entity Second;
+
+        public ContactPair(Entity a, Entity b)
+        {
+            if (RuntimeHelpers.GetHashCode(a) <= RuntimeHelpers.GetHashCode(b))
+            {
+                First = a;
+                Second = b;
+            }
+            else
+            {
+                First = b;
+                Second = a;
+            }
+        }
+
+        public bool Equals(ContactPair other) =>
+            (ReferenceEquals(First, other.First) && ReferenceEquals(Second, other.Second)) ||
+            (ReferenceEquals(First, other.Second) && ReferenceEquals(Second, other.First));
+
+        public override bool Equals(object obj) => obj is ContactPair other && Equals(other);
+
+        public override int GetHashCode() =>
+            RuntimeHelpers.GetHashCode(First) ^ RuntimeHelpers.GetHashCode(Second);
+    }
 
     private readonly Zone _zone;
     private readonly ISfxSink _sink;
@@ -278,12 +311,14 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly Dictionary<Entity, IDisposable> _dockSubs = new Dictionary<Entity, IDisposable>();
     private readonly HashSet<Entity> _lostVisibleThisTick = new HashSet<Entity>();
     private readonly HashSet<ChunkId> _visibleChunksThisTick = new HashSet<ChunkId>();
+    private readonly Dictionary<ContactPair, double> _contactCooldowns = new Dictionary<ContactPair, double>();
 
     private bool _disposed;
     private double _lostVisibleTime = double.NaN;
     private Entity _lostVisibleListener;
     private double _visibleChunksTime = double.NaN;
     private Entity _visibleChunksListener;
+    private Entity _contactCooldownsListener;
 
     // Listener edge-tracking state (derived from existing owners on SampleState).
     private Entity _trackedListener;
@@ -443,6 +478,8 @@ public sealed class ZoneSfxObserver : IDisposable
         _lostVisibleListener = listener;
         _visibleChunksThisTick.Clear();
         _visibleChunksListener = listener;
+        _contactCooldowns.Clear();
+        _contactCooldownsListener = listener;
         if (listener == null)
         {
             _prevHeatsinksEnabled = true;
@@ -886,6 +923,12 @@ public sealed class ZoneSfxObserver : IDisposable
         // Only preserve _dockSubs across TryDock's synchronous Zone.Remove (which calls SetParent first).
         if (entity.Parent == null)
             DisposeDockSub(entity);
+        if (_contactCooldowns.Count > 0)
+        {
+            var stale = _contactCooldowns.Keys.Where(k => ReferenceEquals(k.First, entity) || ReferenceEquals(k.Second, entity)).ToArray();
+            for (var i = 0; i < stale.Length; i++)
+                _contactCooldowns.Remove(stale[i]);
+        }
     }
 
     private void OnShotResolved(ShotOutcome outcome)
@@ -949,8 +992,25 @@ public sealed class ZoneSfxObserver : IDisposable
 
     private void OnContacted(ContactEvent contact)
     {
+        if (contact.A == null || contact.B == null) return;
         if (!CanHear(contact.A) && !CanHear(contact.B)) return;
-        Emit(SfxCue.HullCollision, SfxChannel.Effects, float3(contact.Point.x, 0f, contact.Point.y), 1f, DamageType.Kinetic, subject: contact.A);
+        if (contact.ClosingSpeed < MinContactClosingSpeed) return;
+
+        var listener = Listener;
+        if (!ReferenceEquals(listener, _contactCooldownsListener))
+        {
+            _contactCooldowns.Clear();
+            _contactCooldownsListener = listener;
+        }
+
+        var pair = new ContactPair(contact.A, contact.B);
+        var now = _zone.ExactTime;
+        if (_contactCooldowns.TryGetValue(pair, out var lastTime) && now >= lastTime && now - lastTime < ContactCooldownSeconds)
+            return;
+        _contactCooldowns[pair] = now;
+
+        var intensity = saturate(contact.ClosingSpeed / FullContactClosingSpeed);
+        Emit(SfxCue.HullCollision, SfxChannel.Effects, float3(contact.Point.x, 0f, contact.Point.y), intensity, DamageType.Kinetic, subject: contact.A);
     }
 
     private void OnCargoGained(CargoGain gain)
@@ -1162,5 +1222,7 @@ public sealed class ZoneSfxObserver : IDisposable
         _lostVisibleListener = null;
         _visibleChunksThisTick.Clear();
         _visibleChunksListener = null;
+        _contactCooldowns.Clear();
+        _contactCooldownsListener = null;
     }
 }

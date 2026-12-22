@@ -477,4 +477,82 @@ public sealed class ContactTests : IDisposable
             }
         Assert.Equal(radius, far, 3);
     }
+
+    [Fact]
+    public void OverlappingClosingShipsSeparateByInverseMass()
+    {
+        var lab = Build(.5f);
+        var a = lab.Add("Solid", float3(0, 0, 0), float2(10, 0));
+        var b = lab.Add("Mid", float3(10, 0, 0), float2(-10, 0));
+        var sumRadii = Contacts.Radius(a) + Contacts.Radius(b);
+        // Zone.Update(.01f) integrates a += 0.1 and b -= 0.1 before Contacts.Step runs, so pre-contact distance is 9.8.
+        var penetrationAtContact = sumRadii - 9.8f;
+
+        lab.Step();
+
+        var afterDist = length(b.Position.xz - a.Position.xz);
+        Assert.Equal(sumRadii, afterDist, 3);
+        // Solid (mass 1000) takes 3/4 of the push-out; Mid (mass 3000) takes 1/4.
+        Assert.Equal(0.1f - penetrationAtContact * 0.75f, a.Position.x, 2);
+        Assert.Equal(9.9f + penetrationAtContact * 0.25f, b.Position.x, 2);
+        var contact = Assert.Single(lab.Events);
+        Assert.True(contact.ClosingSpeed > 19f);
+    }
+
+    [Fact]
+    public void OverlappingCoincidentShipsSeparateDeterministically()
+    {
+        var lab = Build(.5f);
+        var a = lab.Add("Solid", float3(5, 0, 5), float2(0, 0));
+        var b = lab.Add("Solid", float3(5, 0, 5), float2(0, 0));
+        var sumRadii = Contacts.Radius(a) + Contacts.Radius(b);
+
+        lab.Step();
+
+        var delta = b.Position.xz - a.Position.xz;
+        Assert.False(float.IsNaN(delta.x) || float.IsNaN(delta.y));
+        Assert.Equal(sumRadii, length(delta), 3);
+
+        // Coincident closing ships evaluated directly at distance 0 also separate deterministically and bounce.
+        var c = lab.Add("Solid", float3(50, 0, 5), float2(4, 0));
+        var d = lab.Add("Solid", float3(50, 0, 5), float2(-4, 0));
+        Contacts.Step(lab.Zone);
+        var closingDelta = d.Position.xz - c.Position.xz;
+        Assert.False(float.IsNaN(closingDelta.x) || float.IsNaN(closingDelta.y));
+        Assert.Equal(sumRadii, length(closingDelta), 3);
+        Assert.Single(lab.Events);
+    }
+
+    [Fact]
+    public void OverlappingRestingShipsSeparateWithoutPublishingContact()
+    {
+        var lab = Build(.5f);
+        var a = lab.Add("Solid", float3(0, 0, 0), float2(0, 0));
+        var b = lab.Add("Solid", float3(4, 0, 0), float2(0, 0));
+        var sumRadii = Contacts.Radius(a) + Contacts.Radius(b);
+
+        lab.Step();
+
+        Assert.Equal(sumRadii, length(b.Position.xz - a.Position.xz), 3);
+        Assert.Equal(float2(0, 0), a.Velocity);
+        Assert.Equal(float2(0, 0), b.Velocity);
+        Assert.Empty(lab.Events);
+    }
+
+    [Fact]
+    public void SustainedClosingNeverPushesOneShipThroughAnother()
+    {
+        var lab = Build(0f);
+        var a = lab.Add("Heavy", float3(-20, 0, 0), float2(30, 0));
+        var b = lab.Add("Solid", float3(0, 0, 0), float2(0, 0));
+        var sumRadii = Contacts.Radius(a) + Contacts.Radius(b);
+
+        for (var i = 0; i < 60; i++)
+        {
+            a.Velocity = float2(30, 0);
+            lab.Step();
+            Assert.True(b.Position.x >= a.Position.x + sumRadii - 1e-2f,
+                $"step {i}: b.x={b.Position.x} crossed a.x={a.Position.x} + sumRadii={sumRadii}");
+        }
+    }
 }

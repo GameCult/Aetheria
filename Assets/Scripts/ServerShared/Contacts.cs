@@ -6,6 +6,7 @@ using System.Linq;
 using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
+using float3 = CultMath.float3;
 
 // A ship touching a ship (aetheria-release cut sim-contact; ruling unity-presents-only-r3): the simulation owns
 // contact between ships. Orbital entities (stations, turrets) sit on the orbital layer above the ship plane and floaters
@@ -22,13 +23,15 @@ public readonly struct ContactEvent
     public readonly float2 Point;
     // Unit vector from A to B.
     public readonly float2 Normal;
+    public readonly float ClosingSpeed;
 
-    public ContactEvent(Entity a, Entity b, float2 point, float2 normal)
+    public ContactEvent(Entity a, Entity b, float2 point, float2 normal, float closingSpeed = 0f)
     {
         A = a;
         B = b;
         Point = point;
         Normal = normal;
+        ClosingSpeed = closingSpeed;
     }
 }
 
@@ -36,12 +39,13 @@ public static class Contacts
 {
     public static float Radius(Entity e) => e.HullData.Reach(e.ItemManager.GameplaySettings.SchematicCellSize);
 
-    // For each unordered pair of the zone's ships, in list order: if their discs touch and are closing along
-    // the normal, the impulse moves each one's velocity along the normal only (the tangent components are
-    // untouched), and the contact is published. Pairs resolve one after another in list order, each from the
-    // velocities the earlier pairs left, so a body touching two others in one tick depends on that order; the
-    // total momentum does not. A docked entity (it has a Parent and takes its parent's pose) and an inactive one
-    // are not hulls in the zone. No positional push-out.
+    // For each unordered pair of the zone's ships, in list order: if their discs overlap, inverse-mass-weighted
+    // positional separation pushes them apart along the normal so ships cannot pass through each other (coincident
+    // centres within 1e-4f fall back deterministically to +X). If closing along the normal, the impulse moves each
+    // one's velocity along the normal only (the tangent components are untouched), and the contact is published.
+    // Pairs resolve one after another in list order, each from the poses and velocities the earlier pairs left, so a
+    // body touching two others in one tick depends on that order; the total momentum does not. A docked entity (it
+    // has a Parent and takes its parent's pose) and an inactive one are not hulls in the zone.
     public static void Step(Zone zone)
     {
         var entities = zone.Entities.OfType<Ship>().Where(e => e.Active && e.Parent == null).ToArray();
@@ -53,16 +57,48 @@ public static class Contacts
                 var b = entities[j];
                 var offset = b.Position.xz - a.Position.xz;
                 var distance = length(offset);
-                // Coincident centres have no normal.
-                if (distance <= 0f || distance >= radii[i] + radii[j]) continue;
-                var n = offset / distance;
+                var sumRadii = radii[i] + radii[j];
+                if (distance >= sumRadii) continue;
+
+                var n = distance < 1e-4f ? float2(1f, 0f) : offset / distance;
+                var penetration = sumRadii - distance;
+                float shareA, shareB;
+                var positiveMasses = a.Mass > 0f && b.Mass > 0f;
+                var invMassA = 0f;
+                var invMassB = 0f;
+                var invMassSum = 0f;
+                if (positiveMasses)
+                {
+                    invMassA = 1f / a.Mass;
+                    invMassB = 1f / b.Mass;
+                    invMassSum = invMassA + invMassB;
+                    shareA = invMassA / invMassSum;
+                    shareB = invMassB / invMassSum;
+                }
+                else if (a.Mass <= 0f && b.Mass <= 0f)
+                {
+                    shareA = 0.5f;
+                    shareB = 0.5f;
+                }
+                else
+                {
+                    shareA = a.Mass <= 0f ? 1f : 0f;
+                    shareB = 1f - shareA;
+                }
+
+                var posA = a.Position.xz - n * (penetration * shareA);
+                var posB = b.Position.xz + n * (penetration * shareB);
+                a.Position = float3(posA.x, a.RideHeight(posA), posA.y);
+                b.Position = float3(posB.x, b.RideHeight(posB), posB.y);
+
+                if (!positiveMasses) continue;
                 var closing = dot(n, b.Velocity - a.Velocity);
                 if (closing >= 0f) continue;
 
-                var impulse = -(1f + a.ItemManager.GameplaySettings.ContactRestitution) * closing / (1f / a.Mass + 1f / b.Mass);
-                a.Velocity -= n * (impulse / a.Mass);
-                b.Velocity += n * (impulse / b.Mass);
-                zone.Contacted.OnNext(new ContactEvent(a, b, a.Position.xz + n * radii[i], n));
+                var impulse = -(1f + a.ItemManager.GameplaySettings.ContactRestitution) * closing / invMassSum;
+                a.Velocity -= n * (impulse * invMassA);
+                b.Velocity += n * (impulse * invMassB);
+                zone.Contacted.OnNext(new ContactEvent(a, b, a.Position.xz + n * radii[i], n, -closing));
             }
     }
 }

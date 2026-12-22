@@ -1357,7 +1357,7 @@ public sealed class BlastAndFuseTests : CombatFixture
         using var c = e.Zone.ShotCommitted.Subscribe(o => outcome = o);
 
         FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
-        e.Zone.Update(.01f);
+        FireControl.Step(e.Zone, .01f);
 
         Assert.NotNull(outcome);
         Assert.Equal(e.Shooter.Position.z + 4f, outcome.BurstPoint.y, 2);
@@ -1381,7 +1381,7 @@ public sealed class BlastAndFuseTests : CombatFixture
         using var c = e.Zone.ShotCommitted.Subscribe(o => committed = o);
 
         FireControl.Fire(e.Weapon, e.WeaponItem, e.Shooter);
-        e.Zone.Update(.01f);
+        FireControl.Step(e.Zone, .01f);
 
         Assert.NotNull(committed);
         Assert.Equal(e.Shooter.Position.z + 4f, committed.BurstPoint.y, 2);
