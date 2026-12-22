@@ -298,7 +298,7 @@ public sealed class SpectrumProfilesTests : IDisposable
 
         // Exact match (share == 0): loadScale == 1 -> vis = 10
         var matched = MakeShip("AuthoredReactor", "Draw100");
-        // Idle / throttled (share < 0): charge=10, share=-10, heat=10 - (-10)*(1 - 0.5) = 5 -> loadScale = 0.5 -> vis = 5
+        // Idle / surplus (share < 0): charge=10, share=-10, Reactor.Execute heat = 10 - (-10)*(1 - 0.5) = 15 -> loadScale = 1.5 -> vis = 15
         var throttled = MakeShip("AuthoredReactor");
         // Overloaded (share > 0): charge=10, share=+10, heat=10 + 10/0.5 = 30 -> loadScale = 3 -> vis = 30
         var overloaded = MakeShip("AuthoredReactor", "Draw200");
@@ -308,7 +308,7 @@ public sealed class SpectrumProfilesTests : IDisposable
         zone.Update(.1f);
 
         AssertSpectrumClose(reactorShape * 10f, matched.VisibilitySources[matched.GetBehavior<Reactor>()].Spectrum);
-        AssertSpectrumClose(reactorShape * 5f, throttled.VisibilitySources[throttled.GetBehavior<Reactor>()].Spectrum);
+        AssertSpectrumClose(reactorShape * 15f, throttled.VisibilitySources[throttled.GetBehavior<Reactor>()].Spectrum);
         AssertSpectrumClose(reactorShape * 30f, overloaded.VisibilitySources[overloaded.GetBehavior<Reactor>()].Spectrum);
         Assert.False(dark.VisibilitySources.ContainsKey(dark.GetBehavior<Reactor>()));
         Assert.Equal(0f, dark.Visibility);
@@ -512,7 +512,7 @@ public sealed class SpectrumProfilesTests : IDisposable
         gun.Activate();
         gun.Deactivate();
         beam.Activate();
-        thruster.Axis = .5f;
+        ship.MovementDirection = float2(0, -1f);
         zone.Update(.1f);
         beam.Deactivate();
 
@@ -522,8 +522,8 @@ public sealed class SpectrumProfilesTests : IDisposable
         AssertSpectrumClose(beamShape * 12f, ship.VisibilitySources[beam].Spectrum, 3);
         Assert.Equal(12f, ship.VisibilitySources[beam].Spectrum.Total, 3);
 
-        AssertSpectrumClose(thrusterShape * 8f, ship.VisibilitySources[thruster].Spectrum, 3);
-        Assert.Equal(8f, ship.VisibilitySources[thruster].Spectrum.Total, 3);
+        AssertSpectrumClose(thrusterShape * 16f, ship.VisibilitySources[thruster].Spectrum, 3);
+        Assert.Equal(16f, ship.VisibilitySources[thruster].Spectrum.Total, 3);
 
         var radTotal = ship.VisibilitySources[radiator].Spectrum.Total;
         Assert.True(radTotal > 0f);
@@ -552,7 +552,8 @@ public sealed class SpectrumProfilesTests : IDisposable
         var types = new[]
         {
             typeof(ReactorData),
-            typeof(WeaponData),
+            typeof(InstantWeaponData),
+            typeof(ConstantWeaponData),
             typeof(ThrusterData),
             typeof(RadiatorData),
             typeof(ReflectorData),

@@ -2062,7 +2062,7 @@ public static class Program
             MinRange = instant.MinRange, Range = Fixed(20f), EffectiveRange = Fixed(20f * instant.EffectiveRange.Max / instant.Range.Max), DamageAtMaxRange = instant.DamageAtMaxRange, EffectPrefab = instant.EffectPrefab,
             Energy = instant.Energy, Heat = instant.Heat, Visibility = instant.Visibility, AmmoType = instant.AmmoType,
             MagazineSize = instant.MagazineSize, ReloadTime = instant.ReloadTime, Spread = instant.Spread, Velocity = instant.Velocity,
-            Tracking = instant.Tracking
+            Tracking = instant.Tracking, Spectrum = instant.Spectrum
         };
         beam.Behaviors.Remove(instant);
         beam.Behaviors.Add(constant);
