@@ -179,6 +179,7 @@ public sealed class AetheriaEinheriTests : IDisposable
         var settings = TestCatalog.TestSettings(s =>
         {
             s.TargetDetectionInfoThreshold = 0.5f;
+            s.TargetInfoDecay = 0.5f;
             s.ThrustScale = 1f;
             configureSettings?.Invoke(s);
         });
@@ -603,7 +604,8 @@ public sealed class AetheriaEinheriTests : IDisposable
         adapter.Execute(TacticalIntent.RawOverride(new EinheriRawInput(Vector3.UnitX, primaryFire: 1f)));
         Assert.False(ship.Command.Pulls(ship.Weapons.Single()));
 
-        // Mine detection is sensor + LOS gated: close unobstructed mine is detected; far mine behind 0.99 VapourCloud is hidden.
+        // Mine detection is sensor + LOS gated: close unobstructed mine is detected; far mine behind 0.99 VapourCloud is hidden;
+        // clear-LOS mine beyond passive sensor range is also hidden (isolates PassiveInfo gating, kills M_S2_MineDropsLosAndSensor).
         var visibleMine = new Mine
         {
             Id = new FloatingBodyId(1),
@@ -620,8 +622,17 @@ public sealed class AetheriaEinheriTests : IDisposable
             FuseDelay = 1f,
             Lifetime = 100f
         };
+        var outOfRangeMine = new Mine
+        {
+            Id = new FloatingBodyId(3),
+            Body = new KinematicBody { Position = new float2(0f, 100f) },
+            ArmingDelay = 0f,
+            FuseDelay = 1f,
+            Lifetime = 100f
+        };
         zone.Lay(visibleMine);
         zone.Lay(obscuredMine);
+        zone.Lay(outOfRangeMine);
         zone.Vent(new VapourCloud
         {
             Body = new KinematicBody { Position = new float2(1500f, 0f) },
@@ -629,6 +640,12 @@ public sealed class AetheriaEinheriTests : IDisposable
             Opacity = 0.99f,
             Lifetime = 100f
         });
+
+        var floaterY = items.GameplaySettings.FloaterLayerHeight;
+        Assert.True(adapter.MotionModel.HasLineOfSight(
+            new Vector3(ship.Position.x, ship.LayerHeight, ship.Position.z),
+            new Vector3(outOfRangeMine.Body.Position.x, floaterY, outOfRangeMine.Body.Position.y)));
+        Assert.True(ship.PassiveInfo(outOfRangeMine.Body.Position, 10f) <= items.GameplaySettings.TargetDetectionInfoThreshold);
 
         var mineObs = adapter.Observe();
         var mines = new List<EinheriContact>();
@@ -638,5 +655,60 @@ public sealed class AetheriaEinheriTests : IDisposable
 
         Assert.Single(mines);
         Assert.Equal(15f, mines[0].Position.X);
+    }
+
+    [Fact]
+    public void DockStation_BlocksWhenOrderSetButHaulRunCanCallIsFalse()
+    {
+        var (cache, items, zone) = CreateZone();
+        var dockingDist = items.GameplaySettings.DockingDistance;
+
+        var fromOrbitKey = new CultRecordKey("orbit:from-empty");
+        var toOrbitKey = new CultRecordKey("orbit:to-empty");
+        cache.Upsert(typeof(OrbitData), new OrbitData(), fromOrbitKey);
+        cache.Upsert(typeof(OrbitData), new OrbitData(), toOrbitKey);
+
+        var ironKey = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Iron Ore"));
+        var order = new HaulOrderData
+        {
+            From = new CultRecordRef<OrbitData>(fromOrbitKey),
+            To = new CultRecordRef<OrbitData>(toOrbitKey),
+            Goods = { ironKey }
+        };
+        var orderKey = HaulOrderData.KeyOf("test-cancall-false");
+        cache.Upsert(typeof(HaulOrderData), order, orderKey);
+        cache.FlushAsync().Wait();
+
+        var emptyStation = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), fromOrbitKey, new EntitySettings())
+        {
+            Name = "EmptyDepot"
+        };
+        Assert.True(emptyStation.TryEquip(MakeEquippable(items, cache, "TestDockBay"), new int2(3, 3)));
+        Assert.True(emptyStation.TryEquip(MakeEquippable(items, cache, "TestProductBay"), new int2(3, 5)));
+        zone.Admit(emptyStation, piloted: false);
+        emptyStation.Position = new float3(dockingDist + 120f, emptyStation.LayerHeight, 0f);
+
+        var hauler = SpawnShip(cache, items, zone, equipGun: false, equipCargo: true);
+        hauler.Haul = new CultRecordRef<HaulOrderData>(orderKey);
+        hauler.Position = new float3(emptyStation.Position.x - dockingDist * 0.5f, hauler.LayerHeight, 0f);
+        hauler.VisibleEntities.Add(emptyStation);
+
+        var loadedOrder = HaulRun.OrderOf(items, hauler.Haul.Key);
+        Assert.NotNull(loadedOrder);
+        Assert.False(HaulRun.CanCall(hauler, emptyStation, loadedOrder));
+
+        var adapter = new AetheriaEinheriAdapter(hauler);
+        adapter.Observe();
+        Assert.True(adapter.TryGetHandle(emptyStation, out var stationHandle));
+
+        var feedback = adapter.Execute(TacticalIntent.InteractObjective(
+            stationHandle,
+            new Vector3(emptyStation.Position.x, emptyStation.LayerHeight, emptyStation.Position.z),
+            affordance: AetheriaSmartObjects.DockStation.ToHandle(),
+            desiredRange: dockingDist));
+
+        Assert.Equal(EinheriIntentStatus.Blocked, feedback.Status);
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, feedback.FailureReason);
+        Assert.False(hauler.Command.CallVerb.IsSet());
     }
 }

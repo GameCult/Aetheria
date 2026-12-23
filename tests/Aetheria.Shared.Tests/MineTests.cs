@@ -347,9 +347,9 @@ public sealed class MineTests : IDisposable
     [InlineData(1f / 60f)]
     public void ATriggeredMineDetonatesAfterItsFuseDelay(float dt)
     {
-        var lab = Build(arming: 1f, fuse: 2f, life: 100f, layerFaction: A, damage: 100f);
-        var hostile = Add(lab, "Solid", B, lab.Layer.Position);
-        var bystander = Add(lab, "Solid", A, lab.Layer.Position);
+        var lab = Build(blast: 12f, arming: 1f, fuse: 2f, life: 100f, layerFaction: A, damage: 100f);
+        var hostile = Add(lab, "Solid", B, lab.Layer.Position + float3(15, 0, 0));
+        var bystander = Add(lab, "Solid", A, lab.Layer.Position + float3(-15, 0, 0));
         var mine = LayOne(lab, dt);
         var removedAt = -1.0;
         using var sub = lab.Zone.Mines.ObserveRemove().Subscribe(_ => removedAt = lab.Zone.Time);
@@ -419,18 +419,18 @@ public sealed class MineTests : IDisposable
         return new List<Ship>
         {
             lab.Layer,
-            Add(lab, "Solid", B, at + float3(1, 0, 1)),
-            Add(lab, "Solid", B, at + float3(15, 0, 0)),
-            Add(lab, "Solid", B, at + float3(0, 0, -14), "Shield"),
-            Add(lab, "Solid", B, at + float3(-14, 0, 0), "TinyShield")
+            Add(lab, "Solid", B, at + float3(0, 0, 15)),
+            Add(lab, "Solid", B, at + float3(26, 0, 0)),
+            Add(lab, "Solid", B, at + float3(0, 0, -15), "Shield"),
+            Add(lab, "Solid", B, at + float3(-15, 0, 0), "TinyShield")
         };
     }
 
     [Fact]
     public void TheBlastIsDetonate()
     {
-        var a = Build(blast: 12f, arming: 5f, life: 1f, damage: 5000f, layerFaction: A);
-        var b = Build(blast: 12f, arming: 5f, life: 1f, damage: 5000f, layerFaction: A);
+        var a = Build(blast: 24f, arming: 5f, life: 1f, damage: 5000f, layerFaction: A);
+        var b = Build(blast: 24f, arming: 5f, life: 1f, damage: 5000f, layerFaction: A);
         var shipsA = Populate(a);
         var shipsB = Populate(b);
         var removed = new List<Mine>();
