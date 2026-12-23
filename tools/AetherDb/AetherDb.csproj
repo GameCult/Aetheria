@@ -17,6 +17,7 @@
     <ProjectReference Include="$(CultLibRoot)\src\GameCult.Valhalla.Caching\GameCult.Valhalla.Caching.csproj" />
     <ProjectReference Include="$(CultLibRoot)\src\GameCult.Valhalla.Host\GameCult.Valhalla.Host.csproj" />
     <ProjectReference Include="$(CultLibRoot)\src\GameCult.Valhalla.Host.Einherjar\GameCult.Valhalla.Host.Einherjar.csproj" />
+    <ProjectReference Include="$(CultLibRoot)\src\GameCult.Hamr\GameCult.Hamr.csproj" />
     <!-- Unity asset files are YAML; parsing them is a solved problem, not one to hand roll -->
     <PackageReference Include="YamlDotNet" Version="16.2.1" />
     <InternalsVisibleTo Include="Aetheria.Shared.Tests" />

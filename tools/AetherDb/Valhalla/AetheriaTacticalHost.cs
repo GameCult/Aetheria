@@ -89,6 +89,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     internal string MatchScratchDir => _matchScratchDir;
     internal IReadOnlyDictionary<Entity, int> EntityOrdinals => _entityOrdinals;
     internal double GetInitialSideMaxArmor(int sideId) => _initialSideMaxArmor[sideId];
+    internal AetheriaEinheriAdapter GetPrimaryAdapter(int sideId) =>
+        (uint)sideId < (uint)_sideCount ? _sideDrivers[sideId]?.GetPrimaryAdapter() : null;
 
     private readonly struct PendingShotRecord
     {
@@ -1456,6 +1458,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                 }
             }
         }
+
+        public AetheriaEinheriAdapter GetPrimaryAdapter() => _units.Count > 0 ? _units[0].Adapter : null;
 
         public void DisposeAllAdapters()
         {
