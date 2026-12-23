@@ -9,17 +9,19 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using CultMath;
 using GameCult.Einherjar;
+using UniRx;
 using static CultMath.math;
 using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 
 // Host-side IEinheri adapter over Aetheria's Ship and PilotView.
 // Observe() emits zero-live-ref EinheriObservation; Execute() writes only Ship.Command.
-public sealed class AetheriaEinheriAdapter : IEinheri
+public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 {
     private const float ArrivalTolerance = 10f;
     private const float ThrustDeltaThreshold = 1f;
     private const float MineSensorSignature = 10f;
+    private const float FloatingItemSensorSignature = 50f;
     private const ulong OtherActorClaimId = 0xFFFFFFFFu;
 
     private enum TargetKind
@@ -93,15 +95,30 @@ public sealed class AetheriaEinheriAdapter : IEinheri
     private readonly Dictionary<object, ulong> _objectHandles = new Dictionary<object, ulong>(ReferenceIdentityComparer.Instance);
     private readonly Dictionary<ulong, TargetEntry> _targets = new Dictionary<ulong, TargetEntry>();
     private readonly List<EinheriContact> _contacts = new List<EinheriContact>();
+    private readonly Func<EinheriZonePressure> _zonePressureProvider;
+    private readonly int? _matchSeedOverride;
+    private readonly IDisposable _grabSub;
 
+    private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
+    private FloatingBodyId? _activeLootId;
+    private ulong _activeLootHandle;
+    private bool _activeLootCollected;
     private ulong _nextHandle = 1;
     private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
 
-    public AetheriaEinheriAdapter(Ship ship, PilotView view = null, uint actorId = 0, uint teamId = 0)
+    public AetheriaEinheriAdapter(
+        Ship ship,
+        PilotView view = null,
+        uint actorId = 0,
+        uint teamId = 0,
+        Func<EinheriZonePressure> zonePressureProvider = null,
+        int? matchSeedOverride = null)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
         _motionModel = new AetheriaEinheriMotionModel(ship);
+        _zonePressureProvider = zonePressureProvider;
+        _matchSeedOverride = matchSeedOverride;
 
         if (actorId != 0)
         {
@@ -114,6 +131,15 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         }
 
         _teamId = teamId != 0 ? teamId : StableTeamId(ship.Faction);
+        _grabSub = _ship.Capabilities.Grab.Subscribe(OnGrabEvent);
+    }
+
+    public void Dispose() => _grabSub?.Dispose();
+
+    private void OnGrabEvent(GrabEvent ev)
+    {
+        if (ev.Phase == GrabPhase.Completed && _activeLootId.HasValue && ev.Target.Equals(_activeLootId.Value))
+            _activeLootCollected = true;
     }
 
     public Ship Ship => _ship;
@@ -147,7 +173,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         var dt = SimClock.GameStep;
         var elapsed = zone != null ? (float)zone.ExactTime : 0f;
         var tickNumber = dt > 0f ? (uint)Math.Max(0L, (long)Math.Round((zone?.ExactTime ?? 0.0) / dt)) : 0u;
-        var matchSeed = zone != null ? unchecked((int)zone.CombatSeed) : 0;
+        var matchSeed = _matchSeedOverride ?? (zone != null ? unchecked((int)zone.CombatSeed) : 0);
 
         var tick = new EinheriTickContext(tickNumber, dt, elapsed, _actorId, _teamId, matchSeed);
         var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
@@ -214,18 +240,21 @@ public sealed class AetheriaEinheriAdapter : IEinheri
                 uncertainty = float.PositiveInfinity;
             }
 
+            var isStation = _view.TryGetOrbitalEntity(contactId, out _);
             var handle = GetOrAddContactHandle(contactId);
             _targets[handle] = TargetEntry.ForContact(contactId);
             _contacts.Add(new EinheriContact(
                 handleId: handle,
-                kind: EinheriContactKind.HostileCombatant,
+                kind: isStation ? EinheriContactKind.Structure : EinheriContactKind.HostileCombatant,
                 flags: flags,
                 position: pos,
                 velocity: vel,
                 aimPosition: pos,
+                // Unknown-until-scanned sentinel: Pass 1 never leaks ground-truth enemy hull/facility state.
                 healthRatio: 1f,
                 threatScore: 0.75f,
                 valueScore: 0.5f,
+                smartObject: SmartObjectSnapshot.Empty,
                 positionUncertaintyM: uncertainty,
                 isLiveSensed: true));
         }
@@ -297,12 +326,15 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         if (zone != null)
         {
             var floaterY = _ship.ItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+            var detectThreshold = _ship.ItemManager?.GameplaySettings?.TargetDetectionInfoThreshold ?? 0.5f;
 
             for (var i = 0; i < zone.FloatingItems.Count; i++)
             {
                 var floating = zone.FloatingItems[i];
-                var handle = GetOrAddObjectHandle(floating);
                 var pos = new Vector3(floating.Body.Position.x, floaterY, floating.Body.Position.y);
+                if (!CanDetectFloatingItem(selfPos, pos, floating.Body.Position, detectThreshold)) continue;
+
+                var handle = GetOrAddObjectHandle(floating);
                 var vel = new Vector3(floating.Body.TotalVelocity.x, 0f, floating.Body.TotalVelocity.y);
                 var claimed = floating.Holder == null
                     ? 0ul
@@ -312,7 +344,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri
                 _contacts.Add(new EinheriContact(
                     handleId: handle,
                     kind: EinheriContactKind.LootDrop,
-                    flags: EinheriContactFlags.Visible,
+                    flags: EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight,
                     position: pos,
                     velocity: vel,
                     aimPosition: pos,
@@ -321,7 +353,6 @@ public sealed class AetheriaEinheriAdapter : IEinheri
                     claimedByActorId: claimed));
             }
 
-            var detectThreshold = _ship.ItemManager?.GameplaySettings?.TargetDetectionInfoThreshold ?? 0.5f;
             for (var i = 0; i < zone.Mines.Count; i++)
             {
                 var mine = zone.Mines[i];
@@ -345,10 +376,19 @@ public sealed class AetheriaEinheriAdapter : IEinheri
             }
         }
 
-        var zonePressure = BuildZonePressure(zone);
-        var span = _contacts.Count == 0
-            ? ReadOnlySpan<EinheriContact>.Empty
-            : new ReadOnlySpan<EinheriContact>(_contacts.ToArray());
+        var zonePressure = BuildZonePressure();
+        ReadOnlySpan<EinheriContact> span;
+        if (_contacts.Count == 0)
+        {
+            span = ReadOnlySpan<EinheriContact>.Empty;
+        }
+        else
+        {
+            if (_contactBuffer.Length < _contacts.Count)
+                _contactBuffer = new EinheriContact[_contacts.Count];
+            _contacts.CopyTo(_contactBuffer, 0);
+            span = new ReadOnlySpan<EinheriContact>(_contactBuffer, 0, _contacts.Count);
+        }
 
         return new EinheriObservation(tick, self, span, zonePressure, _lastFeedback, _motionModel, AetheriaSmartObjects.Ontology);
     }
@@ -368,6 +408,12 @@ public sealed class AetheriaEinheriAdapter : IEinheri
     private EinheriExecutionFeedback ExecuteCore(in TacticalIntent intent)
     {
         if (_targets.Count == 0) Observe();
+
+        if (intent.Kind != TacticalIntentKind.LootNearest)
+        {
+            _ship.Command.Tractor = 0f;
+            ResetActiveLootState();
+        }
 
         switch (intent.Kind)
         {
@@ -483,8 +529,21 @@ public sealed class AetheriaEinheriAdapter : IEinheri
 
     private EinheriExecutionFeedback ExecuteCombat(in TacticalIntent intent)
     {
+        _ship.Command.Tractor = 0f;
+        ResetActiveLootState();
+
         if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.HostileContact)
             return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+
+        if (!_view.Sees(_ship, entry.Contact))
+        {
+            ReleaseAllWeapons();
+            return EinheriExecutionFeedback.Blocked(
+                intent.Kind,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
+        }
 
         var track = _view.TrackOf(_ship, entry.Contact);
         if (track == null)
@@ -518,7 +577,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         }
         else
         {
-            _ship.Command.Aim = new float3(aimPos.X, aimPos.Y, aimPos.Z);
+            var toAim = new float3(aimPos.X, aimPos.Y, aimPos.Z) - _ship.Position;
+            if (lengthsq(toAim) > 1e-6f)
+                _ship.Command.Aim = normalize(toAim);
             foreach (var weapon in _ship.Weapons)
             {
                 if (weapon.Item == null || !weapon.Item.Active.Value)
@@ -540,20 +601,50 @@ public sealed class AetheriaEinheriAdapter : IEinheri
 
     private EinheriExecutionFeedback ExecuteLoot(in TacticalIntent intent)
     {
+        if (_activeLootCollected &&
+            _activeLootId.HasValue &&
+            (intent.TargetHandle == 0 || intent.TargetHandle == _activeLootHandle))
+        {
+            _ship.Command.Tractor = 0f;
+            ResetActiveLootState();
+            return EinheriExecutionFeedback.Completed(TacticalIntentKind.LootNearest, intent.TargetHandle);
+        }
+
+        var zone = _ship.Zone;
         FloatingItem loot = null;
         if (intent.TargetHandle != 0)
         {
             if (!_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.Loot)
+            {
+                _ship.Command.Tractor = 0f;
+                ResetActiveLootState();
                 return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.LootNearest, intent.TargetHandle);
+            }
+
             loot = entry.Loot;
+            if (zone == null || !zone.FloatingItems.Contains(loot))
+            {
+                _ship.Command.Tractor = 0f;
+                ResetActiveLootState();
+                return EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.LootNearest,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.InvalidTarget,
+                    isTerminal: true);
+            }
         }
-        else if (_ship.Zone != null)
+        else if (zone != null)
         {
+            var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+            var floaterY = _ship.ItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+            var detectThreshold = _ship.ItemManager?.GameplaySettings?.TargetDetectionInfoThreshold ?? 0.5f;
             var bestDistSq = float.PositiveInfinity;
-            foreach (var item in _ship.Zone.FloatingItems)
+            foreach (var item in zone.FloatingItems)
             {
                 if (item.Holder != null && !ReferenceEquals(item.Holder, _ship)) continue;
                 if (intent.LootFilter != EinheriLootFilter.Any && (ClassifyLoot(item.Item) & intent.LootFilter) == 0) continue;
+                var itemPos = new Vector3(item.Body.Position.x, floaterY, item.Body.Position.y);
+                if (!CanDetectFloatingItem(selfPos, itemPos, item.Body.Position, detectThreshold)) continue;
                 var dSq = lengthsq(item.Body.Position - _ship.Position.xz);
                 if (dSq < bestDistSq)
                 {
@@ -565,6 +656,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri
 
         if (loot == null)
         {
+            _ship.Command.Tractor = 0f;
+            ResetActiveLootState();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.LootNearest,
                 intent.TargetHandle,
@@ -574,18 +667,51 @@ public sealed class AetheriaEinheriAdapter : IEinheri
 
         if (loot.Holder != null && !ReferenceEquals(loot.Holder, _ship))
         {
+            _ship.Command.Tractor = 0f;
+            ResetActiveLootState();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.LootNearest,
                 intent.TargetHandle,
                 failureReason: EinheriFailureReason.ClaimedByOther);
         }
 
+        var hasActivePickup = _ship.GetBehaviors<Pickup>().Any(p => p.Item != null && p.Item.Active.Value);
+        var hasCargoSpace = loot.Item != null && _ship.CargoBays.Any(bay => bay.TryFindSpace(loot.Item));
+        if (!hasActivePickup || !hasCargoSpace)
+        {
+            _ship.Command.Tractor = 0f;
+            ResetActiveLootState();
+            return EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.LootNearest,
+                intent.TargetHandle,
+                failureReason: EinheriFailureReason.PreconditionNotMet,
+                isTerminal: true);
+        }
+
+        if (!_activeLootId.HasValue || !_activeLootId.Value.Equals(loot.Id))
+        {
+            _activeLootId = loot.Id;
+            _activeLootCollected = false;
+        }
+        _activeLootHandle = intent.TargetHandle;
+
         ReleaseAllWeapons();
-        CommandOrbitalVelocity(loot.Body.Position, loot.Body.TotalVelocity, intent.SpeedScale, matchTargetVelocity: true);
-        var dist = length(loot.Body.Position - _ship.Position.xz);
-        return dist <= ArrivalTolerance
-            ? EinheriExecutionFeedback.Completed(TacticalIntentKind.LootNearest, intent.TargetHandle)
-            : new EinheriExecutionFeedback(TacticalIntentKind.LootNearest, EinheriIntentStatus.InProgress, intent.TargetHandle);
+        CommandOrbitalVelocity(loot.Body.Position, loot.Body.TotalVelocity, intent.SpeedScale, matchTargetVelocity: true, faceTarget: loot.Body.Position);
+
+        var toAimXz = loot.Body.Position - _ship.Position.xz;
+        if (lengthsq(toAimXz) > 1e-6f)
+        {
+            var aimDir = normalize(toAimXz);
+            _ship.Command.Aim = new float3(aimDir.x, 0f, aimDir.y);
+        }
+        else
+        {
+            var fwd = SafeNormalize(_ship.Direction);
+            _ship.Command.Aim = new float3(fwd.x, 0f, fwd.y);
+        }
+        _ship.Command.Tractor = 1f;
+
+        return new EinheriExecutionFeedback(TacticalIntentKind.LootNearest, EinheriIntentStatus.InProgress, intent.TargetHandle);
     }
 
     private EinheriExecutionFeedback ExecuteInteractObjective(in TacticalIntent intent)
@@ -661,13 +787,17 @@ public sealed class AetheriaEinheriAdapter : IEinheri
 
     private void ApplyRawOverride(in EinheriRawInput raw)
     {
+        _ship.Command.Tractor = 0f;
         _ship.Command.Movement = new float2(clamp(raw.MoveAxis.X, -1f, 1f), clamp(raw.MoveAxis.Z, -1f, 1f));
         if (raw.HasAimDirection && IsFinite(raw.AimDirection))
         {
             var aimDir = new float2(raw.AimDirection.X, raw.AimDirection.Z);
             if (lengthsq(aimDir) > 1e-6f)
                 _ship.Command.Turn = TurnCommand.Toward(aimDir);
-            _ship.Command.Aim = new float3(raw.AimDirection.X, raw.AimDirection.Y, raw.AimDirection.Z);
+
+            var aim3 = new float3(raw.AimDirection.X, raw.AimDirection.Y, raw.AimDirection.Z);
+            if (lengthsq(aim3) > 1e-6f)
+                _ship.Command.Aim = normalize(aim3);
         }
 
         foreach (var weapon in _ship.Weapons)
@@ -777,19 +907,24 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         }
     }
 
-    private EinheriZonePressure BuildZonePressure(Zone zone)
+    private void ResetActiveLootState()
     {
-        if (zone?.Pack == null || zone.Pack.Radius <= 0f)
-            return EinheriZonePressure.None;
-
-        var safeRadius = zone.Pack.Radius;
-        var posXz = _ship.Position.xz;
-        var dist = length(posXz);
-        var signedDist = safeRadius - dist;
-        var urgency = signedDist >= 0f ? 0f : clamp(-signedDist / max(1f, safeRadius * 0.1f), 0f, 2f);
-        var escapeDir = dist > 1e-4f ? new Vector3(-posXz.x / dist, 0f, -posXz.y / dist) : Vector3.UnitX;
-        return new EinheriZonePressure(true, new Vector3(0f, _ship.LayerHeight, 0f), safeRadius, signedDist, urgency, escapeDir);
+        _activeLootId = null;
+        _activeLootHandle = 0;
+        _activeLootCollected = false;
     }
+
+    private bool CanDetectFloatingItem(Vector3 selfPos, Vector3 itemPos, float2 itemXz, float detectThreshold)
+    {
+        // Guard against Sensor.PassiveRate 0/0 NaN when co-located with the target.
+        if (lengthsq(itemXz - _ship.Position.xz) <= 1e-6f)
+            return true;
+        return _motionModel.HasLineOfSight(selfPos, itemPos) &&
+               _ship.PassiveInfo(itemXz, FloatingItemSensorSignature) > detectThreshold;
+    }
+
+    private EinheriZonePressure BuildZonePressure() =>
+        _zonePressureProvider != null ? _zonePressureProvider() : EinheriZonePressure.None;
 
     private void ComputeWeaponEnvelope(out float maxRange, out float preferredRange, out float projectileSpeed, out bool canFire)
     {
@@ -844,18 +979,42 @@ public sealed class AetheriaEinheriAdapter : IEinheri
         return maxTotal > 0 ? clamp((float)(current / maxTotal), 0f, 1f) : 1f;
     }
 
-    private static EinheriLootFilter ClassifyLoot(ItemInstance item)
+    private EinheriLootFilter ClassifyLoot(ItemInstance item)
     {
-        if (item == null) return EinheriLootFilter.Salvage;
-        if (item is ConsumableItem) return EinheriLootFilter.AmmoOrEnergy;
-        if (item is EquippableItem eq)
+        if (item == null || _ship.ItemManager?.ItemData == null || !item.Data.IsSet())
+            return EinheriLootFilter.Salvage;
+
+        var data = _ship.ItemManager.GetData(item);
+        if (data == null)
+            return EinheriLootFilter.Salvage;
+
+        switch (item)
         {
-            var key = eq.Data.Key.Value ?? string.Empty;
-            if (key.Contains("weapon", StringComparison.OrdinalIgnoreCase)) return EinheriLootFilter.Weapon;
-            if (key.Contains("hull", StringComparison.OrdinalIgnoreCase)) return EinheriLootFilter.ChassisOrHull;
-            return EinheriLootFilter.Module;
+            case SimpleCommodity _:
+                if (string.Equals(data.Name, "Ammo", StringComparison.Ordinal) ||
+                    string.Equals(data.Name, "Missiles", StringComparison.Ordinal) ||
+                    string.Equals(data.Name, "Mines", StringComparison.Ordinal))
+                    return EinheriLootFilter.AmmoOrEnergy;
+                return EinheriLootFilter.Salvage;
+
+            case CompoundCommodity _:
+                return EinheriLootFilter.Salvage;
+
+            case ConsumableItem _:
+                if (data is ConsumableItemData consumable &&
+                    consumable.Behaviors != null &&
+                    consumable.Behaviors.Any(b => b is VapourDumpData))
+                    return EinheriLootFilter.Repair;
+                return EinheriLootFilter.Module;
+
+            case EquippableItem _:
+                if (data is WeaponItemData) return EinheriLootFilter.Weapon;
+                if (data is HullData) return EinheriLootFilter.ChassisOrHull;
+                return EinheriLootFilter.Module;
+
+            default:
+                return EinheriLootFilter.Salvage;
         }
-        return EinheriLootFilter.Salvage;
     }
 
     private ulong GetOrAddContactHandle(PilotView.ContactId contact)
