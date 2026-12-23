@@ -49,6 +49,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     private readonly Dictionary<Entity, int> _entitySides = new Dictionary<Entity, int>();
     private readonly Dictionary<Entity, int> _entityOrdinals = new Dictionary<Entity, int>();
     private readonly HashSet<Ship> _trackedShips = new HashSet<Ship>();
+    private readonly Dictionary<Entity, int> _objectiveEntities = new Dictionary<Entity, int>();
     private readonly Dictionary<Entity, int> _lastAttacker = new Dictionary<Entity, int>();
     private readonly Dictionary<int, PendingShotRecord> _pendingShotLedger = new Dictionary<int, PendingShotRecord>();
     private readonly List<PendingDeathRecord> _pendingDeaths = new List<PendingDeathRecord>();
@@ -272,6 +273,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
             getLivingSideShips: GetLivingShipsSnapshot,
             registerSideShip: RegisterSideShip,
             assignShipToSide: AssignShipToSide,
+            registerObjectiveEntity: RegisterObjectiveEntity,
             registerEntityOrdinal: RegisterEntityOrdinalCore,
             clearLastAttacker: entity =>
             {
@@ -520,7 +522,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                 if (hasCockpit)
                     w.Write(e.Cockpit.Temperature);
 
-                w.Write(ComputeCurrentArmorSum(e));
+                w.Write(ComputeEntityCurrentArmor(e));
                 WritePartTemperatures(w, e);
 
                 w.Write(e.Hull != null ? e.Hull.Durability : 0f);
@@ -647,7 +649,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         if ((uint)sideId >= (uint)_sideCount)
             throw new ArgumentOutOfRangeException(nameof(sideId));
 
-        return new Dictionary<string, double>(12, StringComparer.Ordinal)
+        var metrics = new Dictionary<string, double>(16, StringComparer.Ordinal)
         {
             ["alive_units"] = CountLivingShips(sideId),
             ["survival_time_s"] = _survivalTimeSec[sideId],
@@ -662,6 +664,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
             ["storm_ticks"] = _stormTicks[sideId],
             ["forfeited"] = _forfeited[sideId] ? 1.0 : 0.0
         };
+        _objective?.AppendMetrics(sideId, metrics);
+        return metrics;
     }
 
     public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands()
@@ -741,6 +745,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         _entityOrdinals.Clear();
         _nextEntityOrdinal = 1;
         _trackedShips.Clear();
+        _objectiveEntities.Clear();
         _lastAttacker.Clear();
         _pendingShotLedger.Clear();
         _pendingDeaths.Clear();
@@ -886,6 +891,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     {
         if ((uint)sideId >= (uint)_sideCount) throw new ArgumentOutOfRangeException(nameof(sideId));
         if (ship == null) throw new ArgumentNullException(nameof(ship));
+        if (_objectiveEntities.ContainsKey(ship))
+            throw new InvalidOperationException("Objective entity cannot be registered as a side ship.");
 
         if (!_zone.Entities.Contains(ship))
         {
@@ -904,9 +911,29 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     {
         if ((uint)sideId >= (uint)_sideCount) throw new ArgumentOutOfRangeException(nameof(sideId));
         if (ship == null) throw new ArgumentNullException(nameof(ship));
+        if (_objectiveEntities.ContainsKey(ship))
+            throw new InvalidOperationException("Objective entity cannot be assigned as a side ship.");
 
         _zone.RebindSide(ship, _sideFactions[sideId]);
         TrackShipForSide(sideId, ship);
+    }
+
+    private void RegisterObjectiveEntity(int ownerSideId, Entity entity)
+    {
+        if ((uint)ownerSideId >= (uint)_sideCount)
+            throw new ArgumentOutOfRangeException(nameof(ownerSideId));
+        if (entity == null)
+            throw new ArgumentNullException(nameof(entity));
+        if (!_zone.Entities.Contains(entity))
+            throw new InvalidOperationException("Objective entity must be admitted to the Zone before registration.");
+        if (entity is Ship ship && _trackedShips.Contains(ship))
+            throw new InvalidOperationException("Tracked side ship cannot be registered as an objective entity.");
+        if (_objectiveEntities.TryGetValue(entity, out int prevOwner) && prevOwner != ownerSideId)
+            throw new InvalidOperationException($"Objective entity is already registered to side {prevOwner}.");
+
+        _objectiveEntities[entity] = ownerSideId;
+        _entitySides[entity] = ownerSideId;
+        RegisterEntityOrdinalCore(entity);
     }
 
     private int RegisterEntityOrdinalCore(Entity entity)
@@ -922,6 +949,9 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
 
     private void TrackShipForSide(int sideId, Ship ship)
     {
+        if (_objectiveEntities.ContainsKey(ship))
+            throw new InvalidOperationException("Objective entity cannot be tracked as a side ship.");
+
         bool wasPreviouslyAssigned = _entitySides.TryGetValue(ship, out int prevSide);
         if (wasPreviouslyAssigned && prevSide != sideId)
             _sideShips[prevSide].Remove(ship);
@@ -935,7 +965,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         if (_trackedShips.Add(ship))
         {
             _lastAttacker[ship] = -1;
-            _initialSideMaxArmor[sideId] += ComputeShipMaxArmor(ship);
+            _initialSideMaxArmor[sideId] += ComputeEntityMaxArmor(ship);
             _lastArmorSnapshots[ship] = CaptureArmorCells(ship);
 
             _rxSubs.Add(ship.HullDamage.Subscribe(dmg =>
@@ -947,7 +977,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         }
         else if (wasPreviouslyAssigned && prevSide != sideId)
         {
-            double shipMaxArmor = ComputeShipMaxArmor(ship);
+            double shipMaxArmor = ComputeEntityMaxArmor(ship);
             _initialSideMaxArmor[prevSide] = Math.Max(0.0, _initialSideMaxArmor[prevSide] - shipMaxArmor);
             _initialSideMaxArmor[sideId] += shipMaxArmor;
         }
@@ -1125,7 +1155,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         for (int i = 0; i < ships.Count; i++)
         {
             if (_zone.Entities.Contains(ships[i]))
-                current += ComputeCurrentArmorSum(ships[i]);
+                current += ComputeEntityCurrentArmor(ships[i]);
         }
 
         double ratio = current / maxTotal;
@@ -1134,7 +1164,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         return ratio;
     }
 
-    private static double ComputeShipMaxArmor(Entity entity)
+    internal static double ComputeEntityMaxArmor(Entity entity)
     {
         if (entity?.Parts == null) return 0.0;
         double sum = 0.0;
@@ -1161,7 +1191,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         return sum;
     }
 
-    private static double ComputeCurrentArmorSum(Entity entity)
+    internal static double ComputeEntityCurrentArmor(Entity entity)
     {
         if (entity?.Parts == null) return 0.0;
         double sum = 0.0;

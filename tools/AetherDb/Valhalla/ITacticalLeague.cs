@@ -37,6 +37,7 @@ public interface ITacticalObjective
     EinheriZonePressure GetZonePressure(int sideId, Ship ship);
     void WriteDigest(BinaryWriter writer);
     IReadOnlyList<int> ComputePlacements(IReadOnlyList<TacticalSideMetricsSnapshot> sideMetrics);
+    void AppendMetrics(int sideId, IDictionary<string, double> metrics) { }
 }
 
 public readonly struct TacticalSideMetricsSnapshot
@@ -78,6 +79,7 @@ public sealed class TacticalLeagueContext
     private readonly Func<int, IReadOnlyList<Ship>> _getLivingSideShips;
     private readonly Action<int, Ship> _registerSideShip;
     private readonly Action<int, Ship> _assignShipToSide;
+    private readonly Action<int, Entity> _registerObjectiveEntity;
     private readonly Func<Entity, int> _registerEntityOrdinal;
     private readonly Action<Entity> _clearLastAttacker;
     private readonly Action<int> _recordStormTick;
@@ -99,6 +101,7 @@ public sealed class TacticalLeagueContext
         Func<int, IReadOnlyList<Ship>> getLivingSideShips,
         Action<int, Ship> registerSideShip,
         Action<int, Ship> assignShipToSide,
+        Action<int, Entity> registerObjectiveEntity,
         Func<Entity, int> registerEntityOrdinal,
         Action<Entity> clearLastAttacker,
         Action<int> recordStormTick)
@@ -113,6 +116,7 @@ public sealed class TacticalLeagueContext
         _getLivingSideShips = getLivingSideShips;
         _registerSideShip = registerSideShip;
         _assignShipToSide = assignShipToSide;
+        _registerObjectiveEntity = registerObjectiveEntity;
         _registerEntityOrdinal = registerEntityOrdinal;
         _clearLastAttacker = clearLastAttacker;
         _recordStormTick = recordStormTick;
@@ -123,6 +127,7 @@ public sealed class TacticalLeagueContext
     public IReadOnlyList<Ship> GetLivingSideShips(int sideId) => _getLivingSideShips(sideId);
     public void RegisterSideShip(int sideId, Ship ship) => _registerSideShip(sideId, ship);
     public void AssignShipToSide(int sideId, Ship ship) => _assignShipToSide(sideId, ship);
+    public void RegisterObjectiveEntity(int ownerSideId, Entity entity) => _registerObjectiveEntity(ownerSideId, entity);
     public int RegisterEntityOrdinal(Entity entity) => _registerEntityOrdinal(entity);
     public void ClearLastAttacker(Entity entity) => _clearLastAttacker(entity);
     public void RecordStormTick(int sideId) => _recordStormTick(sideId);
@@ -215,5 +220,101 @@ public static class TacticalPlacementHelper
         cmp = b.RawDamageDealt.CompareTo(a.RawDamageDealt);
         if (cmp != 0) return cmp;
         return b.RemainingArmorRatio.CompareTo(a.RemainingArmorRatio);
+    }
+}
+
+internal static class TacticalArenaClearance
+{
+    public static bool IsClear(
+        Zone zone,
+        float2 pos,
+        float minClearance,
+        List<TargetCandidate> scratch,
+        IReadOnlyList<float2> avoidA = null,
+        float avoidAClearance = 0f,
+        IReadOnlyList<float2> avoidB = null,
+        float avoidBClearance = 0f)
+    {
+        foreach (var planet in zone.PlanetInstances.Values)
+        {
+            if (length(pos - planet.Orbit.Position) < planet.BodyRadius + minClearance)
+                return false;
+        }
+
+        for (int i = 0; i < zone.Entities.Count; i++)
+        {
+            if (zone.Entities[i] is OrbitalEntity orbital)
+            {
+                float r = orbital.HullData != null
+                    ? max(orbital.HullData.Shape.Width, orbital.HullData.Shape.Height) *
+                      orbital.ItemManager.GameplaySettings.SchematicCellSize * 0.5f
+                    : 20f;
+                if (length(pos - orbital.Position.xz) < r + minClearance)
+                    return false;
+            }
+        }
+
+        scratch.Clear();
+        zone.Targets.Within(new TargetSearch(pos, minClearance + 25f), scratch);
+        for (int i = 0; i < scratch.Count; i++)
+        {
+            if (!scratch[i].Target.Chunk.HasValue) continue;
+            var chunk = scratch[i].Target.Chunk.Value;
+            if (!zone.ChunkExists(chunk)) continue;
+            float2 rockPos = zone.ChunkPose(chunk.Field, chunk.Index).xy;
+            if (length(pos - rockPos) < zone.ChunkRadius(chunk) + minClearance)
+                return false;
+        }
+
+        if (avoidA != null && avoidAClearance > 0f)
+        {
+            for (int i = 0; i < avoidA.Count; i++)
+            {
+                if (length(pos - avoidA[i]) < avoidAClearance)
+                    return false;
+            }
+        }
+
+        if (avoidB != null && avoidBClearance > 0f)
+        {
+            for (int i = 0; i < avoidB.Count; i++)
+            {
+                if (length(pos - avoidB[i]) < avoidBClearance)
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static float2 SampleClearedPosition(
+        Zone zone,
+        ref CultMath.Random rng,
+        float maxRadius,
+        float obstacleClearance,
+        List<TargetCandidate> scratch,
+        IReadOnlyList<float2> avoidA = null,
+        float avoidAClearance = 0f,
+        IReadOnlyList<float2> avoidB = null,
+        float avoidBClearance = 0f,
+        float2 center = default,
+        float minRadius = 0f)
+    {
+        float2 fallback = center;
+        const int maxRetries = 64;
+        float minFrac = maxRadius > 1e-4f ? clamp(minRadius / maxRadius, 0f, 1f) : 0f;
+        float minSq = max(0.02f, minFrac * minFrac);
+        if (minSq > 1f) minSq = 1f;
+        for (int attempt = 0; attempt < maxRetries; attempt++)
+        {
+            float angle = rng.NextFloat(0f, 2f * PI);
+            float r = sqrt(rng.NextFloat(minSq, 1f)) * maxRadius;
+            float2 candidate = center + float2(cos(angle), sin(angle)) * r;
+            if (attempt == 0) fallback = candidate;
+
+            if (IsClear(zone, candidate, obstacleClearance, scratch, avoidA, avoidAClearance, avoidB, avoidBClearance))
+                return candidate;
+        }
+        return fallback;
     }
 }
