@@ -248,9 +248,12 @@ policy ""asymmetric_tourney_v3b"":
             foreach (var w in convoy.Weapons)
                 Assert.False(w.Item.Enabled.Value);
 
-            // Mutual IFF
+            // Mutual IFF & Provoke immunity
             Assert.False(defender.IsHostileTo(convoy));
             Assert.False(convoy.IsHostileTo(defender));
+            Assert.Equal(false, defender.IffOverride(convoy));
+            defender.Provoke(convoy);
+            Assert.False(defender.IsHostileTo(convoy));
             Assert.Equal(false, defender.IffOverride(convoy));
             Assert.True(raider.IsHostileTo(convoy));
             Assert.True(convoy.IsHostileTo(raider));
@@ -312,12 +315,16 @@ policy ""asymmetric_tourney_v3b"":
         var config = CreateConfig(league);
         var fixture = new MatchFixture(0, "raid-dsl", seed: 2001, variantTag: "", league.Roster.Sides.ToArray(), new[] { "atk", "def" });
 
-        // Part A: Verify OrbitData=default, Faction=S1, heated station, Structure+CanEngage on Attacker, Objective+SmartObjectSnapshot on Defender
-        var atkSpy = new ZoneRecordingBrain();
-        var defSpy = new ZoneRecordingBrain();
-        using (var probeHost = new AetheriaTacticalHost(_assets, league, config))
+        // Part A: Multi-seed sensing verification (OrbitData=default, Faction=S1, Structure+CanEngage on Attacker, Objective+SmartObjectSnapshot on Defender within 3s)
+        int[] probeSeeds = { 2001, 2002, 2003, 42, 1001 };
+        int maxProbeSteps = (int)Math.Ceiling(3.0 / options.FixedDt);
+        foreach (int seed in probeSeeds)
         {
-            probeHost.InitializeForFixture(fixture, new IEinherjarBrain[] { atkSpy, defSpy });
+            var probeFix = new MatchFixture(0, $"raid-sense-{seed}", seed: seed, variantTag: "", league.Roster.Sides.ToArray(), new[] { "atk", "def" });
+            var atkSpy = new ZoneRecordingBrain();
+            var defSpy = new ZoneRecordingBrain();
+            using var probeHost = new AetheriaTacticalHost(_assets, league, config);
+            probeHost.InitializeForFixture(probeFix, new IEinherjarBrain[] { atkSpy, defSpy });
 
             var station = probeHost.Zone.Entities.OfType<OrbitalEntity>().Single(o => !o.OrbitData.IsSet() && o.Faction?.ShortName == "S1");
             Assert.False(station.OrbitData.IsSet());
@@ -325,7 +332,6 @@ policy ""asymmetric_tourney_v3b"":
             Assert.Equal(800f, station.Hull.Durability);
 
             bool detectedByBoth = false;
-            int maxProbeSteps = (int)Math.Ceiling(10.0 / options.FixedDt);
             for (int t = 0; t < maxProbeSteps; t++)
             {
                 probeHost.Step(options.FixedDt);
@@ -335,7 +341,7 @@ policy ""asymmetric_tourney_v3b"":
                     break;
                 }
             }
-            Assert.True(detectedByBoth, "Expected Attacker to sense Structure+CanEngage and Defender to sense Objective+SmartObject within 10s from 120f spawn.");
+            Assert.True(detectedByBoth, $"Seed {seed}: expected Attacker Structure+CanEngage ({atkSpy.SawEngagableStructure}) and Defender Objective+SmartObject ({defSpy.SawObjectiveWithSmartObject}) within 3s from 120f spawn.");
         }
 
         // Part B: Undefended Raid with compiled Policy DSL attack_structure destroys default station within 120s
@@ -427,9 +433,6 @@ policy ""asymmetric_tourney_v3b"":
         }
 
         // Case D: Cross-registration guards & non-mutating AssignShipToSide rejection
-        var escortLeague = new EscortLeague(new EscortOptions { MaxSimSeconds = 10.0 });
-        var escortConfig = CreateConfig(escortLeague);
-        var escortFix = new MatchFixture(3, "cross-reg-guard", seed: 2005, variantTag: "", escortLeague.Roster.Sides.ToArray(), new[] { "def", "raid" });
         var guardProbe = new CrossRegistrationProbeLeague();
         var guardConfig = CreateConfig(guardProbe);
         var guardFix = new MatchFixture(4, "cross-reg-probe", seed: 2006, variantTag: "", guardProbe.Roster.Sides.ToArray(), new[] { "a", "b" });
@@ -438,8 +441,6 @@ policy ""asymmetric_tourney_v3b"":
             host.InitializeForFixture(guardFix, new IEinherjarBrain[] { new HoldBrain(), new HoldBrain() });
             Assert.True(guardProbe.AllGuardsPassed);
         }
-        GC.KeepAlive(escortConfig);
-        GC.KeepAlive(escortFix);
     }
 
     [Fact]
@@ -556,7 +557,7 @@ policy ""asymmetric_tourney_v3b"":
         string dir1;
         string dir2;
 
-        // Host reuse across Escort -> Raid -> Escort
+        // Host reuse across Escort -> Escort
         using (var host1 = new AetheriaTacticalHost(_assets, escortLeague, escortConfig))
         {
             var run1 = ValhallaMatchRunner.Run(host1, escortFix, new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() }, captureReplay: true);
@@ -601,28 +602,64 @@ policy ""asymmetric_tourney_v3b"":
             Assert.True(vr.IsMatch, vr.MismatchReason ?? string.Empty);
         }
 
-        // Escort objective digest sensitivity
+        var leagueCtxField = typeof(AetheriaTacticalHost).GetField("_leagueContext", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(leagueCtxField);
+
+        // Escort objective digest sensitivity (zero Step calls: isolates WriteDigest from tick/time)
         using (var digestEscort = new AetheriaTacticalHost(_assets, escortLeague, escortConfig))
         {
             digestEscort.InitializeForFixture(escortFix, new IEinherjarBrain[] { new HoldBrain(), new HoldBrain() });
-            ulong d0 = digestEscort.ComputeStateDigest();
+            var escortCtx = (TacticalLeagueContext)leagueCtxField.GetValue(digestEscort);
             var convoy = digestEscort.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.Name == "EscortConvoy");
+
+            byte[] od0 = CaptureObjectiveDigest(digestEscort.Objective);
+            ulong d0 = digestEscort.ComputeStateDigest();
+
             convoy.Hull.Durability *= 0.5f;
-            digestEscort.Step(escortLeague.FixedDt);
+            digestEscort.Objective.AfterStep(escortCtx, 0f);
+            byte[] od1 = CaptureObjectiveDigest(digestEscort.Objective);
             ulong d1 = digestEscort.ComputeStateDigest();
+            Assert.NotEqual(od0, od1);
             Assert.NotEqual(d0, d1);
+
+            convoy.Position = new CultMath.float3(convoy.Position.x + 25f, convoy.Position.y, convoy.Position.z);
+            digestEscort.Objective.AfterStep(escortCtx, 0f);
+            byte[] od2 = CaptureObjectiveDigest(digestEscort.Objective);
+            ulong d2 = digestEscort.ComputeStateDigest();
+            Assert.NotEqual(od1, od2);
+            Assert.NotEqual(d1, d2);
         }
 
-        // Raid objective digest sensitivity (station hull & armor)
+        // Raid objective digest sensitivity (zero Step calls: station armor, hull, and removal)
         using (var digestRaid = new AetheriaTacticalHost(_assets, raidLeague, raidConfig))
         {
             digestRaid.InitializeForFixture(raidFix, new IEinherjarBrain[] { new HoldBrain(), new HoldBrain() });
-            ulong d0 = digestRaid.ComputeStateDigest();
+            var raidCtx = (TacticalLeagueContext)leagueCtxField.GetValue(digestRaid);
             var station = digestRaid.Zone.Entities.OfType<OrbitalEntity>().Single(o => !o.OrbitData.IsSet() && o.Faction?.ShortName == "S1");
-            station.Hull.Durability *= 0.5f;
-            digestRaid.Step(raidLeague.FixedDt);
+
+            byte[] rd0 = CaptureObjectiveDigest(digestRaid.Objective);
+            ulong d0 = digestRaid.ComputeStateDigest();
+
+            ZeroEntityArmor(station);
+            digestRaid.Objective.AfterStep(raidCtx, 0f);
+            byte[] rd1 = CaptureObjectiveDigest(digestRaid.Objective);
             ulong d1 = digestRaid.ComputeStateDigest();
+            Assert.NotEqual(rd0, rd1);
             Assert.NotEqual(d0, d1);
+
+            station.Hull.Durability *= 0.5f;
+            digestRaid.Objective.AfterStep(raidCtx, 0f);
+            byte[] rd2 = CaptureObjectiveDigest(digestRaid.Objective);
+            ulong d2 = digestRaid.ComputeStateDigest();
+            Assert.NotEqual(rd1, rd2);
+            Assert.NotEqual(d1, d2);
+
+            digestRaid.Zone.Remove(station);
+            digestRaid.Objective.AfterStep(raidCtx, 0f);
+            byte[] rd3 = CaptureObjectiveDigest(digestRaid.Objective);
+            ulong d3 = digestRaid.ComputeStateDigest();
+            Assert.NotEqual(rd2, rd3);
+            Assert.NotEqual(d2, d3);
         }
     }
 
@@ -701,6 +738,17 @@ policy ""asymmetric_tourney_v3b"":
             Assert.Equal(sb.RoleCounts[expectedRoles[0]], sb.RoleCounts[expectedRoles[1]]);
             Assert.True(sb.RoleCounts[expectedRoles[0]] > 0);
         }
+    }
+
+    private static byte[] CaptureObjectiveDigest(ITacticalObjective objective)
+    {
+        using var ms = new MemoryStream(128);
+        using (var bw = new BinaryWriter(ms))
+        {
+            objective.WriteDigest(bw);
+            bw.Flush();
+        }
+        return ms.ToArray();
     }
 
     private static void KillTargetWithRealShot(AetheriaTacticalHost host, Ship shooter, Entity target, double dt, float damageOverride)
@@ -826,6 +874,10 @@ policy ""asymmetric_tourney_v3b"":
                 ctx.RegisterSideShip(0, s0);
                 ctx.RegisterSideShip(1, s1);
                 ctx.RegisterObjectiveEntity(0, convoy);
+
+                // Non-Zone entity throws
+                var orphan = ctx.SpawnStarterShip(new float2(0f, 120f), new float2(1f, 0f));
+                Assert.Throws<InvalidOperationException>(() => ctx.RegisterObjectiveEntity(0, orphan));
 
                 // RegisterObjectiveEntity on tracked ship throws
                 Assert.Throws<InvalidOperationException>(() => ctx.RegisterObjectiveEntity(0, s0));

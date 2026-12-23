@@ -218,7 +218,8 @@ public sealed class RaidLeague : ITacticalLeague
                 }
 
                 occupied.Add(pos);
-                var ship = ctx.SpawnStarterShip(pos, attackAxis);
+                float2 defToStation = lengthsq(_stationPosXz - pos) > 1e-6f ? normalize(_stationPosXz - pos) : -attackAxis;
+                var ship = ctx.SpawnStarterShip(pos, defToStation);
                 ctx.RegisterSideShip(1, ship);
                 defenders[i] = ship;
             }
