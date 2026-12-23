@@ -1,0 +1,2066 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Linq;
+using System.Numerics;
+using CultMath;
+using GameCult.Caching;
+using GameCult.Njordr;
+using GameCult.Valhalla;
+
+public sealed class AetheriaGateConfig
+{
+    public bool Enabled { get; }
+    public long MaxUnitsPerTick { get; }
+
+    public AetheriaGateConfig(bool enabled = false, long maxUnitsPerTick = 0L)
+    {
+        if (maxUnitsPerTick < 0L)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxUnitsPerTick), "MaxUnitsPerTick must be >= 0.");
+        }
+
+        Enabled = enabled;
+        MaxUnitsPerTick = maxUnitsPerTick;
+    }
+
+    public static readonly AetheriaGateConfig Closed = new AetheriaGateConfig(false, 0L);
+}
+
+public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
+{
+    public static readonly ImportKey SolCurrency = new ImportKey("aetheria.currency", "sol");
+
+    private const long InitialCreditsPerCell = 100_000L;
+    private const int DefaultSpreadBps = 500;
+    private const long DefaultTargetStock = 20L;
+
+    private static readonly OrderKind[] AllPermittedOrderKinds =
+    {
+        OrderKind.FacilitySetting,
+        OrderKind.PopulationRation,
+        OrderKind.BuildOrRemoveGear,
+        OrderKind.PriceBand,
+        OrderKind.PostObligation,
+        OrderKind.Haul,
+        OrderKind.LaborAction,
+        OrderKind.Trade,
+        OrderKind.TransferOwnership,
+        OrderKind.CapacityReservation,
+        OrderKind.ContractSettlement
+    };
+
+    private sealed class CommodityEntry
+    {
+        public CultRecordKey RecordKey { get; }
+        public CommodityKey Key { get; }
+        public SimpleCommodityData Data { get; }
+        public long CatalogAnchorPrice { get; }
+
+        public CommodityEntry(CultRecordKey recordKey, CommodityKey key, SimpleCommodityData data, long catalogAnchorPrice)
+        {
+            RecordKey = recordKey;
+            Key = key;
+            Data = data;
+            CatalogAnchorPrice = catalogAnchorPrice;
+        }
+    }
+
+    private readonly struct PlaceCommodityKey : IComparable<PlaceCommodityKey>
+    {
+        public PlaceKey Place { get; }
+        public CommodityKey Commodity { get; }
+
+        public PlaceCommodityKey(PlaceKey place, CommodityKey commodity)
+        {
+            Place = place;
+            Commodity = commodity;
+        }
+
+        public int CompareTo(PlaceCommodityKey other)
+        {
+            int cmp = Place.CompareTo(other.Place);
+            return cmp != 0 ? cmp : Commodity.CompareTo(other.Commodity);
+        }
+    }
+
+    private sealed class TrackedObligation
+    {
+        public CommitmentKey Key { get; }
+        public PlaceKey IssuingPlace { get; }
+        public CommodityKey? Commodity { get; }
+        public long Quantity { get; }
+
+        public TrackedObligation(CommitmentKey key, PlaceKey issuingPlace, CommodityKey? commodity, long quantity)
+        {
+            Key = key;
+            IssuingPlace = issuingPlace;
+            Commodity = commodity;
+            Quantity = quantity;
+        }
+    }
+
+    private readonly CultCache _cache;
+    private readonly ItemManager _items;
+    private readonly Galaxy _galaxy;
+    private readonly NjordrLedger _ledger;
+    private readonly NjordrMatchRules _matchRules;
+    private readonly AetheriaGateConfig _gateConfig;
+    private readonly int _sideCount;
+    private readonly int _dominationZoneBps;
+
+    private readonly ActorKey[] _sideActors;
+    private readonly PlaceKey?[] _sideCapitals;
+    private readonly Dictionary<ActorKey, int> _actorToSide = new Dictionary<ActorKey, int>();
+    private readonly Dictionary<ActorKey, Faction> _actorToFaction = new Dictionary<ActorKey, Faction>();
+
+    private readonly SortedDictionary<PlaceKey, CellKey> _placeCells = new SortedDictionary<PlaceKey, CellKey>();
+    private readonly SortedDictionary<PlaceKey, OrbitalEntity> _stationEntities = new SortedDictionary<PlaceKey, OrbitalEntity>();
+    private readonly SortedDictionary<PlaceKey, ActorKey> _stationOwners = new SortedDictionary<PlaceKey, ActorKey>();
+    private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
+    private readonly List<CellKey> _allCells = new List<CellKey>();
+    private readonly List<CellKey> _contestedCells = new List<CellKey>();
+
+    private readonly List<CommodityEntry> _commodities = new List<CommodityEntry>();
+    private readonly Dictionary<CultRecordKey, CommodityEntry> _commodityByRecord = new Dictionary<CultRecordKey, CommodityEntry>();
+    private readonly Dictionary<CommodityKey, CommodityEntry> _commodityByNjordr = new Dictionary<CommodityKey, CommodityEntry>();
+    private readonly SortedDictionary<PlaceKey, SortedSet<CommodityKey>> _configuredMarketsByPlace =
+        new SortedDictionary<PlaceKey, SortedSet<CommodityKey>>();
+
+    private readonly long[] _industrialOutputBySide;
+    private readonly double[] _welfareSumBySide;
+    private readonly long[] _ordersAdmittedBySide;
+    private readonly long[] _ordersDeniedBySide;
+    private readonly long[] _tradesSettledBySide;
+    private readonly long[] _haulsSettledBySide;
+    private readonly long[] _transfersAppliedBySide;
+    private readonly SortedDictionary<OrderKind, long> _unwiredOrderCounts = new SortedDictionary<OrderKind, long>();
+
+    private readonly SortedDictionary<CommitmentKey, TrackedObligation> _openObligations =
+        new SortedDictionary<CommitmentKey, TrackedObligation>();
+    private readonly SortedSet<CommitmentKey> _pendingContractSettlements = new SortedSet<CommitmentKey>();
+    private readonly HashSet<PlaceKey> _sameTickOwnershipFlipped = new HashSet<PlaceKey>();
+    private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
+
+    private LocalAuthorityGate _gate;
+    private long _tickCount;
+    private int? _dominatorSide;
+    private bool _disposed;
+
+    public NjordrLedger Ledger => _ledger;
+    public Galaxy Galaxy => _galaxy;
+    public int SideCount => _sideCount;
+    public long TickCount => _tickCount;
+    public int ContestedZoneCount => _contestedCells.Count;
+    public IReadOnlyList<CellKey> ContestedCells => _contestedCells;
+    public IReadOnlyDictionary<OrderKind, long> UnwiredOrderCounts => _unwiredOrderCounts;
+    internal CultCache Cache => _cache;
+    internal IReadOnlyList<CellKey> AllCells => _allCells;
+    internal OrbitalEntity GetStationEntity(PlaceKey place) => _stationEntities[place];
+
+    public AetheriaNjordrWorld(
+        string root,
+        string composedCatalogPath,
+        string runPath,
+        MatchFixture fixture,
+        ulong rootSeed,
+        AuthoredSettings authored = null,
+        string startingHull = null,
+        NjordrMatchRules matchRules = null,
+        AetheriaGateConfig gateConfig = null)
+    {
+        if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
+        if (string.IsNullOrWhiteSpace(composedCatalogPath)) throw new ArgumentException("ComposedCatalogPath cannot be null or whitespace.", nameof(composedCatalogPath));
+        if (string.IsNullOrWhiteSpace(runPath)) throw new ArgumentException("RunPath cannot be null or whitespace.", nameof(runPath));
+        if (fixture == null) throw new ArgumentNullException(nameof(fixture));
+
+        _matchRules = matchRules ?? NjordrMatchRules.DefaultStrategic;
+        _gateConfig = gateConfig ?? AetheriaGateConfig.Closed;
+        _dominationZoneBps = (int)Math.Round(_matchRules.DominationZoneFraction * 10000.0);
+
+        _sideCount = fixture.Sides.Length;
+        if (_sideCount < 1)
+        {
+            throw new ArgumentException("MatchFixture must define at least 1 side.", nameof(fixture));
+        }
+
+        _industrialOutputBySide = new long[_sideCount];
+        _welfareSumBySide = new double[_sideCount];
+        _ordersAdmittedBySide = new long[_sideCount];
+        _ordersDeniedBySide = new long[_sideCount];
+        _tradesSettledBySide = new long[_sideCount];
+        _haulsSettledBySide = new long[_sideCount];
+        _transfersAppliedBySide = new long[_sideCount];
+
+        authored ??= AuthoredSettings.Load(root);
+        startingHull ??= ReadStartingHullName(root);
+
+        _cache = AetheriaStores.Open(composedCatalogPath, runPath: runPath);
+        try
+        {
+            uint galaxySeed = unchecked((uint)fixture.Seed);
+            if (galaxySeed == 0u)
+            {
+                galaxySeed = 0x9E3779B9u;
+            }
+
+            _items = new ItemManager(1u, _cache, new ProvenanceLedger(), authored.Read<GameplaySettings>("GameplaySettings"), _ => { });
+            var zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
+            var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
+
+            Scenario scenario = ResolveScenario(fixture.ScenarioId);
+            var stage = new GalaxyStage(
+                authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
+                authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
+                authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+                _cache,
+                _ => { },
+                null,
+                () => galaxySeed);
+
+            _galaxy = RunStart.Generate(scenario, stage);
+            if (_sideCount > _galaxy.Factions.Length)
+            {
+                throw new ArgumentException(
+                    $"SideCount ({_sideCount}) exceeds available factions ({_galaxy.Factions.Length}) for scenario '{fixture.ScenarioId}'.",
+                    nameof(fixture));
+            }
+
+            RunStart.GenerateArena(_items, zoneSettings, planetSettings, _galaxy, scenario);
+            var arena = RunStart.BuildArena(_items, planetSettings, _galaxy);
+            var failures = new List<string>();
+            var staged = RunStart.Stage(_items, arena, scenario, startingHull, failures);
+            if (failures.Count > 0 || staged == null)
+            {
+                throw new InvalidOperationException($"Seed {galaxySeed}: staging failed: {string.Join("; ", failures)}");
+            }
+
+            RunStart.Materialize(_items, zoneSettings, planetSettings, _galaxy);
+            Tooling.Deal(_items, _galaxy);
+
+            // Remove any Ship carrying an autonomous Haul order across all zones (strategic world uses Njordr orders only).
+            for (int z = 0; z < _galaxy.Zones.Length; z++)
+            {
+                Zone contents = _galaxy.Zones[z].Contents;
+                if (contents == null) continue;
+                var haulers = contents.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
+                for (int h = 0; h < haulers.Count; h++)
+                {
+                    contents.Remove(haulers[h]);
+                }
+            }
+
+            _sideActors = new ActorKey[_sideCount];
+            _sideCapitals = new PlaceKey?[_sideCount];
+            var factionToActor = new Dictionary<Faction, ActorKey>();
+            for (int i = 0; i < _galaxy.Factions.Length; i++)
+            {
+                Faction faction = _galaxy.Factions[i];
+                string factionKey = _cache.RefOf(faction).Key.Value;
+                ActorKey actor = i < _sideCount
+                    ? new ActorKey(new ImportKey("aetheria.faction", factionKey))
+                    : new ActorKey(new ImportKey("aetheria.npc", factionKey));
+                factionToActor[faction] = actor;
+                _actorToFaction[actor] = faction;
+                if (i < _sideCount)
+                {
+                    _sideActors[i] = actor;
+                    _actorToSide[actor] = i;
+                }
+            }
+
+            var outsidePrices = BuildOutsideMarketPrices(_cache);
+            foreach (SimpleCommodityData commodity in _cache.GetAll<SimpleCommodityData>()
+                .OrderBy(c => _cache.RefOf(c).Key.Value, StringComparer.Ordinal))
+            {
+                CultRecordKey recKey = _cache.RefOf(commodity).Key;
+                long anchor = outsidePrices.TryGetValue(recKey, out long extPrice) && extPrice > 0L
+                    ? extPrice
+                    : commodity.Price;
+                anchor = Math.Max(1L, anchor);
+                var njKey = new CommodityKey(new ImportKey("aetheria.item", recKey.Value));
+                var entry = new CommodityEntry(recKey, njKey, commodity, anchor);
+                _commodities.Add(entry);
+                _commodityByRecord[recKey] = entry;
+                _commodityByNjordr[njKey] = entry;
+            }
+
+            var capitalBestScore = new (int FacilityCount, int NegZone, int NegEntity)?[_sideCount];
+            var contestedCellSet = new HashSet<CellKey>();
+
+            for (int z = 0; z < _galaxy.Zones.Length; z++)
+            {
+                var cellKey = new CellKey($"zone-{z:D4}");
+                _allCells.Add(cellKey);
+                var cellPlaces = new List<PlaceKey>();
+                _placesByCell[cellKey] = cellPlaces;
+
+                Zone contents = _galaxy.Zones[z].Contents;
+                if (contents == null) continue;
+
+                int stationOrdinal = 0;
+                foreach (OrbitalEntity station in contents.Entities.OfType<OrbitalEntity>())
+                {
+                    if (!station.Kind.IsSet() || station.Faction == null) continue;
+                    var placeKey = new PlaceKey(new ImportKey("aetheria.station", $"z{z:D4}-s{stationOrdinal:D4}"));
+                    ActorKey ownerActor = factionToActor[station.Faction];
+
+                    _placeCells[placeKey] = cellKey;
+                    _stationEntities[placeKey] = station;
+                    _stationOwners[placeKey] = ownerActor;
+                    cellPlaces.Add(placeKey);
+
+                    if (_actorToSide.TryGetValue(ownerActor, out int ownerSide))
+                    {
+                        contestedCellSet.Add(cellKey);
+                        int facilityCount = CountStationFacilities(station);
+                        var candidateRank = (FacilityCount: facilityCount, NegZone: -z, NegEntity: -stationOrdinal);
+                        if (!capitalBestScore[ownerSide].HasValue ||
+                            CompareCapitalRank(candidateRank, capitalBestScore[ownerSide]!.Value) > 0)
+                        {
+                            capitalBestScore[ownerSide] = candidateRank;
+                            _sideCapitals[ownerSide] = placeKey;
+                        }
+                    }
+
+                    stationOrdinal++;
+                }
+            }
+
+            for (int z = 0; z < _allCells.Count; z++)
+            {
+                if (contestedCellSet.Contains(_allCells[z]))
+                {
+                    _contestedCells.Add(_allCells[z]);
+                }
+            }
+
+            _ledger = new NjordrLedger(_placeCells, _allCells);
+            InitializeGenesisLedger();
+
+            if (!_ledger.VerifyConservation())
+            {
+                throw new InvalidOperationException("Genesis ledger failed VerifyConservation().");
+            }
+            VerifyBayLedgerParity();
+        }
+        catch
+        {
+            _cache.Dispose();
+            throw;
+        }
+    }
+
+    public static string ReadStartingHullName(string root)
+    {
+        string settingsPath = System.IO.Path.Combine(root, "Assets", "Resources", "Settings.asset");
+        foreach (string line in System.IO.File.ReadLines(settingsPath))
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(line, @"^  StartingHullName: (.+)$");
+            if (match.Success)
+            {
+                return match.Groups[1].Value.Trim();
+            }
+        }
+        throw new InvalidOperationException($"StartingHullName not found in '{settingsPath}'.");
+    }
+
+    public static OfficeKey OfficeKeyFor(ActorKey actor, CellKey cell)
+    {
+        return new OfficeKey(actor, $"office-{cell.Value}");
+    }
+
+    public ActorKey GetSideActor(int sideId)
+    {
+        if ((uint)sideId >= (uint)_sideCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sideId));
+        }
+
+        return _sideActors[sideId];
+    }
+
+    public PlaceKey? GetSideCapital(int sideId)
+    {
+        if ((uint)sideId >= (uint)_sideCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sideId));
+        }
+
+        return _sideCapitals[sideId];
+    }
+
+    public CellKey GetPlaceCell(PlaceKey place)
+    {
+        return _placeCells[place];
+    }
+
+    public ActorKey GetStationOwner(PlaceKey place)
+    {
+        return _stationOwners[place];
+    }
+
+    public IReadOnlyList<PlaceKey> GetAllPlaces()
+    {
+        return _stationEntities.Keys.ToArray();
+    }
+
+    public IReadOnlyList<PlaceKey> GetPlacesInCell(CellKey cell)
+    {
+        return _placesByCell.TryGetValue(cell, out List<PlaceKey> list) ? list : Array.Empty<PlaceKey>();
+    }
+
+    public CommodityKey ToNjordrCommodity(CultRecordKey recordKey)
+    {
+        return _commodityByRecord[recordKey].Key;
+    }
+
+    public int CountProductsStock(PlaceKey place, CommodityKey commodity)
+    {
+        OrbitalEntity station = _stationEntities[place];
+        CultRecordKey recKey = _commodityByNjordr[commodity].RecordKey;
+        return CountProductsStock(station, recKey);
+    }
+
+    public int CountTotalBayStock(PlaceKey place, CommodityKey commodity)
+    {
+        OrbitalEntity station = _stationEntities[place];
+        CultRecordKey recKey = _commodityByNjordr[commodity].RecordKey;
+        return CountStationStock(station, recKey);
+    }
+
+    public LocalAuthorityGate CreateInitialGate()
+    {
+        var registrations = new List<OfficeRegistration>(_sideCount * _contestedCells.Count);
+        for (int s = 0; s < _sideCount; s++)
+        {
+            ActorKey sideActor = _sideActors[s];
+            for (int c = 0; c < _contestedCells.Count; c++)
+            {
+                CellKey cell = _contestedCells[c];
+                OfficeKey office = OfficeKeyFor(sideActor, cell);
+                var delegated = new List<PlaceKey>();
+                if (_placesByCell.TryGetValue(cell, out List<PlaceKey> cellPlaces))
+                {
+                    for (int p = 0; p < cellPlaces.Count; p++)
+                    {
+                        PlaceKey place = cellPlaces[p];
+                        if (_stationOwners[place] == sideActor)
+                        {
+                            delegated.Add(place);
+                        }
+                    }
+                }
+
+                registrations.Add(new OfficeRegistration(
+                    office,
+                    cell,
+                    delegated,
+                    AllPermittedOrderKinds,
+                    isInstitutional: true,
+                    acceptsTransferredPlaces: true));
+            }
+        }
+
+        _gate = new LocalAuthorityGate(registrations, _placeCells, maxKnowledgeEntriesPerCell: 128);
+        return _gate;
+    }
+
+    public void AttachGate(LocalAuthorityGate gate)
+    {
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+    }
+
+    public WorldTickResult Step(
+        long tick,
+        FictionalMinutes now,
+        TickMinutes tickSpan,
+        ReadOnlyCollection<StrategicOrder> admittedOrders,
+        ulong tickSeed)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AetheriaNjordrWorld));
+        if (tickSpan != TickMinutes.OneMinute)
+        {
+            throw new ArgumentException($"AetheriaNjordrWorld requires 1m TickSpan, got {tickSpan}.", nameof(tickSpan));
+        }
+        if (tick <= 0L || now.Value != tick)
+        {
+            throw new ArgumentException($"Expected tick > 0 and now == tick ({tick}), got now={now.Value}.", nameof(now));
+        }
+        if (admittedOrders == null) throw new ArgumentNullException(nameof(admittedOrders));
+
+        _tickCount = tick;
+        _pendingContractSettlements.Clear();
+        _sameTickOwnershipFlipped.Clear();
+        _tickRecordOrdinals.Clear();
+
+        var tickSettledVolume = new Dictionary<PlaceCommodityKey, long>();
+        var factsOut = new List<StrategicRecord>();
+
+        // Phase 1: Execute O_{k-1} sorted admitted orders
+        for (int i = 0; i < admittedOrders.Count; i++)
+        {
+            StrategicOrder order = admittedOrders[i];
+            string commitPrefix = $"t{tick}-o{i}";
+            switch (order.Payload)
+            {
+                case PriceBandOrder priceBand:
+                    ExecutePriceBandOrder(commitPrefix, order, priceBand);
+                    break;
+
+                case HaulOrder haul:
+                    ExecuteHaulOrder(commitPrefix, order, haul);
+                    break;
+
+                case TradeOrder trade:
+                    ExecuteTradeOrder(commitPrefix, order, trade, tickSettledVolume);
+                    break;
+
+                case PostObligationOrder post:
+                    ExecutePostObligationOrder(commitPrefix, order, post);
+                    break;
+
+                case ContractSettlementOrder settle:
+                    ExecuteContractSettlementOrder(commitPrefix, now, order, settle, factsOut);
+                    break;
+
+                case TransferOwnershipOrder transfer:
+                    ExecuteTransferOwnershipOrder(commitPrefix, now, order, transfer, factsOut);
+                    break;
+
+                default:
+                    _unwiredOrderCounts.TryGetValue(order.Payload.Kind, out long count);
+                    _unwiredOrderCounts[order.Payload.Kind] = count + 1L;
+                    break;
+            }
+        }
+
+        // Phase 2: Snapshot stock, advance RegionClock(60s), commit net deltas
+        var beforeStock = SnapshotAllStationStock();
+        RegionClock.Advance(_galaxy, null, tick * RegionClock.Span);
+        var afterStock = SnapshotAllStationStock();
+
+        CommitNetSimulationDeltas(tick, beforeStock, afterStock);
+        ApplyOptionalGateFlow(tick, afterStock);
+
+        if (!_ledger.VerifyConservation())
+        {
+            throw new InvalidOperationException($"Ledger conservation failed at tick {tick}.");
+        }
+        VerifyBayLedgerParity(afterStock);
+        AccumulateWelfareRatios();
+
+        // Phase 3: Emit MarketReport and Shortage records
+        EmitPhase3Records(now, tickSettledVolume, factsOut);
+
+        factsOut.Sort((a, b) => a.Id.CompareTo(b.Id));
+        return new WorldTickResult(factsOut, ComputeWorldEconomyDigest());
+    }
+
+    public IReadOnlyList<CommitmentKey> DrainFulfilledObligations()
+    {
+        if (_openObligations.Count == 0)
+        {
+            return Array.Empty<CommitmentKey>();
+        }
+
+        var fulfilled = new List<CommitmentKey>();
+        foreach (KeyValuePair<CommitmentKey, TrackedObligation> kvp in _openObligations)
+        {
+            CommitmentKey key = kvp.Key;
+            TrackedObligation ob = kvp.Value;
+
+            if (_pendingContractSettlements.Contains(key))
+            {
+                continue;
+            }
+
+            if (_ledger.TryGetEscrow(key, out EscrowHold escrow) && escrow != null)
+            {
+                continue;
+            }
+
+            bool ready = !ob.Commodity.HasValue || _ledger.GetStock(ob.IssuingPlace, ob.Commodity.Value) >= ob.Quantity;
+            if (ready)
+            {
+                fulfilled.Add(key);
+            }
+        }
+
+        for (int i = 0; i < fulfilled.Count; i++)
+        {
+            _openObligations.Remove(fulfilled[i]);
+        }
+
+        return fulfilled;
+    }
+
+    public void RecordOrderAdmitted(int sideId)
+    {
+        _ordersAdmittedBySide[sideId]++;
+    }
+
+    public void RecordOrderDenied(int sideId)
+    {
+        _ordersDeniedBySide[sideId]++;
+    }
+
+    public void RecordTransferApplied(int sideId)
+    {
+        _transfersAppliedBySide[sideId]++;
+    }
+
+    public void SetDominator(int sideId)
+    {
+        _dominatorSide = sideId;
+    }
+
+    public bool CheckDomination(out int? winnerSide)
+    {
+        return CheckDomination(out winnerSide, out _);
+    }
+
+    public bool CheckDomination(out int? winnerSide, out byte reasonCode)
+    {
+        int contested = _contestedCells.Count;
+        if (contested <= 0 || _sideCount < 2)
+        {
+            winnerSide = null;
+            reasonCode = 0;
+            return false;
+        }
+
+        long requiredZones = (contested * (long)_dominationZoneBps + 9999L) / 10000L;
+
+        // Reason 1: >= 75% contested zones controlled with strict plurality
+        for (int s = 0; s < _sideCount; s++)
+        {
+            if (CountRivalCapitals(s) <= 0) continue;
+            int controlled = CountControlledContestedZones(s);
+            if (controlled >= requiredZones)
+            {
+                winnerSide = s;
+                reasonCode = 1;
+                return true;
+            }
+        }
+
+        // Reason 2: all rival genesis capitals owned
+        for (int s = 0; s < _sideCount; s++)
+        {
+            ActorKey sideActor = _sideActors[s];
+            int rivalCaps = 0;
+            int ownedRivalCaps = 0;
+            for (int other = 0; other < _sideCount; other++)
+            {
+                if (other == s) continue;
+                PlaceKey? cap = _sideCapitals[other];
+                if (!cap.HasValue) continue;
+                rivalCaps++;
+                if (_stationOwners[cap.Value] == sideActor)
+                {
+                    ownedRivalCaps++;
+                }
+            }
+
+            if (rivalCaps > 0 && ownedRivalCaps == rivalCaps)
+            {
+                winnerSide = s;
+                reasonCode = 2;
+                return true;
+            }
+        }
+
+        winnerSide = null;
+        reasonCode = 0;
+        return false;
+    }
+
+    public ulong ComputeWorldEconomyDigest()
+    {
+        NjordrDigest digest = NjordrDigest.Create("aetheria.njordr-world.v1");
+        digest.WriteInt64(_tickCount);
+        digest.WriteUInt64(_ledger.ComputeStateDigest());
+
+        digest.WriteInt32(_stationOwners.Count);
+        foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stationOwners)
+        {
+            kvp.Key.WriteTo(ref digest);
+            kvp.Value.WriteTo(ref digest);
+        }
+
+        digest.WriteInt32(_sideCount);
+        for (int s = 0; s < _sideCount; s++)
+        {
+            digest.WriteInt64(_industrialOutputBySide[s]);
+            digest.WriteDouble(_welfareSumBySide[s]);
+            digest.WriteInt64(_tradesSettledBySide[s]);
+            digest.WriteInt64(_haulsSettledBySide[s]);
+        }
+
+        digest.WriteInt32(_openObligations.Count);
+        foreach (CommitmentKey ck in _openObligations.Keys)
+        {
+            ck.WriteTo(ref digest);
+        }
+
+        return digest.Finish();
+    }
+
+    public IReadOnlyDictionary<string, double> GetSideMetrics(int sideId)
+    {
+        if ((uint)sideId >= (uint)_sideCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sideId));
+        }
+
+        ActorKey sideActor = _sideActors[sideId];
+        int contestedTotal = _contestedCells.Count;
+        int contestedControlled = CountControlledContestedZones(sideId);
+        double territoryRatio = (double)contestedControlled / Math.Max(1, contestedTotal);
+        double welfareRatio = _tickCount == 0L ? 1.0 : _welfareSumBySide[sideId] / _tickCount;
+        double industrialOutput = _industrialOutputBySide[sideId];
+
+        BigInteger stockValueBig = BigInteger.Zero;
+        int stationsOwned = 0;
+        foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stationOwners)
+        {
+            if (kvp.Value != sideActor) continue;
+            stationsOwned++;
+            PlaceKey place = kvp.Key;
+            if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> mkts))
+            {
+                foreach (CommodityKey c in mkts)
+                {
+                    long stock = _ledger.GetStock(place, c);
+                    if (stock > 0L)
+                    {
+                        stockValueBig += (BigInteger)stock * _commodityByNjordr[c].CatalogAnchorPrice;
+                    }
+                }
+            }
+        }
+
+        BigInteger treasuryBig = BigInteger.Zero;
+        for (int c = 0; c < _allCells.Count; c++)
+        {
+            long bal = _ledger.GetBalance(_allCells[c], sideActor, SolCurrency);
+            if (bal > 0L)
+            {
+                treasuryBig += bal;
+            }
+        }
+
+        double stockValue = (double)stockValueBig;
+        double treasury = (double)treasuryBig;
+        double capitalHeld = _sideCapitals[sideId].HasValue && _stationOwners[_sideCapitals[sideId]!.Value] == sideActor ? 1.0 : 0.0;
+        double dominationWin = _dominatorSide == sideId ? 1.0 : 0.0;
+
+        double economicPowerScore =
+            territoryRatio * 400.0 +
+            welfareRatio * 300.0 +
+            Math.Log10(1.0 + industrialOutput) * 150.0 +
+            Math.Log10(1.0 + stockValue + treasury) * 100.0 +
+            capitalHeld * 50.0;
+
+        return new Dictionary<string, double>(16, StringComparer.Ordinal)
+        {
+            ["economic_power_score"] = economicPowerScore,
+            ["territory_ratio"] = territoryRatio,
+            ["contested_zones_controlled"] = contestedControlled,
+            ["contested_zones_total"] = contestedTotal,
+            ["welfare_ratio"] = welfareRatio,
+            ["industrial_output"] = industrialOutput,
+            ["stock_value"] = stockValue,
+            ["treasury"] = treasury,
+            ["stations_owned"] = stationsOwned,
+            ["capital_held"] = capitalHeld,
+            ["orders_admitted"] = _ordersAdmittedBySide[sideId],
+            ["orders_denied"] = _ordersDeniedBySide[sideId],
+            ["trades_settled"] = _tradesSettledBySide[sideId],
+            ["hauls_settled"] = _haulsSettledBySide[sideId],
+            ["transfers_applied"] = _transfersAppliedBySide[sideId],
+            ["domination_win"] = dominationWin
+        };
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cache.Dispose();
+    }
+
+    private void InitializeGenesisLedger()
+    {
+        var ops = new List<LedgerOp>();
+
+        // Sol float per owning actor in each cell where that actor owns >= 1 station
+        for (int z = 0; z < _allCells.Count; z++)
+        {
+            CellKey cell = _allCells[z];
+            List<PlaceKey> places = _placesByCell[cell];
+            if (places.Count == 0) continue;
+
+            var cellOwners = new SortedSet<ActorKey>();
+            for (int p = 0; p < places.Count; p++)
+            {
+                cellOwners.Add(_stationOwners[places[p]]);
+            }
+
+            foreach (ActorKey owner in cellOwners)
+            {
+                ops.Add(new IssueFundsOp(cell, owner, SolCurrency, InitialCreditsPerCell, FundsFlowKind.Genesis, "genesis-float"));
+            }
+        }
+
+        // Genesis stock + MarketBandConfig for every (station, commodity) held, consumed, made, or HabitationData.Table
+        foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
+        {
+            PlaceKey place = kvp.Key;
+            OrbitalEntity station = kvp.Value;
+            ActorKey owner = _stationOwners[place];
+
+            IReadOnlyDictionary<CultRecordKey, int> holding = StationWants.Holding(station);
+            var configuredKeys = new SortedSet<CultRecordKey>(Comparer<CultRecordKey>.Create((a, b) => string.CompareOrdinal(a.Value, b.Value)));
+
+            foreach (CultRecordKey consumed in StationWants.Consumed(station))
+            {
+                if (_commodityByRecord.ContainsKey(consumed)) configuredKeys.Add(consumed);
+            }
+
+            foreach (CultRecordKey made in StationWants.Makes(station))
+            {
+                if (_commodityByRecord.ContainsKey(made)) configuredKeys.Add(made);
+            }
+
+            foreach (EquippedItem unit in station.Equipment)
+            {
+                if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) continue;
+                foreach (Behavior behavior in unit.Behaviors)
+                {
+                    if (behavior.Data is HabitationData hab)
+                    {
+                        foreach (HabitationRow row in hab.Table)
+                        {
+                            if (row.Commodity.IsSet() && _commodityByRecord.ContainsKey(row.Commodity.Key))
+                            {
+                                configuredKeys.Add(row.Commodity.Key);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int c = 0; c < _commodities.Count; c++)
+            {
+                CommodityEntry entry = _commodities[c];
+                long heldQty = CountStationStock(station, entry.RecordKey);
+                if (heldQty > 0L)
+                {
+                    ops.Add(new IssueStockOp(place, entry.Key, heldQty, StockFlowKind.Genesis, "genesis-stock"));
+                    configuredKeys.Add(entry.RecordKey);
+                }
+            }
+
+            var configuredForPlace = new SortedSet<CommodityKey>();
+            _configuredMarketsByPlace[place] = configuredForPlace;
+
+            foreach (CultRecordKey recKey in configuredKeys)
+            {
+                CommodityEntry entry = _commodityByRecord[recKey];
+                long anchor = entry.CatalogAnchorPrice;
+                long minPrice = Math.Max(1L, anchor / 2L);
+                long maxPrice = Math.Max(minPrice, anchor * 2L);
+                long targetStock = holding.TryGetValue(recKey, out int h) && h > 0 ? h : DefaultTargetStock;
+                targetStock = Math.Max(1L, targetStock);
+
+                ops.Add(new ConfigureMarketBandOp(
+                    place,
+                    entry.Key,
+                    owner,
+                    SolCurrency,
+                    anchor,
+                    PriceSpreadBps.Symmetric(DefaultSpreadBps),
+                    new PriceBand(minPrice, maxPrice, targetStock),
+                    "genesis-market"));
+                configuredForPlace.Add(entry.Key);
+            }
+        }
+
+        if (ops.Count > 0)
+        {
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit("genesis", ops));
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"Genesis ledger commit failed ({res.FailureReason}): {res.Detail}");
+            }
+        }
+    }
+
+    private void ExecutePriceBandOrder(string commitPrefix, StrategicOrder order, PriceBandOrder bandOrder)
+    {
+        if (!_stationOwners.TryGetValue(bandOrder.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!_ledger.TryGetMarketConfig(bandOrder.Place, bandOrder.Commodity, out _))
+        {
+            return;
+        }
+
+        _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+        {
+            new SetPriceBandOp(bandOrder.Place, bandOrder.Commodity, PriceBand.FromOrder(bandOrder), "order-price-band")
+        }));
+    }
+
+    private void ExecuteHaulOrder(string commitPrefix, StrategicOrder order, HaulOrder haul)
+    {
+        if (!haul.Commodity.HasValue || haul.Quantity <= 0L)
+        {
+            return;
+        }
+
+        if (!_stationOwners.TryGetValue(haul.Origin, out ActorKey originOwner) || originOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!_stationEntities.TryGetValue(haul.Origin, out OrbitalEntity originStation) ||
+            !_stationEntities.TryGetValue(haul.Destination, out OrbitalEntity destStation) ||
+            !_commodityByNjordr.TryGetValue(haul.Commodity.Value, out CommodityEntry entry))
+        {
+            return;
+        }
+
+        long prodAvail = CountProductsStock(originStation, entry.RecordKey);
+        long ledgerAvail = _ledger.GetStock(haul.Origin, haul.Commodity.Value);
+        long maxSend = Math.Min(haul.Quantity, Math.Min(prodAvail, ledgerAvail));
+        if (maxSend <= 0L)
+        {
+            return;
+        }
+
+        bool allowUnorderedProductsFallback = StationWants.Makes(destStation).Count == 0;
+        int requestedCap = (int)Math.Min(int.MaxValue, maxSend);
+        int fitQty = TryDeliverToLanding(destStation, entry, requestedCap, allowUnorderedProductsFallback, commit: false);
+        long moveQty = Math.Min(maxSend, fitQty);
+        if (moveQty <= 0L)
+        {
+            return;
+        }
+
+        LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+        {
+            new TransferStockOp(haul.Origin, haul.Destination, haul.Commodity.Value, moveQty, "haul")
+        }));
+
+        if (!commit.Succeeded)
+        {
+            return;
+        }
+
+        if (!TryTakeFromProductsBays(originStation, entry.RecordKey, (int)moveQty))
+        {
+            throw new InvalidOperationException($"Bay/Ledger divergence withdrawing {moveQty} of {entry.RecordKey} from {haul.Origin}.");
+        }
+
+        int delivered = TryDeliverToLanding(destStation, entry, (int)moveQty, allowUnorderedProductsFallback, commit: true);
+        if (delivered != (int)moveQty)
+        {
+            throw new InvalidOperationException($"Bay/Ledger divergence delivering {moveQty} of {entry.RecordKey} to {haul.Destination}: delivered {delivered}.");
+        }
+
+        if (_actorToSide.TryGetValue(order.Actor, out int sideId))
+        {
+            _haulsSettledBySide[sideId]++;
+        }
+    }
+
+    private void ExecuteTradeOrder(
+        string commitPrefix,
+        StrategicOrder order,
+        TradeOrder trade,
+        Dictionary<PlaceCommodityKey, long> tickSettledVolume)
+    {
+        if (!_stationOwners.TryGetValue(trade.Place, out ActorKey placeOwner) || placeOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!_stationEntities.TryGetValue(trade.Place, out OrbitalEntity placeStation) ||
+            !_commodityByNjordr.TryGetValue(trade.Commodity, out CommodityEntry entry))
+        {
+            return;
+        }
+
+        CellKey placeCell = _placeCells[trade.Place];
+        List<PlaceKey> peers = _placesByCell[placeCell];
+
+        PlaceKey bestPeer = default;
+        long bestPrice = trade.Side == TradeSide.Buy ? long.MaxValue : long.MinValue;
+        long bestFillQty = 0L;
+        bool found = false;
+
+        if (trade.Side == TradeSide.Buy)
+        {
+            long buyerSol = _ledger.GetBalance(placeCell, order.Actor, SolCurrency);
+
+            for (int i = 0; i < peers.Count; i++)
+            {
+                PlaceKey q = peers[i];
+                if (q == trade.Place) continue;
+                if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
+                if (qConfig.Operator == order.Actor) continue;
+                if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
+                if (qQuote.AskPrice > trade.LimitPrice) continue;
+
+                OrbitalEntity qStation = _stationEntities[q];
+                long qProd = CountProductsStock(qStation, entry.RecordKey);
+                long qLedger = _ledger.GetStock(q, trade.Commodity);
+                long qAvail = Math.Min(qProd, qLedger);
+                if (qAvail <= 0L) continue;
+
+                long affordCap = qQuote.AskPrice > 0L
+                    ? Math.Min(buyerSol / qQuote.AskPrice, long.MaxValue / qQuote.AskPrice)
+                    : trade.Quantity;
+                if (affordCap <= 0L) continue;
+
+                int wantCap = (int)Math.Min(int.MaxValue, Math.Min(trade.Quantity, Math.Min(qAvail, affordCap)));
+                if (wantCap <= 0) continue;
+
+                int fitQty = TryDeliverToLanding(placeStation, entry, wantCap, allowUnorderedProductsFallback: false, commit: false);
+                if (fitQty <= 0) continue;
+
+                long fillQty = Math.Min(wantCap, fitQty);
+                if (!found || qQuote.AskPrice < bestPrice || (qQuote.AskPrice == bestPrice && q.CompareTo(bestPeer) < 0))
+                {
+                    found = true;
+                    bestPeer = q;
+                    bestPrice = qQuote.AskPrice;
+                    bestFillQty = fillQty;
+                }
+            }
+        }
+        else
+        {
+            long srcProd = CountProductsStock(placeStation, entry.RecordKey);
+            long srcLedger = _ledger.GetStock(trade.Place, trade.Commodity);
+            long srcAvail = Math.Min(srcProd, srcLedger);
+            if (srcAvail <= 0L)
+            {
+                return;
+            }
+
+            for (int i = 0; i < peers.Count; i++)
+            {
+                PlaceKey q = peers[i];
+                if (q == trade.Place) continue;
+                if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
+                if (qConfig.Operator == order.Actor) continue;
+                if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
+                if (qQuote.BidPrice < trade.LimitPrice) continue;
+
+                long qOwnerSol = _ledger.GetBalance(placeCell, qConfig.Operator, SolCurrency);
+                long affordCap = qQuote.BidPrice > 0L
+                    ? Math.Min(qOwnerSol / qQuote.BidPrice, long.MaxValue / qQuote.BidPrice)
+                    : trade.Quantity;
+                if (affordCap <= 0L) continue;
+
+                int wantCap = (int)Math.Min(int.MaxValue, Math.Min(trade.Quantity, Math.Min(srcAvail, affordCap)));
+                if (wantCap <= 0) continue;
+
+                OrbitalEntity qStation = _stationEntities[q];
+                int fitQty = TryDeliverToLanding(qStation, entry, wantCap, allowUnorderedProductsFallback: false, commit: false);
+                if (fitQty <= 0) continue;
+
+                long fillQty = Math.Min(wantCap, fitQty);
+                if (!found || qQuote.BidPrice > bestPrice || (qQuote.BidPrice == bestPrice && q.CompareTo(bestPeer) < 0))
+                {
+                    found = true;
+                    bestPeer = q;
+                    bestPrice = qQuote.BidPrice;
+                    bestFillQty = fillQty;
+                }
+            }
+        }
+
+        if (!found || bestFillQty <= 0L)
+        {
+            return;
+        }
+
+        LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+        {
+            new SettleBandTradeOp(
+                bestPeer,
+                order.Actor,
+                trade.Place,
+                trade.Side,
+                trade.Commodity,
+                bestFillQty,
+                trade.LimitPrice,
+                "peer-trade")
+        }));
+
+        if (!commit.Succeeded)
+        {
+            return;
+        }
+
+        OrbitalEntity srcEntity = trade.Side == TradeSide.Buy ? _stationEntities[bestPeer] : placeStation;
+        OrbitalEntity dstEntity = trade.Side == TradeSide.Buy ? placeStation : _stationEntities[bestPeer];
+
+        if (!TryTakeFromProductsBays(srcEntity, entry.RecordKey, (int)bestFillQty))
+        {
+            throw new InvalidOperationException($"Bay/Ledger divergence withdrawing {bestFillQty} of {entry.RecordKey} for trade.");
+        }
+
+        int delivered = TryDeliverToLanding(dstEntity, entry, (int)bestFillQty, allowUnorderedProductsFallback: false, commit: true);
+        if (delivered != (int)bestFillQty)
+        {
+            throw new InvalidOperationException($"Bay/Ledger divergence delivering {bestFillQty} of {entry.RecordKey} for trade: delivered {delivered}.");
+        }
+
+        var pc = new PlaceCommodityKey(bestPeer, trade.Commodity);
+        tickSettledVolume.TryGetValue(pc, out long prevVol);
+        tickSettledVolume[pc] = prevVol + bestFillQty;
+
+        if (_actorToSide.TryGetValue(order.Actor, out int sideId))
+        {
+            _tradesSettledBySide[sideId]++;
+        }
+    }
+
+    private void ExecutePostObligationOrder(string commitPrefix, StrategicOrder order, PostObligationOrder post)
+    {
+        if (post.EscrowReward > 0L && post.EscrowCell.HasValue)
+        {
+            long balance = _ledger.GetBalance(post.EscrowCell.Value, order.Actor, SolCurrency);
+            if (balance >= post.EscrowReward)
+            {
+                _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+                {
+                    new LockEscrowOp(order.Commitment, post.EscrowCell.Value, order.Actor, SolCurrency, post.EscrowReward, "lock-escrow")
+                }));
+            }
+        }
+
+        _openObligations[order.Commitment] = new TrackedObligation(order.Commitment, post.IssuingPlace, post.Commodity, post.Quantity);
+    }
+
+    private void ExecuteContractSettlementOrder(
+        string commitPrefix,
+        FictionalMinutes now,
+        StrategicOrder order,
+        ContractSettlementOrder settle,
+        List<StrategicRecord> factsOut)
+    {
+        _pendingContractSettlements.Add(order.Commitment);
+        CellKey placeCell = _placeCells[settle.Place];
+
+        if (!_ledger.TryGetEscrow(order.Commitment, out EscrowHold escrow) || escrow == null)
+        {
+            factsOut.Add(CreateOriginRecord(
+                settle.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: true, "no-escrow-settled")));
+            return;
+        }
+
+        if (settle.PaidAmount > 0L && !settle.SettledBy.HasValue)
+        {
+            factsOut.Add(CreateOriginRecord(
+                settle.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "missing-party-actor")));
+            return;
+        }
+
+        LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+        {
+            new SettleEscrowOp(order.Commitment, settle.SettledBy, settle.PaidAmount, "contract-settlement")
+        }));
+
+        if (commit.Succeeded)
+        {
+            _openObligations.Remove(order.Commitment);
+            factsOut.Add(CreateOriginRecord(
+                settle.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, settle.PaidAmount, succeeded: true, "escrow-settled")));
+        }
+        else
+        {
+            factsOut.Add(CreateOriginRecord(
+                settle.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "escrow-settle-failed")));
+        }
+    }
+
+    private void ExecuteTransferOwnershipOrder(
+        string commitPrefix,
+        FictionalMinutes now,
+        StrategicOrder order,
+        TransferOwnershipOrder transfer,
+        List<StrategicRecord> factsOut)
+    {
+        if (_sameTickOwnershipFlipped.Contains(transfer.Place))
+        {
+            return;
+        }
+
+        if (!_stationOwners.TryGetValue(transfer.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (transfer.NewOwner == order.Actor)
+        {
+            return;
+        }
+
+        if (!_actorToFaction.TryGetValue(transfer.NewOwner, out Faction targetFaction))
+        {
+            return;
+        }
+
+        CellKey placeCell = _placeCells[transfer.Place];
+
+        if (transfer.ReceivingOffice.HasValue)
+        {
+            if (_gate == null ||
+                !_gate.TryGetOffice(transfer.ReceivingOffice.Value, out OfficeRegistration reg) ||
+                reg == null ||
+                reg.Cell != placeCell ||
+                reg.Office.Institution != transfer.NewOwner)
+            {
+                return;
+            }
+        }
+
+        if (_configuredMarketsByPlace.TryGetValue(transfer.Place, out SortedSet<CommodityKey> configured) && configured.Count > 0)
+        {
+            var ops = new List<LedgerOp>(configured.Count);
+            foreach (CommodityKey commodity in configured)
+            {
+                if (_ledger.TryGetMarketConfig(transfer.Place, commodity, out MarketBandConfig existing) && existing != null)
+                {
+                    ops.Add(new ConfigureMarketBandOp(
+                        transfer.Place,
+                        commodity,
+                        transfer.NewOwner,
+                        existing.Currency,
+                        existing.CatalogAnchorPrice,
+                        existing.Spread,
+                        existing.Band,
+                        "transfer-operator"));
+                }
+            }
+
+            if (ops.Count > 0)
+            {
+                LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, ops));
+                if (!commit.Succeeded)
+                {
+                    return;
+                }
+            }
+        }
+
+        _stationOwners[transfer.Place] = transfer.NewOwner;
+        _stationEntities[transfer.Place].Faction = targetFaction;
+        _sameTickOwnershipFlipped.Add(transfer.Place);
+
+        factsOut.Add(CreateOriginRecord(
+            transfer.Place,
+            now,
+            currentOwner,
+            placeCell,
+            new OwnershipChangedRecord(transfer.Place, currentOwner, transfer.NewOwner, order.Id)));
+    }
+
+    private SortedDictionary<PlaceCommodityKey, long> SnapshotAllStationStock()
+    {
+        var snapshot = new SortedDictionary<PlaceCommodityKey, long>();
+        foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
+        {
+            PlaceKey place = kvp.Key;
+            OrbitalEntity station = kvp.Value;
+
+            for (int b = 0; b < station.CargoBays.Count; b++)
+            {
+                foreach (KeyValuePair<CultRecordKey, List<ItemInstance>> itemKvp in station.CargoBays[b].ItemsOfType)
+                {
+                    if (!_commodityByRecord.TryGetValue(itemKvp.Key, out CommodityEntry entry)) continue;
+                    int qty = 0;
+                    List<ItemInstance> items = itemKvp.Value;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        qty += items[i] is ICommodityStack stack ? stack.Quantity : 1;
+                    }
+                    if (qty > 0)
+                    {
+                        var pc = new PlaceCommodityKey(place, entry.Key);
+                        snapshot.TryGetValue(pc, out long cur);
+                        snapshot[pc] = cur + qty;
+                    }
+                }
+            }
+        }
+
+        return snapshot;
+    }
+
+    private void CommitNetSimulationDeltas(
+        long tick,
+        SortedDictionary<PlaceCommodityKey, long> before,
+        SortedDictionary<PlaceCommodityKey, long> after)
+    {
+        var keys = new SortedSet<PlaceCommodityKey>();
+        foreach (PlaceCommodityKey k in before.Keys) keys.Add(k);
+        foreach (PlaceCommodityKey k in after.Keys) keys.Add(k);
+
+        var ops = new List<LedgerOp>();
+        foreach (PlaceCommodityKey pc in keys)
+        {
+            before.TryGetValue(pc, out long prevQty);
+            after.TryGetValue(pc, out long nextQty);
+            long delta = nextQty - prevQty;
+            if (delta == 0L) continue;
+
+            if (delta > 0L)
+            {
+                if (!_ledger.TryGetMarketConfig(pc.Place, pc.Commodity, out _))
+                {
+                    CommodityEntry entry = _commodityByNjordr[pc.Commodity];
+                    long anchor = entry.CatalogAnchorPrice;
+                    long minPrice = Math.Max(1L, anchor / 2L);
+                    long maxPrice = Math.Max(minPrice, anchor * 2L);
+                    ops.Add(new ConfigureMarketBandOp(
+                        pc.Place,
+                        pc.Commodity,
+                        _stationOwners[pc.Place],
+                        SolCurrency,
+                        anchor,
+                        PriceSpreadBps.Symmetric(DefaultSpreadBps),
+                        new PriceBand(minPrice, maxPrice, DefaultTargetStock),
+                        "sim-market-init"));
+                    _configuredMarketsByPlace[pc.Place].Add(pc.Commodity);
+                }
+
+                ops.Add(new IssueStockOp(pc.Place, pc.Commodity, delta, StockFlowKind.ProductionOutput, "sim-output"));
+
+                if (_actorToSide.TryGetValue(_stationOwners[pc.Place], out int sideId))
+                {
+                    _industrialOutputBySide[sideId] += delta;
+                }
+            }
+            else
+            {
+                ops.Add(new ConsumeStockOp(pc.Place, pc.Commodity, -delta, StockSinkKind.ProductionInput, "sim-input"));
+            }
+        }
+
+        if (ops.Count > 0)
+        {
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit($"t{tick}-sim", ops));
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"Tick {tick} sim delta commit failed ({res.FailureReason}): {res.Detail}");
+            }
+        }
+    }
+
+    private void ApplyOptionalGateFlow(long tick, SortedDictionary<PlaceCommodityKey, long> afterStock)
+    {
+        if (!_gateConfig.Enabled || _gateConfig.MaxUnitsPerTick <= 0L)
+        {
+            return;
+        }
+
+        long remaining = _gateConfig.MaxUnitsPerTick;
+        var ops = new List<LedgerOp>();
+        var physicalUpdates = new List<(OrbitalEntity Station, CommodityEntry Entry, int Quantity, bool IsExport)>();
+
+        foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
+        {
+            if (remaining <= 0L) break;
+            PlaceKey place = kvp.Key;
+            OrbitalEntity station = _stationEntities[place];
+            CellKey cell = _placeCells[place];
+            ActorKey owner = _stationOwners[place];
+
+            foreach (CommodityKey commodity in kvp.Value)
+            {
+                if (remaining <= 0L) break;
+                if (!_ledger.TryGetMarketConfig(place, commodity, out MarketBandConfig cfg) || cfg == null) continue;
+                if (!_ledger.TryQuoteBand(place, commodity, out PriceQuote quote)) continue;
+
+                long stock = _ledger.GetStock(place, commodity);
+                CommodityEntry entry = _commodityByNjordr[commodity];
+
+                if (stock < cfg.Band.TargetStock)
+                {
+                    long deficit = Math.Min(remaining, cfg.Band.TargetStock - stock);
+                    long ownerSol = _ledger.GetBalance(cell, owner, SolCurrency);
+                    long afford = quote.BidPrice > 0L ? Math.Min(deficit, ownerSol / quote.BidPrice) : deficit;
+                    if (afford > 0L)
+                    {
+                        int fit = TryDeliverToLanding(station, entry, (int)Math.Min(int.MaxValue, afford), allowUnorderedProductsFallback: false, commit: false);
+                        if (fit > 0)
+                        {
+                            ops.Add(new SettleBandTradeOp(place, null, null, TradeSide.Sell, commodity, fit, quote.BidPrice, "gate-import"));
+                            physicalUpdates.Add((station, entry, fit, false));
+                            remaining -= fit;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ops.Count > 0)
+        {
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit($"t{tick}-gate", ops));
+            if (res.Succeeded)
+            {
+                for (int i = 0; i < physicalUpdates.Count; i++)
+                {
+                    var upd = physicalUpdates[i];
+                    if (upd.IsExport)
+                    {
+                        TryTakeFromProductsBays(upd.Station, upd.Entry.RecordKey, upd.Quantity);
+                    }
+                    else
+                    {
+                        TryDeliverToLanding(upd.Station, upd.Entry, upd.Quantity, allowUnorderedProductsFallback: false, commit: true);
+                    }
+
+                    var pc = new PlaceCommodityKey(
+                        _stationEntities.First(kv => ReferenceEquals(kv.Value, upd.Station)).Key,
+                        upd.Entry.Key);
+                    afterStock.TryGetValue(pc, out long prev);
+                    afterStock[pc] = upd.IsExport ? prev - upd.Quantity : prev + upd.Quantity;
+                }
+            }
+        }
+    }
+
+    private void AccumulateWelfareRatios()
+    {
+        var nonStalled = new int[_sideCount];
+        var total = new int[_sideCount];
+
+        foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stationOwners)
+        {
+            if (!_actorToSide.TryGetValue(kvp.Value, out int sideId)) continue;
+            OrbitalEntity station = _stationEntities[kvp.Key];
+
+            foreach (EquippedItem unit in station.Equipment)
+            {
+                foreach (Behavior behavior in unit.Behaviors)
+                {
+                    if (behavior is Facility facility)
+                    {
+                        total[sideId]++;
+                        if (facility.Stall != Stall.Inputs && facility.Stall != Stall.Room)
+                        {
+                            nonStalled[sideId]++;
+                        }
+                    }
+                    else if (behavior is Habitation habitation)
+                    {
+                        total[sideId]++;
+                        if (habitation.Shortfall.Count == 0)
+                        {
+                            nonStalled[sideId]++;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int s = 0; s < _sideCount; s++)
+        {
+            double ratio = total[s] == 0 ? 1.0 : (double)nonStalled[s] / total[s];
+            _welfareSumBySide[s] += ratio;
+        }
+    }
+
+    private void EmitPhase3Records(
+        FictionalMinutes now,
+        Dictionary<PlaceCommodityKey, long> tickSettledVolume,
+        List<StrategicRecord> factsOut)
+    {
+        foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
+        {
+            PlaceKey place = kvp.Key;
+            CellKey cell = _placeCells[place];
+            ActorKey owner = _stationOwners[place];
+            OrbitalEntity station = _stationEntities[place];
+
+            foreach (CommodityKey commodity in kvp.Value)
+            {
+                if (_ledger.TryQuoteBand(place, commodity, out PriceQuote quote))
+                {
+                    tickSettledVolume.TryGetValue(new PlaceCommodityKey(place, commodity), out long settledVol);
+                    factsOut.Add(CreateOriginRecord(
+                        place,
+                        now,
+                        owner,
+                        cell,
+                        new MarketReportRecord(commodity, quote.CommittedStock, quote.BidPrice, quote.AskPrice, settledVol)));
+                }
+            }
+
+            EmitStationShortages(place, cell, owner, station, now, factsOut);
+        }
+    }
+
+    private void EmitStationShortages(
+        PlaceKey place,
+        CellKey cell,
+        ActorKey owner,
+        OrbitalEntity station,
+        FictionalMinutes now,
+        List<StrategicRecord> factsOut)
+    {
+        var facilityShortages = new SortedDictionary<CommodityKey, (int SlotOrdinal, long MissingUnits)>();
+        var habShortages = new SortedDictionary<CommodityKey, long>();
+
+        int facilityOrdinal = 0;
+        foreach (EquippedItem unit in station.Equipment)
+        {
+            foreach (Behavior behavior in unit.Behaviors)
+            {
+                if (behavior is Facility facility)
+                {
+                    if (facility.Stall == Stall.Inputs)
+                    {
+                        IReadOnlyList<RecipeData> runList = Tooling.RunList(station, unit.EquippableItem);
+                        for (int r = 0; r < runList.Count; r++)
+                        {
+                            RecipeData recipe = runList[r];
+                            Dictionary<CultRecordKey, int> cycleNeeds = ComputeRecipeCycleNeeds(recipe);
+                            IReadOnlyList<CultRecordKey> draws = Production.Draws(_cache, recipe);
+                            for (int d = 0; d < draws.Count; d++)
+                            {
+                                CultRecordKey drawKey = draws[d];
+                                if (!_commodityByRecord.TryGetValue(drawKey, out CommodityEntry entry)) continue;
+
+                                long stock = _ledger.GetStock(place, entry.Key);
+                                long target = _ledger.TryGetMarketConfig(place, entry.Key, out MarketBandConfig cfg) && cfg != null
+                                    ? cfg.Band.TargetStock
+                                    : DefaultTargetStock;
+                                long cycleNeed = cycleNeeds.TryGetValue(drawKey, out int cn) ? cn : 1;
+                                long threshold = Math.Max(cycleNeed, target);
+                                if (stock < threshold)
+                                {
+                                    long missing = threshold - stock;
+                                    if (!facilityShortages.TryGetValue(entry.Key, out var existing) ||
+                                        missing > existing.MissingUnits ||
+                                        (missing == existing.MissingUnits && facilityOrdinal < existing.SlotOrdinal))
+                                    {
+                                        facilityShortages[entry.Key] = (facilityOrdinal, missing);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    facilityOrdinal++;
+                }
+                else if (behavior is Habitation habitation && habitation.Shortfall.Count > 0)
+                {
+                    for (int i = 0; i < habitation.Shortfall.Count; i++)
+                    {
+                        CultRecordKey shortKey = habitation.Shortfall[i];
+                        if (!_commodityByRecord.TryGetValue(shortKey, out CommodityEntry entry)) continue;
+                        if (facilityShortages.ContainsKey(entry.Key) || habShortages.ContainsKey(entry.Key)) continue;
+
+                        long stock = _ledger.GetStock(place, entry.Key);
+                        long target = _ledger.TryGetMarketConfig(place, entry.Key, out MarketBandConfig cfg) && cfg != null
+                            ? cfg.Band.TargetStock
+                            : DefaultTargetStock;
+                        long missing = Math.Max(1L, target - stock);
+                        habShortages[entry.Key] = missing;
+                    }
+                }
+            }
+        }
+
+        foreach (KeyValuePair<CommodityKey, (int SlotOrdinal, long MissingUnits)> kvp in facilityShortages)
+        {
+            factsOut.Add(CreateOriginRecord(
+                place,
+                now,
+                owner,
+                cell,
+                new ShortageRecord(kvp.Key, kvp.Value.SlotOrdinal, kvp.Value.MissingUnits, "facility-inputs")));
+        }
+
+        foreach (KeyValuePair<CommodityKey, long> kvp in habShortages)
+        {
+            factsOut.Add(CreateOriginRecord(
+                place,
+                now,
+                owner,
+                cell,
+                new ShortageRecord(kvp.Key, null, kvp.Value, "habitation-shortfall")));
+        }
+    }
+
+    private Dictionary<CultRecordKey, int> ComputeRecipeCycleNeeds(RecipeData recipe)
+    {
+        var needs = new Dictionary<CultRecordKey, int>();
+
+        foreach (CommodityCount input in recipe.Inputs)
+        {
+            needs.TryGetValue(input.Commodity.Key, out int cur);
+            needs[input.Commodity.Key] = cur + input.Count;
+        }
+
+        foreach (CommodityCount upkeep in recipe.Upkeep)
+        {
+            needs.TryGetValue(upkeep.Commodity.Key, out int cur);
+            needs[upkeep.Commodity.Key] = cur + upkeep.Count;
+        }
+
+        foreach (ItemRole role in Recipes.RoleInputsOf(_cache, recipe))
+        {
+            foreach (CultRecordKey filler in Recipes.Fillers(_cache, role.Name))
+            {
+                needs.TryGetValue(filler, out int cur);
+                needs[filler] = Math.Max(cur, role.Count);
+            }
+        }
+
+        return needs;
+    }
+
+    private StrategicRecord CreateOriginRecord(
+        PlaceKey issuerPlace,
+        FictionalMinutes now,
+        ActorKey issuerActor,
+        CellKey originCell,
+        StrategicRecordPayload payload)
+    {
+        _tickRecordOrdinals.TryGetValue(issuerPlace, out uint ordinal);
+        _tickRecordOrdinals[issuerPlace] = ordinal + 1u;
+
+        return StrategicRecord.CreateOrigin(
+            new RecordId(issuerPlace, now, ordinal),
+            issuerActor,
+            originCell,
+            1.0,
+            KnowledgeSource.Witnessed(),
+            payload);
+    }
+
+    private void VerifyBayLedgerParity(SortedDictionary<PlaceCommodityKey, long> currentStock = null)
+    {
+        if (currentStock == null)
+        {
+            currentStock = SnapshotAllStationStock();
+        }
+
+        foreach (KeyValuePair<PlaceCommodityKey, long> kvp in currentStock)
+        {
+            long ledgerHeld = _ledger.GetStock(kvp.Key.Place, kvp.Key.Commodity);
+            if (kvp.Value != ledgerHeld)
+            {
+                throw new InvalidOperationException(
+                    $"Bay/Ledger parity violation at ({kvp.Key.Place}, {kvp.Key.Commodity}) on tick {_tickCount}: EntityHold.Held={kvp.Value}, Ledger.GetStock={ledgerHeld}.");
+            }
+        }
+
+        foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
+        {
+            PlaceKey place = kvp.Key;
+            foreach (CommodityKey commodity in kvp.Value)
+            {
+                var pc = new PlaceCommodityKey(place, commodity);
+                currentStock.TryGetValue(pc, out long bayHeld);
+                long ledgerHeld = _ledger.GetStock(place, commodity);
+                if (bayHeld != ledgerHeld)
+                {
+                    throw new InvalidOperationException(
+                        $"Bay/Ledger parity violation at ({place}, {commodity}) on tick {_tickCount}: EntityHold.Held={bayHeld}, Ledger.GetStock={ledgerHeld}.");
+                }
+            }
+        }
+    }
+
+    private int CountControlledContestedZones(int sideId)
+    {
+        int controlled = 0;
+        var counts = new int[_sideCount];
+
+        for (int z = 0; z < _contestedCells.Count; z++)
+        {
+            Array.Clear(counts, 0, counts.Length);
+            List<PlaceKey> places = _placesByCell[_contestedCells[z]];
+            for (int p = 0; p < places.Count; p++)
+            {
+                if (_actorToSide.TryGetValue(_stationOwners[places[p]], out int ownerSide))
+                {
+                    counts[ownerSide]++;
+                }
+            }
+
+            int mine = counts[sideId];
+            if (mine <= 0) continue;
+
+            bool strictPlurality = true;
+            for (int other = 0; other < _sideCount; other++)
+            {
+                if (other != sideId && counts[other] >= mine)
+                {
+                    strictPlurality = false;
+                    break;
+                }
+            }
+
+            if (strictPlurality)
+            {
+                controlled++;
+            }
+        }
+
+        return controlled;
+    }
+
+    private int CountRivalCapitals(int candidateSide)
+    {
+        int count = 0;
+        for (int s = 0; s < _sideCount; s++)
+        {
+            if (s != candidateSide && _sideCapitals[s].HasValue)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int CountStationFacilities(OrbitalEntity station)
+    {
+        int count = 0;
+        foreach (EquippedItem unit in station.Equipment)
+        {
+            if (StationKinds.IsRecipeFacility(station.ItemManager.GetData(unit.EquippableItem)))
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int CompareCapitalRank((int FacilityCount, int NegZone, int NegEntity) a, (int FacilityCount, int NegZone, int NegEntity) b)
+    {
+        int cmp = a.FacilityCount.CompareTo(b.FacilityCount);
+        if (cmp != 0) return cmp;
+        cmp = a.NegZone.CompareTo(b.NegZone);
+        if (cmp != 0) return cmp;
+        return a.NegEntity.CompareTo(b.NegEntity);
+    }
+
+    private static int CountStationStock(Entity station, CultRecordKey commodityKey)
+    {
+        int total = 0;
+        for (int i = 0; i < station.CargoBays.Count; i++)
+        {
+            total += station.CargoBays[i].Count(commodityKey);
+        }
+        return total;
+    }
+
+    private static int CountProductsStock(Entity station, CultRecordKey commodityKey)
+    {
+        int total = 0;
+        foreach (EquippedCargoBay bay in StationWants.RoleBays(station, BayRole.Products))
+        {
+            total += bay.Count(commodityKey);
+        }
+        return total;
+    }
+
+    private static bool TryTakeFromProductsBays(Entity origin, CultRecordKey commodityKey, int quantity)
+    {
+        if (quantity <= 0) return true;
+
+        var taken = new List<(EquippedCargoBay Bay, ItemInstance Part, int2 Origin)>();
+        int left = quantity;
+
+        foreach (EquippedCargoBay bay in StationWants.RoleBays(origin, BayRole.Products))
+        {
+            if (left == 0) break;
+
+            var stacks = new List<ItemInstance>();
+            foreach (var cell in bay.Data.InteriorShape.Coordinates)
+            {
+                ItemInstance held = bay.Occupancy[cell.x, cell.y];
+                if (held is ICommodityStack && held.Data.Key.Equals(commodityKey) && !stacks.Contains(held))
+                {
+                    stacks.Add(held);
+                }
+            }
+
+            for (int i = 0; i < stacks.Count && left > 0; i++)
+            {
+                ItemInstance stack = stacks[i];
+                int2 orig = bay.Cargo[stack];
+                int takeQty = Math.Min(left, ((ICommodityStack)stack).Quantity);
+                ItemInstance part = bay.Remove(stack, takeQty);
+                taken.Add((bay, part, orig));
+                left -= ((ICommodityStack)part).Quantity;
+            }
+        }
+
+        if (left == 0)
+        {
+            return true;
+        }
+
+        for (int i = taken.Count - 1; i >= 0; i--)
+        {
+            taken[i].Bay.TryStore(taken[i].Part, taken[i].Origin);
+        }
+
+        return false;
+    }
+
+    internal static int TryDeliverToLanding(
+        Entity dest,
+        SimpleCommodityData data,
+        CultRecordKey recordKey,
+        int requestedQty,
+        bool allowUnorderedProductsFallback,
+        bool commit)
+    {
+        return TryDeliverToLanding(dest, new CommodityEntry(recordKey, default, data, 1L), requestedQty, allowUnorderedProductsFallback, commit);
+    }
+
+    private static int TryDeliverToLanding(
+        Entity dest,
+        CommodityEntry entry,
+        int requestedQty,
+        bool allowUnorderedProductsFallback,
+        bool commit)
+    {
+        if (requestedQty <= 0) return 0;
+
+        var landings = StationWants.Landing(dest, entry.RecordKey)
+            .Where(l => l.Bays.Count > 0 && l.Room > 0)
+            .OrderBy(l => l.Bays[0].Data.Role == BayRole.Products ? 0 : 1)
+            .ThenBy(l => (int)l.Bays[0].Data.Role)
+            .ToList();
+
+        if (landings.Count == 0 && allowUnorderedProductsFallback)
+        {
+            EquippedCargoBay[] prodBays = StationWants.RoleBays(dest, BayRole.Products).ToArray();
+            if (prodBays.Length > 0)
+            {
+                landings.Add((prodBays, int.MaxValue));
+            }
+        }
+
+        if (landings.Count == 0) return 0;
+
+        var allBays = new List<EquippedCargoBay>();
+        for (int i = 0; i < landings.Count; i++)
+        {
+            for (int b = 0; b < landings[i].Bays.Count; b++)
+            {
+                if (!allBays.Contains(landings[i].Bays[b]))
+                {
+                    allBays.Add(landings[i].Bays[b]);
+                }
+            }
+        }
+
+        Dictionary<EquippedCargoBay, Dictionary<ItemInstance, int>> snapshot = commit
+            ? null
+            : SnapshotBayCommodity(allBays, entry.RecordKey);
+
+        int maxStack = Math.Max(1, entry.Data.MaxStack);
+        int remaining = requestedQty;
+        int totalStored = 0;
+
+        for (int l = 0; l < landings.Count && remaining > 0; l++)
+        {
+            IReadOnlyList<EquippedCargoBay> bays = landings[l].Bays;
+            int landingCap = Math.Min(remaining, landings[l].Room);
+            int landingLeft = landingCap;
+
+            while (landingLeft > 0)
+            {
+                int attempt = Math.Min(landingLeft, maxStack);
+                var preAttemptSnap = SnapshotBayCommodity(bays, entry.RecordKey);
+                if (TryStoreChunkAcrossBays(bays, entry.RecordKey, attempt))
+                {
+                    totalStored += attempt;
+                    landingLeft -= attempt;
+                    remaining -= attempt;
+                    continue;
+                }
+
+                // TryStoreStack can partially fill existing stacks before returning false: restore pre-attempt state first.
+                RestoreBayCommodity(preAttemptSnap, entry.RecordKey);
+
+                int maxProbe = attempt - 1;
+                if (maxProbe > 0)
+                {
+                    int lo = 1;
+                    int hi = maxProbe;
+                    int bestRem = 0;
+
+                    while (lo <= hi)
+                    {
+                        int mid = lo + (hi - lo) / 2;
+                        if (TryStoreChunkAcrossBays(bays, entry.RecordKey, mid))
+                        {
+                            bestRem = mid;
+                            lo = mid + 1;
+                        }
+                        else
+                        {
+                            hi = mid - 1;
+                        }
+
+                        RestoreBayCommodity(preAttemptSnap, entry.RecordKey);
+                    }
+
+                    if (bestRem > 0)
+                    {
+                        TryStoreChunkAcrossBays(bays, entry.RecordKey, bestRem);
+                        totalStored += bestRem;
+                        landingLeft -= bestRem;
+                        remaining -= bestRem;
+                    }
+                }
+
+                break;
+            }
+        }
+
+        if (!commit)
+        {
+            RestoreBayCommodity(snapshot!, entry.RecordKey);
+        }
+
+        return totalStored;
+    }
+
+    private static bool TryStoreChunkAcrossBays(IReadOnlyList<EquippedCargoBay> bays, CultRecordKey recordKey, int qty)
+    {
+        for (int b = 0; b < bays.Count; b++)
+        {
+            EquippedCargoBay bay = bays[b];
+            var baySnap = SnapshotBayCommodity(new[] { bay }, recordKey);
+            var part = new SimpleCommodity
+            {
+                Data = new CultRecordRef<ItemData>(recordKey),
+                Quantity = qty
+            };
+            if (bay.TryStore(part))
+            {
+                return true;
+            }
+
+            RestoreBayCommodity(baySnap, recordKey);
+        }
+
+        return false;
+    }
+
+    private static Dictionary<EquippedCargoBay, Dictionary<ItemInstance, int>> SnapshotBayCommodity(
+        IReadOnlyList<EquippedCargoBay> bays,
+        CultRecordKey recordKey)
+    {
+        var result = new Dictionary<EquippedCargoBay, Dictionary<ItemInstance, int>>(bays.Count);
+        for (int b = 0; b < bays.Count; b++)
+        {
+            EquippedCargoBay bay = bays[b];
+            var map = new Dictionary<ItemInstance, int>();
+            foreach (KeyValuePair<ItemInstance, int2> kvp in bay.Cargo)
+            {
+                if (kvp.Key is ICommodityStack stack && kvp.Key.Data.Key.Equals(recordKey))
+                {
+                    map[kvp.Key] = stack.Quantity;
+                }
+            }
+            result[bay] = map;
+        }
+        return result;
+    }
+
+    private static void RestoreBayCommodity(
+        Dictionary<EquippedCargoBay, Dictionary<ItemInstance, int>> snapshot,
+        CultRecordKey recordKey)
+    {
+        foreach (KeyValuePair<EquippedCargoBay, Dictionary<ItemInstance, int>> kvp in snapshot)
+        {
+            EquippedCargoBay bay = kvp.Key;
+            Dictionary<ItemInstance, int> saved = kvp.Value;
+            var currentItems = bay.Cargo.Keys.Where(item => item.Data.Key.Equals(recordKey)).ToList();
+
+            for (int i = 0; i < currentItems.Count; i++)
+            {
+                ItemInstance item = currentItems[i];
+                if (saved.TryGetValue(item, out int savedQty))
+                {
+                    if (item is ICommodityStack stack && stack.Quantity > savedQty)
+                    {
+                        bay.Remove(item, stack.Quantity - savedQty);
+                    }
+                }
+                else
+                {
+                    bay.Remove(item);
+                }
+            }
+        }
+    }
+
+    private static Scenario ResolveScenario(string scenarioId)
+    {
+        if (string.IsNullOrWhiteSpace(scenarioId) ||
+            string.Equals(scenarioId, "demo-terminus", StringComparison.OrdinalIgnoreCase))
+        {
+            return new DemoTerminus();
+        }
+
+        throw new ArgumentException($"Unsupported strategic scenario '{scenarioId}'.", nameof(scenarioId));
+    }
+
+    private static Dictionary<CultRecordKey, long> BuildOutsideMarketPrices(CultCache cache)
+    {
+        var prices = new Dictionary<CultRecordKey, long>();
+        foreach (OutsideMarketData market in cache.GetAll<OutsideMarketData>()
+            .OrderBy(m => cache.RefOf(m).Key.Value, StringComparer.Ordinal))
+        {
+            if (market.Rows == null) continue;
+            for (int i = 0; i < market.Rows.Count; i++)
+            {
+                OutsideMarketRow row = market.Rows[i];
+                if (row != null && row.Commodity.IsSet() && row.Price > 0 && !prices.ContainsKey(row.Commodity.Key))
+                {
+                    prices[row.Commodity.Key] = row.Price;
+                }
+            }
+        }
+        return prices;
+    }
+}
