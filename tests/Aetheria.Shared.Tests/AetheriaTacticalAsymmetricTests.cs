@@ -331,17 +331,19 @@ policy ""asymmetric_tourney_v3b"":
             Assert.Equal("S1", station.Faction.ShortName);
             Assert.Equal(800f, station.Hull.Durability);
 
-            bool detectedByBoth = false;
+            bool detectedAllThree = false;
             for (int t = 0; t < maxProbeSteps; t++)
             {
                 probeHost.Step(options.FixedDt);
-                if (atkSpy.SawEngagableStructure && defSpy.SawObjectiveWithSmartObject)
+                if (atkSpy.SawEngagableStructure && defSpy.SawObjectiveWithSmartObject && defSpy.SawHostileCombatant)
                 {
-                    detectedByBoth = true;
+                    detectedAllThree = true;
                     break;
                 }
             }
-            Assert.True(detectedByBoth, $"Seed {seed}: expected Attacker Structure+CanEngage ({atkSpy.SawEngagableStructure}) and Defender Objective+SmartObject ({defSpy.SawObjectiveWithSmartObject}) within 3s from 120f spawn.");
+            Assert.True(
+                detectedAllThree,
+                $"Seed {seed}: expected Attacker Structure+CanEngage ({atkSpy.SawEngagableStructure}), Defender Objective+SmartObject ({defSpy.SawObjectiveWithSmartObject}), and Defender HostileContact ({defSpy.SawHostileCombatant}) within 3s.");
         }
 
         // Part B: Undefended Raid with compiled Policy DSL attack_structure destroys default station within 120s
@@ -815,6 +817,7 @@ policy ""asymmetric_tourney_v3b"":
         public EinheriZonePressure LastObservedZone { get; private set; }
         public bool SawEngagableStructure { get; private set; }
         public bool SawObjectiveWithSmartObject { get; private set; }
+        public bool SawHostileCombatant { get; private set; }
 
         public void Reset(int matchSeed, uint actorId, uint teamId) { }
 
@@ -828,6 +831,8 @@ policy ""asymmetric_tourney_v3b"":
                     SawEngagableStructure = true;
                 if (c.Kind == EinheriContactKind.Objective && c.SmartObject.HasArchetype)
                     SawObjectiveWithSmartObject = true;
+                if (c.Kind == EinheriContactKind.HostileCombatant)
+                    SawHostileCombatant = true;
             }
             return TacticalIntent.Hold(obs.Self.Position + obs.Self.Forward * 10f, EinheriFirePolicy.HoldFire);
         }
