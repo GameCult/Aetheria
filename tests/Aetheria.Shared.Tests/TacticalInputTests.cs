@@ -65,11 +65,40 @@ public sealed class TacticalInputTests
             Assert.True(TacticalInput.Live(flight, map, name), action);
             Assert.Equal(!TacticalInput.IsShip(map, name), TacticalInput.Live(tactical, map, name));
         }
-        foreach (var live in new[] { "Zoom", "Pan", "Point", "Minimap Zoom", "Hide UI" })
+        foreach (var live in new[] { "Zoom", "Pan", "Point", "Minimap Zoom", "Hide UI", "Tactical Select", "Tactical Order", "Tactical Retreat", "Tactical Modifier" })
             Assert.True(TacticalInput.Live(tactical, "Player", live), live);
-        foreach (var paused in new[] { "Move", "Look", "Turn", "Tractor Beam", "Ping", "Toggle Shield" })
+        foreach (var paused in new[] { "Move", "Look", "Turn", "Face Aim", "Target Reticle", "Tractor Beam", "Ping", "Toggle Shield" })
             Assert.False(TacticalInput.Live(tactical, "Player", paused), paused);
         Assert.False(TacticalInput.Live(tactical, "Global", "Interact"));
+
+        var tacticalOnly = new HashSet<string>
+        {
+            "Player/Tactical Select", "Player/Tactical Order", "Player/Tactical Retreat", "Player/Tactical Modifier"
+        };
+        foreach (var action in TacticalInput.Classified)
+        {
+            var split = action.Split('/');
+            Assert.Equal(tacticalOnly.Contains(action), TacticalInput.IsTacticalOnly(split[0], split[1]));
+        }
+    }
+
+    [Fact]
+    public void PanUsesMiddleButtonWithoutLeftButton()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Assets", "Resources", "Aetheria.inputactions")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir.FullName, "Assets", "Resources", "Aetheria.inputactions")));
+        var playerMap = doc.RootElement.GetProperty("maps").EnumerateArray()
+            .Single(m => m.GetProperty("name").GetString() == "Player");
+        var panPaths = playerMap.GetProperty("bindings").EnumerateArray()
+            .Where(b => b.GetProperty("action").GetString() == "Pan")
+            .Select(b => b.GetProperty("path").GetString())
+            .ToList();
+
+        Assert.Contains("<Mouse>/middleButton", panPaths);
+        Assert.DoesNotContain("<Mouse>/leftButton", panPaths);
     }
 
     [Fact]

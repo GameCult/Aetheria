@@ -382,6 +382,7 @@ public class ZoneRenderer : MonoBehaviour
     void OnDestroy()
     {
         ClearChunkImpacts();
+        Map?.Clear();
         _leviathans?.Dispose();
         _leviathans = null;
         _gravityWells?.Release();
@@ -435,12 +436,12 @@ public class ZoneRenderer : MonoBehaviour
             }
 
             Planets.Clear();
-            Map.Clear();
             _beltDraw.Clear();
             _beltMatrices.Clear();
             _beltTransforms.Clear();
             _tourPlanets.Clear();
         }
+        Map.Clear();
     }
 
     void LoadEntity(Entity entity)

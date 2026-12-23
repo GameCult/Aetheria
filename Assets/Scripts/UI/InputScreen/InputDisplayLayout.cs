@@ -156,7 +156,7 @@ public class InputDisplayLayout : MonoBehaviour
 
     private void ProcessActions(InputActionAsset input)
     {
-        var bindableActions = input.Where(a => a.actionMap.name != "UI" && (a.type==InputActionType.Button || a.bindings.Any(b=>b.isComposite))).ToArray();
+        var bindableActions = input.Where(a => a.actionMap.name != "UI" && !TacticalInput.IsTacticalOnly(a.actionMap.name, a.name) && (a.type==InputActionType.Button || a.bindings.Any(b=>b.isComposite))).ToArray();
         for (var i = 0; i < bindableActions.Length; i++)
         {
             var action = bindableActions[i];

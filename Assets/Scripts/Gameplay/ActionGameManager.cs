@@ -243,6 +243,8 @@ public class ActionGameManager : MonoBehaviour
     // Ships whose action bar has been set up: the default weapon-group binding runs once per ship, then the bar is the player's.
     private HashSet<Entity> _actionBarSetUp = new HashSet<Entity>();
     private float _hitMarkerTime;
+    private TacticalCommanderInput _commanderInput;
+    private Zone _commanderZone;
     
     public AetheriaInput Input { get; private set; }
     public EquippedDockingBay DockingBay { get; private set; }
@@ -310,6 +312,8 @@ public class ActionGameManager : MonoBehaviour
     public void DetachDiscardedSimulation()
     {
         _paused = true;
+        _commanderInput?.Clear();
+        _commanderZone = null;
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
         SfxHooks.UpdateFlight(default);
@@ -451,6 +455,22 @@ public class ActionGameManager : MonoBehaviour
                 SfxHooks.EmitUi(_tactical.Tactical ? SfxCue.TacticalViewEnter : SfxCue.TacticalViewExit);
             }
         });
+        _commanderInput = gameObject.AddComponent<TacticalCommanderInput>();
+        _commanderInput.Initialize(
+            (action, performed, canceled) => Bind(action, performed, canceled),
+            action => Held(action),
+            (InputAction action, out Vector2 value) => TryRead(action, out value),
+            Input.Player.TacticalSelect,
+            Input.Player.TacticalOrder,
+            Input.Player.TacticalRetreat,
+            Input.Player.TacticalModifier,
+            Input.Player.Point,
+            ZoneRenderer.MainCamera,
+            () => Flying && _tactical.Tactical && RunLive,
+            () => Zone,
+            () => CurrentEntity as Ship,
+            () => CurrentEntity?.Faction,
+            () => Clock.Lead);
 
         Bind(Input.Global.ZoneMap, context =>
         {
@@ -865,8 +885,9 @@ public class ActionGameManager : MonoBehaviour
 
     private InputControl ActiveControl(InputAction action) => Live(action) ? action.activeControl : null;
 
-    // The one writer of the cursor lock and the action bar while playing: the tactical view frees the cursor and gives the
-    // mouse buttons to Pan, so the bar is off there. It is re-applied whenever Tactical changes.
+    // The one writer of the cursor lock and the action bar while playing: the tactical view frees the cursor,
+    // middle-drag pans, and left-click/box-select and right-click orders drive TacticalCommanderInput, so the bar is off there.
+    // It is re-applied whenever Tactical changes.
     public void EnablePlayerInput()
     {
         Cursor.lockState = _tactical.Tactical ? CursorLockMode.None : CursorLockMode.Locked;
@@ -877,6 +898,7 @@ public class ActionGameManager : MonoBehaviour
 
     public void DisablePlayerInput()
     {
+        _commanderInput?.CancelDrag();
         Cursor.lockState = CursorLockMode.None;
         Input.Player.Disable();
         foreach (var a in _actionBarActions) a.Disable();
@@ -1075,6 +1097,7 @@ public class ActionGameManager : MonoBehaviour
 
     private void DoDock(Entity entity, EquippedDockingBay dockingBay)
     {
+        _commanderInput?.Clear();
         DockedEntity = entity;
         ZoneRenderer.PerspectiveEntity = DockedEntity;
         DockingBay = dockingBay;
@@ -1229,6 +1252,9 @@ public class ActionGameManager : MonoBehaviour
         }
         
         CurrentEntity = entity;
+        if (_commanderZone != null && !ReferenceEquals(_commanderZone, entity.Zone))
+            _commanderInput?.Clear();
+        _commanderZone = entity.Zone;
         _tactical.Reset(entity.Zone.Pack.Radius, BaseFollowDistance(entity), DrawAhead.Position(entity, Clock.Lead).xz);
         DeathPost.weight = 0;
         ZoneRenderer.PerspectiveEntity = CurrentEntity;
@@ -1441,6 +1467,9 @@ public class ActionGameManager : MonoBehaviour
         _tacticalVolume.weight = blend;
         _schematicCamera.enabled = blend > 0;
         ZoneRenderer.Map.SetTacticalScale(blend > 0 ? _tactical.Distance * Settings.TacticalIconSize : 0);
+        ZoneRenderer.Map.SetTacticalSelection(
+            blend > 0 ? _commanderInput?.Selected : null,
+            blend > 0 ? _commanderInput?.SideShips : null);
         foreach (var camera in ZoneRenderer.MinimapCameras) camera.enabled = blend == 0;
     }
 
@@ -1642,15 +1671,28 @@ public class ActionGameManager : MonoBehaviour
         {
             _tactical.Tick(Time.unscaledDeltaTime);
             _tactical.Track(DrawAhead.Position(CurrentEntity, Clock.Lead).xz);
-            if (_tactical.Tactical) PanTarget();
-            else _grab = null;
+            if (_tactical.Tactical)
+            {
+                PanTarget();
+                _commanderInput.TickTactical();
+            }
+            else
+            {
+                _grab = null;
+                _commanderInput.CancelDrag();
+            }
             ApplyFraming(CurrentEntity);
             PoseTactical();
+        }
+        else
+        {
+            _commanderInput.CancelDrag();
         }
         var blend = TacticalBlend();
         ShowTactical(blend);
         if (!RunLive) return;
         var paused = _paused || IsLaunching;
+        if (paused) _commanderInput.CancelDrag();
         if (!paused)
         {
             _time += Time.deltaTime;

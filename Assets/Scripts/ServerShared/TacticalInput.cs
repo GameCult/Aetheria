@@ -24,21 +24,29 @@ public static class TacticalInput
         "Global/Zone Map", "Global/Galaxy Map", "Global/Inventory", "Global/Main Menu", "Global/Input Screen",
     };
 
+    private static readonly HashSet<string> Tactical = new HashSet<string>
+    {
+        "Player/Tactical Select", "Player/Tactical Order", "Player/Tactical Retreat", "Player/Tactical Modifier",
+    };
+
     public static IEnumerable<string> Classified
     {
         get
         {
             foreach (var a in Ship) yield return a;
             foreach (var a in View) yield return a;
+            foreach (var a in Tactical) yield return a;
         }
     }
 
     public static bool IsShip(string map, string action) => Ship.Contains(map + "/" + action);
 
+    public static bool IsTacticalOnly(string map, string action) => Tactical.Contains(map + "/" + action);
+
     // Whether the action's input is taken now.
     public static bool Live(TacticalView view, string map, string action)
     {
         var key = map + "/" + action;
-        return View.Contains(key) || (Ship.Contains(key) && view.Direct);
+        return View.Contains(key) || Tactical.Contains(key) || (Ship.Contains(key) && view.Direct);
     }
 }

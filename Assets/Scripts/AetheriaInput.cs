@@ -301,6 +301,46 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
                     ""interactions"": """",
                     ""initialStateCheck"": false,
                     ""priority"": 0
+                },
+                {
+                    ""name"": ""Tactical Select"",
+                    ""type"": ""Button"",
+                    ""id"": ""7f7b93d2-2185-4036-9bde-402a4813ddca"",
+                    ""expectedControlType"": ""Button"",
+                    ""processors"": """",
+                    ""interactions"": """",
+                    ""initialStateCheck"": false,
+                    ""priority"": 0
+                },
+                {
+                    ""name"": ""Tactical Order"",
+                    ""type"": ""Button"",
+                    ""id"": ""7792eda7-90e4-4c70-9cf3-3c4fd2af9d38"",
+                    ""expectedControlType"": ""Button"",
+                    ""processors"": """",
+                    ""interactions"": """",
+                    ""initialStateCheck"": false,
+                    ""priority"": 0
+                },
+                {
+                    ""name"": ""Tactical Retreat"",
+                    ""type"": ""Button"",
+                    ""id"": ""e5aad841-3e60-4bbb-8741-1146fdeace81"",
+                    ""expectedControlType"": ""Button"",
+                    ""processors"": """",
+                    ""interactions"": """",
+                    ""initialStateCheck"": false,
+                    ""priority"": 0
+                },
+                {
+                    ""name"": ""Tactical Modifier"",
+                    ""type"": ""Button"",
+                    ""id"": ""a55f8e1d-d6a9-4da7-b41c-bf51a08baea2"",
+                    ""expectedControlType"": ""Button"",
+                    ""processors"": """",
+                    ""interactions"": """",
+                    ""initialStateCheck"": false,
+                    ""priority"": 0
                 }
             ],
             ""bindings"": [
@@ -477,17 +517,6 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
                     ""processors"": """",
                     ""groups"": ""Keyboard&Mouse"",
                     ""action"": ""Zoom"",
-                    ""isComposite"": false,
-                    ""isPartOfComposite"": false
-                },
-                {
-                    ""name"": """",
-                    ""id"": ""e4e6d330-0963-4690-8e53-a1b52c5c6bce"",
-                    ""path"": ""<Mouse>/leftButton"",
-                    ""interactions"": """",
-                    ""processors"": """",
-                    ""groups"": ""Keyboard&Mouse"",
-                    ""action"": ""Pan"",
                     ""isComposite"": false,
                     ""isPartOfComposite"": false
                 },
@@ -719,6 +748,61 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
                     ""processors"": """",
                     ""groups"": "";Gamepad"",
                     ""action"": ""Toggle Face Aim"",
+                    ""isComposite"": false,
+                    ""isPartOfComposite"": false
+                },
+                {
+                    ""name"": """",
+                    ""id"": ""3f09b964-592a-4760-a809-bb8641abc47f"",
+                    ""path"": ""<Mouse>/leftButton"",
+                    ""interactions"": """",
+                    ""processors"": """",
+                    ""groups"": ""Keyboard&Mouse"",
+                    ""action"": ""Tactical Select"",
+                    ""isComposite"": false,
+                    ""isPartOfComposite"": false
+                },
+                {
+                    ""name"": """",
+                    ""id"": ""44405909-af59-4e4c-9a67-d76062137147"",
+                    ""path"": ""<Mouse>/rightButton"",
+                    ""interactions"": """",
+                    ""processors"": """",
+                    ""groups"": ""Keyboard&Mouse"",
+                    ""action"": ""Tactical Order"",
+                    ""isComposite"": false,
+                    ""isPartOfComposite"": false
+                },
+                {
+                    ""name"": """",
+                    ""id"": ""4e4f68af-643f-4fd5-a142-b7f84316b7a6"",
+                    ""path"": ""<Keyboard>/r"",
+                    ""interactions"": """",
+                    ""processors"": """",
+                    ""groups"": ""Keyboard&Mouse"",
+                    ""action"": ""Tactical Retreat"",
+                    ""isComposite"": false,
+                    ""isPartOfComposite"": false
+                },
+                {
+                    ""name"": """",
+                    ""id"": ""f78cbf54-1196-4892-980d-eeccf98029dd"",
+                    ""path"": ""<Keyboard>/leftShift"",
+                    ""interactions"": """",
+                    ""processors"": """",
+                    ""groups"": ""Keyboard&Mouse"",
+                    ""action"": ""Tactical Modifier"",
+                    ""isComposite"": false,
+                    ""isPartOfComposite"": false
+                },
+                {
+                    ""name"": """",
+                    ""id"": ""34cc0097-d1e6-4fac-9d27-aabd4432e6bc"",
+                    ""path"": ""<Keyboard>/rightShift"",
+                    ""interactions"": """",
+                    ""processors"": """",
+                    ""groups"": ""Keyboard&Mouse"",
+                    ""action"": ""Tactical Modifier"",
                     ""isComposite"": false,
                     ""isPartOfComposite"": false
                 }
@@ -1395,6 +1479,10 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
         m_Player_Turn = m_Player.FindAction("Turn", throwIfNotFound: true);
         m_Player_FaceAim = m_Player.FindAction("Face Aim", throwIfNotFound: true);
         m_Player_ToggleFaceAim = m_Player.FindAction("Toggle Face Aim", throwIfNotFound: true);
+        m_Player_TacticalSelect = m_Player.FindAction("Tactical Select", throwIfNotFound: true);
+        m_Player_TacticalOrder = m_Player.FindAction("Tactical Order", throwIfNotFound: true);
+        m_Player_TacticalRetreat = m_Player.FindAction("Tactical Retreat", throwIfNotFound: true);
+        m_Player_TacticalModifier = m_Player.FindAction("Tactical Modifier", throwIfNotFound: true);
         // UI
         m_UI = asset.FindActionMap("UI", throwIfNotFound: true);
         m_UI_Navigate = m_UI.FindAction("Navigate", throwIfNotFound: true);
@@ -1517,6 +1605,10 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
     private readonly InputAction m_Player_Turn;
     private readonly InputAction m_Player_FaceAim;
     private readonly InputAction m_Player_ToggleFaceAim;
+    private readonly InputAction m_Player_TacticalSelect;
+    private readonly InputAction m_Player_TacticalOrder;
+    private readonly InputAction m_Player_TacticalRetreat;
+    private readonly InputAction m_Player_TacticalModifier;
     /// <summary>
     /// Provides access to input actions defined in input action map "Player".
     /// </summary>
@@ -1613,6 +1705,22 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
         /// </summary>
         public InputAction @ToggleFaceAim => m_Wrapper.m_Player_ToggleFaceAim;
         /// <summary>
+        /// Provides access to the underlying input action "Player/TacticalSelect".
+        /// </summary>
+        public InputAction @TacticalSelect => m_Wrapper.m_Player_TacticalSelect;
+        /// <summary>
+        /// Provides access to the underlying input action "Player/TacticalOrder".
+        /// </summary>
+        public InputAction @TacticalOrder => m_Wrapper.m_Player_TacticalOrder;
+        /// <summary>
+        /// Provides access to the underlying input action "Player/TacticalRetreat".
+        /// </summary>
+        public InputAction @TacticalRetreat => m_Wrapper.m_Player_TacticalRetreat;
+        /// <summary>
+        /// Provides access to the underlying input action "Player/TacticalModifier".
+        /// </summary>
+        public InputAction @TacticalModifier => m_Wrapper.m_Player_TacticalModifier;
+        /// <summary>
         /// Provides access to the underlying input action map instance.
         /// </summary>
         public InputActionMap Get() { return m_Wrapper.m_Player; }
@@ -1701,6 +1809,18 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
             @ToggleFaceAim.started += instance.OnToggleFaceAim;
             @ToggleFaceAim.performed += instance.OnToggleFaceAim;
             @ToggleFaceAim.canceled += instance.OnToggleFaceAim;
+            @TacticalSelect.started += instance.OnTacticalSelect;
+            @TacticalSelect.performed += instance.OnTacticalSelect;
+            @TacticalSelect.canceled += instance.OnTacticalSelect;
+            @TacticalOrder.started += instance.OnTacticalOrder;
+            @TacticalOrder.performed += instance.OnTacticalOrder;
+            @TacticalOrder.canceled += instance.OnTacticalOrder;
+            @TacticalRetreat.started += instance.OnTacticalRetreat;
+            @TacticalRetreat.performed += instance.OnTacticalRetreat;
+            @TacticalRetreat.canceled += instance.OnTacticalRetreat;
+            @TacticalModifier.started += instance.OnTacticalModifier;
+            @TacticalModifier.performed += instance.OnTacticalModifier;
+            @TacticalModifier.canceled += instance.OnTacticalModifier;
         }
 
         /// <summary>
@@ -1775,6 +1895,18 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
             @ToggleFaceAim.started -= instance.OnToggleFaceAim;
             @ToggleFaceAim.performed -= instance.OnToggleFaceAim;
             @ToggleFaceAim.canceled -= instance.OnToggleFaceAim;
+            @TacticalSelect.started -= instance.OnTacticalSelect;
+            @TacticalSelect.performed -= instance.OnTacticalSelect;
+            @TacticalSelect.canceled -= instance.OnTacticalSelect;
+            @TacticalOrder.started -= instance.OnTacticalOrder;
+            @TacticalOrder.performed -= instance.OnTacticalOrder;
+            @TacticalOrder.canceled -= instance.OnTacticalOrder;
+            @TacticalRetreat.started -= instance.OnTacticalRetreat;
+            @TacticalRetreat.performed -= instance.OnTacticalRetreat;
+            @TacticalRetreat.canceled -= instance.OnTacticalRetreat;
+            @TacticalModifier.started -= instance.OnTacticalModifier;
+            @TacticalModifier.performed -= instance.OnTacticalModifier;
+            @TacticalModifier.canceled -= instance.OnTacticalModifier;
         }
 
         /// <summary>
@@ -2336,6 +2468,34 @@ public partial class @AetheriaInput: IInputActionCollection2, IDisposable
         /// <seealso cref="UnityEngine.InputSystem.InputAction.performed" />
         /// <seealso cref="UnityEngine.InputSystem.InputAction.canceled" />
         void OnToggleFaceAim(InputAction.CallbackContext context);
+        /// <summary>
+        /// Method invoked when associated input action "Tactical Select" is either <see cref="UnityEngine.InputSystem.InputAction.started" />, <see cref="UnityEngine.InputSystem.InputAction.performed" /> or <see cref="UnityEngine.InputSystem.InputAction.canceled" />.
+        /// </summary>
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.started" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.performed" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.canceled" />
+        void OnTacticalSelect(InputAction.CallbackContext context);
+        /// <summary>
+        /// Method invoked when associated input action "Tactical Order" is either <see cref="UnityEngine.InputSystem.InputAction.started" />, <see cref="UnityEngine.InputSystem.InputAction.performed" /> or <see cref="UnityEngine.InputSystem.InputAction.canceled" />.
+        /// </summary>
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.started" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.performed" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.canceled" />
+        void OnTacticalOrder(InputAction.CallbackContext context);
+        /// <summary>
+        /// Method invoked when associated input action "Tactical Retreat" is either <see cref="UnityEngine.InputSystem.InputAction.started" />, <see cref="UnityEngine.InputSystem.InputAction.performed" /> or <see cref="UnityEngine.InputSystem.InputAction.canceled" />.
+        /// </summary>
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.started" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.performed" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.canceled" />
+        void OnTacticalRetreat(InputAction.CallbackContext context);
+        /// <summary>
+        /// Method invoked when associated input action "Tactical Modifier" is either <see cref="UnityEngine.InputSystem.InputAction.started" />, <see cref="UnityEngine.InputSystem.InputAction.performed" /> or <see cref="UnityEngine.InputSystem.InputAction.canceled" />.
+        /// </summary>
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.started" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.performed" />
+        /// <seealso cref="UnityEngine.InputSystem.InputAction.canceled" />
+        void OnTacticalModifier(InputAction.CallbackContext context);
     }
     /// <summary>
     /// Interface to implement callback methods for all input action callbacks associated with input actions defined by "UI" which allows adding and removing callbacks.

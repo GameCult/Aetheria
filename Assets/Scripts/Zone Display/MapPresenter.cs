@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using CultMath;
 using CultMath.UnityBridge;
 using GameCult.Caching;
@@ -46,6 +47,16 @@ public class MapPresenter
 
     private readonly List<Icon> _icons = new List<Icon>();
     private readonly Dictionary<Entity, Icon> _entityIcons = new Dictionary<Entity, Icon>();
+    private readonly HashSet<Entity> _selected = new HashSet<Entity>();
+    private readonly List<Ship> _sideShips = new List<Ship>();
+    private readonly List<Vector3> _orderVerts = new List<Vector3>();
+    private readonly List<Color> _orderColors = new List<Color>();
+    private readonly List<int> _orderIndices = new List<int>();
+    private readonly MaterialPropertyBlock _ringBlock = new MaterialPropertyBlock();
+    private static readonly int ColorProperty = Shader.PropertyToID("_Color");
+    private Mesh _ringMesh;
+    private Mesh _orderMesh;
+    private Material _overlayMaterial;
     private readonly int _layer = LayerMask.NameToLayer("Minimap");
     private float _minimapScale = 1, _mapScreenScale, _tacticalScale;
     private bool _mapScreenOpen;
@@ -68,6 +79,18 @@ public class MapPresenter
 
     public float IconSize => _mapScreenOpen ? _mapScreenScale : _tacticalScale > 0 ? _tacticalScale : _minimapScale;
     public void SetTacticalScale(float scale) => _tacticalScale = scale;
+    public void SetTacticalSelection(IReadOnlyCollection<Entity> selected, IReadOnlyList<Ship> sideShips)
+    {
+        _selected.Clear();
+        if (selected != null)
+            foreach (var entity in selected)
+                if (entity != null) _selected.Add(entity);
+
+        _sideShips.Clear();
+        if (sideShips != null)
+            for (var i = 0; i < sideShips.Count; i++)
+                if (sideShips[i] != null) _sideShips.Add(sideShips[i]);
+    }
     public void SetMinimapScale(float scale) => _minimapScale = scale;
     public void OpenMapScreen(bool open) => _mapScreenOpen = open;
 
@@ -228,6 +251,184 @@ public class MapPresenter
         ContourRange = Mathf.Max(maxDepth, 1f);
 
         foreach (var belt in _belts.Values) DrawBelt(belt);
+
+        if (_tacticalScale > 0 && !_mapScreenOpen && zone != null)
+            DrawTacticalOverlays(zone, lead, size);
+    }
+
+    private void EnsureOverlayResources()
+    {
+        if (_overlayMaterial == null)
+        {
+            var shader = Shader.Find("Sprites/Default") ??
+                throw new System.InvalidOperationException("Sprites/Default shader is unavailable for tactical overlays.");
+            _overlayMaterial = new Material(shader) { name = "Tactical Overlays" };
+        }
+
+        if (_ringMesh == null)
+        {
+            const int segments = 32;
+            var verts = new Vector3[segments];
+            var colors = new Color[segments];
+            var indices = new int[segments * 2];
+            for (var i = 0; i < segments; i++)
+            {
+                var angle = i * (Mathf.PI * 2f / segments);
+                verts[i] = new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
+                colors[i] = Color.white;
+                indices[i * 2] = i;
+                indices[i * 2 + 1] = (i + 1) % segments;
+            }
+            _ringMesh = new Mesh { name = "Tactical Selection Ring" };
+            _ringMesh.SetVertices(verts);
+            _ringMesh.SetColors(colors);
+            _ringMesh.SetIndices(indices, MeshTopology.Lines, 0);
+            _ringMesh.RecalculateBounds();
+        }
+
+        _orderMesh ??= new Mesh { name = "Tactical Orders" };
+    }
+
+    private void AddOrderSegment(Vector3 a, Vector3 b, Color color)
+    {
+        var baseIndex = _orderVerts.Count;
+        _orderVerts.Add(a);
+        _orderVerts.Add(b);
+        _orderColors.Add(color);
+        _orderColors.Add(color);
+        _orderIndices.Add(baseIndex);
+        _orderIndices.Add(baseIndex + 1);
+    }
+
+    private void DrawTacticalOverlays(Zone zone, float lead, float size)
+    {
+        EnsureOverlayResources();
+        var worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e6f);
+
+        _ringBlock.SetColor(ColorProperty, Color.cyan);
+        var ringParams = new RenderParams(_overlayMaterial)
+        {
+            layer = _layer,
+            matProps = _ringBlock,
+            shadowCastingMode = ShadowCastingMode.Off,
+            worldBounds = worldBounds,
+        };
+
+        foreach (var e in _selected)
+        {
+            if (e == null || !zone.Entities.Contains(e) || e.Parent != null) continue;
+            var planar = DrawAhead.Position(e, lead).xz;
+            var matrix = Matrix4x4.TRS(
+                new Vector3(planar.x, PlaneY + ShipOffset + 0.02f, planar.y),
+                Quaternion.identity,
+                Vector3.one * (size * 1.4f));
+            Graphics.RenderMesh(ringParams, _ringMesh, 0, matrix);
+        }
+
+        _orderVerts.Clear();
+        _orderColors.Clear();
+        _orderIndices.Clear();
+        var orderY = PlaneY + ShipOffset + 0.01f;
+
+        for (var i = 0; i < _sideShips.Count; i++)
+        {
+            var ship = _sideShips[i];
+            if (ship == null || !zone.Entities.Contains(ship) || ship.Parent != null) continue;
+            var maybeOrder = zone.OrderOf(ship);
+            if (!maybeOrder.HasValue || maybeOrder.Value.Kind == FleetOrderKind.None) continue;
+
+            var order = maybeOrder.Value;
+            float2 endXZ;
+            Color color;
+            switch (order.Kind)
+            {
+                case FleetOrderKind.MoveTo:
+                    endXZ = order.Point;
+                    color = new Color(0.15f, 0.9f, 0.85f, 1f);
+                    break;
+                case FleetOrderKind.Retreat:
+                    endXZ = order.Point;
+                    color = new Color(1f, 0.72f, 0.15f, 1f);
+                    break;
+                case FleetOrderKind.FocusFire:
+                    if (!TacticalCommander.TryGetContactPosition(zone, ship, order.Target, out endXZ)) continue;
+                    color = new Color(1f, 0.25f, 0.25f, 1f);
+                    break;
+                default:
+                    continue;
+            }
+
+            var isSelected = _selected.Contains(ship);
+            var unpiloted = zone.FlightOf(ship) == null && !zone.Agents.Any(a => ReferenceEquals(a.Ship, ship));
+            color.a = (isSelected ? 0.95f : 0.35f) * (unpiloted ? 0.55f : 1f);
+
+            var startXZ = DrawAhead.Position(ship, lead).xz;
+            var delta = endXZ - startXZ;
+            var dist = length(delta);
+            if (dist > 1e-3f)
+            {
+                if (unpiloted)
+                {
+                    var dir = delta / dist;
+                    var step = Mathf.Max(dist / 32f, Mathf.Max(size * 0.8f, 6f));
+                    var dash = step * 0.6f;
+                    for (var d = 0f; d < dist; d += step)
+                    {
+                        var dEnd = Mathf.Min(d + dash, dist);
+                        var p0 = startXZ + dir * d;
+                        var p1 = startXZ + dir * dEnd;
+                        AddOrderSegment(new Vector3(p0.x, orderY, p0.y), new Vector3(p1.x, orderY, p1.y), color);
+                    }
+                }
+                else
+                {
+                    AddOrderSegment(new Vector3(startXZ.x, orderY, startXZ.y), new Vector3(endXZ.x, orderY, endXZ.y), color);
+                }
+            }
+
+            if (order.Kind == FleetOrderKind.FocusFire)
+            {
+                var r = Mathf.Max(size * 0.7f, 6f);
+                var n = new Vector3(endXZ.x, orderY, endXZ.y + r);
+                var ePt = new Vector3(endXZ.x + r, orderY, endXZ.y);
+                var sPt = new Vector3(endXZ.x, orderY, endXZ.y - r);
+                var wPt = new Vector3(endXZ.x - r, orderY, endXZ.y);
+                AddOrderSegment(n, ePt, color);
+                AddOrderSegment(ePt, sPt, color);
+                AddOrderSegment(sPt, wPt, color);
+                AddOrderSegment(wPt, n, color);
+            }
+            else
+            {
+                const int ringSegments = 16;
+                var r = Mathf.Max(order.ArrivalRadius, size * 0.45f);
+                for (var s = 0; s < ringSegments; s++)
+                {
+                    if (unpiloted && (s & 1) == 1) continue;
+                    var a0 = s * (Mathf.PI * 2f / ringSegments);
+                    var a1 = (s + 1) * (Mathf.PI * 2f / ringSegments);
+                    var p0 = new Vector3(endXZ.x + Mathf.Cos(a0) * r, orderY, endXZ.y + Mathf.Sin(a0) * r);
+                    var p1 = new Vector3(endXZ.x + Mathf.Cos(a1) * r, orderY, endXZ.y + Mathf.Sin(a1) * r);
+                    AddOrderSegment(p0, p1, color);
+                }
+            }
+        }
+
+        if (_orderVerts.Count > 0)
+        {
+            _orderMesh.Clear();
+            _orderMesh.SetVertices(_orderVerts);
+            _orderMesh.SetColors(_orderColors);
+            _orderMesh.SetIndices(_orderIndices, MeshTopology.Lines, 0);
+            _orderMesh.RecalculateBounds();
+            var orderParams = new RenderParams(_overlayMaterial)
+            {
+                layer = _layer,
+                shadowCastingMode = ShadowCastingMode.Off,
+                worldBounds = worldBounds,
+            };
+            Graphics.RenderMesh(orderParams, _orderMesh, 0, Matrix4x4.identity);
+        }
     }
 
     public void Clear()
@@ -237,5 +438,10 @@ public class MapPresenter
         _entityIcons.Clear();
         foreach (var belt in _belts.Values) belt.Buffer.Release();
         _belts.Clear();
+        _selected.Clear();
+        _sideShips.Clear();
+        if (_ringMesh != null) { Discard(_ringMesh); _ringMesh = null; }
+        if (_orderMesh != null) { Discard(_orderMesh); _orderMesh = null; }
+        if (_overlayMaterial != null) { Discard(_overlayMaterial); _overlayMaterial = null; }
     }
 }
