@@ -53,6 +53,8 @@ public class VolumeCloudRenderer : EffectBase
     private int frameIndex = 0;
     private bool firstFrame = true;
 
+    public void ResetHistory() { firstFrame = true; }
+
     [SerializeField]
     private Shader cloudShader;
 
