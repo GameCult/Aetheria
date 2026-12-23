@@ -463,7 +463,8 @@ public class MainMenu : MonoBehaviour
                 Galaxy = galaxy,
                 ItemManager = itemManager,
                 Staged = committed,
-                Simulation = simulation
+                Simulation = simulation,
+                Scenario = scenario
             };
             SceneManager.LoadScene("ARPG");
             handedOff = true;

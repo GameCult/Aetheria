@@ -663,6 +663,19 @@ namespace Aetheria.Thing
             return Encoding.UTF8.GetString(arenaPtr + span.off, (int)span.len);
         }
 
+        public static byte[] ReadSpanBytes(byte* arenaPtr, uint arenaLen, ThingSpan span)
+        {
+            if (span.len == 0u) return Array.Empty<byte>();
+            if (arenaPtr == null || (ulong)span.off + span.len > arenaLen)
+                throw new ArgumentOutOfRangeException(nameof(span));
+            var bytes = new byte[span.len];
+            fixed (byte* dst = bytes)
+            {
+                Buffer.MemoryCopy(arenaPtr + span.off, dst, span.len, span.len);
+            }
+            return bytes;
+        }
+
         public static string GetLastError(ThingHostHandle* host)
         {
             if (host == null) return string.Empty;

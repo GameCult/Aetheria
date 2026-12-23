@@ -48,7 +48,13 @@ namespace Aetheria.UI.HUD
         private readonly List<ThingThemeColorEntry> _lastSentTheme = new();
         private string _lastStructureSig = string.Empty;
         private string _lastTelemetrySig = string.Empty;
+        private string _lastAprSig = string.Empty;
         private long _lastVersionAdmitted;
+        private readonly AprCommandRouter _aprCommandRouter = new();
+        private bool _hasAprState;
+        private AprHudState _aprState;
+        private Action<AprHudAction> _onAprAction;
+        private bool _subscribedOutbound;
 
         public ThingHostBehaviour Host => _host;
         public bool HasTargetPanel { get; private set; }
@@ -63,7 +69,49 @@ namespace Aetheria.UI.HUD
         void OnEnable()
         {
             if (_host == null) _host = GetComponent<ThingHostBehaviour>();
+            if (_host != null && !_subscribedOutbound)
+            {
+                _host.OutboundCommand += HandleOutboundCommand;
+                _subscribedOutbound = true;
+            }
             RefreshNow(forceStructure: true);
+        }
+
+        void OnDisable()
+        {
+            if (_host != null && _subscribedOutbound)
+            {
+                _host.OutboundCommand -= HandleOutboundCommand;
+                _subscribedOutbound = false;
+            }
+            _aprCommandRouter.Clear();
+        }
+
+        public void SetAprState(in AprHudState state, Action<AprHudAction> onAction)
+        {
+            _hasAprState = true;
+            _aprState = state;
+            _onAprAction = onAction;
+            RefreshNow(forceStructure: false);
+        }
+
+        public void ClearAprState()
+        {
+            _hasAprState = false;
+            _aprState = default;
+            _onAprAction = null;
+            _lastAprSig = string.Empty;
+            _aprCommandRouter.Clear();
+            RefreshNow(forceStructure: true);
+        }
+
+        private void HandleOutboundCommand(byte[] wireBytes)
+        {
+            if (_host == null || wireBytes == null || wireBytes.Length == 0)
+                return;
+
+            _aprCommandRouter.HandleInvocationWire(wireBytes, out string recordKey, out byte[] resultPayload);
+            _host.AdmitResult(ProviderId, recordKey, resultPayload);
         }
 
         public void Configure(GameSettings settings, CanvasGroup gameplayUi)
@@ -102,7 +150,7 @@ namespace Aetheria.UI.HUD
             if (_host == null || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
                 return;
 
-            bool hudHidden = _player == null ||
+            bool hudHidden = (_player == null && !_hasAprState) ||
                              (_gameplayUi != null && (!_gameplayUi.gameObject.activeInHierarchy || _gameplayUi.alpha <= 0.01f));
 
             if (hudHidden)
@@ -115,6 +163,8 @@ namespace Aetheria.UI.HUD
                     HasTargetPanel = false;
                     _lastStructureSig = string.Empty;
                     _lastTelemetrySig = string.Empty;
+                    _lastAprSig = string.Empty;
+                    _aprCommandRouter.Clear();
                     SendThemeColorsIfDirty(BuildEmptyThemePalette());
                     _host.AdmitSurface(BuildEmptyDocument(++_surfaceVersion), show: true);
                 }
@@ -123,27 +173,32 @@ namespace Aetheria.UI.HUD
 
             _wasHidden = false;
             var ownItems = CollectOwnEquipment(_player);
-            var targetRows = _target != null ? _player.SchematicRows(_target).ToList() : null;
+            var targetRows = (_player != null && _target != null) ? _player.SchematicRows(_target).ToList() : null;
 
             string structureSig = ComputeStructureSignature(_player, ownItems, _target, targetRows);
             string telemetrySig = ComputeTelemetrySignature(_player, ownItems, _target, targetRows, _settings);
+            string aprSig = _hasAprState ? _aprState.ComputeSignature() : string.Empty;
 
-            if (forceStructure || structureSig != _lastStructureSig || telemetrySig != _lastTelemetrySig || _lastVersionAdmitted == 0)
+            if (forceStructure || structureSig != _lastStructureSig || telemetrySig != _lastTelemetrySig || aprSig != _lastAprSig || _lastVersionAdmitted == 0)
             {
                 _lastStructureSig = structureSig;
                 _lastTelemetrySig = telemetrySig;
+                _lastAprSig = aprSig;
                 RebuildSlotLists(ownItems, targetRows);
 
                 UpdateThemeColorsInternal();
-                var doc = BuildDocument(
+                var surface = BuildSurface(
                     ++_surfaceVersion,
                     _player,
                     _ownRows,
                     _target,
                     _targetRows,
-                    _settings);
+                    _settings,
+                    _hasAprState ? (AprHudState?)_aprState : null,
+                    _onAprAction);
+                _aprCommandRouter.Record(surface);
                 _lastVersionAdmitted = _surfaceVersion;
-                _host.AdmitSurface(doc, show: true);
+                _host.AdmitSurface(surface.Document, show: true);
             }
             else
             {
@@ -159,6 +214,10 @@ namespace Aetheria.UI.HUD
                 _targetRows,
                 Time.unscaledTime,
                 _themeBuffer);
+            if (_hasAprState)
+            {
+                ThingAprOverlay.AppendThemeColors(_themeBuffer);
+            }
             SendThemeColorsIfDirty(_themeBuffer);
         }
 
@@ -240,6 +299,19 @@ namespace Aetheria.UI.HUD
             IReadOnlyList<(SchematicRow row, GearTokenGroup tokens)> targetRows,
             GameSettings settings = null)
         {
+            return BuildSurface(version, player, ownRows, target, targetRows, settings, null, null).Document;
+        }
+
+        public static ProviderSurface BuildSurface(
+            long version,
+            Entity player,
+            IReadOnlyList<(EquippedItem item, GearTokenGroup tokens)> ownRows,
+            Entity target,
+            IReadOnlyList<(SchematicRow row, GearTokenGroup tokens)> targetRows,
+            GameSettings settings = null,
+            AprHudState? aprState = null,
+            Action<AprHudAction> onAprAction = null)
+        {
             var surface = ProviderSurface.Define(
                 ProviderId,
                 SurfaceLabel,
@@ -253,9 +325,14 @@ namespace Aetheria.UI.HUD
                         {
                             BuildPlayerPanel(root, player, ownRows, settings);
                         }
-                        if (target != null && targetRows != null)
+                        if (player != null && target != null && targetRows != null)
                         {
                             BuildTargetPanel(root, player, target, targetRows);
+                        }
+                        if (aprState.HasValue)
+                        {
+                            AprHudState state = aprState.Value;
+                            ThingAprOverlay.BuildOverlay(root, in state, onAprAction);
                         }
                     },
                     new LayoutStyle
@@ -267,7 +344,7 @@ namespace Aetheria.UI.HUD
                     id: "hud-root");
                 },
                 ThingWire.Default);
-            return surface.Document;
+            return surface;
         }
 
         private static void BuildPlayerPanel(

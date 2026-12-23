@@ -30,6 +30,9 @@ public abstract class Scenario
     // declaration: nothing tests a scenario's type to decide saving.
     public virtual bool Saved => true;
 
+    // Optional APR survival mode metadata; null for standard scenarios.
+    public virtual AprScenarioSpec AprSpec => null;
+
     // The arena's ambient stations, in slot order after its story stations, whatever the deal gives its zone (ZoneGenerator):
     // given orders are exactly its ambient stations, its story stations staying. Empty: its dealt stations (StationDeck).
     public virtual IReadOnlyList<EntranceStationOrder> EntranceStations => EntranceStationOrder.Any;

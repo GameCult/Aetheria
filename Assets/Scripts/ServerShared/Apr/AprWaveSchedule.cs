@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using GameCult.Caching;
-using GameCult.Einherjar;
 
 public enum AprMatchStatus : byte
 {
@@ -148,17 +147,37 @@ public readonly struct AprWaveSnapshot : IEquatable<AprWaveSnapshot>
     }
 }
 
-public sealed class AprSurvivalOptions
+public sealed class AprScenarioSpec
 {
-    public int Seed { get; set; } = 1;
-    public string ScenarioId { get; set; } = "demo-terminus";
-    public AprWaveSchedule WaveSchedule { get; set; }
-    public float SpawnMinDistance { get; set; } = 120f;
-    public float SpawnMaxDistance { get; set; } = 180f;
-    public float MinObstacleClearance { get; set; } = 40f;
-    public IReadOnlyDictionary<CultRecordKey, BuildBill> FallbackBuildBills { get; set; }
-    public Func<IEinherjarBrain> AttackerBrainFactory { get; set; }
-    public float? HomeStationHullDurabilityOverride { get; set; }
-    public float? HomeStationArmorPerCellOverride { get; set; }
-    public AetheriaGateConfig GateConfig { get; set; }
+    public AprWaveSchedule WaveSchedule { get; }
+    public IReadOnlyDictionary<CultRecordKey, BuildBill> FallbackBuildBills { get; }
+    public IReadOnlyList<CultRecordKey> BuildableHulls { get; }
+    public IReadOnlyList<CultRecordKey> InstallableGear { get; }
+    public float SpawnMinDistance { get; }
+    public float SpawnMaxDistance { get; }
+    public float MinObstacleClearance { get; }
+
+    public AprScenarioSpec(
+        AprWaveSchedule waveSchedule,
+        IReadOnlyDictionary<CultRecordKey, BuildBill> fallbackBuildBills,
+        IReadOnlyList<CultRecordKey> buildableHulls,
+        IReadOnlyList<CultRecordKey> installableGear,
+        float spawnMinDistance = 120f,
+        float spawnMaxDistance = 180f,
+        float minObstacleClearance = 40f)
+    {
+        WaveSchedule = waveSchedule ?? AprWaveSchedule.Default;
+        FallbackBuildBills = fallbackBuildBills ?? new Dictionary<CultRecordKey, BuildBill>();
+        BuildableHulls = buildableHulls ?? Array.Empty<CultRecordKey>();
+        InstallableGear = installableGear ?? Array.Empty<CultRecordKey>();
+        if (!float.IsFinite(spawnMinDistance) || spawnMinDistance <= 0f)
+            throw new ArgumentOutOfRangeException(nameof(spawnMinDistance));
+        if (!float.IsFinite(spawnMaxDistance) || spawnMaxDistance < spawnMinDistance)
+            throw new ArgumentOutOfRangeException(nameof(spawnMaxDistance));
+        if (!float.IsFinite(minObstacleClearance) || minObstacleClearance < 0f)
+            throw new ArgumentOutOfRangeException(nameof(minObstacleClearance));
+        SpawnMinDistance = spawnMinDistance;
+        SpawnMaxDistance = spawnMaxDistance;
+        MinObstacleClearance = minObstacleClearance;
+    }
 }

@@ -225,7 +225,7 @@ public sealed class DemoTerminusTests : RegionFixture
     public void ReleaseBuildsListOnlyDemoTerminus()
     {
         Assert.Equal(new[] { typeof(DemoTerminus) }, Scenarios.Modes.Select(scenario => scenario.GetType()));
-        Assert.Equal(new[] { typeof(MainGalaxy), typeof(InfiniteFunLand) }, Scenarios.Development.Select(scenario => scenario.GetType()));
+        Assert.Equal(new[] { typeof(MainGalaxy), typeof(InfiniteFunLand), typeof(ProfitsRising) }, Scenarios.Development.Select(scenario => scenario.GetType()));
     }
 
     // The wide test cast at half influence is the galaxy it was before the prelude was retired: its cast, homes, entrance

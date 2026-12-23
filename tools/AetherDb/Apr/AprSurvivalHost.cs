@@ -15,6 +15,21 @@ using float2 = CultMath.float2;
 using int2 = CultMath.int2;
 using Vector3 = System.Numerics.Vector3;
 
+public sealed class AprSurvivalOptions
+{
+    public int Seed { get; set; } = 1;
+    public string ScenarioId { get; set; } = "demo-terminus";
+    public AprWaveSchedule WaveSchedule { get; set; }
+    public float SpawnMinDistance { get; set; } = 120f;
+    public float SpawnMaxDistance { get; set; } = 180f;
+    public float MinObstacleClearance { get; set; } = 40f;
+    public IReadOnlyDictionary<CultRecordKey, BuildBill> FallbackBuildBills { get; set; }
+    public Func<IEinherjarBrain> AttackerBrainFactory { get; set; }
+    public float? HomeStationHullDurabilityOverride { get; set; }
+    public float? HomeStationArmorPerCellOverride { get; set; }
+    public AetheriaGateConfig GateConfig { get; set; }
+}
+
 public readonly struct AprCommandRecord
 {
     public double TimeSec { get; }

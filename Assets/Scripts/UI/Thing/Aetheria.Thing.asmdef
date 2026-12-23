@@ -3,7 +3,8 @@
     "rootNamespace": "Aetheria.Thing",
     "references": [
         "GameCult.CultLib",
-        "Unity.InputSystem"
+        "Unity.InputSystem",
+        "Aetheria.Shared.Unity"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

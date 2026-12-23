@@ -34,6 +34,7 @@ public sealed class TacticalCommanderInput : MonoBehaviour
     private Func<Ship> _getFlagship;
     private Func<Faction> _getFaction;
     private Func<float> _getLead;
+    private Func<bool> _isPointerOverUi;
 
     private bool _pressed;
     private bool _dragging;
@@ -58,7 +59,8 @@ public sealed class TacticalCommanderInput : MonoBehaviour
         Func<Zone> getZone,
         Func<Ship> getFlagship,
         Func<Faction> getFaction,
-        Func<float> getLead)
+        Func<float> getLead,
+        Func<bool> isPointerOverUi = null)
     {
         _held = held ?? throw new ArgumentNullException(nameof(held));
         _tryReadPointer = tryReadPointer ?? throw new ArgumentNullException(nameof(tryReadPointer));
@@ -71,6 +73,7 @@ public sealed class TacticalCommanderInput : MonoBehaviour
         _getFlagship = getFlagship ?? throw new ArgumentNullException(nameof(getFlagship));
         _getFaction = getFaction ?? throw new ArgumentNullException(nameof(getFaction));
         _getLead = getLead ?? throw new ArgumentNullException(nameof(getLead));
+        _isPointerOverUi = isPointerOverUi;
 
         if (bind == null) throw new ArgumentNullException(nameof(bind));
         if (orderAction == null) throw new ArgumentNullException(nameof(orderAction));
@@ -121,10 +124,21 @@ public sealed class TacticalCommanderInput : MonoBehaviour
         _sideShips.Clear();
     }
 
+    public int IssueRetreatOrder(float2 groundXZ)
+    {
+        var zone = _getZone != null ? _getZone() : null;
+        return zone == null ? 0 : _commander.IssueRetreatOrder(zone, groundXZ).IssuedCount;
+    }
+
+    private bool IsPointerOverUi() =>
+        _isPointerOverUi != null
+            ? _isPointerOverUi()
+            : (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject());
+
     private void OnSelectPressed(InputAction.CallbackContext _)
     {
         if (_isActive == null || !_isActive()) return;
-        if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) return;
+        if (IsPointerOverUi()) return;
         if (!_tryReadPointer(_pointAction, out var ptr)) return;
 
         _pressed = true;
@@ -165,7 +179,7 @@ public sealed class TacticalCommanderInput : MonoBehaviour
     private void OnOrderPressed(InputAction.CallbackContext _)
     {
         if (_isActive == null || !_isActive() || _camera == null) return;
-        if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) return;
+        if (IsPointerOverUi()) return;
         var zone = _getZone();
         if (zone == null || !_tryReadPointer(_pointAction, out var ptr)) return;
 

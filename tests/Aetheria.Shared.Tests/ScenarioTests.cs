@@ -88,7 +88,7 @@ public sealed class ScenarioTests : RunStartFixture
         Assert.NotEqual(0u, Scenarios.Simulation.Seed);
         Assert.Equal(new[] { Scenarios.Terminus }, Scenarios.Modes);
         Assert.Contains(Scenarios.Simulation, Scenarios.Development);
-        Assert.All(Scenarios.Modes.Concat(Scenarios.Development).Concat(Scenarios.Tests).Where(scenario => scenario != Scenarios.Simulation),
+        Assert.All(Scenarios.Modes.Concat(Scenarios.Development).Concat(Scenarios.Tests).Where(scenario => scenario != Scenarios.Simulation && scenario != Scenarios.ProfitsRising),
             scenario => Assert.True(scenario.Saved, scenario.Id));
     }
 

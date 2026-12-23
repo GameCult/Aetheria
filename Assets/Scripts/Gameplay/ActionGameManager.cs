@@ -8,6 +8,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Aetheria.Thing;
 using Aetheria.UI.HUD;
 using Cinemachine;
 using MessagePack;
@@ -119,6 +120,7 @@ public class ActionGameManager : MonoBehaviour
         public RunStart.Staged Staged;
         public SavedGame Saved;
         public RunSave.Simulation Simulation;
+        public Scenario Scenario;
     }
 
     public static PreparedRun PendingRun;
@@ -312,6 +314,12 @@ public class ActionGameManager : MonoBehaviour
     public void DetachDiscardedSimulation()
     {
         _paused = true;
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+        _aprFeedback = string.Empty;
+        _aprSkippedFlagshipCount = 0;
+        HudSchematics?.ClearAprState();
+        HudSchematics?.Clear();
         _commanderInput?.Clear();
         _commanderZone = null;
         _zoneSfxObserver?.Dispose();
@@ -349,6 +357,15 @@ public class ActionGameManager : MonoBehaviour
     }
 
     private ZoneSfxObserver _zoneSfxObserver;
+    private AprWaveMatch _aprMatch;
+    private string _aprFeedback = string.Empty;
+    private int _aprSkippedFlagshipCount;
+
+    private void OnDestroy()
+    {
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+    }
 
     private void OnDisable()
     {
@@ -470,7 +487,9 @@ public class ActionGameManager : MonoBehaviour
             () => Zone,
             () => CurrentEntity as Ship,
             () => CurrentEntity?.Faction,
-            () => Clock.Lead);
+            () => Clock.Lead,
+            () => (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) ||
+                  (HudSchematics?.Host?.WantsPointer ?? false));
 
         Bind(Input.Global.ZoneMap, context =>
         {
@@ -929,9 +948,29 @@ public class ActionGameManager : MonoBehaviour
     public void LeaveSimulation()
     {
         _paused = true;
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+        _aprFeedback = string.Empty;
+        _aprSkippedFlagshipCount = 0;
+        HudSchematics?.ClearAprState();
         DisablePlayerInput();
         if (UiRoot != null) UiRoot.SetActive(false);
         MainMenu.Launch(Scenarios.Terminus);
+    }
+
+    public void RestartProfitsRising()
+    {
+        _paused = true;
+        DisablePlayerInput();
+        if (UiRoot != null) UiRoot.SetActive(false);
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+        _aprFeedback = string.Empty;
+        _aprSkippedFlagshipCount = 0;
+        HudSchematics?.ClearAprState();
+        HudSchematics?.Clear();
+        if (MainMenu == null) return;
+        MainMenu.Launch(Scenarios.ProfitsRising);
     }
 
     public void PopulateLevel(GalaxyZone galaxyZone)
@@ -1027,6 +1066,11 @@ public class ActionGameManager : MonoBehaviour
     private void StartGame(PreparedRun prepared)
     {
         if (prepared == null) return;
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+        _aprFeedback = string.Empty;
+        _aprSkippedFlagshipCount = 0;
+        HudSchematics?.ClearAprState();
         Simulation = prepared.Simulation;
         if (prepared.Staged != null)
         {
@@ -1034,6 +1078,50 @@ public class ActionGameManager : MonoBehaviour
             PopulateLevel(CurrentGalaxy.Entrance);
             SectorMap.QueueZoneReveal(CurrentGalaxy.Entrance.AdjacentZones.Prepend(CurrentGalaxy.Entrance));
             BindToEntity(prepared.Staged.Player);
+            if (prepared.Scenario?.AprSpec != null)
+            {
+                var processingKindKey = StationKindData.KeyOf("processing");
+                var playerFaction = prepared.Staged.Player?.Faction;
+                OrbitalEntity homeStation = null;
+                int stationMatches = 0;
+                for (int i = 0; i < Zone.Entities.Count; i++)
+                {
+                    if (Zone.Entities[i] is OrbitalEntity orbital &&
+                        orbital.Kind.IsSet() &&
+                        orbital.Kind.Key.Equals(processingKindKey) &&
+                        (playerFaction == null || ReferenceEquals(orbital.Faction, playerFaction)))
+                    {
+                        homeStation = orbital;
+                        stationMatches++;
+                    }
+                }
+                if (stationMatches != 1)
+                {
+                    throw new InvalidOperationException($"Expected unique player-owned processing OrbitalEntity in Zone, found {stationMatches}.");
+                }
+
+                var initialDefenders = new List<Ship>();
+                if (prepared.Staged.Entities != null)
+                {
+                    for (int i = 0; i < prepared.Staged.Entities.Count; i++)
+                    {
+                        if (prepared.Staged.Entities[i] is Ship ship &&
+                            !ReferenceEquals(ship, prepared.Staged.Player) &&
+                            (playerFaction == null || ReferenceEquals(ship.Faction, playerFaction)))
+                        {
+                            initialDefenders.Add(ship);
+                        }
+                    }
+                }
+
+                _aprMatch = new AprWaveMatch(
+                    Zone,
+                    homeStation,
+                    prepared.Staged.Player,
+                    prepared.Scenario.AprSpec,
+                    initialDefenders,
+                    seed: (int)prepared.Scenario.Seed);
+            }
             SfxHooks.EmitAlert(SfxCue.RunStart);
         }
         else if (prepared.Saved != null)
@@ -1471,6 +1559,166 @@ public class ActionGameManager : MonoBehaviour
             blend > 0 ? _commanderInput?.Selected : null,
             blend > 0 ? _commanderInput?.SideShips : null);
         foreach (var camera in ZoneRenderer.MinimapCameras) camera.enabled = blend == 0;
+
+        if (_aprMatch != null)
+        {
+            UpdateAprHud(blend > 0f);
+        }
+    }
+
+    // Driver-only (GOAP/Utility/BT) ships populate PilotView separately from Flight;
+    // flagship/Minion sightings populate TacticalCommander.GetHostileContacts.
+    private void UpdateAprHud(bool isTactical)
+    {
+        bool stationSelected = false;
+        int selectedShipCount = 0;
+        int selectedEscortCount = 0;
+        bool flagshipSelected = false;
+        AprSquadPolicy? uniformPolicy = null;
+        bool mixedPolicy = false;
+        string orderLabel = "None";
+
+        var selected = _commanderInput?.Selected;
+        if (selected != null)
+        {
+            foreach (var entity in selected)
+            {
+                if (ReferenceEquals(entity, _aprMatch.HomeStation))
+                {
+                    stationSelected = true;
+                }
+                else if (entity is Ship ship)
+                {
+                    selectedShipCount++;
+                    if (_aprMatch.IsFlagship(ship))
+                    {
+                        flagshipSelected = true;
+                    }
+                    else if (_aprMatch.IsPlayerDefender(ship))
+                    {
+                        selectedEscortCount++;
+                        AprSquadPolicy policy = _aprMatch.GetShipPolicy(ship);
+                        if (!uniformPolicy.HasValue)
+                            uniformPolicy = policy;
+                        else if (uniformPolicy.Value != policy)
+                            mixedPolicy = true;
+
+                        if (policy == AprSquadPolicy.Minion && Zone != null)
+                        {
+                            var order = Zone.OrderOf(ship);
+                            if (order.HasValue && order.Value.Kind != FleetOrderKind.None)
+                                orderLabel = order.Value.Kind.ToString();
+                        }
+                    }
+                }
+            }
+        }
+
+        string policyLabel;
+        if (selectedEscortCount == 0 && flagshipSelected)
+        {
+            policyLabel = "Flagship (manual/skip)";
+        }
+        else if (mixedPolicy)
+        {
+            policyLabel = "Mixed";
+            orderLabel = "Per-ship";
+        }
+        else
+        {
+            AprSquadPolicy p = uniformPolicy ?? AprSquadPolicy.Minion;
+            switch (p)
+            {
+                case AprSquadPolicy.Minion:
+                    policyLabel = "Minion (direct orders)";
+                    break;
+                case AprSquadPolicy.Goap:
+                    policyLabel = "GOAP (autonomous, ignores FleetOrder)";
+                    orderLabel = "IGNORED (autonomous)";
+                    break;
+                case AprSquadPolicy.Utility:
+                    policyLabel = "Utility (autonomous, ignores FleetOrder)";
+                    orderLabel = "IGNORED (autonomous)";
+                    break;
+                case AprSquadPolicy.BehaviorTree:
+                    policyLabel = "BT (autonomous, ignores FleetOrder)";
+                    orderLabel = "IGNORED (autonomous)";
+                    break;
+                default:
+                    policyLabel = p.ToString();
+                    break;
+            }
+        }
+
+        AprStationView stationView = (isTactical && stationSelected)
+            ? _aprMatch.BuildStationView()
+            : null;
+        int zoneTimeSec = Zone != null ? (int)Math.Floor(Zone.ExactTime) : 0;
+
+        var aprState = new AprHudState(
+            _aprMatch.WaveSnapshot,
+            zoneTimeSec,
+            isTactical,
+            stationSelected,
+            selectedShipCount > 0,
+            selectedShipCount,
+            selectedEscortCount,
+            flagshipSelected,
+            _aprSkippedFlagshipCount,
+            policyLabel,
+            orderLabel,
+            stationView,
+            _aprFeedback);
+
+        HudSchematics?.SetAprState(in aprState, HandleAprHudAction);
+    }
+
+    private void HandleAprHudAction(AprHudAction action)
+    {
+        if (_aprMatch == null) return;
+
+        switch (action.Kind)
+        {
+            case AprHudActionKind.RetoolFacility:
+            {
+                var res = _aprMatch.RetoolHomeFacility(action.FacilityOrdinal, action.TargetKey);
+                _aprFeedback = res.Succeeded ? "Retooled facility." : res.Message;
+                break;
+            }
+            case AprHudActionKind.BuildShip:
+            {
+                var ship = _aprMatch.BuildHomeShip(action.TargetKey, out var res);
+                _aprFeedback = res.Succeeded ? $"Built {ship?.Name ?? "ship"}." : res.Message;
+                break;
+            }
+            case AprHudActionKind.InstallStationGear:
+            {
+                var res = _aprMatch.InstallHomeGear(action.TargetKey);
+                _aprFeedback = res.Succeeded ? "Installed station gear." : res.Message;
+                break;
+            }
+            case AprHudActionKind.Retreat:
+            {
+                int issued = _commanderInput != null && _aprMatch.HomeStation != null
+                    ? _commanderInput.IssueRetreatOrder(_aprMatch.HomeStation.Position.xz)
+                    : 0;
+                _aprFeedback = issued > 0 ? $"Retreat ordered ({issued})." : "No Minion escort selected.";
+                break;
+            }
+            case AprHudActionKind.SwapPolicy:
+            {
+                var summary = _aprMatch.SetSquadPolicy(_commanderInput?.Selected, action.Policy);
+                _aprSkippedFlagshipCount = summary.SkippedFlagship;
+                _aprFeedback = $"Policy {action.Policy}: {summary.Applied} applied" +
+                               (summary.SkippedFlagship > 0 ? $" (flagship skipped: {summary.SkippedFlagship})" : string.Empty);
+                break;
+            }
+            case AprHudActionKind.Restart:
+            {
+                RestartProfitsRising();
+                break;
+            }
+        }
     }
 
     private void UpdatePlayerPanel()
@@ -1769,6 +2017,8 @@ public class ActionGameManager : MonoBehaviour
         {
             if (Zone != steppedZone) return;
             RegionClock.Step(steppedZone, delta);
+            if (_aprMatch != null && ReferenceEquals(steppedZone, _aprMatch.Zone))
+                _aprMatch.AfterZoneStep();
             _zoneSfxObserver?.SampleState();
             // A warning lives one tick, so sweeps are collected per tick, never read per frame.
             if (CurrentEntity != null && CurrentEntity.Zone == steppedZone)

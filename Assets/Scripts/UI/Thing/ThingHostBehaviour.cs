@@ -163,9 +163,24 @@ namespace Aetheria.Thing
             if (document == null) throw new ArgumentNullException(nameof(document));
 
             byte[] payload = ThingWire.Default.EncodeSurface(document);
-            byte[] providerBytes = Encoding.UTF8.GetBytes(document.ProviderId);
-            byte[] schemaBytes = Encoding.UTF8.GetBytes("gamecult.thing.surface");
-            byte[] keyBytes = Encoding.UTF8.GetBytes(document.RecordKey);
+            AdmitContract(document.ProviderId, "gamecult.thing.surface", document.RecordKey, payload, storedAt);
+
+            if (show)
+                ShowSurface(document.ProviderId, document.RecordKey);
+        }
+
+        public void AdmitResult(string providerId, string recordKey, byte[] payload, string storedAt = "2026-01-01T00:00:00Z")
+        {
+            ThrowIfDisposed();
+            if (payload == null) throw new ArgumentNullException(nameof(payload));
+            AdmitContract(providerId, "gamecult.thing.command_result.v1", recordKey, payload, storedAt);
+        }
+
+        private void AdmitContract(string providerId, string schema, string recordKey, byte[] payload, string storedAt)
+        {
+            byte[] providerBytes = Encoding.UTF8.GetBytes(providerId ?? throw new ArgumentNullException(nameof(providerId)));
+            byte[] schemaBytes = Encoding.UTF8.GetBytes(schema ?? throw new ArgumentNullException(nameof(schema)));
+            byte[] keyBytes = Encoding.UTF8.GetBytes(recordKey ?? throw new ArgumentNullException(nameof(recordKey)));
             byte[] storedAtBytes = Encoding.UTF8.GetBytes(storedAt ?? "2026-01-01T00:00:00Z");
 
             fixed (byte* providerPtr = providerBytes)
@@ -183,9 +198,6 @@ namespace Aetheria.Thing
                     storedAtPtr, (uint)storedAtBytes.Length);
                 ThrowOnFfiError(rc, nameof(ThingNative.thing_host_admit_contract));
             }
-
-            if (show)
-                ShowSurface(document.ProviderId, document.RecordKey);
         }
 
         public void ShowSurface(string providerId, string recordKey)
@@ -437,6 +449,7 @@ namespace Aetheria.Thing
         private GraphicsBuffer _stopBuffer;
 
         private readonly ThingFrameCompletionTracker _completionTracker = new();
+        private readonly List<byte[]> _outboundCopy = new();
         private uint _currentModifiers;
         private bool _warnedUnsupportedBatch;
         private bool _warnedBlurredPaintShadow;
@@ -444,6 +457,8 @@ namespace Aetheria.Thing
 
         public ThingHostController Controller => _controller;
         public bool IsReady => _controller != null;
+        public bool WantsPointer { get; private set; }
+        public event Action<byte[]> OutboundCommand;
 
 #if UNITY_EDITOR
         void OnValidate()
@@ -489,6 +504,11 @@ namespace Aetheria.Thing
             _controller?.AdmitSurface(document, show);
         }
 
+        public void AdmitResult(string providerId, string recordKey, byte[] payload)
+        {
+            _controller?.AdmitResult(providerId, recordKey, payload);
+        }
+
         public void UpdateThemeColors(IReadOnlyList<ThingThemeColorEntry> colors)
         {
             EnsureInitialized();
@@ -528,18 +548,18 @@ namespace Aetheria.Thing
                 ? fenceCompleted
                 : Math.Max(fenceCompleted, fallbackLag);
 
-            int rc = _controller.StepAndCompile(
-                nowMs,
-                logicalW,
-                logicalH,
-                scale,
-                completed,
-                out ThingFrameView frameView,
-                out ThingGpuFrameView gpu,
-                out ThingCompileError compileError);
+            _controller.Step(nowMs, logicalW, logicalH, scale, out ThingFrameView frameView);
+            WantsPointer = frameView.wants_pointer != 0u;
 
+            if (frameView.diagnostics_len > 0u)
+                LogDiagnostics(in frameView);
+
+            CopyOutbound(in frameView);
+
+            int rc = _controller.CompileGpu(completed, out ThingGpuFrameView gpu, out ThingCompileError compileError);
             if (rc != ThingNative.THING_OK)
             {
+                _outboundCopy.Clear();
                 if (rc == ThingNative.THING_ERR_COMPILE && compileError.kind == ThingNative.THING_COMPILE_ERR_RESET_PENDING)
                     return;
 
@@ -547,10 +567,19 @@ namespace Aetheria.Thing
                 return;
             }
 
-            if (frameView.diagnostics_len > 0u)
-                LogDiagnostics(in frameView);
-
             RenderGpuFrame(in gpu, targetW, targetH, logicalW, logicalH, scale);
+
+            if (_outboundCopy.Count > 0)
+            {
+                byte[][] snapshot = _outboundCopy.ToArray();
+                _outboundCopy.Clear();
+                Action<byte[]> handler = OutboundCommand;
+                if (handler != null)
+                {
+                    for (int i = 0; i < snapshot.Length; i++)
+                        handler(snapshot[i]);
+                }
+            }
         }
 
         private unsafe void RenderGpuFrame(
@@ -917,6 +946,19 @@ namespace Aetheria.Thing
             }
         }
 
+        private unsafe void CopyOutbound(in ThingFrameView view)
+        {
+            _outboundCopy.Clear();
+            if (view.outbound_len == 0u || view.outbound_ptr == null)
+                return;
+
+            for (uint i = 0u; i < view.outbound_len; i++)
+            {
+                ThingSpan span = view.outbound_ptr[i];
+                _outboundCopy.Add(ThingNative.ReadSpanBytes(view.bytes_ptr, view.bytes_len, span));
+            }
+        }
+
         private unsafe void LogDiagnostics(in ThingFrameView view)
         {
             for (uint i = 0u; i < view.diagnostics_len; i++)
@@ -960,6 +1002,8 @@ namespace Aetheria.Thing
 
         private void ReleaseResources()
         {
+            WantsPointer = false;
+            _outboundCopy.Clear();
             DetachCommandBuffer();
             _completionTracker.Reset();
             _instanceBuffer?.Dispose();

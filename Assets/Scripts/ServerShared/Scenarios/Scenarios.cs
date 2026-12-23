@@ -8,9 +8,11 @@ public static class Scenarios
 
     public static readonly Scenario Terminus = new DemoTerminus();
 
+    public static readonly Scenario ProfitsRising = new ProfitsRising();
+
     public static readonly Scenario[] Modes = { Terminus };
 
-    public static readonly Scenario[] Development = { new MainGalaxy(), Simulation };
+    public static readonly Scenario[] Development = { new MainGalaxy(), Simulation, ProfitsRising };
 
     public static readonly Scenario[] Tests =
     {
