@@ -300,9 +300,20 @@ Shader "Aetheria/Thing/GpuFrame"
                 ThingGpuInstance inst = _Instances[idx];
                 float2 c01 = kThingQuad[vid];
                 float2 pos = lerp(inst.bounds.xy, inst.bounds.zw, c01);
-                float2 texcoord = pos;
                 float2 normal = c01 * 2.0 - 1.0;
 
+                if ((inst.flags & 1u) != 0u && inst.shadow_blur_px > 0.0)
+                {
+                    float det = inst.transform.a * inst.transform.d - inst.transform.b * inst.transform.c;
+                    float invDet = abs(det) > 1e-6 ? (1.0 / abs(det)) : 0.0;
+                    float2 emPad = float2(
+                        abs(inst.transform.d) + abs(inst.transform.c),
+                        abs(inst.transform.b) + abs(inst.transform.a)
+                    ) * (inst.shadow_blur_px * invDet);
+                    pos += normal * emPad;
+                }
+
+                float2 texcoord = pos;
                 float4x4 m = mul(thingMakeOrtho(), thingAffineToMatrix(inst.transform));
                 hb_gpu_dilate(pos, texcoord, normal, float4(1.0, 0.0, 0.0, 1.0), m, _ViewportPhysicalSize.xy);
 
@@ -317,7 +328,20 @@ Shader "Aetheria/Thing/GpuFrame"
             float4 frag(v2f i) : SV_Target
             {
                 ThingGpuInstance inst = _Instances[i.instIdx];
-                float cov = hb_gpu_draw(i.texcoord, inst.atlas_offset);
+                float2 basePixelsPerEm = 1.0 / max(fwidth(i.texcoord), float2(1e-6, 1e-6));
+                float cov;
+                if ((inst.flags & 1u) != 0u && inst.shadow_blur_px > 0.0)
+                {
+                    float scaleX = _ViewportPhysicalSize.x / max(_ViewportSize.x, 1.0);
+                    float blurPhysicalPx = inst.shadow_blur_px * scaleX;
+                    float2 blurPixelsPerEm = basePixelsPerEm / max(1.0, 2.0 * blurPhysicalPx);
+                    cov = _hb_gpu_slug(i.texcoord, blurPixelsPerEm, inst.atlas_offset);
+                }
+                else
+                {
+                    cov = _hb_gpu_slug(i.texcoord, basePixelsPerEm, inst.atlas_offset);
+                }
+
                 float clipCov = thingEvalClipCoverage(i.screenPos);
                 float4 fillPremul = thingEvalFillLinearPremul(inst, i.texcoord);
                 return fillPremul * (cov * clipCov * inst.opacity);

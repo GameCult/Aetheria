@@ -248,5 +248,69 @@ namespace Aetheria.Thing.Tests
             Assert.AreEqual(1u, gpu3.atlas_delta.full_reset);
             Assert.AreEqual(4UL, host.NextFrameId);
         }
+
+        [Test]
+        public void EmptyFrameFenceAndClampedCompletedDriver()
+        {
+            // 1. ThingFrameCompletionTracker waits for prior GPU fence before advancing across empty frames
+            var tracker = new ThingFrameCompletionTracker();
+            tracker.RecordEmptyFrame(1UL);
+            Assert.AreEqual(1UL, tracker.CompletedFrameId);
+
+            tracker.RecordSubmittedFence(2UL, default);
+            tracker.RecordEmptyFrame(3UL);
+            Assert.AreEqual(1UL, tracker.Poll(_ => false), "Empty frame 3 must not retire in-flight frame 2.");
+            Assert.AreEqual(3UL, tracker.Poll(_ => true), "Once frame 2 fence passes, empty frame 3 also completes.");
+
+            // 2. Empty-frame completion after PendingReset + clamped completedFrameId > frameId
+            var sink = new FakeAtlasSink(16384u);
+            using var host = new ThingHostController(
+                sink,
+                persistentTexels: 12288u,
+                resetWatermarkTexels: 512u);
+            host.RegisterFace(LoadKryptonBytes(), 0u);
+            host.SetThemeColors(ThingSmokeSurface.MakeThemePalette(new ThingRgba(255, 132, 48, 255)));
+            host.AdmitSurface(ThingSmokeSurface.BuildDocument(1L), show: true);
+
+            // Frame 1 draws smoke surface (arms PendingReset at watermark=512)
+            int rc1 = host.StepAndCompile(10L, 640f, 360f, 1f, 0UL, out _, out ThingGpuFrameView gpu1, out _);
+            Assert.AreEqual(ThingNative.THING_OK, rc1);
+            Assert.Greater(gpu1.batches_len, 0u);
+            var hostTracker = new ThingFrameCompletionTracker();
+            hostTracker.RecordSubmittedFence(host.LastSubmittedFrameId, default);
+
+            // Frame 2 with completed=0 hits RESET_PENDING; NextFrameId advances to 3
+            int rc2 = host.StepAndCompile(20L, 640f, 360f, 1f, 0UL, out _, out _, out ThingCompileError err2);
+            Assert.AreEqual(ThingNative.THING_ERR_COMPILE, rc2);
+            Assert.AreEqual(ThingNative.THING_COMPILE_ERR_RESET_PENDING, err2.kind);
+            Assert.AreEqual(3UL, host.NextFrameId);
+
+            // Retire frame 1 fence and switch to an empty surface (batches_len == 0)
+            ulong completed = hostTracker.Poll(_ => true);
+            Assert.AreEqual(1UL, completed);
+
+            var emptySurface = ProviderSurface.Define(
+                ThingSmokeSurface.ProviderId,
+                "empty",
+                1L,
+                "Empty",
+                ui => ui.Box(_ => { }, new LayoutStyle()),
+                ThingWire.Default);
+            host.AdmitSurface(emptySurface.Document, show: true);
+
+            // Frame 3 compiles empty surface cleanly (epoch=2, full_reset=1, batches_len=0)
+            int rc3 = host.StepAndCompile(30L, 640f, 360f, 1f, completed, out _, out ThingGpuFrameView gpu3, out _);
+            Assert.AreEqual(ThingNative.THING_OK, rc3);
+            Assert.AreEqual(2UL, gpu3.atlas_epoch);
+            Assert.AreEqual(1u, gpu3.atlas_delta.full_reset);
+            Assert.AreEqual(0u, gpu3.batches_len);
+            hostTracker.RecordEmptyFrame(host.LastSubmittedFrameId);
+            Assert.AreEqual(3UL, hostTracker.CompletedFrameId, "Empty frame must immediately advance completion.");
+
+            // 3. Clamped completed_frame_id when caller passes completedFrameId > NextFrameId
+            int rc4 = host.StepAndCompile(40L, 640f, 360f, 1f, 99999UL, out _, out _, out _);
+            Assert.AreEqual(ThingNative.THING_OK, rc4);
+            Assert.AreEqual(4UL, host.CompletedFrameId, "CompileGpu must clamp completedFrameId to frameId.");
+        }
     }
 }

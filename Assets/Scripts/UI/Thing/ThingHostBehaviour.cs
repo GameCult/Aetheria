@@ -251,8 +251,8 @@ namespace Aetheria.Thing
             NextFrameId++;
 
             ulong monotonicCompleted = completedFrameId < CompletedFrameId ? CompletedFrameId : completedFrameId;
-            if (monotonicCompleted <= frameId)
-                CompletedFrameId = monotonicCompleted;
+            monotonicCompleted = Math.Min(monotonicCompleted, frameId);
+            CompletedFrameId = monotonicCompleted;
 
             ThingGpuFrameView* outGpu = null;
             ThingCompileError err = default;
@@ -335,8 +335,73 @@ namespace Aetheria.Thing
     }
 
     /// <summary>
+    /// Tracks submitted GPU fences alongside empty (zero-draw) frames so completed_frame_id
+    /// never deadlocks across ResetPending when a frame emits batches_len == 0.
+    /// </summary>
+    public sealed class ThingFrameCompletionTracker
+    {
+        private readonly struct PendingEntry
+        {
+            public readonly ulong FrameId;
+            public readonly bool HasFence;
+            public readonly GraphicsFence Fence;
+
+            public PendingEntry(ulong frameId, bool hasFence, GraphicsFence fence)
+            {
+                FrameId = frameId;
+                HasFence = hasFence;
+                Fence = fence;
+            }
+        }
+
+        private readonly Queue<PendingEntry> _pending = new();
+
+        public ulong CompletedFrameId { get; private set; }
+        public int PendingCount => _pending.Count;
+
+        public void RecordSubmittedFence(ulong frameId, GraphicsFence fence)
+        {
+            if (frameId == 0UL) return;
+            _pending.Enqueue(new PendingEntry(frameId, true, fence));
+        }
+
+        public void RecordEmptyFrame(ulong frameId)
+        {
+            if (frameId == 0UL) return;
+            if (_pending.Count == 0)
+            {
+                if (frameId > CompletedFrameId)
+                    CompletedFrameId = frameId;
+                return;
+            }
+            _pending.Enqueue(new PendingEntry(frameId, false, default));
+        }
+
+        public ulong Poll(Func<GraphicsFence, bool> isPassed = null)
+        {
+            isPassed ??= (f => f.passed);
+            while (_pending.Count > 0)
+            {
+                var head = _pending.Peek();
+                if (head.HasFence && !isPassed(head.Fence))
+                    break;
+                _pending.Dequeue();
+                if (head.FrameId > CompletedFrameId)
+                    CompletedFrameId = head.FrameId;
+            }
+            return CompletedFrameId;
+        }
+
+        public void Reset()
+        {
+            _pending.Clear();
+            CompletedFrameId = 0UL;
+        }
+    }
+
+    /// <summary>
     /// Built-in RP MonoBehaviour host driving <see cref="ThingHostController"/>,
-    /// <see cref="UnityThingAtlasSink"/>, CommandBuffer.DrawProcedural emission, and UnityEngine.InputSystem forwarding.
+    /// <see cref="UnityThingAtlasSink"/>, Camera CommandBuffer.DrawProcedural emission, and UnityEngine.InputSystem forwarding.
     /// </summary>
     public sealed class ThingHostBehaviour : MonoBehaviour
     {
@@ -357,6 +422,7 @@ namespace Aetheria.Thing
         [SerializeField] private Shader _gpuFrameShader;
         [SerializeField] private Font _kryptonFont;
         [SerializeField, HideInInspector] private byte[] _cachedFontBytes;
+        [SerializeField] private Camera _targetCamera;
         [SerializeField] private float _uiScale = 1f;
 
         private UnityThingAtlasSink _atlasSink;
@@ -364,17 +430,17 @@ namespace Aetheria.Thing
         private Material _material;
         private MaterialPropertyBlock _props;
         private CommandBuffer _cmd;
+        private Camera _attachedCamera;
 
         private GraphicsBuffer _instanceBuffer;
         private GraphicsBuffer _clipBuffer;
         private GraphicsBuffer _stopBuffer;
 
-        private readonly Queue<(ulong frameId, GraphicsFence fence)> _pendingFences = new();
-        private ulong _fenceCompletedFrameId;
+        private readonly ThingFrameCompletionTracker _completionTracker = new();
         private uint _currentModifiers;
         private bool _warnedUnsupportedBatch;
         private bool _warnedBlurredPaintShadow;
-        private bool _textHooked;
+        private Keyboard _subscribedKeyboard;
 
         public ThingHostController Controller => _controller;
         public bool IsReady => _controller != null;
@@ -401,6 +467,7 @@ namespace Aetheria.Thing
                 return;
 
             EnsureInitialized();
+            AttachCommandBuffer(ResolveTargetCamera());
             HookTextInput(true);
         }
 
@@ -431,6 +498,7 @@ namespace Aetheria.Thing
         void Update()
         {
             if (_controller == null) return;
+            HookTextInput(true);
             ForwardInputSystem();
         }
 
@@ -438,20 +506,27 @@ namespace Aetheria.Thing
         {
             if (_controller == null || _material == null) return;
 
-            PollCompletedFences();
+            Camera targetCam = ResolveTargetCamera();
+            AttachCommandBuffer(targetCam);
+            if (targetCam == null)
+            {
+                _cmd?.Clear();
+                return;
+            }
 
-            int targetW = Mathf.Max(1, Screen.width);
-            int targetH = Mathf.Max(1, Screen.height);
+            ulong fenceCompleted = _completionTracker.Poll();
+
+            int targetW = Mathf.Max(1, targetCam.pixelWidth);
+            int targetH = Mathf.Max(1, targetCam.pixelHeight);
             float scale = Mathf.Max(0.25f, _uiScale);
             float logicalW = targetW / scale;
             float logicalH = targetH / scale;
             long nowMs = (long)(Time.unscaledTimeAsDouble * 1000.0);
 
+            ulong fallbackLag = _controller.LastSubmittedFrameId > 3UL ? _controller.LastSubmittedFrameId - 3UL : 0UL;
             ulong completed = SystemInfo.supportsGraphicsFence
-                ? _fenceCompletedFrameId
-                : (_controller.NextFrameId > 3UL ? _controller.NextFrameId - 3UL : 0UL);
-            if (completed > _controller.NextFrameId)
-                completed = _controller.NextFrameId;
+                ? fenceCompleted
+                : Math.Max(fenceCompleted, fallbackLag);
 
             int rc = _controller.StepAndCompile(
                 nowMs,
@@ -486,8 +561,13 @@ namespace Aetheria.Thing
             float logicalH,
             float scale)
         {
+            _cmd.Clear();
+
             if (gpu.batches_len == 0u || gpu.instances_len == 0u)
+            {
+                _completionTracker.RecordEmptyFrame(_controller.LastSubmittedFrameId);
                 return;
+            }
 
             EnsureStructuredBuffer(ref _instanceBuffer, (int)gpu.instances_len, InstanceStride);
             EnsureStructuredBuffer(ref _clipBuffer, Mathf.Max(1, (int)gpu.clips_len), ClipStride);
@@ -499,7 +579,6 @@ namespace Aetheria.Thing
             if (gpu.stops_len > 0u && gpu.stops_ptr != null)
                 UploadRawBytes(_stopBuffer, gpu.stops_ptr, (int)gpu.stops_len * StopStride);
 
-            _cmd.Clear();
             _material.SetBuffer(AtlasBufferId, _atlasSink.BufferHandle);
             _material.SetBuffer(InstancesBufferId, _instanceBuffer);
             _material.SetBuffer(ClipsBufferId, _clipBuffer);
@@ -507,6 +586,7 @@ namespace Aetheria.Thing
             _material.SetVector(ViewportSizeId, new Vector4(logicalW, logicalH, 1f / logicalW, 1f / logicalH));
             _material.SetVector(ViewportPhysicalSizeId, new Vector4(targetW, targetH, 1f / targetW, 1f / targetH));
 
+            bool submittedDraw = false;
             for (uint bi = 0u; bi < gpu.batches_len; bi++)
             {
                 ThingGpuBatch batch = gpu.batches_ptr[bi];
@@ -565,18 +645,73 @@ namespace Aetheria.Thing
                 _props.SetInteger(ClipIdId, (int)batch.clip_id);
 
                 _cmd.DrawProcedural(Matrix4x4.identity, _material, passIndex, MeshTopology.Triangles, 6, (int)batch.count, _props);
+                submittedDraw = true;
 
                 if (hasScissor)
                     _cmd.DisableScissorRect();
             }
 
+            if (!submittedDraw)
+            {
+                _completionTracker.RecordEmptyFrame(_controller.LastSubmittedFrameId);
+                return;
+            }
+
             if (SystemInfo.supportsGraphicsFence)
             {
                 var fence = _cmd.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.AllGPUOperations);
-                _pendingFences.Enqueue((_controller.LastSubmittedFrameId, fence));
+                _completionTracker.RecordSubmittedFence(_controller.LastSubmittedFrameId, fence);
             }
+        }
 
-            Graphics.ExecuteCommandBuffer(_cmd);
+        private Camera ResolveTargetCamera()
+        {
+            if (_targetCamera != null && _targetCamera.isActiveAndEnabled)
+                return _targetCamera;
+
+            var main = Camera.main;
+            if (main != null && main.isActiveAndEnabled)
+                return main;
+
+            var selfCam = GetComponent<Camera>();
+            if (selfCam != null && selfCam.isActiveAndEnabled)
+                return selfCam;
+
+            Camera best = null;
+            float bestDepth = float.NegativeInfinity;
+            var all = Camera.allCameras;
+            for (int i = 0; i < all.Length; i++)
+            {
+                var c = all[i];
+                if (c != null && c.isActiveAndEnabled && c.depth >= bestDepth)
+                {
+                    best = c;
+                    bestDepth = c.depth;
+                }
+            }
+            return best;
+        }
+
+        private void AttachCommandBuffer(Camera targetCam)
+        {
+            if (_attachedCamera == targetCam)
+                return;
+
+            DetachCommandBuffer();
+            if (targetCam != null && _cmd != null)
+            {
+                targetCam.AddCommandBuffer(CameraEvent.AfterEverything, _cmd);
+                _attachedCamera = targetCam;
+            }
+        }
+
+        private void DetachCommandBuffer()
+        {
+            if (_attachedCamera != null && _cmd != null)
+            {
+                _attachedCamera.RemoveCommandBuffer(CameraEvent.AfterEverything, _cmd);
+            }
+            _attachedCamera = null;
         }
 
         private unsafe void CheckBlurredPaintShadow(in ThingGpuFrameView gpu, in ThingGpuBatch batch)
@@ -594,19 +729,6 @@ namespace Aetheria.Thing
                     Debug.LogWarning("Thing Cut 1 skips blurred HbGpuPaint shadows (blur_px > 0 deferred).", this);
                     return;
                 }
-            }
-        }
-
-        private void PollCompletedFences()
-        {
-            while (_pendingFences.Count > 0)
-            {
-                var head = _pendingFences.Peek();
-                if (!head.fence.passed)
-                    break;
-                _pendingFences.Dequeue();
-                if (head.frameId > _fenceCompletedFrameId)
-                    _fenceCompletedFrameId = head.frameId;
             }
         }
 
@@ -653,16 +775,30 @@ namespace Aetheria.Thing
 
         private void HookTextInput(bool hook)
         {
-            var kb = Keyboard.current;
-            if (hook && !_textHooked && kb != null)
+            if (!hook)
             {
-                kb.onTextInput += OnTextInput;
-                _textHooked = true;
+                if (_subscribedKeyboard != null)
+                {
+                    _subscribedKeyboard.onTextInput -= OnTextInput;
+                    _subscribedKeyboard = null;
+                }
+                return;
             }
-            else if (!hook && _textHooked && kb != null)
+
+            var current = Keyboard.current;
+            if (_subscribedKeyboard == current)
+                return;
+
+            if (_subscribedKeyboard != null)
             {
-                kb.onTextInput -= OnTextInput;
-                _textHooked = false;
+                _subscribedKeyboard.onTextInput -= OnTextInput;
+                _subscribedKeyboard = null;
+            }
+
+            if (current != null)
+            {
+                current.onTextInput += OnTextInput;
+                _subscribedKeyboard = current;
             }
         }
 
@@ -676,7 +812,7 @@ namespace Aetheria.Thing
         private void ForwardInputSystem()
         {
             float scale = Mathf.Max(0.25f, _uiScale);
-            float targetH = Mathf.Max(1, Screen.height);
+            float targetH = Mathf.Max(1, _attachedCamera != null ? _attachedCamera.pixelHeight : Screen.height);
 
             var kb = Keyboard.current;
             _currentModifiers = 0u;
@@ -824,7 +960,8 @@ namespace Aetheria.Thing
 
         private void ReleaseResources()
         {
-            _pendingFences.Clear();
+            DetachCommandBuffer();
+            _completionTracker.Reset();
             _instanceBuffer?.Dispose();
             _instanceBuffer = null;
             _clipBuffer?.Dispose();
