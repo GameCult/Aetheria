@@ -527,6 +527,7 @@ public class Zone
             throw new InvalidOperationException("ship: must be a member of this zone before ensuring an agent");
         var existing = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
         if (existing != null) return existing;
+        _fleetOrders.Remove(ship);
         DetachDriver(ship);
         var agent = CreateAgent(ship, null, doctrine);
         Agents.Add(agent);
@@ -539,6 +540,7 @@ public class Zone
         if (driver == null) throw new ArgumentNullException(nameof(driver));
         if (!_entities.Contains(ship))
             throw new InvalidOperationException("ship: must be a member of this zone before attaching a side driver");
+        _fleetOrders.Remove(ship);
 
         var agent = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
         if (agent != null)

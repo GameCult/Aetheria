@@ -49,5 +49,12 @@ public class MoveToPointState : MoveToState
     public float2 Point { get; set; }
     public MoveToPointState(Agent agent) : base(agent) { }
 
+    public override void Update(float delta)
+    {
+        if (_agent.Task is MoveToPointTask mt)
+            Point = mt.Point;
+        base.Update(delta);
+    }
+
     protected override float2 TargetPosition => Point;
 }

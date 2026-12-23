@@ -365,17 +365,53 @@ public sealed class AprFoundationTests : IDisposable
                 }
             }
         }, weaponKey);
+        // ResolveBuildBill includes Upkeep + RoleInputs and scales by OutputCount (ceiling division).
+        var plateKey = new CultRecordKey("commodity:plate");
+        cache.Upsert(typeof(SimpleCommodityData), new SimpleCommodityData { Name = "Plate" }, plateKey);
+        cache.Upsert(typeof(RecipeData), new RecipeData
+        {
+            Output = new CultRecordRef<ItemData>(plateKey),
+            Fills = { "Plate" },
+            LoreHook = "plate"
+        }, RecipeData.KeyOf(plateKey));
+
+        var weaponRecipe = new RecipeData
+        {
+            Output = new CultRecordRef<ItemData>(weaponKey),
+            OutputCount = 2,
+            Inputs = { new CommodityCount { Commodity = new CultRecordRef<ItemData>(steel), Count = 3 } },
+            Upkeep = { new CommodityCount { Commodity = new CultRecordRef<ItemData>(ore), Count = 1 } },
+            RoleInputs = { new ItemRole { Name = "Plate", Count = 3 } },
+            LoreHook = "gun"
+        };
+        cache.Upsert(typeof(RecipeData), weaponRecipe, RecipeData.KeyOf(weaponKey));
+
+        var resolvedBill = StationCommands.ResolveBuildBill(cache, weaponKey);
+        Assert.NotNull(resolvedBill);
+        Assert.Equal(3, resolvedBill.Lines.Count);
+        Assert.Equal((steel, 2), resolvedBill.Lines[0]); // ceil(3 / 2) = 2
+        Assert.Equal((ore, 1), resolvedBill.Lines[1]);   // ceil(1 / 2) = 1
+        Assert.Equal((plateKey, 2), resolvedBill.Lines[2]); // ceil(3 / 2) = 2
+
+        // Reset weaponRecipe to simple steel=2 bill for remaining gear tests.
         cache.Upsert(typeof(RecipeData), new RecipeData
         {
             Output = new CultRecordRef<ItemData>(weaponKey),
             Inputs = { new CommodityCount { Commodity = new CultRecordRef<ItemData>(steel), Count = 2 } },
             LoreHook = "gun"
         }, RecipeData.KeyOf(weaponKey));
-
-        var resolvedBill = StationCommands.ResolveBuildBill(cache, weaponKey);
+        resolvedBill = StationCommands.ResolveBuildBill(cache, weaponKey);
         Assert.NotNull(resolvedBill);
         Assert.Single(resolvedBill.Lines);
         Assert.Equal((steel, 2), resolvedBill.Lines[0]);
+
+        var rivalFaction = cache.Upsert(new Faction { Name = "RivalCorp", ShortName = "RVL" });
+        cache.Upsert(new FactionProductData
+        {
+            Name = "AAA Rival Gun",
+            Design = new CultRecordRef<CraftedItemData>(weaponKey),
+            Manufacturer = rivalFaction
+        });
 
         var fallbackMap = new Dictionary<CultRecordKey, BuildBill> { [controllerKey] = new BuildBill(new[] { (ore, 1) }) };
         Assert.Same(fallbackMap[controllerKey], StationCommands.ResolveBuildBill(cache, controllerKey, fallbackMap));
@@ -477,13 +513,15 @@ public sealed class AprFoundationTests : IDisposable
         Assert.Equal(rngBeforeBlocked, items.Random);
         hold.FailTryTake = false;
 
-        // Install second live weapon on slot (2, 0).
+        // Install second live weapon on slot (2, 0); rival product must NOT be selected for station's faction.
         Assert.True(StationCommands.InstallStationGear(cache, items, station, weaponKey, 0, new int2(2, 0), hold, resolvedBill).Succeeded);
         Assert.True(station.Active);
         Assert.Equal(deathWatchCountBefore, CountDeathWatches(zone));
         Assert.Equal(0.75, facItem.Run.Progress);
         Assert.Equal(4, facItem.Run.Cycles);
         Assert.Equal(12, habItem.Habitants.Size);
+        var installedW2 = station.Equipment.Single(e => e.Position.Equals(new int2(2, 0)));
+        Assert.Null(items.Brand(installedW2.EquippableItem).Product);
 
         var turretCtrl = station.Equipment.SelectMany(e => e.Behaviors).OfType<TurretController>().Single();
         var weaponsField = typeof(TurretController).GetField("_weapons", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -528,14 +566,42 @@ public sealed class AprFoundationTests : IDisposable
         Assert.DoesNotContain(w2Equipped, station.Equipment);
         Assert.Equal(1, ((List<Weapon>) weaponsField.GetValue(turretCtrl)).Count);
 
-        // Step turret again: w1 fires, removed w2 does not fire (even after deactivating/reactivating).
-        w2Behavior.Deactivate();
+        // Step turret again: RemoveStationGear already deactivated w2 so w1 fires and removed w2 does not.
+        Assert.False(w2Behavior.Firing);
         station.SetIff(enemy, true);
         See(station, enemy);
         station.SetTarget(enemy);
         turretCtrl.Execute(0.1f);
         Assert.True(w1Behavior.Firing);
         Assert.False(w2Behavior.Firing);
+
+        // If Activate() throws (e.g. StatModifier cycle), station is NOT charged and rolls back cleanly.
+        var cycleModKey = new CultRecordKey("gear:cycle-mod");
+        cache.Upsert(typeof(GearData), new GearData
+        {
+            Name = "CycleMod",
+            Hardpoint = HardpointType.Tool,
+            Shape = new Shape(),
+            Durability = 10,
+            Behaviors =
+            {
+                new StatModifierData
+                {
+                    Stat = new StatReference { Target = nameof(StatModifierData), Stat = nameof(StatModifierData.Modifier) },
+                    Modifier = new PerformanceStat { Min = 1.1f, Max = 1.1f },
+                    Type = StatModifierType.Multiplier
+                }
+            }
+        }, cycleModKey);
+        hold.TakeCalls = 0;
+        var heldBeforeThrow = hold.Held(steel);
+        var equipCountBeforeThrow = station.Equipment.Count;
+        Assert.Throws<InvalidOperationException>(() =>
+            StationCommands.InstallStationGear(cache, items, station, cycleModKey, 0, new int2(1, 1), hold, resolvedBill));
+        Assert.Equal(0, hold.TakeCalls);
+        Assert.Equal(heldBeforeThrow, hold.Held(steel));
+        Assert.Equal(equipCountBeforeThrow, station.Equipment.Count);
+        Assert.True(station.Active);
 
         // Death watch fires once (not duplicated by Deactivate/Activate): 1 for station + 1 for enemy = 2.
         Assert.Equal(2, CountDeathWatches(zone));
@@ -721,16 +787,14 @@ public sealed class AprFoundationTests : IDisposable
         var aimTowardA = ship.Command.Aim;
         Assert.True(aimTowardA.HasValue && aimTowardA.Value.x > 0.5f);
 
-        // Retarget to B mid-flight: Minion drops MoveToPointState(A) in 1 tick and retargets to B on the next.
+        // Retarget to B mid-flight: MoveToPointState updates Point and steers toward B on the VERY FIRST tick (t=1).
         var currentStateField = typeof(Agent).GetField("_currentState", BindingFlags.NonPublic | BindingFlags.Instance);
         Assert.True(zone.IssueOrder(ship, FleetOrder.MoveTo(pointB, 15f)));
-        zone.Update(0.1f); // Flight sets MoveToPointTask(B); MoveToPointState(A) exits to _rootState in 1 tick
+        zone.Update(0.1f); // t=1: steers toward B immediately without bouncing through _rootState
         var moveB = Assert.IsType<MoveToPointTask>(agent.Task);
         Assert.Equal(pointB, moveB.Point);
-        Assert.False(currentStateField.GetValue(agent) is MoveToPointState);
-
-        zone.Update(0.1f); // _rootState -> MoveToPointState(B)
-        zone.Update(0.1f); // MoveToPointState(B).Update aims toward B (-X)
+        var activeState = Assert.IsType<MoveToPointState>(currentStateField.GetValue(agent));
+        Assert.Equal(pointB, activeState.Point);
         Assert.True(ship.Command.Aim.HasValue && ship.Command.Aim.Value.x < 0f);
 
         // Arrival clears MoveTo and restores Baseline.
@@ -782,18 +846,22 @@ public sealed class AprFoundationTests : IDisposable
         var lead = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = allyFaction, Position = new float3(0, 0, 0) };
         var wing = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = allyFaction, Position = new float3(-50, 0, 0) };
         var driverShip = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = ally2Faction, Position = new float3(20, 0, 0) };
+        var driverMate = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = ally2Faction, Position = new float3(25, 0, 0) };
         var soloShip = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Position = new float3(40, 0, 0) };
         var enemy = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = enemyFaction, Position = new float3(300, 0, 0) };
 
         zone.Admit(lead, piloted: true);
         zone.Admit(wing, piloted: true);
         zone.Admit(driverShip, piloted: false);
+        zone.Admit(driverMate, piloted: false);
         zone.Admit(soloShip, piloted: false);
         zone.Admit(enemy, piloted: false);
 
         var driver = new StubSideDriver("einherjar-side");
         driver.Ships.Add(driverShip);
+        driver.Ships.Add(driverMate);
         zone.ReplaceAgentWithDriver(driverShip, driver);
+        zone.ReplaceAgentWithDriver(driverMate, driver);
 
         var enemyContact = PilotView.Handle(enemy);
         var leadAgent = zone.Agents.Single(a => ReferenceEquals(a.Ship, lead));
@@ -804,6 +872,11 @@ public sealed class AprFoundationTests : IDisposable
         Assert.False(zone.IssueOrder(lead, FleetOrder.FocusFire(enemyContact)));
         Assert.False(zone.IssueOrder(driverShip, FleetOrder.FocusFire(enemyContact)));
         Assert.False(zone.IssueOrder(soloShip, FleetOrder.FocusFire(enemyContact)));
+
+        // Sidemate on same IZoneSideDriver is excluded by IsVisibleToSide even with hostile IffOverride.
+        driverShip.SetIff(driverMate, true);
+        See(driverShip, driverMate);
+        Assert.False(zone.IssueOrder(driverShip, FleetOrder.FocusFire(PilotView.Handle(driverMate))));
 
         // Only lead sees enemy: both lead and wing can accept FocusFire, lead designates, wing gets bearing-only FollowTask.
         See(lead, enemy);
@@ -856,15 +929,20 @@ public sealed class AprFoundationTests : IDisposable
         Assert.Null(zone.OrderOf(driverShip));
         Assert.Equal(1, driver.RemovedCalls);
 
-        // EnsureAgent swaps driver -> Minion on a zone member.
+        // EnsureAgent and ReplaceAgentWithDriver clear stale FleetOrders on pilot swap.
         var swapped = new Ship(items, zone, MintUnbranded(items, hullKey), new EntitySettings()) { Faction = ally2Faction };
         zone.Admit(swapped, piloted: false);
         var driver2 = new StubSideDriver("swap-side");
         driver2.Ships.Add(swapped);
+        Assert.True(zone.IssueOrder(swapped, FleetOrder.MoveTo(new float2(100, 0), 10f)));
         zone.ReplaceAgentWithDriver(swapped, driver2);
+        Assert.Null(zone.OrderOf(swapped));
         Assert.Null(zone.FlightOf(swapped));
+
+        Assert.True(zone.IssueOrder(swapped, FleetOrder.MoveTo(new float2(200, 0), 10f)));
         var ensured = zone.EnsureAgent(swapped);
         Assert.NotNull(ensured);
+        Assert.Null(zone.OrderOf(swapped));
         Assert.NotNull(zone.FlightOf(swapped));
         Assert.Equal(1, driver2.RemovedCalls);
     }
