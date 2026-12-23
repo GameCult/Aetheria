@@ -10,7 +10,7 @@
     <CultMathRevision>f1edfa458dd8e7e107214e9d9884254359475b8c</CultMathRevision>
     <NjordrRoot Condition="'$(NjordrRoot)' == '' and '$(NJORDR_ROOT)' != ''">$(NJORDR_ROOT)</NjordrRoot>
     <NjordrRoot Condition="'$(NjordrRoot)' == ''">$(MSBuildThisFileDirectory)..\Njordr</NjordrRoot>
-    <NjordrRevision>6ab929481618f43d3ea63728764887ae0fc1a383</NjordrRevision>
+    <NjordrRevision>8a5f3cd4af116dccf56018267d0c4af573b351cf</NjordrRevision>
     <AquaSynthRoot Condition="'$(AquaSynthRoot)' == '' and '$(AQUASYNTH_ROOT)' != ''">$(AQUASYNTH_ROOT)</AquaSynthRoot>
     <AquaSynthRoot Condition="'$(AquaSynthRoot)' == ''">$(MSBuildThisFileDirectory)..\AquaSynth</AquaSynthRoot>
     <GitExecutable Condition="'$(GitExecutable)' == '' and Exists('C:\Program Files\Git\cmd\git.exe')">C:\Program Files\Git\cmd\git.exe</GitExecutable>

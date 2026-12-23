@@ -1067,6 +1067,317 @@ public sealed class StrMainBrain : IStrategicBrain
         Assert.Equal(3, RunCli(new[] { "verify", "--replay", replayPath, "--bot", $"{botId}=dll:{cleanMainDll}", "--code-rev", "ssib-rev" }).ExitCode);
     }
 
+    [Fact]
+    public void SoulRegression_CatalogRevAuthority_SidesBound_StoreReplayDirOrder_AndCliGuards()
+    {
+        using var tmp = new TempDir();
+
+        // 1. Single CatalogRev authority: AetheriaStrategicHost.ComputeBootedCatalogSha256 == AetheriaArenaAssets.CatalogRev
+        //    and replays produced directly via AetheriaStrategicHost verify with exit 0 in valhalla verify.
+        string hostCatalogRev = AetheriaStrategicHost.ComputeBootedCatalogSha256(Root);
+        using (var assets = AetheriaArenaAssets.Load(Root))
+        {
+            Assert.Equal(assets.CatalogRev, hostCatalogRev);
+        }
+
+        var directCfg = new VerseConfig(
+            verseId: AetheriaStrategicHost.DefaultVerseId,
+            revision: AetheriaStrategicHost.DefaultVerseRev,
+            leagueId: AetheriaStrategicHost.DefaultLeagueId,
+            codeRev: "direct-rev",
+            catalogRev: hostCatalogRev,
+            hostClass: HostDeterminismClass.Current(),
+            roster: VerseRosterSpec.Symmetric(2, unitsPerSide: 1, roleId: "contender"),
+            maxSimSeconds: 2.0 * AetheriaStrategicHost.DefaultFixedDt,
+            fixedDt: AetheriaStrategicHost.DefaultFixedDt,
+            ontologyDigest: AetheriaStrategicHost.ComputeOntologyDigest(2, "demo-terminus", "closed"));
+        var directFixture = new MatchFixture(
+            0,
+            "demo-terminus",
+            seed: 5,
+            variantTag: string.Empty,
+            directCfg.Roster.Sides.ToArray(),
+            new[] { "builtin:passive", "builtin:opportunist" });
+        string directReplayPath = tmp.Child("direct-strategic.vhlr");
+        using (var directHost = new AetheriaStrategicHost(Root, directCfg))
+        {
+            MatchFixtureResult directRes = ValhallaMatchRunner.Run(
+                directHost,
+                directFixture,
+                new IStrategicBrain[] { PassiveBaselineBrain.Instance, new OpportunistBrain(OpportunistConfig.Default) },
+                captureReplay: true,
+                submissionHashes: new[]
+                {
+                    BotEntryMeta.ComputeBuiltInHash("passive"),
+                    BotEntryMeta.ComputeBuiltInHash("opportunist")
+                });
+            Assert.NotNull(directRes.Replay);
+            File.WriteAllBytes(directReplayPath, directRes.Replay.ToBytes());
+        }
+        var verifyDirect = RunCli(new[] { "verify", "--replay", directReplayPath, "--code-rev", "direct-rev" });
+        Assert.True(verifyDirect.ExitCode == 0, $"Direct strategic replay verify failed ({verifyDirect.ExitCode}): {verifyDirect.Stderr}");
+
+        // 2. Strategic --sides > available factions exits 2; verify SideCount > maxSides exits 6 (not 1).
+        var highSidesRun = RunCli(new[]
+        {
+            "strategic",
+            "--bots", "builtin:passive", "builtin:opportunist",
+            "--seeds", "1",
+            "--sides", "99",
+            "--code-rev", "s-rev"
+        });
+        Assert.Equal(2, highSidesRun.ExitCode);
+
+        var roster99 = VerseRosterSpec.Symmetric(99, 1, "contender");
+        var env99 = new ValhallaReplayEnvelope(
+            AetheriaStrategicHost.DefaultVerseId,
+            AetheriaStrategicHost.DefaultVerseRev,
+            AetheriaStrategicHost.DefaultLeagueId,
+            "s-rev",
+            hostCatalogRev,
+            AetheriaStrategicHost.ComputeOntologyDigest(99, "demo-terminus", "closed"),
+            "demo-terminus",
+            0,
+            string.Empty,
+            roster99,
+            Enumerable.Repeat("builtin:passive", 99).ToArray(),
+            MatchEndReason.Timeout,
+            120.0,
+            120.0,
+            2,
+            AetheriaStrategicHost.DefaultFixedDt,
+            0.0,
+            CpuBudgetPolicy.Advisory,
+            HostDeterminismClass.Current(),
+            Array.Empty<string>(),
+            Array.Empty<ReplayCommandFrame>(),
+            Array.Empty<ReplayDigestFrame>(),
+            Array.Empty<ReplaySystemEvent>(),
+            0UL);
+        string env99Path = tmp.Child("sides-99.vhlr");
+        File.WriteAllBytes(env99Path, env99.ToBytes());
+        Assert.Equal(6, RunCli(new[] { "verify", "--replay", env99Path, "--code-rev", "s-rev" }).ExitCode);
+
+        // 3. Invalid --replay-dir (existing file) exits 2 without creating or committing --store.
+        string storeDir = tmp.Child("uncommitted-store");
+        string fileReplayDir = WriteTempFile(tmp.Child("existing-file-as-replay-dir"), "x");
+        var badReplayDirRes = RunCli(new[]
+        {
+            "tactical",
+            "--league", "duelist-1v1",
+            "--bots", "builtin:goap", "builtin:utility",
+            "--seeds", "1",
+            "--mirrors", "1",
+            "--max-sim-seconds", "0.5",
+            "--code-rev", "r-rev",
+            "--store", storeDir,
+            "--replay-dir", fileReplayDir
+        });
+        Assert.Equal(2, badReplayDirRes.ExitCode);
+        Assert.False(File.Exists(Path.Combine(storeDir, "valhalla.cc")));
+
+        // 4. '=' in bot filename is sanitized in derived botId so --bot <botId>=<spec> round-trips cleanly.
+        string eqDslPath = WriteTempFile(tmp.Child("bot=1.dsl"), TacticalDslSource);
+        string eqReplayDir = tmp.Child("eq-replays");
+        var eqRun = RunCli(new[]
+        {
+            "tactical",
+            "--league", "duelist-1v1",
+            "--bots", "dsl:" + eqDslPath, "builtin:utility",
+            "--seeds", "1",
+            "--mirrors", "1",
+            "--max-sim-seconds", "0.5",
+            "--code-rev", "eq-rev",
+            "--replay-dir", eqReplayDir
+        });
+        Assert.Equal(0, eqRun.ExitCode);
+
+        string eqReplayFile = Path.Combine(eqReplayDir, "fixture-0000-seed-0.vhlr");
+        ValhallaReplayEnvelope eqEnv;
+        using (var fs = File.OpenRead(eqReplayFile))
+        {
+            eqEnv = ValhallaReplayEnvelope.Read(fs);
+        }
+        string eqBotId = eqEnv.SideBotIds[0];
+        Assert.DoesNotContain("=", eqBotId, StringComparison.Ordinal);
+        Assert.StartsWith("dsl:bot_1-", eqBotId, StringComparison.Ordinal);
+        Assert.Equal(0, RunCli(new[] { "verify", "--replay", eqReplayFile, "--bot", $"{eqBotId}=dsl:{eqDslPath}", "--code-rev", "eq-rev" }).ExitCode);
+
+        // 5. Tactical verify rejects --gate and --gate-max-units with exit 2.
+        Assert.Equal(2, RunCli(new[] { "verify", "--replay", eqReplayFile, "--bot", $"{eqBotId}=dsl:{eqDslPath}", "--gate", "open", "--gate-max-units", "5", "--code-rev", "eq-rev" }).ExitCode);
+        Assert.Equal(2, RunCli(new[] { "verify", "--replay", eqReplayFile, "--bot", $"{eqBotId}=dsl:{eqDslPath}", "--gate", "closed", "--code-rev", "eq-rev" }).ExitCode);
+
+        // 6. DSL files with UTF-8 BOM or UTF-16LE BOM exit 3 (no BOM sniffing).
+        string utf8BomDsl = tmp.Child("utf8-bom.dsl");
+        byte[] bomBytes = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(Utf8NoBom.GetBytes(TacticalDslSource)).ToArray();
+        File.WriteAllBytes(utf8BomDsl, bomBytes);
+        Assert.Equal(3, RunCli(new[] { "tactical", "--league", "duelist-1v1", "--bots", "dsl:" + utf8BomDsl, "builtin:utility", "--seeds", "1", "--code-rev", "bom-rev" }).ExitCode);
+
+        string utf16Dsl = tmp.Child("utf16le.dsl");
+        File.WriteAllText(utf16Dsl, TacticalDslSource, new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
+        Assert.Equal(3, RunCli(new[] { "tactical", "--league", "duelist-1v1", "--bots", "dsl:" + utf16Dsl, "builtin:utility", "--seeds", "1", "--code-rev", "bom-rev" }).ExitCode);
+    }
+
+    [Fact]
+    public void SoulRegression_DllMissingOrThrowingCtor_Exits3_AndUnloadsHandlesOnVerify()
+    {
+        using var tmp = new TempDir();
+        string einherjarAsm = typeof(IEinherjarBrain).Assembly.Location;
+        string njordrAsm = typeof(IStrategicBrain).Assembly.Location;
+
+        string tacProjDir = tmp.Child("tac-ctor-probes");
+        string tacCsproj = WriteTempFile(Path.Combine(tacProjDir, "TacCtorProbe.csproj"), $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include=""GameCult.Einherjar""><HintPath>{einherjarAsm}</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>");
+
+        WriteTempFile(Path.Combine(tacProjDir, "Bot.cs"), @"
+using System;
+using GameCult.Einherjar;
+
+public sealed class TacCtorBot : IEinherjarBrain
+{
+#if CTOR_ARG
+    public TacCtorBot(int x) { }
+#elif CTOR_PRIVATE
+    private TacCtorBot() { }
+#elif CTOR_THROW
+    public TacCtorBot() { throw new InvalidOperationException(""boom""); }
+#endif
+    public BrainKey Key => default;
+    public void Reset(int matchSeed, uint actorId, uint teamId) { }
+    public TacticalIntent Decide(in EinheriObservation obs) => TacticalIntent.Hold();
+}");
+        RunDotnetRestore(tacCsproj);
+
+        string validTacDll = BuildProbeDll(tacCsproj, tmp.Child("tac-valid"), "ValidTacCtor", Array.Empty<string>());
+        string argTacDll = BuildProbeDll(tacCsproj, tmp.Child("tac-arg"), "ArgTacCtor", new[] { "-p:DefineConstants=CTOR_ARG" });
+        string privTacDll = BuildProbeDll(tacCsproj, tmp.Child("tac-priv"), "PrivTacCtor", new[] { "-p:DefineConstants=CTOR_PRIVATE" });
+        string throwTacDll = BuildProbeDll(tacCsproj, tmp.Child("tac-throw"), "ThrowTacCtor", new[] { "-p:DefineConstants=CTOR_THROW" });
+
+        foreach (string badDll in new[] { argTacDll, privTacDll, throwTacDll })
+        {
+            var res = RunCli(new[]
+            {
+                "tactical", "--league", "duelist-1v1", "--bots", "dll:" + badDll, "builtin:utility",
+                "--seeds", "1", "--mirrors", "1", "--max-sim-seconds", "0.5", "--code-rev", "ctor-rev"
+            });
+            Assert.Equal(3, res.ExitCode);
+        }
+
+        // Strategic missing ctor exits 3
+        string strProjDir = tmp.Child("str-ctor-probes");
+        string strCsproj = WriteTempFile(Path.Combine(strProjDir, "StrCtorProbe.csproj"), $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include=""GameCult.Njordr""><HintPath>{njordrAsm}</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>");
+        WriteTempFile(Path.Combine(strProjDir, "Bot.cs"), @"
+using System;
+using System.Collections.Generic;
+using GameCult.Njordr;
+
+public sealed class StrCtorBot : IStrategicBrain
+{
+    public StrCtorBot(int x) { }
+    public string BrainKind => ""bad-ctor"";
+    public IReadOnlyList<StrategicOrderDraft> Decide(StrategicFactsView facts) => Array.Empty<StrategicOrderDraft>();
+}");
+        RunDotnetRestore(strCsproj);
+        string argStrDll = BuildProbeDll(strCsproj, tmp.Child("str-arg"), "ArgStrCtor", Array.Empty<string>());
+        Assert.Equal(3, RunCli(new[]
+        {
+            "strategic", "--bots", "dll:" + argStrDll, "builtin:passive",
+            "--seeds", "1", "--mirrors", "1", "--ticks", "2", "--code-rev", "ctor-rev"
+        }).ExitCode);
+
+        // LoadForVerify unloads already-loaded handle when a later side fails ctor instantiation (no ALC leak)
+        HashSet<string> baselineAlcs = SnapshotValhallaLoadContextNames();
+        VerifyFailedLoadUnloadsHandles(validTacDll, throwTacDll);
+        ForceCollect();
+        HashSet<string> afterAlcs = SnapshotValhallaLoadContextNames();
+        afterAlcs.ExceptWith(baselineAlcs);
+        Assert.Empty(afterAlcs);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void VerifyFailedLoadUnloadsHandles(string validDll, string badCtorDll)
+    {
+        var env = new ValhallaReplayEnvelope(
+            "aetheria.tactical",
+            1,
+            "duelist-1v1",
+            "ctor-rev",
+            "cat",
+            AetheriaSmartObjects.Ontology.ComputeCanonicalDigest(),
+            "duelist-1v1",
+            0,
+            string.Empty,
+            VerseRosterSpec.Symmetric(2, 1, "duelist"),
+            new[] { "side0-valid", "side1-bad" },
+            MatchEndReason.Timeout,
+            1.0,
+            1.0,
+            1,
+            SimClock.GameStep,
+            0.0,
+            CpuBudgetPolicy.Advisory,
+            HostDeterminismClass.Current(),
+            new[] { new string('0', 64), new string('1', 64) },
+            Array.Empty<ReplayCommandFrame>(),
+            Array.Empty<ReplayDigestFrame>(),
+            Array.Empty<ReplaySystemEvent>(),
+            0UL);
+
+        // First force side 0 hash match so side 0 handle is retained in handles[] before side 1 fails
+        using var err = new StringWriter(CultureInfo.InvariantCulture);
+        using LoadedBotSet<IEinherjarBrain> validSet = ValhallaBotLoader.LoadTacticalForRun(new[] { "dll:" + validDll }, err, out int runCode);
+        Assert.Equal(0, runCode);
+        string validSha = validSet.Metadata[validSet.BotIds[0]].SourceSha256;
+        validSet.Dispose();
+
+        var envMatchSide0 = new ValhallaReplayEnvelope(
+            env.VerseId, env.VerseRev, env.LeagueId, env.CodeRev, env.CatalogRev,
+            env.OntologyDigest, env.ScenarioId, env.Seed, env.VariantTag, env.Roster,
+            env.SideBotIds, env.EndReason, env.MaxSimSeconds, env.SimTime, env.TickCount,
+            env.FixedDt, env.CpuBudgetMs, env.CpuPolicy, env.HostClass,
+            new[] { validSha, new string('1', 64) },
+            env.CommandFrames, env.DigestFrames, env.SystemEvents, env.FinalDigest);
+
+        var bindings = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["side0-valid"] = "dll:" + validDll,
+            ["side1-bad"] = "dll:" + badCtorDll
+        };
+        using VerifyBotResolution<IEinherjarBrain> verifyRes = ValhallaBotLoader.LoadTacticalForVerify(envMatchSide0, bindings, err, out int verifyCode);
+        Assert.Null(verifyRes);
+        Assert.Equal(3, verifyCode);
+    }
+
+    private static HashSet<string> SnapshotValhallaLoadContextNames()
+    {
+        return new HashSet<string>(
+            System.Runtime.Loader.AssemblyLoadContext.All
+                .Where(a => a.Name != null && a.Name.StartsWith("ValhallaBot_", StringComparison.Ordinal))
+                .Select(a => a.Name),
+            StringComparer.Ordinal);
+    }
+
     private static void RunDotnetRestore(string csprojPath)
     {
         RunDotnet(new[] { "restore", csprojPath });

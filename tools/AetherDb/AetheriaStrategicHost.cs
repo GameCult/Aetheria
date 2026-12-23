@@ -187,25 +187,8 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
             throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
         }
 
-        string tempDir = Directory.CreateDirectory(
-            Path.Combine(Path.GetTempPath(), "aetheria-catalog-sha-" + Guid.NewGuid().ToString("N"))).FullName;
-        try
-        {
-            string derived = AetherDb.ComposeBooted(root, tempDir);
-            using FileStream fs = File.OpenRead(derived);
-            using SHA256 sha = SHA256.Create();
-            byte[] hash = sha.ComputeHash(fs);
-            var sb = new StringBuilder(64);
-            for (int i = 0; i < hash.Length; i++)
-            {
-                sb.Append(hash[i].ToString("x2"));
-            }
-            return sb.ToString();
-        }
-        finally
-        {
-            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { }
-        }
+        using var assets = AetheriaArenaAssets.Load(root);
+        return assets.CatalogRev;
     }
 
     public static QuartermasterConfig CreateCatalogQuartermasterConfig(

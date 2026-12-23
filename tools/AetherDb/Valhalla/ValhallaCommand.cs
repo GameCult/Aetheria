@@ -224,6 +224,10 @@ public static class ValhallaCommand
         {
             return 2;
         }
+        if (!ValidateOutputPaths(replayDir, jsonOut, ndjsonOut, stderr))
+        {
+            return 2;
+        }
 
         string resolvedRoot = ResolveRootPath(root, stderr);
         if (resolvedRoot == null)
@@ -406,11 +410,21 @@ public static class ValhallaCommand
             stderr.WriteLine($"Unsupported strategic --scenario '{scenarioId}'. Only '{StrategicScenarioId}' is supported.");
             return 2;
         }
+        int maxStrategicSides = GetStrategicMaxSides(scenarioId);
+        if (sides < 1 || sides > maxStrategicSides)
+        {
+            stderr.WriteLine($"--sides for strategic scenario '{scenarioId}' must be in [1, {maxStrategicSides}], got {sides}.");
+            return 2;
+        }
         if (!TryBuildGateConfig(gateArg, gateMaxUnits, stderr, out AetheriaGateConfig gateConfig, out string gateMode))
         {
             return 2;
         }
         if (storeDir != null && !ValidateStoreDirectoryForOpen(storeDir, stderr))
+        {
+            return 2;
+        }
+        if (!ValidateOutputPaths(replayDir, jsonOut, ndjsonOut, stderr))
         {
             return 2;
         }
@@ -453,11 +467,7 @@ public static class ValhallaCommand
             return botExitCode;
         }
 
-        string catalogRev;
-        using (AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot))
-        {
-            catalogRev = assets.CatalogRev;
-        }
+        string catalogRev = AetheriaStrategicHost.ComputeBootedCatalogSha256(resolvedRoot);
         string ontologyDigest = AetheriaStrategicHost.ComputeOntologyDigest(sides, scenarioId, gateMode);
         double fixedDt = AetheriaStrategicHost.DefaultFixedDt;
         double maxSimSeconds = ticks * fixedDt;
@@ -501,7 +511,9 @@ public static class ValhallaCommand
         string replayPath = null;
         var botBindings = new Dictionary<string, string>(StringComparer.Ordinal);
         string gateArg = "closed";
+        bool gateSpecified = false;
         long? gateMaxUnits = null;
+        bool gateMaxUnitsSpecified = false;
         string codeRevArg = null;
         string format = "text";
 
@@ -544,10 +556,12 @@ public static class ValhallaCommand
                 }
                 case "--gate":
                     if (!TryReadFormat(args, ref i, flag, new[] { "closed", "open" }, stderr, out gateArg)) return 2;
+                    gateSpecified = true;
                     break;
                 case "--gate-max-units":
                     if (!TryReadLong(args, ref i, flag, stderr, out long parsedGateMax)) return 2;
                     gateMaxUnits = parsedGateMax;
+                    gateMaxUnitsSpecified = true;
                     break;
                 case "--code-rev":
                     if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out codeRevArg)) return 2;
@@ -607,6 +621,12 @@ public static class ValhallaCommand
                 $"{TacticalVerseId}|{AetheriaStrategicHost.DefaultVerseId}");
             WriteVerifyResult(stdout, stderr, format, expected, unknownVerse, $"Unsupported VerseId '{expected.VerseId}'.");
             return 4;
+        }
+
+        if (isTactical && (gateSpecified || gateMaxUnitsSpecified))
+        {
+            stderr.WriteLine("Flags '--gate' and '--gate-max-units' are only valid for strategic replays, not tactical replays.");
+            return 2;
         }
 
         if (isTactical && !SupportedTacticalLeagues.Contains(expected.LeagueId, StringComparer.Ordinal))
@@ -705,11 +725,7 @@ public static class ValhallaCommand
                 return botExitCode;
             }
 
-            string catalogRev;
-            using (AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot))
-            {
-                catalogRev = assets.CatalogRev;
-            }
+            string catalogRev = AetheriaStrategicHost.ComputeBootedCatalogSha256(resolvedRoot);
             string ontologyDigest = AetheriaStrategicHost.ComputeOntologyDigest(
                 expected.Roster.SideCount,
                 expected.ScenarioId,
@@ -929,9 +945,31 @@ public static class ValhallaCommand
                 "Strategic replay requires symmetric roster of 1 'contender' unit per side.");
             return true;
         }
+        int maxSides = GetStrategicMaxSides(expected.ScenarioId);
+        if (expected.Roster.SideCount < 1 || expected.Roster.SideCount > maxSides)
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"Strategic replay SideCount ({expected.Roster.SideCount}) must be in [1, {maxSides}] for scenario '{expected.ScenarioId}'.");
+            return true;
+        }
 
         failResult = default;
         return false;
+    }
+
+    private static int GetStrategicMaxSides(string scenarioId)
+    {
+        if (string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal))
+        {
+            int count = 0;
+            if (!string.IsNullOrEmpty(DemoTerminus.Cast.ProtagonistFaction)) count++;
+            if (!string.IsNullOrEmpty(DemoTerminus.Cast.AntagonistFaction)) count++;
+            if (!string.IsNullOrEmpty(DemoTerminus.Cast.BufferFaction)) count++;
+            if (DemoTerminus.Cast.NeutralFactions != null) count += DemoTerminus.Cast.NeutralFactions.Length;
+            if (!string.IsNullOrEmpty(DemoTerminus.Cast.QuestFaction)) count++;
+            return count;
+        }
+        return 0;
     }
 
     private static ITacticalLeague CreateTacticalLeague(string leagueId, int? sides, double? maxSimSeconds)
@@ -1009,6 +1047,11 @@ public static class ValhallaCommand
         TextWriter stdout,
         TextWriter stderr)
     {
+        if (!ValidateOutputPaths(replayDir, jsonOut, ndjsonOut, stderr))
+        {
+            return 2;
+        }
+
         if (storeDir != null)
         {
             string fullStoreDir = Path.GetFullPath(storeDir);
@@ -1560,6 +1603,56 @@ public static class ValhallaCommand
         string stamp = timestampUtc.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
         string suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
         return $"{verseKind}-{leagueId}-{stamp}-{suffix}";
+    }
+
+    private static bool ValidateOutputPaths(string replayDir, string jsonOut, string ndjsonOut, TextWriter stderr)
+    {
+        if (replayDir != null)
+        {
+            try
+            {
+                string fullReplayDir = Path.GetFullPath(replayDir);
+                if (File.Exists(fullReplayDir))
+                {
+                    stderr.WriteLine($"Replay directory path '{fullReplayDir}' is an existing file, not a directory.");
+                    return false;
+                }
+                Directory.CreateDirectory(fullReplayDir);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+            {
+                stderr.WriteLine($"Invalid --replay-dir '{replayDir}': {ex.Message}");
+                return false;
+            }
+        }
+
+        return ValidateOutputFilePath(jsonOut, "--json-out", stderr) &&
+               ValidateOutputFilePath(ndjsonOut, "--ndjson-out", stderr);
+    }
+
+    private static bool ValidateOutputFilePath(string rawPath, string flagName, TextWriter stderr)
+    {
+        if (rawPath == null)
+        {
+            return true;
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(rawPath);
+            if (Directory.Exists(fullPath))
+            {
+                stderr.WriteLine($"Path for {flagName} '{fullPath}' is an existing directory.");
+                return false;
+            }
+            EnsureParentDirectory(fullPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+        {
+            stderr.WriteLine($"Invalid {flagName} path '{rawPath}': {ex.Message}");
+            return false;
+        }
     }
 
     private static void EnsureParentDirectory(string filePath)

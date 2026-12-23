@@ -156,6 +156,14 @@ public static class ValhallaBotLoader
         "AetheriaTacticalHost"
     };
 
+    private sealed class ValhallaBotInstantiationException : Exception
+    {
+        public ValhallaBotInstantiationException(string message, Exception innerException)
+            : base(message, innerException)
+        {
+        }
+    }
+
     private sealed class ResolvedSubmission<TBrain>
     {
         public string BotId { get; }
@@ -369,70 +377,85 @@ public static class ValhallaBotLoader
         var loadedNonBuiltIns = new Dictionary<string, ResolvedSubmission<TBrain>>(StringComparer.Ordinal);
         var handles = new List<IsolatedSubmissionHandle>();
 
-        for (int i = 0; i < sideCount; i++)
+        try
         {
-            string sideBotId = expected.SideBotIds[i];
-            if (builtInResolver(sideBotId, out string builtInSha, out Func<TBrain> builtInFactory))
+            for (int i = 0; i < sideCount; i++)
             {
-                if (actualHashes != null)
+                string sideBotId = expected.SideBotIds[i];
+                if (builtInResolver(sideBotId, out string builtInSha, out Func<TBrain> builtInFactory))
                 {
-                    actualHashes[i] = builtInSha;
+                    if (actualHashes != null)
+                    {
+                        actualHashes[i] = builtInSha;
+                    }
+                    sideBrains[i] = builtInFactory();
+                    continue;
                 }
-                sideBrains[i] = builtInFactory();
-                continue;
-            }
 
-            if (sideBotId.StartsWith("builtin:", StringComparison.Ordinal))
-            {
-                UnloadHandles(handles);
-                stderr.WriteLine($"Unknown built-in bot '{sideBotId}' for verse '{expected.VerseId}'.");
-                errorExitCode = 2;
-                return null;
-            }
-
-            if (!hasSubmissionHashes)
-            {
-                UnloadHandles(handles);
-                stderr.WriteLine($"Replay contains non-builtin bot '{sideBotId}' but has empty SubmissionHashes.");
-                errorExitCode = 2;
-                return null;
-            }
-
-            if (!botBindings.TryGetValue(sideBotId, out string spec))
-            {
-                UnloadHandles(handles);
-                stderr.WriteLine($"Missing --bot '{sideBotId}=<spec>' binding required by replay.");
-                errorExitCode = 2;
-                return null;
-            }
-
-            if (!loadedNonBuiltIns.TryGetValue(sideBotId, out ResolvedSubmission<TBrain> resolved))
-            {
-                resolved = externalLoader(spec, handles, stderr, out int loadCode);
-                if (resolved == null)
+                if (sideBotId.StartsWith("builtin:", StringComparison.Ordinal))
                 {
                     UnloadHandles(handles);
-                    errorExitCode = loadCode;
+                    stderr.WriteLine($"Unknown built-in bot '{sideBotId}' for verse '{expected.VerseId}'.");
+                    errorExitCode = 2;
                     return null;
                 }
-                loadedNonBuiltIns.Add(sideBotId, resolved);
+
+                if (!hasSubmissionHashes)
+                {
+                    UnloadHandles(handles);
+                    stderr.WriteLine($"Replay contains non-builtin bot '{sideBotId}' but has empty SubmissionHashes.");
+                    errorExitCode = 2;
+                    return null;
+                }
+
+                if (!botBindings.TryGetValue(sideBotId, out string spec))
+                {
+                    UnloadHandles(handles);
+                    stderr.WriteLine($"Missing --bot '{sideBotId}=<spec>' binding required by replay.");
+                    errorExitCode = 2;
+                    return null;
+                }
+
+                if (!loadedNonBuiltIns.TryGetValue(sideBotId, out ResolvedSubmission<TBrain> resolved))
+                {
+                    resolved = externalLoader(spec, handles, stderr, out int loadCode);
+                    if (resolved == null)
+                    {
+                        UnloadHandles(handles);
+                        errorExitCode = loadCode;
+                        return null;
+                    }
+                    loadedNonBuiltIns.Add(sideBotId, resolved);
+                }
+
+                string expectedHash = expected.SubmissionHashes[i];
+                if (!string.Equals(resolved.Meta.SourceSha256, expectedHash, StringComparison.Ordinal))
+                {
+                    UnloadHandles(handles);
+                    stderr.WriteLine(
+                        $"Submission SHA-256 mismatch for '{sideBotId}' at side {i}: expected '{expectedHash}', got '{resolved.Meta.SourceSha256}'.");
+                    errorExitCode = 3;
+                    return null;
+                }
+
+                actualHashes[i] = resolved.Meta.SourceSha256;
+                sideBrains[i] = resolved.Factory();
             }
 
-            string expectedHash = expected.SubmissionHashes[i];
-            if (!string.Equals(resolved.Meta.SourceSha256, expectedHash, StringComparison.Ordinal))
-            {
-                UnloadHandles(handles);
-                stderr.WriteLine(
-                    $"Submission SHA-256 mismatch for '{sideBotId}' at side {i}: expected '{expectedHash}', got '{resolved.Meta.SourceSha256}'.");
-                errorExitCode = 3;
-                return null;
-            }
-
-            actualHashes[i] = resolved.Meta.SourceSha256;
-            sideBrains[i] = resolved.Factory();
+            return new VerifyBotResolution<TBrain>(sideBrains, actualHashes, handles);
         }
-
-        return new VerifyBotResolution<TBrain>(sideBrains, actualHashes, handles);
+        catch (ValhallaBotInstantiationException ex)
+        {
+            UnloadHandles(handles);
+            stderr.WriteLine(ex.Message);
+            errorExitCode = 3;
+            return null;
+        }
+        catch
+        {
+            UnloadHandles(handles);
+            throw;
+        }
     }
 
     private static ResolvedSubmission<IEinherjarBrain> LoadTacticalSpec(
@@ -496,10 +519,19 @@ public static class ValhallaBotLoader
                 return null;
             }
 
+            byte[] rawBytes = File.ReadAllBytes(fullPath);
+            if ((rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF) ||
+                (rawBytes.Length >= 2 && ((rawBytes[0] == 0xFF && rawBytes[1] == 0xFE) || (rawBytes[0] == 0xFE && rawBytes[1] == 0xFF))))
+            {
+                stderr.WriteLine($"DSL policy '{fullPath}' must be UTF-8 without BOM.");
+                exitCode = 3;
+                return null;
+            }
+
             string source;
             try
             {
-                source = File.ReadAllText(fullPath, StrictUtf8NoBom);
+                source = StrictUtf8NoBom.GetString(rawBytes);
             }
             catch (DecoderFallbackException ex)
             {
@@ -519,11 +551,7 @@ public static class ValhallaBotLoader
                 return null;
             }
 
-            string stem = Path.GetFileNameWithoutExtension(fullPath);
-            if (string.IsNullOrWhiteSpace(stem))
-            {
-                stem = "policy";
-            }
+            string stem = SanitizeStem(Path.GetFileNameWithoutExtension(fullPath), "policy");
             string botId = $"dsl:{stem}-{compiled.SourceSha256.Substring(0, 8)}";
             var meta = new BotEntryMeta("pythonic-dsl", stem, SubmissionKind.PolicyDsl, compiled.SourceSha256);
             CompiledPolicy policy = compiled.Policy;
@@ -637,17 +665,48 @@ public static class ValhallaBotLoader
             return null;
         }
 
-        handles.Add(handle);
-        string stem = Path.GetFileNameWithoutExtension(fullPath);
-        if (string.IsNullOrWhiteSpace(stem))
+        try
         {
-            stem = "bot";
+            TBrain probe = handle.CreateInstance();
+            (probe as IDisposable)?.Dispose();
         }
+        catch (Exception ex)
+        {
+            handle.Unload();
+            stderr.WriteLine($"DLL instantiation failed for '{fullPath}': {ex.Message}");
+            exitCode = 3;
+            return null;
+        }
+
+        handles.Add(handle);
+        string stem = SanitizeStem(Path.GetFileNameWithoutExtension(fullPath), "bot");
         string botId = $"dll:{stem}-{handle.SourceSha256.Substring(0, 8)}";
         string strategyId = string.IsNullOrWhiteSpace(handle.ResolvedType.Name) ? stem : handle.ResolvedType.Name;
         var meta = new BotEntryMeta("compiled-dll", strategyId, SubmissionKind.CompiledDll, handle.SourceSha256);
         exitCode = 0;
-        return new ResolvedSubmission<TBrain>(botId, meta, () => handle.CreateInstance());
+        return new ResolvedSubmission<TBrain>(botId, meta, () => CreateInstanceSafe(handle, fullPath));
+    }
+
+    private static TBrain CreateInstanceSafe<TBrain>(IsolatedSubmissionHandle<TBrain> handle, string fullPath)
+    {
+        try
+        {
+            return handle.CreateInstance();
+        }
+        catch (Exception ex)
+        {
+            throw new ValhallaBotInstantiationException($"DLL instantiation failed for '{fullPath}': {ex.Message}", ex);
+        }
+    }
+
+    private static string SanitizeStem(string rawStem, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(rawStem))
+        {
+            return fallback;
+        }
+        string sanitized = rawStem.Replace('=', '_');
+        return string.IsNullOrWhiteSpace(sanitized) ? fallback : sanitized;
     }
 
     private static bool TryResolveTacticalBuiltIn(
