@@ -407,7 +407,18 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
                 EncodeOwnershipTransferEvent(transfer)));
         }
 
-        IReadOnlyList<CommitmentKey> fulfilled = _world.DrainFulfilledObligations();
+        HashSet<CommitmentKey> admittedSettlementCommitments = null;
+        for (int i = 0; i < tickResult.AdmittedOrders.Count; i++)
+        {
+            StrategicOrder admitted = tickResult.AdmittedOrders[i];
+            if (admitted.Payload is ContractSettlementOrder)
+            {
+                admittedSettlementCommitments ??= new HashSet<CommitmentKey>();
+                admittedSettlementCommitments.Add(admitted.Commitment);
+            }
+        }
+
+        IReadOnlyList<CommitmentKey> fulfilled = _world.DrainFulfilledObligations(admittedSettlementCommitments);
         for (int i = 0; i < fulfilled.Count; i++)
         {
             CommitmentKey ck = fulfilled[i];

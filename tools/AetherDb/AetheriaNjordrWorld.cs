@@ -541,13 +541,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         var afterStock = SnapshotAllStationStock();
 
         CommitNetSimulationDeltas(tick, beforeStock, afterStock);
-        ApplyOptionalGateFlow(tick, afterStock);
+        bool gateMoved = ApplyOptionalGateFlow(tick);
 
         if (!_ledger.VerifyConservation())
         {
             throw new InvalidOperationException($"Ledger conservation failed at tick {tick}.");
         }
-        VerifyBayLedgerParity(afterStock);
+        VerifyBayLedgerParity(gateMoved ? null : afterStock);
         AccumulateWelfareRatios();
 
         // Phase 3: Emit MarketReport and Shortage records
@@ -558,6 +558,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     }
 
     public IReadOnlyList<CommitmentKey> DrainFulfilledObligations()
+    {
+        return DrainFulfilledObligations(null);
+    }
+
+    public IReadOnlyList<CommitmentKey> DrainFulfilledObligations(ISet<CommitmentKey> skipCommitments)
     {
         if (_openObligations.Count == 0)
         {
@@ -570,7 +575,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             CommitmentKey key = kvp.Key;
             TrackedObligation ob = kvp.Value;
 
-            if (_pendingContractSettlements.Contains(key))
+            if ((skipCommitments != null && skipCommitments.Contains(key)) || _pendingContractSettlements.Contains(key))
             {
                 continue;
             }
@@ -1383,16 +1388,16 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
     }
 
-    private void ApplyOptionalGateFlow(long tick, SortedDictionary<PlaceCommodityKey, long> afterStock)
+    private bool ApplyOptionalGateFlow(long tick)
     {
         if (!_gateConfig.Enabled || _gateConfig.MaxUnitsPerTick <= 0L)
         {
-            return;
+            return false;
         }
 
         long remaining = _gateConfig.MaxUnitsPerTick;
-        var ops = new List<LedgerOp>();
-        var physicalUpdates = new List<(OrbitalEntity Station, CommodityEntry Entry, int Quantity, bool IsExport)>();
+        int opIndex = 0;
+        bool anyCommitted = false;
 
         foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
         {
@@ -1409,52 +1414,38 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!_ledger.TryQuoteBand(place, commodity, out PriceQuote quote)) continue;
 
                 long stock = _ledger.GetStock(place, commodity);
+                if (stock >= cfg.Band.TargetStock) continue;
+
                 CommodityEntry entry = _commodityByNjordr[commodity];
+                long deficit = Math.Min(remaining, cfg.Band.TargetStock - stock);
+                long ownerSol = _ledger.GetBalance(cell, owner, SolCurrency);
+                long afford = quote.BidPrice > 0L ? Math.Min(deficit, ownerSol / quote.BidPrice) : deficit;
+                if (afford <= 0L) continue;
 
-                if (stock < cfg.Band.TargetStock)
-                {
-                    long deficit = Math.Min(remaining, cfg.Band.TargetStock - stock);
-                    long ownerSol = _ledger.GetBalance(cell, owner, SolCurrency);
-                    long afford = quote.BidPrice > 0L ? Math.Min(deficit, ownerSol / quote.BidPrice) : deficit;
-                    if (afford > 0L)
+                int fit = TryDeliverToLanding(station, entry, (int)Math.Min(int.MaxValue, afford), allowUnorderedProductsFallback: false, commit: false);
+                if (fit <= 0) continue;
+
+                LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit(
+                    $"t{tick}-gate-{opIndex++}",
+                    new LedgerOp[]
                     {
-                        int fit = TryDeliverToLanding(station, entry, (int)Math.Min(int.MaxValue, afford), allowUnorderedProductsFallback: false, commit: false);
-                        if (fit > 0)
-                        {
-                            ops.Add(new SettleBandTradeOp(place, null, null, TradeSide.Sell, commodity, fit, quote.BidPrice, "gate-import"));
-                            physicalUpdates.Add((station, entry, fit, false));
-                            remaining -= fit;
-                        }
-                    }
+                        new SettleBandTradeOp(place, null, null, TradeSide.Sell, commodity, fit, quote.BidPrice, "gate-import")
+                    }));
+                if (!res.Succeeded) continue;
+
+                int delivered = TryDeliverToLanding(station, entry, fit, allowUnorderedProductsFallback: false, commit: true);
+                if (delivered != fit)
+                {
+                    throw new InvalidOperationException(
+                        $"Gate flow bay/ledger divergence delivering {fit} of {entry.RecordKey} to {place}: delivered {delivered}.");
                 }
+
+                remaining -= delivered;
+                anyCommitted = true;
             }
         }
 
-        if (ops.Count > 0)
-        {
-            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit($"t{tick}-gate", ops));
-            if (res.Succeeded)
-            {
-                for (int i = 0; i < physicalUpdates.Count; i++)
-                {
-                    var upd = physicalUpdates[i];
-                    if (upd.IsExport)
-                    {
-                        TryTakeFromProductsBays(upd.Station, upd.Entry.RecordKey, upd.Quantity);
-                    }
-                    else
-                    {
-                        TryDeliverToLanding(upd.Station, upd.Entry, upd.Quantity, allowUnorderedProductsFallback: false, commit: true);
-                    }
-
-                    var pc = new PlaceCommodityKey(
-                        _stationEntities.First(kv => ReferenceEquals(kv.Value, upd.Station)).Key,
-                        upd.Entry.Key);
-                    afterStock.TryGetValue(pc, out long prev);
-                    afterStock[pc] = upd.IsExport ? prev - upd.Quantity : prev + upd.Quantity;
-                }
-            }
-        }
+        return anyCommitted;
     }
 
     private void AccumulateWelfareRatios()
@@ -1948,6 +1939,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         totalStored += bestRem;
                         landingLeft -= bestRem;
                         remaining -= bestRem;
+                        continue;
                     }
                 }
 
