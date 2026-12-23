@@ -24,20 +24,22 @@ public sealed class ScenarioPicker
     private readonly PropertiesPanel _detail;
     private readonly Action<Scenario> _launch;
     private readonly Action _back;
+    private readonly Action<Scenario> _onSelected;
     private Button _launchButton;
     private ScrollRect _scroll;
     private UnityAction<Vector2> _fit;
     private static readonly Color Accent = new Color(1, .4458f, .05f);
-    private int _selected;
+    private int _selected = -1;
     private bool _launched;
     private readonly FocusHold _focus = new FocusHold();
 
-    private ScenarioPicker(PropertiesPanel list, PropertiesPanel detail, Action<Scenario> launch, Action back)
+    private ScenarioPicker(PropertiesPanel list, PropertiesPanel detail, Action<Scenario> launch, Action back, Action<Scenario> onSelected)
     {
         _list = list;
         _detail = detail;
         _launch = launch;
         _back = back;
+        _onSelected = onSelected;
     }
 
     // The scenario the detail pane describes and Launch will launch.
@@ -62,9 +64,10 @@ public sealed class ScenarioPicker
     // Builds both panes for the groups, shows the detail pane, selects the first scenario and focuses Launch. The
     // launchChrome is a button of the menu's own styling, cloned for Launch.
     public static ScenarioPicker Show(PropertiesPanel list, PropertiesPanel detail,
-        IReadOnlyList<(string label, Scenario[] scenarios)> groups, Action<Scenario> launch, Action back, Button launchChrome)
+        IReadOnlyList<(string label, Scenario[] scenarios)> groups, Action<Scenario> launch, Action back, Button launchChrome,
+        Action<Scenario> onSelected = null)
     {
-        var picker = new ScenarioPicker(list, detail, launch, back);
+        var picker = new ScenarioPicker(list, detail, launch, back, onSelected);
         foreach (var group in groups)
         {
             if (groups.Count > 1)
@@ -220,7 +223,9 @@ public sealed class ScenarioPicker
     // Makes one row the selection: clamps the index, redraws the highlight, and returns focus to Launch.
     private void Select(int index)
     {
-        _selected = Mathf.Clamp(index, 0, _scenarios.Count - 1);
+        var next = Mathf.Clamp(index, 0, _scenarios.Count - 1);
+        var changed = next != _selected;
+        _selected = next;
         for (var i = 0; i < _rows.Count; i++)
         {
             // The prefab tint barely moves the row colour, so the selected row is drawn in the menu accent.
@@ -231,6 +236,7 @@ public sealed class ScenarioPicker
         }
         FocusHold.Focus(_launchButton.gameObject);
         Reveal((RectTransform) _rows[_selected].transform);
+        if (changed) _onSelected?.Invoke(Selected);
     }
 
     // Scrolls the list pane just far enough that the selected row is inside its viewport.

@@ -17,6 +17,7 @@ using static CultMath.math;
 public class MainMenu : MonoBehaviour
 {
     public VolumeCloudRenderer CloudRenderer;
+    public MainMenuDioramaController DioramaController;
     public GameSettings Settings;
     public ConfirmationDialog Dialog;
     public Prototype PanelPrototype;
@@ -34,6 +35,8 @@ public class MainMenu : MonoBehaviour
     // True from the moment a run is being generated or entered until it fails; the scene reload ends it.
     public bool Launching { get; private set; }
     private Vector3 _panelPosition;
+    private MenuDioramaMode _homeMode = MenuDioramaMode.Terminus;
+    public MenuDioramaMode HomeMode => _homeMode;
     //private Task<DatabaseCache> _databaseLoad;
 
     private void Awake() => EnsureInitialized();
@@ -41,10 +44,12 @@ public class MainMenu : MonoBehaviour
     void OnEnable()
     {
         if (_started && !Launching)
-        {
-            ShowMain();
-            Fade(true);
-        }
+            ShowHome(true);
+    }
+
+    private void OnDisable()
+    {
+        DioramaController?.EndWipe();
     }
 
     private void EnsureInitialized()
@@ -78,10 +83,7 @@ public class MainMenu : MonoBehaviour
         _started = true;
         EnsureInitialized();
         if (!Launching)
-        {
-            ShowMain();
-            Fade(true);
-        }
+            ShowHome(true);
     }
 
     private void Update()
@@ -110,9 +112,11 @@ public class MainMenu : MonoBehaviour
 
     public static string TitleSubtitle(string title, string subtitle) => $"{title}\n<smallcaps><size=50%>{subtitle}";
 
-    private void Fade(bool fromRight)
+    public void Fade(bool fromRight, MenuDioramaMode? targetMode = null)
     {
         EnsureInitialized();
+        if (targetMode.HasValue)
+            DioramaController?.RequestMode(targetMode.Value, fromRight, FadeTime, FadePositionExponent);
         _currentMenu.group.interactable = false;
         _nextMenu.group.interactable = true;
         _nextMenu.panel.gameObject.SetActive(true);
@@ -121,6 +125,27 @@ public class MainMenu : MonoBehaviour
         _fadeLerp = 0;
         _fadeFromRight = fromRight;
         SfxHooks.EmitUi(SfxCue.UiTabSwitch);
+    }
+
+    public void SetDioramaMode(MenuDioramaMode mode, bool fromRight)
+    {
+        if (DioramaController != null && DioramaController.ActiveMode != mode)
+            DioramaController.RequestMode(mode, fromRight, FadeTime, FadePositionExponent);
+    }
+
+    public void ShowHome(bool fromRight)
+    {
+        if (_homeMode == MenuDioramaMode.ProfitsRising && ActionGameManager.CurrentGalaxy == null)
+        {
+            ShowProfitsRising();
+            Fade(fromRight, MenuDioramaMode.ProfitsRising);
+        }
+        else
+        {
+            _homeMode = MenuDioramaMode.Terminus;
+            ShowMain();
+            Fade(fromRight, MenuDioramaMode.Terminus);
+        }
     }
 
     private static bool _exclusionsShown;
@@ -135,8 +160,9 @@ public class MainMenu : MonoBehaviour
         _nextMenu.detail.gameObject.SetActive(false);
     }
 
-    private void ShowMain()
+    public void ShowMain()
     {
+        _homeMode = MenuDioramaMode.Terminus;
         Next(TitleSubtitle("aetheria", "terminus"));
         if (ActionGameManager.CurrentGalaxy == null)
         {
@@ -177,10 +203,44 @@ public class MainMenu : MonoBehaviour
                     Launch(Scenarios.Terminus);
                 }
             });
+        if (ActionGameManager.CurrentGalaxy == null)
+        {
+            _nextMenu.panel.AddButton("Profits Rising",
+                () =>
+                {
+                    ShowProfitsRising();
+                    Fade(true, MenuDioramaMode.ProfitsRising);
+                });
+        }
         _nextMenu.panel.AddButton("Settings",
             () =>
             {
                 ShowSettings();
+                Fade(true);
+            });
+        _nextMenu.panel.AddButton("Credits",
+            () =>
+            {
+                if (ShowCredits()) Fade(true);
+            });
+        _nextMenu.panel.AddButton("Quit", Application.Quit);
+    }
+
+    public void ShowProfitsRising()
+    {
+        _homeMode = MenuDioramaMode.ProfitsRising;
+        Next(TitleSubtitle("aetheria", "profits rising"));
+        _nextMenu.panel.AddButton("Play", () => Launch(Scenarios.ProfitsRising));
+        _nextMenu.panel.AddButton("Terminus",
+            () =>
+            {
+                ShowMain();
+                Fade(false, MenuDioramaMode.Terminus);
+            });
+        _nextMenu.panel.AddButton("Settings",
+            () =>
+            {
+                ShowProfitsRisingSettings();
                 Fade(true);
             });
         _nextMenu.panel.AddButton("Credits",
@@ -228,8 +288,7 @@ public class MainMenu : MonoBehaviour
         {
             FocusHold.Focus(null);
             focus.Release();
-            ShowMain();
-            Fade(false);
+            ShowHome(false);
         }
         void Select(int index)
         {
@@ -278,11 +337,12 @@ public class MainMenu : MonoBehaviour
             groups.Add(("development", Scenarios.Development));
             groups.Add(("test arenas", Scenarios.Tests));
         }
-        ScenarioPicker.Show(_nextMenu.panel, _nextMenu.detail, groups, Launch, () =>
-        {
-            ShowMain();
-            Fade(false);
-        }, Dialog.Confirm);
+        ScenarioPicker.Show(_nextMenu.panel, _nextMenu.detail, groups, Launch, () => ShowHome(false), Dialog.Confirm,
+            onSelected: s =>
+            {
+                var mode = MenuDioramaRules.ModeForScenarioId(s?.Id);
+                SetDioramaMode(mode, fromRight: mode == MenuDioramaMode.ProfitsRising);
+            });
     }
 
     // The only way into a new run: awaits ShipModShips.Loading, discards any live simulation, then generates, stages,
@@ -316,8 +376,7 @@ public class MainMenu : MonoBehaviour
             if (Dialog != null) Dialog.LockDialog = false;
             if (_initialized && gameObject.activeSelf)
             {
-                ShowMain();
-                Fade(false);
+                ShowHome(false);
             }
             else if (!wasActive && gameObject.activeSelf)
             {
@@ -359,8 +418,7 @@ public class MainMenu : MonoBehaviour
     {
         Launching = false;
         if (Dialog != null) Dialog.LockDialog = false;
-        ShowMain();
-        Fade(false);
+        ShowHome(false);
         showRefusal?.Invoke();
     }
 
@@ -466,6 +524,7 @@ public class MainMenu : MonoBehaviour
                 Simulation = simulation,
                 Scenario = scenario
             };
+            DioramaController?.EndWipe();
             SceneManager.LoadScene("ARPG");
             handedOff = true;
         }
@@ -544,6 +603,7 @@ public class MainMenu : MonoBehaviour
                 ItemManager = itemManager,
                 Saved = saved
             };
+            DioramaController?.EndWipe();
             SceneManager.LoadScene("ARPG");
             handedOff = true;
         }
@@ -604,42 +664,77 @@ public class MainMenu : MonoBehaviour
         Dialog.Show(onConfirm: Application.Quit, onCancel: () => { if (faults.Any(fault => fault.Package != "(all mods)" && !_removedPackages.Contains(fault.Package))) RefuseMods(title, faults); }, confirmText: "Quit", cancelText: "OK");
     }
 
-    private void ShowSettings()
+    public void ShowSettings()
     {
         Next("settings");
         _nextMenu.panel.AddButton("Gameplay",
             () =>
             {
-                ShowGameplaySettings();
+                ShowGameplaySettings(() => { ShowSettings(); Fade(false); });
                 Fade(true);
             });
         _nextMenu.panel.AddButton("Graphics",
             () =>
             {
-                ShowGraphicsSettings();
+                ShowGraphicsSettings(() => { ShowSettings(); Fade(false); });
                 Fade(true);
             });
         _nextMenu.panel.AddButton("Input",
             () =>
             {
-                ShowInputSettings();
+                ShowInputSettings(() => { ShowSettings(); Fade(false); });
                 Fade(true);
             });
         _nextMenu.panel.AddButton("Audio",
             () =>
             {
-                ShowAudioSettings();
+                ShowAudioSettings(() => { ShowSettings(); Fade(false); });
                 Fade(true);
             });
         _nextMenu.panel.AddButton("Back",
             () =>
             {
                 ShowMain();
-                Fade(false);
+                Fade(false, MenuDioramaMode.Terminus);
+            });
+    }
+
+    public void ShowProfitsRisingSettings()
+    {
+        Next(TitleSubtitle("profits rising", "settings"));
+        _nextMenu.panel.AddButton("Gameplay",
+            () =>
+            {
+                ShowGameplaySettings(() => { ShowProfitsRisingSettings(); Fade(false); });
+                Fade(true);
+            });
+        _nextMenu.panel.AddButton("Graphics",
+            () =>
+            {
+                ShowGraphicsSettings(() => { ShowProfitsRisingSettings(); Fade(false); });
+                Fade(true);
+            });
+        _nextMenu.panel.AddButton("Input",
+            () =>
+            {
+                ShowInputSettings(() => { ShowProfitsRisingSettings(); Fade(false); });
+                Fade(true);
+            });
+        _nextMenu.panel.AddButton("Audio",
+            () =>
+            {
+                ShowAudioSettings(() => { ShowProfitsRisingSettings(); Fade(false); });
+                Fade(true);
+            });
+        _nextMenu.panel.AddButton("Back",
+            () =>
+            {
+                ShowProfitsRising();
+                Fade(false, MenuDioramaMode.ProfitsRising);
             });
     }
     
-    private void ShowGameplaySettings()
+    private void ShowGameplaySettings(Action onBack)
     {
         Next(TitleSubtitle("gameplay", "settings"));
         _nextMenu.panel.AddField("Name", 
@@ -656,12 +751,11 @@ public class MainMenu : MonoBehaviour
             () =>
             {
                 ActionGameManager.SavePlayerSettings();
-                ShowSettings();
-                Fade(false);
+                onBack();
             });
     }
 
-    private void ShowGraphicsSettings()
+    private void ShowGraphicsSettings(Action onBack)
     {
         Next(TitleSubtitle("graphics", "settings"));
         _nextMenu.panel.AddField("Nebula Quality",
@@ -680,20 +774,14 @@ public class MainMenu : MonoBehaviour
             () =>
             {
                 ActionGameManager.SavePlayerSettings();
-                ShowSettings();
-                Fade(false);
+                onBack();
             });
     }
 
-    private void ShowInputSettings()
+    private void ShowInputSettings(Action onBack)
     {
         Next(TitleSubtitle("input", "settings"));
-        _nextMenu.panel.AddButton("Back",
-            () =>
-            {
-                ShowSettings();
-                Fade(false);
-            });
+        _nextMenu.panel.AddButton("Back", () => onBack());
     }
 
     private float _lastAudioPreviewTime = -1f;
@@ -707,7 +795,7 @@ public class MainMenu : MonoBehaviour
         SfxHooks.Emit(in sfx);
     }
 
-    private void ShowAudioSettings()
+    private void ShowAudioSettings(Action onBack)
     {
         Next(TitleSubtitle("audio", "settings"));
         var audio = ActionGameManager.PlayerSettings.AudioSettings;
@@ -777,8 +865,7 @@ public class MainMenu : MonoBehaviour
             () =>
             {
                 ActionGameManager.SavePlayerSettings();
-                ShowSettings();
-                Fade(false);
+                onBack();
             });
     }
 }
