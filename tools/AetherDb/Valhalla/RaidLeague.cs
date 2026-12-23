@@ -201,48 +201,48 @@ public sealed class RaidLeague : ITacticalLeague
             float2 midpoint = _stationPosXz + attackAxis * (_options.AttackerSpawnDistance * 0.5f);
 
             var defenders = new Ship[_options.DefenderShipCount];
-            float2 flankDir = normalize(attackAxis * 0.5f + perp * 0.8660254f);
-            float2 defenderAnchor = _stationPosXz + flankDir * _options.DefenderSpawnOffset;
-            float2 flankTangential = float2(-flankDir.y, flankDir.x);
+            float attackAngle = atan2(attackAxis.y, attackAxis.x);
+            float[] flankOffsetsDeg = { 60f, -60f, 50f, -50f, 70f, -70f, 40f, -40f, 80f, -80f, 30f, -30f };
             for (int i = 0; i < _options.DefenderShipCount; i++)
             {
                 float lateral = _options.DefenderShipCount > 1
                     ? (i - (_options.DefenderShipCount - 1) * 0.5f) * 35f
                     : 0f;
-                float2 pos = defenderAnchor + flankTangential * lateral;
-                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, 28f))
-                {
-                    bool foundRing = false;
-                    for (int step = 1; step <= 16; step++)
-                    {
-                        float sign = (step & 1) == 1 ? 1f : -1f;
-                        float deltaAng = sign * ((step + 1) / 2) * (PI / 18f);
-                        float flankAng = atan2(flankDir.y, flankDir.x) + deltaAng;
-                        float2 ringCandidate = _stationPosXz + float2(cos(flankAng), sin(flankAng)) * _options.DefenderSpawnOffset + flankTangential * lateral;
-                        if (TacticalArenaClearance.IsClear(ctx.Zone, ringCandidate, _options.MinObstacleClearance, scratch, occupied, 28f))
-                        {
-                            pos = ringCandidate;
-                            foundRing = true;
-                            break;
-                        }
-                    }
 
-                    if (!foundRing)
+                float2 primaryFlank = float2(cos(attackAngle + radians(60f)), sin(attackAngle + radians(60f)));
+                float2 primaryTangential = float2(-primaryFlank.y, primaryFlank.x);
+                float2 pos = _stationPosXz + primaryFlank * _options.DefenderSpawnOffset + primaryTangential * lateral;
+
+                bool foundRing = false;
+                for (int k = 0; k < flankOffsetsDeg.Length; k++)
+                {
+                    float rad = attackAngle + radians(flankOffsetsDeg[k]);
+                    float2 candFlank = float2(cos(rad), sin(rad));
+                    float2 candTangential = float2(-candFlank.y, candFlank.x);
+                    float2 ringCandidate = _stationPosXz + candFlank * _options.DefenderSpawnOffset + candTangential * lateral;
+                    if (TacticalArenaClearance.IsClear(ctx.Zone, ringCandidate, _options.MinObstacleClearance, scratch, occupied, 28f))
                     {
-                        pos = TacticalArenaClearance.SampleClearedPosition(
-                            ctx.Zone,
-                            ref rng,
-                            maxRadius: 30f,
-                            obstacleClearance: _options.MinObstacleClearance,
-                            scratch: scratch,
-                            avoidA: occupied,
-                            avoidAClearance: 28f,
-                            center: pos);
+                        pos = ringCandidate;
+                        foundRing = true;
+                        break;
                     }
                 }
 
+                if (!foundRing)
+                {
+                    pos = TacticalArenaClearance.SampleClearedPosition(
+                        ctx.Zone,
+                        ref rng,
+                        maxRadius: 30f,
+                        obstacleClearance: _options.MinObstacleClearance,
+                        scratch: scratch,
+                        avoidA: occupied,
+                        avoidAClearance: 28f,
+                        center: pos);
+                }
+
                 occupied.Add(pos);
-                float2 defFacing = lengthsq(midpoint - pos) > 1e-6f ? normalize(midpoint - pos) : -flankDir;
+                float2 defFacing = lengthsq(midpoint - pos) > 1e-6f ? normalize(midpoint - pos) : -primaryFlank;
                 var ship = ctx.SpawnStarterShip(pos, defFacing);
                 ctx.RegisterSideShip(1, ship);
                 defenders[i] = ship;

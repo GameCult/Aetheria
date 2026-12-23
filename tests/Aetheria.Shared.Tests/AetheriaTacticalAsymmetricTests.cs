@@ -315,21 +315,39 @@ policy ""asymmetric_tourney_v3b"":
         var config = CreateConfig(league);
         var fixture = new MatchFixture(0, "raid-dsl", seed: 2001, variantTag: "", league.Roster.Sides.ToArray(), new[] { "atk", "def" });
 
-        // Part A: Multi-seed sensing verification (OrbitData=default, Faction=S1, Structure+CanEngage on Attacker, Objective+SmartObjectSnapshot on Defender within 3s)
-        int[] probeSeeds = { 2001, 2002, 2003, 42, 1001 };
-        int maxProbeSteps = (int)Math.Ceiling(3.0 / options.FixedDt);
-        foreach (int seed in probeSeeds)
+        // Part A: Multi-seed sensing verification (OrbitData=default, Faction=S1, forward flank geometry, all 3 detections within 3s)
+        var probeCases = new (string ScenarioId, int Seed)[]
         {
-            var probeFix = new MatchFixture(0, $"raid-sense-{seed}", seed: seed, variantTag: "", league.Roster.Sides.ToArray(), new[] { "atk", "def" });
+            ("raid-sense-2001", 2001),
+            ("raid-sense-2002", 2002),
+            ("raid-sense-2003", 2003),
+            ("raid-sense-42", 42),
+            ("raid-sense-1001", 1001),
+            ("sw-734", 734),
+            ("sw-254", 254),
+            ("sw-479", 479)
+        };
+        int maxProbeSteps = (int)Math.Ceiling(3.0 / options.FixedDt);
+        foreach (var (scenarioId, seed) in probeCases)
+        {
+            var probeFix = new MatchFixture(0, scenarioId, seed: seed, variantTag: "", league.Roster.Sides.ToArray(), new[] { "atk", "def" });
             var atkSpy = new ZoneRecordingBrain();
             var defSpy = new ZoneRecordingBrain();
             using var probeHost = new AetheriaTacticalHost(_assets, league, config);
             probeHost.InitializeForFixture(probeFix, new IEinherjarBrain[] { atkSpy, defSpy });
 
             var station = probeHost.Zone.Entities.OfType<OrbitalEntity>().Single(o => !o.OrbitData.IsSet() && o.Faction?.ShortName == "S1");
+            var atkShip = probeHost.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.ShortName == "S0");
+            var defShip = probeHost.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.ShortName == "S1");
             Assert.False(station.OrbitData.IsSet());
             Assert.Equal("S1", station.Faction.ShortName);
             Assert.Equal(800f, station.Hull.Durability);
+
+            float2 defFwd = normalize(defShip.Direction);
+            float2 defToStation = normalize(station.Position.xz - defShip.Position.xz);
+            float2 defToAtk = normalize(atkShip.Position.xz - defShip.Position.xz);
+            Assert.True(dot(defFwd, defToStation) > 0f, $"{scenarioId}: Defender->Station angle >= 90 deg (dot={dot(defFwd, defToStation):F3}).");
+            Assert.True(dot(defFwd, defToAtk) > 0f, $"{scenarioId}: Defender->Attacker angle >= 90 deg (dot={dot(defFwd, defToAtk):F3}).");
 
             bool detectedAllThree = false;
             for (int t = 0; t < maxProbeSteps; t++)
@@ -343,7 +361,7 @@ policy ""asymmetric_tourney_v3b"":
             }
             Assert.True(
                 detectedAllThree,
-                $"Seed {seed}: expected Attacker Structure+CanEngage ({atkSpy.SawEngagableStructure}), Defender Objective+SmartObject ({defSpy.SawObjectiveWithSmartObject}), and Defender HostileContact ({defSpy.SawHostileCombatant}) within 3s.");
+                $"{scenarioId}: expected Attacker Structure+CanEngage ({atkSpy.SawEngagableStructure}), Defender Objective+SmartObject ({defSpy.SawObjectiveWithSmartObject}), and Defender HostileContact ({defSpy.SawHostileCombatant}) within 3s.");
         }
 
         // Part B: Undefended Raid with compiled Policy DSL attack_structure destroys default station within 120s
