@@ -23,6 +23,11 @@
                    Revision="$(CultLibRevision)"
                    Project="src\GameCult.Valhalla\GameCult.Valhalla.csproj"
                    RootProperty="CultLibRoot" />
+    <PinnedCultLib Include="Valhalla.Host"
+                   Root="$(CultLibRoot)"
+                   Revision="$(CultLibRevision)"
+                   Project="src\GameCult.Valhalla.Host\GameCult.Valhalla.Host.csproj"
+                   RootProperty="CultLibRoot" />
     <PinnedCultLib Include="Valhalla.Host.Einherjar"
                    Root="$(CultLibRoot)"
                    Revision="$(CultLibRevision)"
@@ -30,10 +35,18 @@
                    RootProperty="CultLibRoot" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PinnedNjordr Include="Njordr"
+                  Root="$(NjordrRoot)"
+                  Revision="$(NjordrRevision)"
+                  Project="src\GameCult.Njordr\GameCult.Njordr.csproj"
+                  RootProperty="NjordrRoot" />
+  </ItemGroup>
+
   <Target Name="VerifyCultLibRevision"
           BeforeTargets="ResolveProjectReferences"
           Outputs="%(PinnedCultLib.Identity)"
-          Condition="'$(SkipCultLibRevisionCheck)' != 'true' and ('@(ProjectReference->WithMetadataValue('Filename','CultMath'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla.Host.Einherjar'))' != '')">
+          Condition="'$(SkipCultLibRevisionCheck)' != 'true' and ('@(ProjectReference->WithMetadataValue('Filename','CultMath'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla.Host'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla.Host.Einherjar'))' != '')">
     <Error Condition="!Exists('%(PinnedCultLib.Root)\%(PinnedCultLib.Project)')"
            Text="%(PinnedCultLib.RootProperty) '%(PinnedCultLib.Root)' does not contain %(PinnedCultLib.Project)." />
     <Exec Command="&quot;$(GitExecutable)&quot; -C &quot;%(PinnedCultLib.Root)&quot; rev-parse HEAD"
@@ -50,5 +63,27 @@
     </Exec>
     <Error Condition="'$([System.String]::Copy($(PinnedStatus)).Trim())' != ''"
            Text="%(PinnedCultLib.RootProperty) must be clean before Aetheria consumes it." />
+  </Target>
+
+  <Target Name="VerifyNjordrRevision"
+          BeforeTargets="ResolveProjectReferences"
+          Outputs="%(PinnedNjordr.Identity)"
+          Condition="'$(SkipNjordrRevisionCheck)' != 'true' and '@(ProjectReference->WithMetadataValue('Filename','GameCult.Njordr'))' != ''">
+    <Error Condition="!Exists('%(PinnedNjordr.Root)\%(PinnedNjordr.Project)')"
+           Text="%(PinnedNjordr.RootProperty) '%(PinnedNjordr.Root)' does not contain %(PinnedNjordr.Project)." />
+    <Exec Command="&quot;$(GitExecutable)&quot; -C &quot;%(PinnedNjordr.Root)&quot; rev-parse HEAD"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="ActualNjordrRevision" />
+    </Exec>
+    <Error Condition="'$([System.String]::Copy($(ActualNjordrRevision)).Trim())' != '%(PinnedNjordr.Revision)'"
+           Text="%(PinnedNjordr.Identity) must be Njordr revision %(PinnedNjordr.Revision); found $([System.String]::Copy($(ActualNjordrRevision)).Trim()). Set %(PinnedNjordr.RootProperty) to the admitted clean worktree." />
+    <Exec Command="&quot;$(GitExecutable)&quot; -C &quot;%(PinnedNjordr.Root)&quot; status --porcelain --untracked-files=normal"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="PinnedNjordrStatus" />
+    </Exec>
+    <Error Condition="'$([System.String]::Copy($(PinnedNjordrStatus)).Trim())' != ''"
+           Text="%(PinnedNjordr.RootProperty) must be clean before Aetheria consumes it." />
   </Target>
 </Project>
