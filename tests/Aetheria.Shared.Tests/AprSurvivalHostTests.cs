@@ -761,45 +761,52 @@ public sealed class AprSurvivalHostTests
         Assert.Equal(host.World.AllCells[host.World.ActiveZoneIndex.Value], host.World.GetPlaceCell(host.HomePlace));
 
         // 1. Retool a processing facility on HomeStation
-        var (_, facOrdinal, _, altRecipe) = FindRetoolableFacility(host.World, host.World.GetSideActor(0));
-        // Find ordinal specifically on HomeStation
         int homeOrdinal = 0;
         CultRecordKey homeAltRecipeKey = default;
+        EquippedItem homeFacility = null;
         foreach (EquippedItem eq in host.HomeStation.Equipment)
         {
-            if (!StationKinds.IsRecipeFacility(host.World.Cache.Get<ItemData>(eq.EquippableItem.Data))) continue;
+            if (eq.EquippableItem == null || !StationKinds.IsRecipeFacility(host.World.Cache.Get<ItemData>(eq.EquippableItem.Data))) continue;
             if (!Tooling.IsRawDesign(host.World.Cache, eq.EquippableItem.Data.Key))
             {
                 IReadOnlyList<RecipeData> book = Production.RunList(host.World.Cache, eq.EquippableItem.Data.Key);
                 RecipeData other = book.FirstOrDefault(r => !eq.EquippableItem.Tooling.IsSet() || !RecipeData.KeyOf(r.Output.Key).Equals(eq.EquippableItem.Tooling.Key));
                 if (other != null)
                 {
+                    homeFacility = eq;
                     homeAltRecipeKey = RecipeData.KeyOf(other.Output.Key);
                     break;
                 }
             }
             homeOrdinal++;
         }
+        Assert.NotNull(homeFacility);
         Assert.True(homeAltRecipeKey.IsSet());
         StationCommandResult retoolRes = host.RetoolHomeFacility(homeOrdinal, homeAltRecipeKey);
         Assert.True(retoolRes.Succeeded, retoolRes.Message);
 
-        // 2. Build defense ships using BuildHomeShip (paying BuildBill, stockAmmunition: false, energy-armed Longinus fit)
-        DeliverAndSync(host.World, host.HomePlace, materialKey, 16);
+        // 1b. Exercise RemoveHomeGear and InstallHomeGear on HomeStation
+        DeliverAndSync(host.World, host.HomePlace, materialKey, 20);
         host.World.SyncActiveZoneStock();
+        CultRecordKey facDesignKey = homeFacility.EquippableItem.Data.Key;
+        int facPartIndex = homeFacility.PartIndex;
+        int2 facCoord = homeFacility.Position;
+        StationCommandResult removeRes = host.RemoveHomeGear(homeFacility, out EquippableItem removedFac);
+        Assert.True(removeRes.Succeeded, removeRes.Message);
+        Assert.NotNull(removedFac);
+        StationCommandResult installRes = host.InstallHomeGear(
+            facDesignKey,
+            facPartIndex,
+            facCoord,
+            bill: new BuildBill(new[] { (materialKey, 1) }));
+        Assert.True(installRes.Succeeded, installRes.Message);
+        host.World.VerifyBayLedgerParity();
 
+        // 2. Build defense ships using BuildHomeShip with default choose: null (paying BuildBill, stockAmmunition: false)
         var scratchItems = new ItemManager(1u, host.World.Cache, new ProvenanceLedger(), host.World.Items.GameplaySettings, _ => { });
         var scratchStage = new ScenarioStage(scratchItems, host.ActiveZone, null);
         ScenarioFit starterFit = DemoTerminus.Starter(scratchStage);
         Assert.NotNull(starterFit);
-
-        var genChooser = new LoadoutGenerator(
-            ref host.World.Items.Random,
-            host.World.Items,
-            host.World.Galaxy,
-            host.ActiveZone.GalaxyZone,
-            null,
-            2).ChooseProduct;
 
         var defenders = new List<Ship>();
         for (int i = 0; i < 6; i++)
@@ -812,7 +819,7 @@ public sealed class AprSurvivalHostTests
                 offset,
                 new float2(1f, 0f),
                 out StationCommandResult buildRes,
-                choose: genChooser,
+                choose: null,
                 piloted: true);
             Assert.True(buildRes.Succeeded, buildRes.Message);
             Assert.NotNull(def);
@@ -968,5 +975,183 @@ public sealed class AprSurvivalHostTests
         Assert.Equal(runA.Snapshot, runB.Snapshot);
         Assert.Equal(runA.Digest, runB.Digest);
         Assert.Equal(runA.Events, runB.Events);
+    }
+
+    [Fact]
+    public void ActiveZone_UnconfiguredCommodityDropToZero_SyncsAndVerifiesParity_AndDeadStationOrdersNoOp()
+    {
+        string dir = CreateTempDir("apr-unconfigured-drop");
+        try
+        {
+            using AetheriaNjordrWorld world = CreateStandaloneWorld(dir, seed: 5, trackEntranceAsActiveZone: true);
+            LocalAuthorityGate gate = world.CreateInitialGate();
+            var driver = new NjordrTickDriver(world, gate, 5UL, TickMinutes.OneMinute, NjordrMatchRules.DefaultStrategic);
+
+            PlaceKey homePlace = FindHomePlace(world);
+            OrbitalEntity homeStation = world.GetStationEntity(homePlace);
+            PlaceKey zenithPlace = FindZenithPlace(world);
+            OrbitalEntity zenithStation = world.GetStationEntity(zenithPlace);
+            ActorKey side0 = world.GetSideActor(0);
+            OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(side0, world.GetPlaceCell(homePlace));
+
+            Assert.Empty(StationWants.Makes(zenithStation));
+
+            // Find a commodity with NO MarketBandConfig on Zenith and zero stock
+            SimpleCommodityData unconfData = world.Cache.GetAll<SimpleCommodityData>()
+                .OrderBy(c => c.Name, StringComparer.Ordinal)
+                .First(c =>
+                {
+                    CommodityKey ck = world.ToNjordrCommodity(world.Cache.RefOf(c).Key);
+                    return !world.Ledger.TryGetMarketConfig(zenithPlace, ck, out _) &&
+                           world.Ledger.GetStock(zenithPlace, ck) == 0L;
+                });
+            CultRecordKey unconfRecKey = world.Cache.RefOf(unconfData).Key;
+            CommodityKey unconfComm = world.ToNjordrCommodity(unconfRecKey);
+
+            // Store 5 units in HomeStation's Products bay so HaulOrder can transfer it to Zenith without configuring a market there
+            EquippedCargoBay homeProdBay = StationWants.RoleBays(homeStation, BayRole.Products).First();
+            Assert.True(homeProdBay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(unconfRecKey), Quantity = 5 }));
+            Assert.True(world.SyncActiveZoneStock() > 0);
+
+            var haulOrder = new HaulOrder(homePlace, zenithPlace, unconfComm, 5L, specificBatch: null, carriedRecords: Array.Empty<RecordId>());
+            AdmitAndExecute(driver, world, (office, haulOrder));
+
+            Assert.False(world.Ledger.TryGetMarketConfig(zenithPlace, unconfComm, out _));
+            Assert.Equal(5L, world.Ledger.GetStock(zenithPlace, unconfComm));
+            Assert.Equal(5, world.CountTotalBayStock(zenithPlace, unconfComm));
+            world.VerifyBayLedgerParity();
+
+            // Drop Zenith bay stock of the unconfigured commodity to 0 and sync active zone
+            foreach (EquippedCargoBay bay in zenithStation.CargoBays)
+            {
+                foreach (ItemInstance item in bay.Cargo.Keys.Where(k => k.Data.Key.Equals(unconfRecKey)).ToList())
+                {
+                    bay.Remove(item);
+                }
+            }
+
+            int synced = world.SyncActiveZoneStock();
+            Assert.True(synced > 0);
+            Assert.Equal(0L, world.Ledger.GetStock(zenithPlace, unconfComm));
+            world.VerifyBayLedgerParity();
+            Assert.True(world.Ledger.VerifyConservation());
+
+            // Also verify PriceBandOrder and TransferOwnershipOrder on dead Zenith are safe no-ops
+            CommodityKey zenithCfgComm = world.Cache.GetAll<SimpleCommodityData>()
+                .Select(c => world.ToNjordrCommodity(world.Cache.RefOf(c).Key))
+                .First(ck => world.Ledger.TryGetMarketConfig(zenithPlace, ck, out _));
+            world.Ledger.TryGetMarketConfig(zenithPlace, zenithCfgComm, out MarketBandConfig zenithBandBefore);
+            ActorKey zenithOwnerBefore = world.GetStationOwner(zenithPlace);
+            OfficeKey zenithOwnerOffice = AetheriaNjordrWorld.OfficeKeyFor(zenithOwnerBefore, world.GetPlaceCell(zenithPlace));
+            ActorKey newOwner = world.GetSideActor(0);
+
+            zenithStation.Hull.Durability = 0f;
+            zenithStation.HullDamage.OnNext(1f);
+            Assert.False(world.IsStationLive(zenithPlace));
+
+            if (gate.TryGetOffice(zenithOwnerOffice, out _))
+            {
+                var deadBand = new PriceBandOrder(
+                    zenithPlace,
+                    zenithCfgComm,
+                    zenithBandBefore.Band.MinPrice + 10L,
+                    zenithBandBefore.Band.MaxPrice + 100L,
+                    zenithBandBefore.Band.TargetStock + 25L);
+                var deadTransfer = new TransferOwnershipOrder(zenithPlace, newOwner, office);
+                AdmitAndExecute(driver, world, (zenithOwnerOffice, deadBand), (zenithOwnerOffice, deadTransfer));
+            }
+
+            Assert.True(world.Ledger.TryGetMarketConfig(zenithPlace, zenithCfgComm, out MarketBandConfig zenithBandAfter));
+            Assert.Equal(zenithBandBefore.Band.TargetStock, zenithBandAfter.Band.TargetStock);
+            Assert.Equal(zenithOwnerBefore, world.GetStationOwner(zenithPlace));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class PerActorSpyBrain : IEinherjarBrain
+    {
+        private static readonly EinherjarRegistry SpyRegistry = new EinherjarRegistry();
+        public static readonly BrainKey<PerActorSpyBrain> SpyKey =
+            SpyRegistry.Register(() => new PerActorSpyBrain(null), EinherjarBrainArchitecture.Custom, "apr.test.spy", "Per-actor spy brain.");
+
+        private readonly Action<PerActorSpyBrain> _onCreated;
+        public uint ResetActorId { get; private set; }
+        public int ResetCount { get; private set; }
+        public int DecideCalls { get; private set; }
+        public uint? SeenOwnActorId { get; private set; }
+
+        public PerActorSpyBrain(Action<PerActorSpyBrain> onCreated)
+        {
+            _onCreated = onCreated;
+            _onCreated?.Invoke(this);
+        }
+
+        public BrainKey Key => SpyKey;
+
+        public void Reset(int matchSeed, uint actorId, uint teamId)
+        {
+            ResetActorId = actorId;
+            ResetCount++;
+        }
+
+        public TacticalIntent Decide(in EinheriObservation obs)
+        {
+            DecideCalls++;
+            if (SeenOwnActorId.HasValue)
+            {
+                Assert.Equal(SeenOwnActorId.Value, obs.Tick.ActorId);
+            }
+            else
+            {
+                SeenOwnActorId = obs.Tick.ActorId;
+            }
+            return TacticalIntent.Hold();
+        }
+    }
+
+    [Fact]
+    public void AprSurvivalHost_WaveAttackers_HaveIsolatedPerActorBrains()
+    {
+        var createdBrains = new List<PerActorSpyBrain>();
+        var schedule = new AprWaveSchedule(new[]
+        {
+            new AprWaveDefinition("zhestokost-pair", squadCount: 1, spawnTimeSec: 1.0)
+        });
+
+        using var host = new AprSurvivalHost(
+            Root,
+            new AprSurvivalOptions
+            {
+                Seed = 23,
+                WaveSchedule = schedule,
+                AttackerBrainFactory = () => new PerActorSpyBrain(b => createdBrains.Add(b))
+            });
+
+        // Before wave spawn: zero brains created
+        host.Step(0.5f);
+        Assert.Empty(createdBrains);
+
+        // Cross spawn time (1.0s): zhestokost-pair spawns 2 raiders, each gets its own brain instance
+        host.Step(0.6f);
+        Assert.Equal(2, createdBrains.Count);
+        Assert.NotSame(createdBrains[0], createdBrains[1]);
+        Assert.Equal(1, createdBrains[0].ResetCount);
+        Assert.Equal(1, createdBrains[1].ResetCount);
+        Assert.NotEqual(createdBrains[0].ResetActorId, createdBrains[1].ResetActorId);
+
+        // Step 5 frames: each brain decides strictly for its own actor
+        for (int i = 0; i < 5; i++)
+        {
+            host.Step(SimClock.GameStep);
+        }
+
+        Assert.All(createdBrains, b =>
+        {
+            Assert.Equal(5, b.DecideCalls);
+            Assert.Equal(b.ResetActorId, b.SeenOwnActorId);
+        });
     }
 }

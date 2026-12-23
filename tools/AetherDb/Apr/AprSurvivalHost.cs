@@ -209,14 +209,8 @@ policy ""raid_attacker_v3b"":
                     : PassiveBaselineBrain.Instance;
             }
 
-            IEinherjarBrain attackerBrain = (_options.AttackerBrainFactory ?? CreateDefaultAttackerBrain)();
-            if (attackerBrain == null)
-            {
-                throw new InvalidOperationException("AttackerBrainFactory returned null.");
-            }
-            attackerBrain.Reset(_options.Seed, 1u, 2u);
-
-            _attackerDriver = new RaidAttackerSideDriver(this, attackerBrain);
+            Func<IEinherjarBrain> brainFactory = _options.AttackerBrainFactory ?? CreateDefaultAttackerBrain;
+            _attackerDriver = new RaidAttackerSideDriver(this, brainFactory);
             _waveDirector = new WaveDirector(this, _schedule, _options.Seed);
 
             Status = AprMatchStatus.InProgress;
@@ -424,12 +418,26 @@ policy ""raid_attacker_v3b"":
     {
         if (design == null) return null;
         CultRecordKey designKey = World.Cache.RefOf(design).Key;
-        return World.Cache.GetAll<FactionProductData>()
-            .Where(p => p.Design.Key.Equals(designKey)
-                        && World.Cache.Get(p.Manufacturer) == PlayerFaction
-                        && LoadoutGenerator.IsOffered(World.Cache, p))
+        var offered = World.Cache.GetAll<FactionProductData>()
+            .Where(p => p.Design.Key.Equals(designKey) && LoadoutGenerator.IsOffered(World.Cache, p))
             .OrderBy(p => p.Name, StringComparer.Ordinal)
-            .FirstOrDefault();
+            .ToArray();
+        if (offered.Length == 0) return null;
+
+        FactionProductData own = offered.FirstOrDefault(p => World.Cache.Get(p.Manufacturer) == PlayerFaction);
+        if (own != null) return own;
+
+        if (PlayerFaction.Allegiance != null && PlayerFaction.Allegiance.Count > 0)
+        {
+            FactionProductData allied = offered
+                .Where(p => PlayerFaction.Allegiance.ContainsKey(p.Manufacturer))
+                .OrderByDescending(p => PlayerFaction.Allegiance[p.Manufacturer])
+                .ThenBy(p => p.Name, StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (allied != null) return allied;
+        }
+
+        return offered[0];
     }
 
     private double ComputeHomeStationHpRatio()
@@ -789,7 +797,7 @@ policy ""raid_attacker_v3b"":
     {
         private readonly AprSurvivalHost _host;
         private readonly PilotView _view = new PilotView();
-        private readonly IEinherjarBrain _brain;
+        private readonly Func<IEinherjarBrain> _brainFactory;
         private readonly List<UnitEntry> _units = new List<UnitEntry>();
         private int _nextOrdinal = 1;
 
@@ -797,12 +805,14 @@ policy ""raid_attacker_v3b"":
         {
             public readonly Ship Ship;
             public readonly AetheriaEinheriAdapter Adapter;
+            public readonly IEinherjarBrain Brain;
             public readonly int Ordinal;
 
-            public UnitEntry(Ship ship, AetheriaEinheriAdapter adapter, int ordinal)
+            public UnitEntry(Ship ship, AetheriaEinheriAdapter adapter, IEinherjarBrain brain, int ordinal)
             {
                 Ship = ship;
                 Adapter = adapter;
+                Brain = brain;
                 Ordinal = ordinal;
             }
         }
@@ -810,15 +820,19 @@ policy ""raid_attacker_v3b"":
         public object SideKey { get; } = "apr-raid-attackers";
         public bool IsEmpty => _units.Count == 0;
 
-        public RaidAttackerSideDriver(AprSurvivalHost host, IEinherjarBrain brain)
+        public RaidAttackerSideDriver(AprSurvivalHost host, Func<IEinherjarBrain> brainFactory)
         {
             _host = host;
-            _brain = brain;
+            _brainFactory = brainFactory ?? throw new ArgumentNullException(nameof(brainFactory));
         }
 
         public void AttachAttacker(Ship ship)
         {
             int ord = _nextOrdinal++;
+            IEinherjarBrain brain = _brainFactory()
+                ?? throw new InvalidOperationException("AttackerBrainFactory returned null.");
+            brain.Reset(_host._options.Seed, (uint)ord, 2u);
+
             _view.Add(ship);
             var adapter = new AetheriaEinheriAdapter(
                 ship,
@@ -827,7 +841,7 @@ policy ""raid_attacker_v3b"":
                 teamId: 2u,
                 zonePressureProvider: () => _host.GetAttackerZonePressure(ship),
                 matchSeedOverride: _host._options.Seed);
-            _units.Add(new UnitEntry(ship, adapter, ord));
+            _units.Add(new UnitEntry(ship, adapter, brain, ord));
             _host.ActiveZone.ReplaceAgentWithDriver(ship, this);
         }
 
@@ -842,7 +856,7 @@ policy ""raid_attacker_v3b"":
                 }
 
                 EinheriObservation obs = unit.Adapter.Observe();
-                TacticalIntent intent = _brain.Decide(in obs);
+                TacticalIntent intent = unit.Brain.Decide(in obs);
                 unit.Adapter.Execute(in intent);
             }
         }
