@@ -30,6 +30,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     private TacticalLeagueContext _leagueContext;
 
     private uint _arenaSeed;
+    private int _nextEntityOrdinal;
     private long _tickCount;
     private bool _isCompleted;
     private bool _completionEventEmitted;
@@ -84,6 +85,9 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     internal ItemManager ItemManager => _itemManager;
     internal uint ArenaSeed => _arenaSeed;
     internal ITacticalObjective Objective => _objective;
+    internal string MatchScratchDir => _matchScratchDir;
+    internal IReadOnlyDictionary<Entity, int> EntityOrdinals => _entityOrdinals;
+    internal double GetInitialSideMaxArmor(int sideId) => _initialSideMaxArmor[sideId];
 
     private readonly struct PendingShotRecord
     {
@@ -182,6 +186,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         DisposeFixtureResources();
 
         _arenaSeed = DeriveArenaSeed(fixture);
+        _nextEntityOrdinal = 1;
         _tickCount = 0;
         _isCompleted = false;
         _completionEventEmitted = false;
@@ -256,18 +261,6 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         _rxSubs = new CompositeDisposable();
         SubscribeZoneEvents();
 
-        int nextOrdinal = 1;
-        int RegisterOrdinal(Entity e)
-        {
-            if (e == null) return 0;
-            if (!_entityOrdinals.TryGetValue(e, out int ord))
-            {
-                ord = nextOrdinal++;
-                _entityOrdinals[e] = ord;
-            }
-            return ord;
-        }
-
         _leagueContext = new TacticalLeagueContext(
             fixture: fixture,
             zone: _zone,
@@ -279,7 +272,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
             getLivingSideShips: GetLivingShipsSnapshot,
             registerSideShip: RegisterSideShip,
             assignShipToSide: AssignShipToSide,
-            registerEntityOrdinal: RegisterOrdinal,
+            registerEntityOrdinal: RegisterEntityOrdinalCore,
             clearLastAttacker: entity =>
             {
                 if (entity != null) _lastAttacker[entity] = -1;
@@ -292,9 +285,9 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         _objective = _league.CreateObjective() ?? throw new InvalidOperationException("League returned null objective.");
         _objective.Stage(_leagueContext);
 
-        // Ensure all zone entities have a deterministic ordinal.
+        // Ensure all zone entities have a deterministic unique ordinal.
         for (int i = 0; i < _zone.Entities.Count; i++)
-            RegisterOrdinal(_zone.Entities[i]);
+            RegisterEntityOrdinalCore(_zone.Entities[i]);
 
         // Attach side drivers (or native Minion agents) after Stage/AssignShipToSide completes.
         for (int s = 0; s < _sideCount; s++)
@@ -746,6 +739,7 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
 
         _entitySides.Clear();
         _entityOrdinals.Clear();
+        _nextEntityOrdinal = 1;
         _trackedShips.Clear();
         _lastAttacker.Clear();
         _pendingShotLedger.Clear();
@@ -915,24 +909,28 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         TrackShipForSide(sideId, ship);
     }
 
+    private int RegisterEntityOrdinalCore(Entity entity)
+    {
+        if (entity == null) return 0;
+        if (!_entityOrdinals.TryGetValue(entity, out int ord))
+        {
+            ord = _nextEntityOrdinal++;
+            _entityOrdinals[entity] = ord;
+        }
+        return ord;
+    }
+
     private void TrackShipForSide(int sideId, Ship ship)
     {
-        if (_entitySides.TryGetValue(ship, out int prevSide) && prevSide != sideId)
+        bool wasPreviouslyAssigned = _entitySides.TryGetValue(ship, out int prevSide);
+        if (wasPreviouslyAssigned && prevSide != sideId)
             _sideShips[prevSide].Remove(ship);
 
         if (!_sideShips[sideId].Contains(ship))
             _sideShips[sideId].Add(ship);
 
         _entitySides[ship] = sideId;
-        if (!_entityOrdinals.ContainsKey(ship))
-        {
-            int maxOrd = 0;
-            foreach (int existingOrd in _entityOrdinals.Values)
-            {
-                if (existingOrd > maxOrd) maxOrd = existingOrd;
-            }
-            _entityOrdinals[ship] = maxOrd + 1;
-        }
+        RegisterEntityOrdinalCore(ship);
 
         if (_trackedShips.Add(ship))
         {
@@ -946,6 +944,12 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                     _hullDamageTaken[s] += dmg;
             }));
             _rxSubs.Add(ship.Death.Subscribe(cause => _pendingDeaths.Add(new PendingDeathRecord(ship, cause))));
+        }
+        else if (wasPreviouslyAssigned && prevSide != sideId)
+        {
+            double shipMaxArmor = ComputeShipMaxArmor(ship);
+            _initialSideMaxArmor[prevSide] = Math.Max(0.0, _initialSideMaxArmor[prevSide] - shipMaxArmor);
+            _initialSideMaxArmor[sideId] += shipMaxArmor;
         }
     }
 

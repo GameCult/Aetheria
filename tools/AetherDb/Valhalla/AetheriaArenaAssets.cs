@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -42,7 +44,7 @@ public sealed class AetheriaArenaAssets : IDisposable
         try
         {
             ComposedCatalogPath = AetherDb.ComposeBooted(RepoRoot, _scratchDir);
-            CatalogRev = ComputeSha256Hex(ComposedCatalogPath);
+            CatalogRev = ComputeCanonicalCatalogDigest(RepoRoot, catalogPath, ModsRoot);
 
             AuthoredSettings = AuthoredSettings.Load(RepoRoot);
             GameplaySettings = AuthoredSettings.Read<GameplaySettings>("GameplaySettings");
@@ -96,10 +98,50 @@ public sealed class AetheriaArenaAssets : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 
-    private static string ComputeSha256Hex(string filePath)
+    private static string ComputeCanonicalCatalogDigest(string repoRoot, string catalogPath, string modsRoot)
     {
-        byte[] bytes = File.ReadAllBytes(filePath);
-        byte[] digest = SHA256.HashData(bytes);
+        var inputs = new List<(string RelPath, string FullPath)>
+        {
+            ("GameData/Aetheria.cc", catalogPath)
+        };
+
+        if (Directory.Exists(modsRoot))
+        {
+            var modDirs = Directory.GetDirectories(modsRoot);
+            Array.Sort(modDirs, StringComparer.Ordinal);
+            for (int i = 0; i < modDirs.Length; i++)
+            {
+                string shipCc = Path.Combine(modDirs[i], "ship.cc");
+                if (File.Exists(shipCc))
+                {
+                    string rel = Path.GetRelativePath(repoRoot, shipCc).Replace('\\', '/');
+                    inputs.Add((rel, shipCc));
+                }
+            }
+        }
+
+        inputs.Sort((a, b) => string.CompareOrdinal(a.RelPath, b.RelPath));
+
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] lenBuf = new byte[8];
+
+        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, inputs.Count);
+        sha.AppendData(lenBuf, 0, 4);
+
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            byte[] pathBytes = Encoding.UTF8.GetBytes(inputs[i].RelPath);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, pathBytes.Length);
+            sha.AppendData(lenBuf, 0, 4);
+            sha.AppendData(pathBytes);
+
+            byte[] fileBytes = File.ReadAllBytes(inputs[i].FullPath);
+            BinaryPrimitives.WriteInt64LittleEndian(lenBuf, fileBytes.LongLength);
+            sha.AppendData(lenBuf, 0, 8);
+            sha.AppendData(fileBytes);
+        }
+
+        byte[] digest = sha.GetHashAndReset();
         var sb = new StringBuilder(digest.Length * 2);
         for (int i = 0; i < digest.Length; i++)
             sb.Append(digest[i].ToString("x2"));
