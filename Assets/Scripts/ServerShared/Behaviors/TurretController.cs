@@ -43,6 +43,9 @@ public class TurretController : Behavior, IInitializableBehavior
 
     public void Initialize()
     {
+        _weapons.Clear();
+        _predictShots = false;
+        _shotSpeed = 0f;
         foreach (var weapon in Entity.GetBehaviors<Weapon>())
         {
             _weapons.Add(weapon);

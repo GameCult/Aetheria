@@ -12,7 +12,7 @@ using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
 
-internal interface IZoneSideDriver
+public interface IZoneSideDriver
 {
     object SideKey { get; }
     bool IsEmpty { get; }
@@ -89,7 +89,88 @@ public class Zone
     // single-apply PilotApplier authority and per-side metering hook.
     private readonly Dictionary<Ship, IZoneSideDriver> _shipDrivers = new Dictionary<Ship, IZoneSideDriver>();
     private readonly List<IZoneSideDriver> _sideDrivers = new List<IZoneSideDriver>();
+    private readonly Dictionary<Ship, FleetOrder> _fleetOrders = new Dictionary<Ship, FleetOrder>();
     internal Action<object, Action> SideAgentStepHook;
+
+    public Flight FlightOf(Ship ship)
+    {
+        if (ship == null) return null;
+        return _flights.TryGetValue(SideOf(ship), out var flight) && flight.Contains(ship) ? flight : null;
+    }
+
+    public Flight FlightOf(Faction faction)
+    {
+        if (faction == null) return null;
+        return _flights.TryGetValue(faction, out var flight) ? flight : null;
+    }
+
+    public FleetOrder? OrderOf(Ship ship) =>
+        ship != null && _fleetOrders.TryGetValue(ship, out var order) ? order : (FleetOrder?) null;
+
+    public void ClearOrder(Ship ship)
+    {
+        if (ship != null) _fleetOrders.Remove(ship);
+    }
+
+    public bool IssueOrder(Ship ship, in FleetOrder order)
+    {
+        if (ship == null || !_entities.Contains(ship)) return false;
+        switch (order.Kind)
+        {
+            case FleetOrderKind.None:
+                _fleetOrders.Remove(ship);
+                return true;
+            case FleetOrderKind.MoveTo:
+            case FleetOrderKind.Retreat:
+                if (!float.IsFinite(order.Point.x) || !float.IsFinite(order.Point.y) ||
+                    !float.IsFinite(order.ArrivalRadius) || order.ArrivalRadius < 0f)
+                    return false;
+                _fleetOrders[ship] = order;
+                return true;
+            case FleetOrderKind.FocusFire:
+                if (!IsValidFocusFireTarget(ship, order.Target))
+                    return false;
+                _fleetOrders[ship] = order;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private IEnumerable<Ship> SideShipsForDriverOrSolo(Ship ship)
+    {
+        if (_shipDrivers.TryGetValue(ship, out var driver))
+            return _shipDrivers.Where(kv => ReferenceEquals(kv.Value, driver)).Select(kv => kv.Key);
+        return new[] { ship };
+    }
+
+    private bool IsValidFocusFireTarget(Ship ship, PilotView.ContactId target)
+    {
+        var flight = FlightOf(ship);
+        if (flight != null)
+            return flight.View.Picture().Contains(target) && flight.View.IffOverride(ship, target) != false;
+        return PilotView.IsVisibleToSide(SideShipsForDriverOrSolo(ship), target) && !PilotView.IsFriendlyOverride(ship, target);
+    }
+
+    private void PruneInvalidFocusFireOrders()
+    {
+        if (_fleetOrders.Count == 0) return;
+        List<Ship> stale = null;
+        foreach (var kv in _fleetOrders)
+        {
+            if (kv.Value.Kind != FleetOrderKind.FocusFire) continue;
+            if (!IsValidFocusFireTarget(kv.Key, kv.Value.Target))
+            {
+                stale ??= new List<Ship>();
+                stale.Add(kv.Key);
+            }
+        }
+        if (stale != null)
+        {
+            for (var i = 0; i < stale.Count; i++)
+                _fleetOrders.Remove(stale[i]);
+        }
+    }
 
     // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists,
     // ChunkRadius and ChunkHealthFraction are the only readers besides the pack/unpack round trip below.
@@ -215,7 +296,10 @@ public class Zone
         Entities.ObserveRemove().Subscribe(remove =>
         {
             if (remove.Value is Ship removedShip)
+            {
+                _fleetOrders.Remove(removedShip);
                 DetachDriver(removedShip);
+            }
 
             var agent = Agents.FirstOrDefault(a => a.Ship == remove.Value);
             if (agent != null)
@@ -400,7 +484,7 @@ public class Zone
     {
         var key = SideOf(ship);
         if (!_flights.TryGetValue(key, out var flight))
-            _flights[key] = flight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings);
+            _flights[key] = flight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings, OrderOf, ClearOrder);
         var id = NextAgentId();
         var agent = new Minion(ship, flight.Combatant) { Id = id };
         flight.Join(agent, stated ?? (AgentTask) HaulRun.TaskOf(ship) ?? PatrolCircuit(id));
@@ -412,6 +496,7 @@ public class Zone
         if (ship == null) throw new ArgumentNullException(nameof(ship));
         if (_shipDrivers.ContainsKey(ship))
             throw new InvalidOperationException("ship: cannot rebind side after a side driver is attached");
+        _fleetOrders.Remove(ship);
         var oldKey = SideOf(ship);
         ship.Faction = faction;
         var newKey = SideOf(ship);
@@ -428,16 +513,18 @@ public class Zone
         }
 
         if (!_flights.TryGetValue(newKey, out var newFlight))
-            _flights[newKey] = newFlight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings);
+            _flights[newKey] = newFlight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings, OrderOf, ClearOrder);
 
         var rebound = new Minion(ship, newFlight.Combatant) { Id = oldAgent.Id };
         newFlight.Join(rebound, preservedTask);
         Agents[agentIndex] = rebound;
     }
 
-    internal Agent EnsureAgent(Ship ship, FactionDoctrine doctrine = null)
+    public Agent EnsureAgent(Ship ship, FactionDoctrine doctrine = null)
     {
         if (ship == null) throw new ArgumentNullException(nameof(ship));
+        if (!_entities.Contains(ship))
+            throw new InvalidOperationException("ship: must be a member of this zone before ensuring an agent");
         var existing = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
         if (existing != null) return existing;
         DetachDriver(ship);
@@ -446,7 +533,7 @@ public class Zone
         return agent;
     }
 
-    internal void ReplaceAgentWithDriver(Ship ship, IZoneSideDriver driver)
+    public void ReplaceAgentWithDriver(Ship ship, IZoneSideDriver driver)
     {
         if (ship == null) throw new ArgumentNullException(nameof(ship));
         if (driver == null) throw new ArgumentNullException(nameof(driver));
@@ -538,6 +625,7 @@ public class Zone
             orbit.Value.Velocity = (orbit.Value.Position - orbit.Value.PreviousPosition) / deltaTime;
         }
 
+        PruneInvalidFocusFireOrders();
         foreach (var flight in _flights.Values) flight.Update(deltaTime);
         // Every pilot's command is applied by PilotApplier, once per step. Entities with no agent or side driver
         // (the player, a scripted pilot, a lone ship) first, as the player's input lands before the step; then

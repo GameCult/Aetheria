@@ -78,6 +78,20 @@ public sealed class PilotView
         }
     }
 
+    internal static bool IsVisibleToSide(IEnumerable<Ship> sideShips, ContactId target)
+    {
+        if (sideShips == null) return false;
+        var subject = Subject(target);
+        return subject != null && sideShips.Any(s => s != null && s.VisibleEnemies.Contains(subject));
+    }
+
+    internal static bool IsFriendlyOverride(Ship ship, ContactId target)
+    {
+        if (ship == null) return false;
+        var subject = Subject(target);
+        return subject != null && ship.IffOverride(subject) == false;
+    }
+
     // For fixtures, and for the one place the stage states what a pilot already knows (ScenarioStage.Approach seeds an
     // anchor handle for a FollowTask before the zone exists: staged knowledge, ruling stage-states-pilot-knowledge). A
     // brain never calls this; the sensors, not the handle, decide whether the view answers about the contact.
