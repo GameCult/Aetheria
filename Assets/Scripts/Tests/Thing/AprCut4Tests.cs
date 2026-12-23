@@ -720,6 +720,41 @@ namespace Aetheria.Thing.Tests
                 station: bothPanelsState.Station,
                 feedback: "Policy BehaviorTree: 2 applied (flagship skipped: 1)");
             AssertSquadPanelLayoutFits(longBtState, expectStationPanel: true, expectedFeedback: longBtState.Feedback);
+
+            const string materializeErr = "Part 'longinus' failed slot 'weapon_0': missing barrel; Part 'longinus' failed slot 'engine_0': missing powercore";
+            Assert.AreEqual(113, materializeErr.Length);
+
+            var utilitySquadOnlyState = new AprHudState(
+                new AprWaveSnapshot(AprMatchStatus.InProgress, AprEndReason.None, 2, 3, 30.0, 4, 0.75),
+                zoneTimeSec: 25,
+                isTactical: true,
+                stationSelected: false,
+                squadSelected: true,
+                selectedShipCount: 12,
+                selectedEscortCount: 11,
+                flagshipSelected: true,
+                skippedFlagshipCount: 1,
+                squadPolicyLabel: "Utility (autonomous, ignores FleetOrder)",
+                squadOrderLabel: "IGNORED (autonomous)",
+                station: null,
+                feedback: materializeErr);
+            AssertSquadPanelLayoutFits(utilitySquadOnlyState, expectStationPanel: false, expectedFeedback: materializeErr);
+
+            var utilityBothState = new AprHudState(
+                new AprWaveSnapshot(AprMatchStatus.InProgress, AprEndReason.None, 2, 3, 30.0, 4, 0.75),
+                zoneTimeSec: 25,
+                isTactical: true,
+                stationSelected: true,
+                squadSelected: true,
+                selectedShipCount: 12,
+                selectedEscortCount: 11,
+                flagshipSelected: true,
+                skippedFlagshipCount: 1,
+                squadPolicyLabel: "Utility (autonomous, ignores FleetOrder)",
+                squadOrderLabel: "IGNORED (autonomous)",
+                station: bothPanelsState.Station,
+                feedback: materializeErr);
+            AssertSquadPanelLayoutFits(utilityBothState, expectStationPanel: true, expectedFeedback: materializeErr);
         }
 
         private static void AssertSquadPanelLayoutFits(in AprHudState state, bool expectStationPanel, string expectedFeedback)
@@ -754,17 +789,23 @@ namespace Aetheria.Thing.Tests
             Assert.AreEqual(ThingNative.THING_OK, rc);
             Assert.AreEqual(0u, fv.diagnostics_len);
 
-            // Squad panel: width=270, maxHeight=300, bottom=16, right=(stationSelected ? 368 : 16).
+            // Squad panel: width=270, maxHeight=460, bottom=16, right=(stationSelected ? 368 : 16).
             // Station panel: width=340, maxHeight=300, bottom=16, right=16 (when open: [924..1264]).
             float squadRight = expectStationPanel ? (1280f - 368f) : (1280f - 16f);
             float squadLeft = squadRight - 270f;
             float stationLeft = 1280f - 16f - 340f;
             float stationRight = 1280f - 16f;
             float panelBottom = 720f - 16f;
-            float panelTopMin = panelBottom - 300f;
+            float squadTopMin = panelBottom - 460f;
+            float stationTopMin = panelBottom - 300f;
 
             bool sawSquadPanelInst = false;
             bool sawStationPanelInst = false;
+            bool sawFeedbackGlyphs = false;
+            float squadPanelMinY = float.MaxValue;
+            float feedbackMinY = float.MaxValue;
+            var buttonRects = new Dictionary<(int x, int y), (float minX, float minY, float maxX, float maxY)>();
+
             for (uint b = 0u; b < gpu.batches_len; b++)
             {
                 ThingGpuBatch batch = gpu.batches_ptr[b];
@@ -773,24 +814,52 @@ namespace Aetheria.Thing.Tests
                 {
                     ThingGpuInstance inst = gpu.instances_ptr[i];
                     var (minX, minY, maxX, maxY) = TransformInstanceBounds(in inst);
-                    if (maxY < 350f)
+                    if (maxY < 100f)
                     {
                         continue;
                     }
 
-                    Assert.GreaterOrEqual(minY, panelTopMin - 1f, $"Bottom-panel instance {i} exceeds MaxHeight (minY={minY:0.##}, panelTopMin={panelTopMin:0.##}).");
                     Assert.LessOrEqual(maxY, panelBottom + 1f, $"Bottom-panel instance {i} overflows bottom edge (maxY={maxY:0.##}, panelBottom={panelBottom:0.##}).");
 
                     if (!expectStationPanel || minX < stationLeft - 1f)
                     {
-                        Assert.AreEqual(0u, batch.has_clip, $"Squad panel instance {i} unexpectedly clipped by clip rect.");
-                        Assert.AreEqual(0u, batch.has_scissor, $"Squad panel instance {i} unexpectedly clipped by scissor.");
+                        Assert.GreaterOrEqual(minY, squadTopMin - 1f, $"Squad panel instance {i} exceeds MaxHeight (minY={minY:0.##}, squadTopMin={squadTopMin:0.##}).");
                         Assert.GreaterOrEqual(minX, squadLeft - 1f, $"Squad panel instance {i} overflows left edge: {minX:0.##} < {squadLeft:0.##}.");
                         Assert.LessOrEqual(maxX, squadRight + 1f, $"Squad panel instance {i} overflows right edge: {maxX:0.##} > {squadRight:0.##} (stationSelected={expectStationPanel}).");
+                        Assert.AreEqual(0u, batch.has_clip, $"Squad panel instance {i} unexpectedly clipped by clip rect.");
+
+                        if (batch.has_scissor != 0u)
+                        {
+                            Assert.GreaterOrEqual(batch.scissor.x, squadLeft - 1f);
+                            Assert.LessOrEqual(batch.scissor.x + batch.scissor.w, squadRight + 1f);
+                            Assert.GreaterOrEqual(batch.scissor.y, squadTopMin - 1f);
+                            Assert.LessOrEqual(batch.scissor.y + batch.scissor.h, panelBottom + 1f);
+                            Assert.GreaterOrEqual(minY, batch.scissor.y - 1f, $"Feedback glyph {i} clipped above scissor ({minY:0.##} < {batch.scissor.y:0.##}).");
+                            Assert.LessOrEqual(maxY, batch.scissor.y + batch.scissor.h + 1f, $"Feedback glyph {i} clipped below scissor ({maxY:0.##} > {batch.scissor.y + batch.scissor.h:0.##}).");
+                            if (batch.kind != ThingNative.THING_BATCH_SOLID_RECT)
+                            {
+                                sawFeedbackGlyphs = true;
+                                feedbackMinY = Math.Min(feedbackMinY, minY);
+                            }
+                        }
+                        else if (batch.kind == ThingNative.THING_BATCH_SOLID_RECT)
+                        {
+                            float w = maxX - minX;
+                            float h = maxY - minY;
+                            if (w >= 15f && w <= 200f)
+                            {
+                                Assert.GreaterOrEqual(h, 19.5f, $"Squad button rect crushed (h={h:0.##}, bounds=[{minX:0.##}..{maxX:0.##}, {minY:0.##}..{maxY:0.##}]).");
+                                var key = ((int)Math.Round(minX), (int)Math.Round(minY));
+                                buttonRects[key] = (minX, minY, maxX, maxY);
+                            }
+                        }
+
+                        squadPanelMinY = Math.Min(squadPanelMinY, minY);
                         sawSquadPanelInst = true;
                     }
                     else
                     {
+                        Assert.GreaterOrEqual(minY, stationTopMin - 1f, $"Station panel instance {i} exceeds MaxHeight (minY={minY:0.##}, stationTopMin={stationTopMin:0.##}).");
                         if (batch.has_clip != 0u)
                         {
                             ThingGpuClipRect clip = gpu.clips_ptr[batch.clip_id];
@@ -812,6 +881,18 @@ namespace Aetheria.Thing.Tests
             }
 
             Assert.IsTrue(sawSquadPanelInst, "Expected compiled GPU instances inside apr-squad-panel bounds.");
+            Assert.Greater(squadPanelMinY, 60f, $"Squad panel must remain well below apr-wave-bar (minY={squadPanelMinY:0.##}).");
+            Assert.GreaterOrEqual(buttonRects.Count, 5, $"Expected Retreat + 4 policy buttons inside apr-squad-panel, found {buttonRects.Count}.");
+
+            var orderedButtons = buttonRects.Values.OrderBy(r => r.minY).ThenBy(r => r.minX).ToList();
+            float retreatMaxY = orderedButtons[0].maxY;
+            float policyMinY = orderedButtons.Skip(1).Min(r => r.minY);
+            float policyMaxY = orderedButtons.Skip(1).Max(r => r.maxY);
+            Assert.LessOrEqual(retreatMaxY, policyMinY + 0.5f, $"Retreat button overlaps policy buttons (retreatMaxY={retreatMaxY:0.##}, policyMinY={policyMinY:0.##}).");
+
+            Assert.IsTrue(sawFeedbackGlyphs, "Expected compiled feedback glyphs inside apr-squad-panel.");
+            Assert.GreaterOrEqual(feedbackMinY, policyMaxY - 0.5f, $"Feedback text overlaps policy buttons vertically (feedbackMinY={feedbackMinY:0.##}, policyMaxY={policyMaxY:0.##}).");
+
             if (expectStationPanel)
             {
                 Assert.IsTrue(sawStationPanelInst, "Expected compiled GPU instances inside apr-station-panel bounds.");

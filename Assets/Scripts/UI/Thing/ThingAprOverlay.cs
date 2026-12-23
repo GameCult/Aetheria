@@ -473,7 +473,7 @@ namespace Aetheria.Thing
                         },
                         enabled: true,
                         id: "apr-retreat-btn");
-                }, new LayoutStyle { Gap = 4 }, id: "apr-sq-actions");
+                }, new LayoutStyle { Gap = 4, Shrink = 0 }, id: "apr-sq-actions");
 
                 panel.Row(row =>
                 {
@@ -481,11 +481,18 @@ namespace Aetheria.Thing
                     row.Button("GOAP", _ => { onAction?.Invoke(AprHudAction.SwapPolicy(AprSquadPolicy.Goap)); return Reply.Complete(); }, enabled: true, id: "apr-pol-goap");
                     row.Button("Utility", _ => { onAction?.Invoke(AprHudAction.SwapPolicy(AprSquadPolicy.Utility)); return Reply.Complete(); }, enabled: true, id: "apr-pol-utility");
                     row.Button("BT", _ => { onAction?.Invoke(AprHudAction.SwapPolicy(AprSquadPolicy.BehaviorTree)); return Reply.Complete(); }, enabled: true, id: "apr-pol-bt");
-                }, new LayoutStyle { Gap = 4, Wrap = new WrapWrap() }, id: $"apr-sq-policies");
+                }, new LayoutStyle { Gap = 4, Wrap = new WrapWrap(), Shrink = 0 }, id: "apr-sq-policies");
 
                 if (!string.IsNullOrEmpty(feedback))
                 {
-                    panel.Text(feedback, TextToken.Body, wrap: true, id: "apr-sq-feedback");
+                    panel.Column(
+                        fb => fb.Text(feedback, TextToken.Body, wrap: true, id: "apr-sq-feedback"),
+                        new LayoutStyle
+                        {
+                            Overflow = new OverflowScroll(),
+                            MaxHeight = Dim.Px(180),
+                        },
+                        id: "apr-sq-feedback-box");
                 }
             },
             new LayoutStyle
@@ -493,7 +500,7 @@ namespace Aetheria.Thing
                 Position = new PositionAbsolute(),
                 Inset = new Edges(Dim.Auto, Dim.Px(rightPx), Dim.Px(16), Dim.Auto),
                 Width = Dim.Px(270),
-                MaxHeight = Dim.Px(300),
+                MaxHeight = Dim.Px(460),
                 Direction = new DirectionColumn(),
                 Gap = 4,
                 Padding = Pad.All(8),
