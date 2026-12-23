@@ -219,7 +219,7 @@ namespace Aetheria.BrokkrSchematics
             if (!item.DurabilityOnline.Value)
                 return DamagedStrokeColor;
 
-            if (item.PowerSupply < 0.99f)
+            if (item.PowerSupply < 1f)
                 return BrownoutStrokeColor;
 
             if (eq != null && item.Data != null && item.Data.Durability > 0f)
@@ -234,11 +234,18 @@ namespace Aetheria.BrokkrSchematics
 
         private static Rgba EvaluateRadiatorFinStroke(EquippedItem item, Radiator radiator, Rgba fallbackStroke)
         {
+            if ((item.EquippableItem != null && item.EquippableItem.IsDestroyed) ||
+                !item.DurabilityOnline.Value ||
+                !item.ThermalOnline.Value)
+            {
+                return fallbackStroke;
+            }
+
             if (radiator != null)
             {
                 if (IsPumpStalled(radiator))
                     return PumpStallStrokeColor;
-                if (item.PowerSupply < 0.99f)
+                if (item.PowerSupply < 1f)
                     return BrownoutStrokeColor;
             }
             return fallbackStroke;

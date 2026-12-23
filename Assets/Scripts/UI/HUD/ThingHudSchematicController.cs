@@ -45,6 +45,7 @@ namespace Aetheria.UI.HUD
         private readonly List<(EquippedItem item, GearTokenGroup tokens)> _ownRows = new();
         private readonly List<(SchematicRow row, GearTokenGroup tokens)> _targetRows = new();
         private readonly List<ThingThemeColorEntry> _themeBuffer = new();
+        private readonly List<ThingThemeColorEntry> _lastSentTheme = new();
         private string _lastStructureSig = string.Empty;
         private string _lastTelemetrySig = string.Empty;
         private long _lastVersionAdmitted;
@@ -114,7 +115,7 @@ namespace Aetheria.UI.HUD
                     HasTargetPanel = false;
                     _lastStructureSig = string.Empty;
                     _lastTelemetrySig = string.Empty;
-                    _host.UpdateThemeColors(BuildEmptyThemePalette());
+                    SendThemeColorsIfDirty(BuildEmptyThemePalette());
                     _host.AdmitSurface(BuildEmptyDocument(++_surfaceVersion), show: true);
                 }
                 return;
@@ -158,7 +159,31 @@ namespace Aetheria.UI.HUD
                 _targetRows,
                 Time.unscaledTime,
                 _themeBuffer);
-            _host.UpdateThemeColors(_themeBuffer);
+            SendThemeColorsIfDirty(_themeBuffer);
+        }
+
+        private void SendThemeColorsIfDirty(IReadOnlyList<ThingThemeColorEntry> next)
+        {
+            if (ThemeColorsMatch(_lastSentTheme, next))
+                return;
+
+            _lastSentTheme.Clear();
+            for (int i = 0; i < next.Count; i++)
+                _lastSentTheme.Add(next[i]);
+            _host.UpdateThemeColors(next);
+        }
+
+        private static bool ThemeColorsMatch(IReadOnlyList<ThingThemeColorEntry> a, IReadOnlyList<ThingThemeColorEntry> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (!string.Equals(a[i].Name, b[i].Name, StringComparison.Ordinal)) return false;
+                var ca = a[i].Color;
+                var cb = b[i].Color;
+                if (ca.r != cb.r || ca.g != cb.g || ca.b != cb.b || ca.a != cb.a) return false;
+            }
+            return true;
         }
 
         private void RebuildSlotLists(List<EquippedItem> ownItems, List<SchematicRow> targetRows)
@@ -388,16 +413,12 @@ namespace Aetheria.UI.HUD
                             drawing = BrokkrGearCatalog.Build(row.Mount.Type, 1, 1, ItemRotation.None);
                             label = $"[MOUNT] {row.Mount.Type}";
                         }
-                        else if (row.Claimed is WeaponItemData wd)
-                        {
-                            drawing = BrokkrGearCatalog.Build(wd, ItemRotation.None);
-                            string rng = row.Range.HasValue ? $" {(int)row.Range.Value}m" : string.Empty;
-                            label = $"{wd.Name}{rng}";
-                        }
                         else
                         {
                             drawing = BrokkrGearCatalog.Build(row.Claimed, ItemRotation.None);
-                            label = row.Claimed?.Name ?? "UNKNOWN";
+                            string baseName = row.Claimed?.Name ?? "UNKNOWN";
+                            string rng = row.Range.HasValue ? $" {(int)row.Range.Value}m" : string.Empty;
+                            label = $"{baseName}{rng}";
                         }
 
                         string displayLabel = isAim ? $"> {label}" : label;
@@ -607,6 +628,7 @@ namespace Aetheria.UI.HUD
                   .Append((int)(hullFrac * 100f)).Append('|')
                   .Append((int)(reactor?.Draw ?? 0f)).Append('|')
                   .Append((int)capacitors.Sum(c => c.Charge)).Append('|')
+                  .Append((int)capacitors.Sum(c => c.Capacity)).Append('|')
                   .Append((int)((player.Sensor?.Cooldown ?? 0f) * 100f)).Append('|')
                   .Append((int)player.Visibility).Append('|')
                   .Append(cockpit != null ? ToCelsius(cockpit.Item.Temperature) : 0).Append('|')

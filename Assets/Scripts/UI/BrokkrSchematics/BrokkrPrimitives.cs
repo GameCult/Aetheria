@@ -765,7 +765,8 @@ namespace Aetheria.BrokkrSchematics
                 {
                     float rOut = minSpan * 0.46f, rIn = minSpan * 0.27f, armExt = hSpan * 0.42f, cyU = cy + 0.02f;
                     d.AddPoly(HorseshoePts(cx, cyU, rOut, rIn, armExt, 0.06f, MathF.Min(0.026f, ch * 0.24f)), closed: true);
-                    d.AddArcBand(cx, cyU, 0.5f * (rOut + rIn) - 0.002f, 0.5f * (rOut + rIn) + 0.002f, 8f, 172f, 20, BrokkrFillKind.None);
+                    float midR = 0.5f * (rOut + rIn);
+                    d.AddArcBand(cx, cyU, midR - 0.022f, midR + 0.022f, 8f, 172f, 20, BrokkrFillKind.None);
                     d.AddRing(cx, cyU + 0.5f * (rOut + rIn), 0.105f, 0.055f);
                     if (era == BrokkrEra.EarlyIndustrial)
                     {

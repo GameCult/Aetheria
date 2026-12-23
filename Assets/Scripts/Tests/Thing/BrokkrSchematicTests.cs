@@ -104,11 +104,23 @@ namespace Aetheria.Thing.Tests
                         layers[i].Ops,
                         out int subs,
                         out int cwOuters,
-                        out _,
+                        out int ccwHoles,
                         out string err);
                     Assert.IsTrue(ok, $"{name} layer {i} failed pure nonzero check: {err}");
                     Assert.GreaterOrEqual(subs, 1, $"{name} layer {i} has no subpaths");
                     Assert.GreaterOrEqual(cwOuters, 1, $"{name} layer {i} missing CW outer contour");
+                    if (name == "wt:Mine" && layers[i].Group == BrokkrThermalGroup.Stroke && subs == 2)
+                    {
+                        Assert.AreEqual(1, ccwHoles, "HorseshoeCollar stroke band must retain CCW inner contour without collapse");
+                    }
+                }
+                if (name == "wt:Mine")
+                {
+                    bool hasHollowArcBandStroke = layers.Any(l =>
+                        l.Group == BrokkrThermalGroup.Stroke &&
+                        BrokkrPathBuilder.ValidatePureNonZero(l.Ops, out int s, out _, out int h, out _) &&
+                        s == 2 && h == 1 && l.Ops.Length > 60);
+                    Assert.IsTrue(hasHollowArcBandStroke, "HorseshoeCollar ArcBand stroke layer collapsed its inner contour");
                 }
 
                 var surface = ProviderSurface.Define(
@@ -174,13 +186,31 @@ namespace Aetheria.Thing.Tests
             Assert.AreEqual(2, ccw.HCells);
             Assert.AreEqual(0.0115f, ccw.StrokeCells, 1e-6f);
             Assert.Less(ComputeNozzleCentroid(ccw).x, 1.5f, "CounterClockwise exhaust should point LEFT (-X_thing)");
+
+            // Verify emitted stroke layer thickness stays constant at STROKE_CELLS=0.0115f (0.736 px at 64 px/cell) across 1x1 and 2x3
+            AssertConstantStrokeThickness(1, 1);
+            AssertConstantStrokeThickness(2, 3);
+        }
+
+        private static void AssertConstantStrokeThickness(int wCells, int hCells)
+        {
+            var drw = new BrokkrDrawing(wCells, hCells);
+            drw.AddChamferedRect(wCells * 0.5f, hCells * 0.5f, wCells * 0.7f, hCells * 0.7f, chamfer: 0.05f);
+            var layers = BrokkrPathBuilder.EmitFillOnlyLayers(drw, 64f);
+            var strokeLayer = layers.First(l => l.Group == BrokkrThermalGroup.Stroke);
+            var subs = BrokkrPathBuilder.FlattenSubpaths(strokeLayer.Ops, 8);
+            Assert.AreEqual(2, subs.Count, "Expected CW outer and CCW inner stroke subpaths");
+            float outerMaxX = subs[0].pts.Max(p => p.X);
+            float innerMaxX = subs[1].pts.Max(p => p.X);
+            float thicknessPx = outerMaxX - innerMaxX;
+            Assert.AreEqual(BrokkrPathBuilder.StrokeCells * 64f, thicknessPx, 1e-3f, $"Stroke thickness changed for {wCells}x{hCells}");
         }
 
         [Test]
         public void RadiatorSplitAndSingleBlackbodyRampParity()
         {
-            float[] parityTemps = { 300f, 700f, 1000f, 1400f, 1800f, 2000f, 2400f };
-            foreach (float t in parityTemps)
+            float[] knotTemps = { 300f, 700f, 1000f, 1400f, 1800f, 2000f, 2400f };
+            foreach (float t in knotTemps)
             {
                 Rgba srgb = RadiatorBlackbodyRamp.EvaluateSrgb(t);
                 BlackbodyLinearRgb fromSrgb = RadiatorBlackbodyRamp.SrgbToLinear(srgb);
@@ -188,6 +218,17 @@ namespace Aetheria.Thing.Tests
                 Assert.LessOrEqual(MathF.Abs(fromSrgb.R - directLinear.R), 1f / 255f, $"R parity mismatch at {t}K");
                 Assert.LessOrEqual(MathF.Abs(fromSrgb.G - directLinear.G), 1f / 255f, $"G parity mismatch at {t}K");
                 Assert.LessOrEqual(MathF.Abs(fromSrgb.B - directLinear.B), 1f / 255f, $"B parity mismatch at {t}K");
+            }
+
+            float[] intermediateTemps = { 550f, 1200f, 1780f };
+            foreach (float t in intermediateTemps)
+            {
+                Rgba srgb = RadiatorBlackbodyRamp.EvaluateSrgb(t);
+                BlackbodyLinearRgb fromSrgb = RadiatorBlackbodyRamp.SrgbToLinear(srgb);
+                BlackbodyLinearRgb directLinear = RadiatorBlackbodyRamp.EvaluateLinear(t);
+                Assert.LessOrEqual(MathF.Abs(fromSrgb.R - directLinear.R), 2f / 255f, $"R parity mismatch at intermediate {t}K");
+                Assert.LessOrEqual(MathF.Abs(fromSrgb.G - directLinear.G), 2f / 255f, $"G parity mismatch at intermediate {t}K");
+                Assert.LessOrEqual(MathF.Abs(fromSrgb.B - directLinear.B), 2f / 255f, $"B parity mismatch at intermediate {t}K");
             }
 
             using var fixture = new SimFixture();
@@ -248,6 +289,8 @@ namespace Aetheria.Thing.Tests
             Assert.IsTrue(SchematicThermalPalette.IsPumpStalled(rad));
 
             var stalledLayers = BrokkrPathBuilder.EmitFillOnlyLayers(BrokkrGearCatalog.Build(radItem.Data), 64f);
+            radItem.ThermalOnline.Value = true;
+            radItem.DurabilityOnline.Value = true;
             var stalledColors = SchematicThermalPalette.EvaluateOwnColors(radItem, ship);
             AssertRgbaEqual(SchematicThermalPalette.PumpStallStrokeColor, stalledColors.RadiatorFinStroke);
             AssertRgbaEqual(RadiatorBlackbodyRamp.EvaluateSrgb(rad.RadiatorTemperature), stalledColors.RadiatorFinFill);
@@ -258,15 +301,29 @@ namespace Aetheria.Thing.Tests
             for (int i = 0; i < freshLayers.Count; i++)
                 Assert.AreEqual(freshLayers[i].CacheKey, stalledLayers[i].CacheKey);
 
-            // 3. PowerSupply < 1 shifts fin stroke when not stalled
+            // 3. PowerSupply < 1 shifts fin stroke when not stalled (including 0.995f < 1f)
             var shipBrownout = fixture.BuildShip(withRadiator: true, withReactor: false);
             var brownRadItem = shipBrownout.Equipment.First(e => e.Behaviors.Any(b => b is Radiator));
-            var brownRad = brownRadItem.Behaviors.OfType<Radiator>().First();
             brownRadItem.ThermalOnline.Value = true;
             brownRadItem.DurabilityOnline.Value = true;
-            SetPowerSupply(brownRadItem, 0.5f);
+            SetPowerSupply(brownRadItem, 0.995f);
             var brownColors = SchematicThermalPalette.EvaluateOwnColors(brownRadItem, shipBrownout);
+            AssertRgbaEqual(SchematicThermalPalette.BrownoutStrokeColor, brownColors.Stroke);
             AssertRgbaEqual(SchematicThermalPalette.BrownoutStrokeColor, brownColors.RadiatorFinStroke);
+
+            // 3b. Destroyed / Thermal-offline / Durability-offline override PumpStall and Brownout on radiator fins
+            radItem.ThermalOnline.Value = false;
+            radItem.DurabilityOnline.Value = true;
+            AssertRgbaEqual(SchematicThermalPalette.ThermalTripStrokeColor, SchematicThermalPalette.EvaluateOwnColors(radItem, ship).RadiatorFinStroke);
+
+            radItem.ThermalOnline.Value = true;
+            radItem.DurabilityOnline.Value = false;
+            AssertRgbaEqual(SchematicThermalPalette.DamagedStrokeColor, SchematicThermalPalette.EvaluateOwnColors(radItem, ship).RadiatorFinStroke);
+
+            radItem.DurabilityOnline.Value = true;
+            radItem.EquippableItem.Durability = 0f;
+            Assert.IsTrue(radItem.EquippableItem.IsDestroyed);
+            AssertRgbaEqual(SchematicThermalPalette.DestroyedStrokeColor, SchematicThermalPalette.EvaluateOwnColors(radItem, ship).RadiatorFinStroke);
 
             // 4. ThermalOnline.Value and EquippableItem.Durability/IsDestroyed shift gear stroke
             reactorItem.ThermalOnline.Value = true;
@@ -368,6 +425,42 @@ namespace Aetheria.Thing.Tests
             host.AdmitSurface(docNoTarget, show: true);
             Assert.AreEqual(ThingNative.THING_OK, host.StepAndCompile(20L, 1920f, 1080f, 1f, host.LastSubmittedFrameId, out ThingFrameView fv2, out _, out _));
             Assert.AreEqual(0u, fv2.diagnostics_len);
+
+            // Non-WeaponItemData claimed row carrying WeaponData preserves Range on target panel
+            var gearWeaponData = new GearData
+            {
+                Name = "PodLauncher",
+                Hardpoint = HardpointType.Launcher,
+                Shape = MakeSolidShape(1, 1),
+                Behaviors = { new InstantWeaponData { Range = new PerformanceStat { Min = 240f, Max = 240f } } },
+            };
+            var rowCtor = typeof(SchematicRow).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(EquippedItem), typeof(EquippableItemData), typeof(bool) }, null);
+            Assert.IsNotNull(rowCtor);
+            var nonWeaponRow = (SchematicRow)rowCtor.Invoke(new object[] { null, gearWeaponData, false });
+            var customTgtList = new List<(SchematicRow, GearTokenGroup)> { (nonWeaponRow, new GearTokenGroup("tgt.0")) };
+            var docCustomTarget = (SurfaceDocument)buildDocMethod.Invoke(null, new object[] { 3L, player, ownList, enemy, customTgtList, null });
+            Assert.IsTrue(ContainsTextSubstring(docCustomTarget.Root, "PodLauncher 240m"), "Non-WeaponItemData claimed row should preserve rated Range");
+        }
+
+        [Test]
+        public void ArpgSceneCachesKryptonFontBytes()
+        {
+            string scenePath = Path.Combine(Application.dataPath, "Scenes", "ARPG.unity");
+            string cachedLine = File.ReadLines(scenePath).FirstOrDefault(l => l.StartsWith("  _cachedFontBytes:"));
+            Assert.IsNotNull(cachedLine, "Missing _cachedFontBytes in ARPG.unity");
+            string hex = cachedLine.Substring("  _cachedFontBytes:".Length).Trim();
+            Assert.AreEqual(LoadKryptonBytes().Length * 2, hex.Length, "_cachedFontBytes must embed full Krypton.ttf for standalone builds");
+        }
+
+        private static bool ContainsTextSubstring(Node root, string substr)
+        {
+            bool found = false;
+            WalkNodes(root, n =>
+            {
+                if (n is TextNode t && t.Content is TextLiteral lit && lit.Value != null && lit.Value.Contains(substr))
+                    found = true;
+            });
+            return found;
         }
 
         private static void AssertRgbaEqual(Rgba expected, Rgba actual, string message = null)
