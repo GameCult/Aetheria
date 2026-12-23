@@ -739,7 +739,7 @@ GameObject:
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!224 &60313920
 RectTransform:
   m_ObjectHideFlags: 0
@@ -3242,7 +3242,6 @@ GameObject:
   m_Component:
   - component: {fileID: 232470597}
   - component: {fileID: 232470598}
-  - component: {fileID: 232470600}
   - component: {fileID: 232470599}
   - component: {fileID: 232470601}
   m_Layer: 5
@@ -3311,27 +3310,6 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 1281fe44325f9b548aa42dc331b17266, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
---- !u!114 &232470600
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 232470596}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 6755ecd82e50a5d4bada4d900b47eeb4, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
-  IconPrototype: {fileID: 197007682}
-  DurabilityLabel: {fileID: 1105457840}
-  RangeLabel: {fileID: 250447472}
-  AmmoLabel: {fileID: 849453175}
-  InfiniteAmmoIcon: {fileID: 2044077503}
-  CooldownFill: {fileID: 757740693}
-  HeatFill: {fileID: 2060807771}
-  SelectedIndicator: {fileID: 0}
 --- !u!114 &232470601
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -5610,14 +5588,13 @@ GameObject:
   - component: {fileID: 410701132}
   - component: {fileID: 410701131}
   - component: {fileID: 410701130}
-  - component: {fileID: 410701129}
   m_Layer: 5
   m_Name: Enemy Inventory
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
-  m_IsActive: 1
+  m_IsActive: 0
 --- !u!224 &410701128
 RectTransform:
   m_ObjectHideFlags: 0
@@ -5644,40 +5621,6 @@ RectTransform:
   m_AnchoredPosition: {x: -16, y: -16}
   m_SizeDelta: {x: 260, y: 260}
   m_Pivot: {x: 1, y: 1}
---- !u!114 &410701129
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 410701127}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 296faceaa1771414f8744840ecaa026c, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
-  ListElementPrototype: {fileID: 1462704895}
-  HeaderElementEnabledColor: {r: 0, g: 0, b: 0, a: 0}
-  HeaderElementDisabledColor: {r: 0, g: 0, b: 0, a: 0}
-  OverrideIcon: {fileID: 0}
-  OverrideIconBlinkSpeed: 0
-  ShieldIcon: {fileID: 0}
-  HeatsinkBackground: {fileID: 0}
-  EnergyLabel: {fileID: 0}
-  CockpitTemperatureLabel: {fileID: 0}
-  RadiatorTemperatureLabel: {fileID: 0}
-  HeatStorageTemperatureLabel: {fileID: 0}
-  CargoTemperatureLabel: {fileID: 0}
-  VisibilityLabel: {fileID: 0}
-  HullDurabilityLabel: {fileID: 0}
-  DistanceLabel: {fileID: 0}
-  SensorCooldownFill: {fileID: 0}
-  EnergyFill: {fileID: 0}
-  HullDurabilityFill: {fileID: 0}
-  HeatstrokeMeterFill: {fileID: 0}
-  HypothermiaMeterFill: {fileID: 0}
-  HeatstrokeLimitFill: {fileID: 0}
 --- !u!114 &410701130
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -15131,8 +15074,7 @@ MonoBehaviour:
   - {fileID: 1631662979}
   HitMarker: {fileID: 1771741748}
   HitMarkerDuration: 0.25
-  SchematicDisplay: {fileID: 7628189704109037584}
-  TargetSchematicDisplay: {fileID: 410701129}
+  HudSchematics: {fileID: 1900000004}
   DebugInfoText: {fileID: 1731988779}
   TargetIndicator: {fileID: 1556666357}
   TargetHitpointsFill: {fileID: 1691348884}
@@ -21051,7 +20993,6 @@ GameObject:
   m_Component:
   - component: {fileID: 1462704891}
   - component: {fileID: 1462704894}
-  - component: {fileID: 1462704893}
   - component: {fileID: 1462704895}
   - component: {fileID: 1462704892}
   m_Layer: 5
@@ -21108,27 +21049,6 @@ MonoBehaviour:
   m_ChildScaleWidth: 0
   m_ChildScaleHeight: 0
   m_ReverseArrangement: 0
---- !u!114 &1462704893
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1462704890}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 6755ecd82e50a5d4bada4d900b47eeb4, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
-  IconPrototype: {fileID: 1760757699}
-  DurabilityLabel: {fileID: 0}
-  RangeLabel: {fileID: 0}
-  AmmoLabel: {fileID: 0}
-  InfiniteAmmoIcon: {fileID: 0}
-  CooldownFill: {fileID: 0}
-  HeatFill: {fileID: 0}
-  SelectedIndicator: {fileID: 0}
 --- !u!114 &1462704894
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -36090,7 +36010,6 @@ GameObject:
   - component: {fileID: 1605725322975872061}
   - component: {fileID: 8395741764032843028}
   - component: {fileID: 7628189704109037583}
-  - component: {fileID: 7628189704109037584}
   m_Layer: 5
   m_Name: Inventory
   m_TagString: Untagged
@@ -36122,7 +36041,7 @@ RectTransform:
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 0, y: 0}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 440, y: 260}
+  m_SizeDelta: {x: 254, y: 260}
   m_Pivot: {x: 0, y: 0}
 --- !u!114 &7628189704109037582
 MonoBehaviour:
@@ -36185,40 +36104,6 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   m_ShowMaskGraphic: 0
---- !u!114 &7628189704109037584
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 7628189704109037580}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 296faceaa1771414f8744840ecaa026c, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
-  ListElementPrototype: {fileID: 232470599}
-  HeaderElementEnabledColor: {r: 1, g: 1, b: 1, a: 0.078431375}
-  HeaderElementDisabledColor: {r: 1, g: 1, b: 1, a: 0.011764706}
-  OverrideIcon: {fileID: 1576705656}
-  OverrideIconBlinkSpeed: 10
-  ShieldIcon: {fileID: 19222411}
-  HeatsinkBackground: {fileID: 661332569}
-  EnergyLabel: {fileID: 804489113}
-  CockpitTemperatureLabel: {fileID: 212527384}
-  RadiatorTemperatureLabel: {fileID: 1752418078}
-  HeatStorageTemperatureLabel: {fileID: 1060591360}
-  CargoTemperatureLabel: {fileID: 388927456}
-  VisibilityLabel: {fileID: 2122035461}
-  HullDurabilityLabel: {fileID: 697075017}
-  DistanceLabel: {fileID: 0}
-  SensorCooldownFill: {fileID: 1943948575}
-  EnergyFill: {fileID: 271575215}
-  HullDurabilityFill: {fileID: 753112995}
-  HeatstrokeMeterFill: {fileID: 1029396711}
-  HypothermiaMeterFill: {fileID: 79341832}
-  HeatstrokeLimitFill: {fileID: 933815653}
 --- !u!114 &7852865762198308775
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -36304,10 +36189,75 @@ MonoBehaviour:
   m_FillOrigin: 0
   m_UseSpriteMesh: 0
   m_PixelsPerUnitMultiplier: 0.5
+--- !u!1 &1900000001
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 1900000002}
+  - component: {fileID: 1900000003}
+  - component: {fileID: 1900000004}
+  m_Layer: 0
+  m_Name: Thing HUD Schematics
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &1900000002
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1900000001}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1900000003
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1900000001}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 9842d2238214fef409df1834244e804c, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  _gpuFrameShader: {fileID: 4800000, guid: 956d99ed815188d4ea682784f8722b88, type: 3}
+  _kryptonFont: {fileID: 12800000, guid: 1cc8d717f2152f54d88200ed7d4acfc6, type: 3}
+  _cachedFontBytes: 
+  _targetCamera: {fileID: 2115559089}
+  _uiScale: 1
+--- !u!114 &1900000004
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1900000001}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a7e3b9c4d1f24e8a9c5b1d7e2f4a8c31, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  _settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
+  _gameplayUi: {fileID: 346000248}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0
   m_Roots:
+  - {fileID: 1900000002}
   - {fileID: 761574181}
   - {fileID: 1665127616}
   - {fileID: 906767442}

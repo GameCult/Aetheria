@@ -52,7 +52,7 @@ Shader "Aetheria/View Dependent Emissive Glow Fade" {
 		half _Glossiness;
 		half _Metallic;
 		fixed4 _Color;
-		fixed4 _EmissionColor;
+		float4 _EmissionColor;
 		float _BumpPower;
 		float _Rotation;
 		float _Emission;

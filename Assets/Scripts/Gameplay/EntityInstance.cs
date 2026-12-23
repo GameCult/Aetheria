@@ -2,6 +2,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using Aetheria.BrokkrSchematics;
 using UniRx;
 using UnityEngine;
 using CultMath;
@@ -60,6 +61,10 @@ public class EntityInstance : MonoBehaviour
     public Dictionary<HardpointData, Transform[]> Barrels { get; private set; }
     public Dictionary<HardpointData, int> BarrelIndices { get; private set; }
     public Dictionary<Radiator, MeshRenderer> RadiatorMeshes { get; private set; }
+
+    private static readonly int EmissionPropertyId = Shader.PropertyToID("_Emission");
+    private static readonly int EmissionColorPropertyId = Shader.PropertyToID("_EmissionColor");
+    private MaterialPropertyBlock _radiatorPropertyBlock;
     public Transform LookAtPoint { get; private set; }
     private Dictionary<int, Transform> _groupAims;
     public Entity Entity { get; private set; }
@@ -407,7 +412,18 @@ public class EntityInstance : MonoBehaviour
         
         foreach (var x in RadiatorMeshes)
         {
-            x.Value.material.SetFloat("_Emission", Entity.ItemManager.GameplaySettings.TemperatureEmissionCurve.Evaluate(x.Key.RadiatorTemperature));
+            if (x.Value == null) continue;
+            _radiatorPropertyBlock ??= new MaterialPropertyBlock();
+            x.Value.GetPropertyBlock(_radiatorPropertyBlock);
+            var radiatorTemp = x.Key.RadiatorTemperature;
+            _radiatorPropertyBlock.SetFloat(
+                EmissionPropertyId,
+                Entity.ItemManager.GameplaySettings.TemperatureEmissionCurve.Evaluate(radiatorTemp));
+            var blackbody = RadiatorBlackbodyRamp.EvaluateLinear(radiatorTemp);
+            _radiatorPropertyBlock.SetVector(
+                EmissionColorPropertyId,
+                new Vector4(blackbody.R, blackbody.G, blackbody.B, 1f));
+            x.Value.SetPropertyBlock(_radiatorPropertyBlock);
         }
 
         // The drawn pose first: the camera's LookAt and the barrels read this frame's pose, not the last frame's.

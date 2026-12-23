@@ -8,6 +8,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Aetheria.UI.HUD;
 using Cinemachine;
 using MessagePack;
 using Newtonsoft.Json;
@@ -181,8 +182,7 @@ public class ActionGameManager : MonoBehaviour
     public PlaceUIElementWorldspace[] Crosshairs;
     public GameObject HitMarker;
     public float HitMarkerDuration;
-    public SchematicDisplay SchematicDisplay;
-    public SchematicDisplay TargetSchematicDisplay;
+    public ThingHudSchematicController HudSchematics;
     public TextMeshProUGUI DebugInfoText;
     
     [Header("Target Indicator")]
@@ -1181,6 +1181,7 @@ public class ActionGameManager : MonoBehaviour
         _incomingLockIndicator = default;
         DisablePlayerInput();
         GameplayUI.gameObject.SetActive(false);
+        HudSchematics?.Clear();
         
         foreach(var subscription in _shipSubscriptions) subscription.Dispose();
         _shipSubscriptions.Clear();
@@ -1244,7 +1245,7 @@ public class ActionGameManager : MonoBehaviour
         EnablePlayerInput();
         GameplayUI.gameObject.SetActive(true);
         ShipPanel.Display(CurrentEntity, true);
-        SchematicDisplay.ShowShip(CurrentEntity);
+        HudSchematics?.ShowShip(CurrentEntity);
 
         _shipSubscriptions.Add(CurrentEntity.Zone.ShotResolved
             .Where(outcome => outcome.Source == CurrentEntity)
@@ -1446,28 +1447,29 @@ public class ActionGameManager : MonoBehaviour
     private void UpdatePlayerPanel()
     {
         ShipPanel.Display(CurrentEntity, true);
-        SchematicDisplay.ShowShip(CurrentEntity);
+        HudSchematics?.ShowShip(CurrentEntity);
     }
 
     // Mining Cut 3: any target gets the indicator; only a ship target gets the ship panel.
     private void UpdateTargetPanel(TargetRef target)
     {
         TargetIndicator.gameObject.SetActive(!target.IsNone);
-        TargetShipPanel.gameObject.SetActive(target.Entity != null);
+        if (TargetShipPanel != null) TargetShipPanel.gameObject.SetActive(false);
         if (TargetShieldsBackground != null && TargetShieldsBackground.transform.parent != null)
             TargetShieldsBackground.transform.parent.gameObject.SetActive(target.Entity != null);
         if (target.Entity != null)
         {
-            TargetShipPanel.Display(target.Entity, true);
-            TargetSchematicDisplay.ShowShip(target.Entity, CurrentEntity);
+            HudSchematics?.ShowTarget(target.Entity, CurrentEntity);
             ShowTargetRockLabel(null);
         }
         else if (target.Chunk is ChunkId chunk && CurrentEntity != null)
         {
+            HudSchematics?.ShowTarget(null, CurrentEntity);
             UpdateRockTargetReadout(chunk);
         }
         else
         {
+            HudSchematics?.ShowTarget(null, CurrentEntity);
             ShowTargetRockLabel(null);
         }
     }

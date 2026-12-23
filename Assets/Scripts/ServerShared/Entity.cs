@@ -1466,7 +1466,7 @@ public abstract class Entity
     // row for every mount of the hull this ship believes `subject` to be (LayoutOf), empty or not and whether or not a
     // revealed item has a row of its own (ruling quiet-gear-identifiable-hull-layout-known): the rows never compare the
     // subject's items to the believed layout, so a liar and an honest ship of the claimed hull show the same count. The
-    // one owner of which rows, which class and which range an enemy schematic shows; the Unity SchematicDisplay renders it.
+    // one owner of which rows, which class and which range an enemy schematic shows; the Unity ThingHudSchematicController renders it.
     public IEnumerable<SchematicRow> SchematicRows(Entity subject)
     {
         if (subject == this)

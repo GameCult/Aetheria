@@ -5,7 +5,10 @@
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner",
         "Aetheria.Thing",
-        "GameCult.CultLib"
+        "Aetheria.BrokkrSchematics",
+        "Aetheria.Shared.Unity",
+        "GameCult.CultLib",
+        "UniRx"
     ],
     "includePlatforms": [
         "Editor"
