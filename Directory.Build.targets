@@ -18,12 +18,22 @@
                    Revision="$(CultLibRevision)"
                    Project="src\GameCult.Einherjar\GameCult.Einherjar.csproj"
                    RootProperty="CultLibRoot" />
+    <PinnedCultLib Include="Valhalla"
+                   Root="$(CultLibRoot)"
+                   Revision="$(CultLibRevision)"
+                   Project="src\GameCult.Valhalla\GameCult.Valhalla.csproj"
+                   RootProperty="CultLibRoot" />
+    <PinnedCultLib Include="Valhalla.Host.Einherjar"
+                   Root="$(CultLibRoot)"
+                   Revision="$(CultLibRevision)"
+                   Project="src\GameCult.Valhalla.Host.Einherjar\GameCult.Valhalla.Host.Einherjar.csproj"
+                   RootProperty="CultLibRoot" />
   </ItemGroup>
 
   <Target Name="VerifyCultLibRevision"
           BeforeTargets="ResolveProjectReferences"
           Outputs="%(PinnedCultLib.Identity)"
-          Condition="'$(SkipCultLibRevisionCheck)' != 'true' and '@(ProjectReference->WithMetadataValue('Filename','CultMath'))' != ''">
+          Condition="'$(SkipCultLibRevisionCheck)' != 'true' and ('@(ProjectReference->WithMetadataValue('Filename','CultMath'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla'))' != '' or '@(ProjectReference->WithMetadataValue('Filename','GameCult.Valhalla.Host.Einherjar'))' != '')">
     <Error Condition="!Exists('%(PinnedCultLib.Root)\%(PinnedCultLib.Project)')"
            Text="%(PinnedCultLib.RootProperty) '%(PinnedCultLib.Root)' does not contain %(PinnedCultLib.Project)." />
     <Exec Command="&quot;$(GitExecutable)&quot; -C &quot;%(PinnedCultLib.Root)&quot; rev-parse HEAD"

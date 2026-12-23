@@ -2,8 +2,8 @@
   <PropertyGroup>
     <CultLibRoot Condition="'$(CultLibRoot)' == '' and '$(CULTLIB_ROOT)' != ''">$(CULTLIB_ROOT)</CultLibRoot>
     <CultLibRoot Condition="'$(CultLibRoot)' == ''">$(MSBuildThisFileDirectory)..\CultLib</CultLibRoot>
-    <!-- CultCache/CultLib: cultlib-unity-v4.0.0 and einherjar-unity-v0.2.0 in Packages/manifest.json. -->
-    <CultLibRevision>e3bb1fe426f5c710a66b69dfd95b91349aec7318</CultLibRevision>
+    <!-- CultCache/CultLib: cultlib-unity-v4.0.0 and einherjar-unity-v0.3.0 in Packages/manifest.json. -->
+    <CultLibRevision>57f9d9c04d381ce0d78526dd02a07bc81d2777a8</CultLibRevision>
     <CultMathRoot Condition="'$(CultMathRoot)' == '' and '$(CULTMATH_ROOT)' != ''">$(CULTMATH_ROOT)</CultMathRoot>
     <CultMathRoot Condition="'$(CultMathRoot)' == ''">$(CultLibRoot)</CultMathRoot>
     <!-- CultMath: cultmath-unity-v0.5.1 in Packages/manifest.json. -->
