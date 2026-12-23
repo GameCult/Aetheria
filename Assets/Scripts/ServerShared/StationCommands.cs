@@ -119,18 +119,79 @@ public static class StationCommands
     {
         if (catalog == null || !designKey.IsSet()) return null;
         var recipe = catalog.Get<RecipeData>(RecipeData.KeyOf(designKey));
-        if (recipe != null && recipe.Inputs != null && recipe.Inputs.Count > 0)
+        if (recipe != null)
         {
-            var lines = new List<(CultRecordKey Design, int Units)>(recipe.Inputs.Count);
-            foreach (var input in recipe.Inputs)
+            var totals = new Dictionary<CultRecordKey, long>();
+            var order = new List<CultRecordKey>();
+            void AddLine(CultRecordKey key, int count)
             {
-                if (!input.Commodity.IsSet() || input.Count <= 0) return null;
-                if (!(catalog.Get<ItemData>(input.Commodity.Key) is SimpleCommodityData)) return null;
-                lines.Add((input.Commodity.Key, input.Count));
+                if (totals.TryGetValue(key, out var existing))
+                    totals[key] = checked(existing + count);
+                else
+                {
+                    totals[key] = count;
+                    order.Add(key);
+                }
             }
-            return new BuildBill(lines);
+
+            if (recipe.Inputs != null)
+            {
+                foreach (var input in recipe.Inputs)
+                {
+                    if (!input.Commodity.IsSet() || input.Count <= 0) return null;
+                    if (!(catalog.Get<ItemData>(input.Commodity.Key) is SimpleCommodityData)) return null;
+                    AddLine(input.Commodity.Key, input.Count);
+                }
+            }
+
+            if (recipe.Upkeep != null)
+            {
+                foreach (var upkeep in recipe.Upkeep)
+                {
+                    if (!upkeep.Commodity.IsSet() || upkeep.Count <= 0) return null;
+                    if (!(catalog.Get<ItemData>(upkeep.Commodity.Key) is SimpleCommodityData)) return null;
+                    AddLine(upkeep.Commodity.Key, upkeep.Count);
+                }
+            }
+
+            var roles = Recipes.RoleInputsOf(catalog, recipe);
+            if (roles != null && roles.Count > 0)
+            {
+                foreach (var role in roles)
+                {
+                    if (string.IsNullOrEmpty(role.Name) || role.Count <= 0)
+                    {
+                        if (totals.Count == 0 && (recipe.Inputs == null || recipe.Inputs.Count == 0) && (recipe.Upkeep == null || recipe.Upkeep.Count == 0))
+                            break;
+                        return null;
+                    }
+                    var filler = Recipes.Fillers(catalog, role.Name)
+                        .FirstOrDefault(key => catalog.Get<ItemData>(key) is SimpleCommodityData);
+                    if (!filler.IsSet())
+                    {
+                        if (totals.Count == 0 && (recipe.Inputs == null || recipe.Inputs.Count == 0) && (recipe.Upkeep == null || recipe.Upkeep.Count == 0))
+                            goto TryFallback;
+                        return null;
+                    }
+                    AddLine(filler, role.Count);
+                }
+            }
+
+            if (order.Count > 0)
+            {
+                var outCount = Math.Max(1, recipe.OutputCount);
+                var lines = new List<(CultRecordKey Design, int Units)>(order.Count);
+                foreach (var key in order)
+                {
+                    var scaled = (totals[key] + outCount - 1) / outCount;
+                    var units = checked((int) Math.Max(1L, scaled));
+                    lines.Add((key, units));
+                }
+                return new BuildBill(lines);
+            }
         }
 
+    TryFallback:
         if (fallback != null && fallback.TryGetValue(designKey, out var bill))
             return bill;
         return null;
@@ -264,7 +325,7 @@ public static class StationCommands
 
     public static StationCommandResult InstallStationGear(CultCache catalog, ItemManager itemManager,
         OrbitalEntity station, CultRecordKey gearDesign, int partIndex, int2 hullCoord,
-        IProductionHold costHold, BuildBill bill)
+        IProductionHold costHold, BuildBill bill, Func<CraftedItemData, FactionProductData> choose = null)
     {
         if (catalog == null || itemManager == null || station == null || station.Hull == null || station.Hull.IsDestroyed)
             return StationCommandResult.Refuse(StationCommandRefusal.UnsupportedTarget, "Station is missing or destroyed.");
@@ -292,7 +353,7 @@ public static class StationCommands
                 "Gear does not fit at the target hardpoint or hull coordinate.");
 
         var mark = itemManager.Mark();
-        var instance = CreateEquipmentInstance(catalog, itemManager, station.Faction, gearDesign, gearData);
+        var instance = CreateEquipmentInstance(catalog, itemManager, station.Faction, gearDesign, gearData, choose);
         if (instance == null)
         {
             itemManager.Rewind(mark);
@@ -301,30 +362,49 @@ public static class StationCommands
 
         var live = station.Active;
         if (live) station.Deactivate();
-        try
+        if (!station.TryEquip(instance, partIndex, hullCoord))
         {
-            if (!station.TryEquip(instance, partIndex, hullCoord))
-            {
-                itemManager.Rewind(mark);
-                return StationCommandResult.Refuse(StationCommandRefusal.HardpointBlocked,
-                    "Gear could not be equipped at the target hardpoint or hull coordinate.");
-            }
+            itemManager.Rewind(mark);
+            if (live) station.Activate();
+            return StationCommandResult.Refuse(StationCommandRefusal.HardpointBlocked,
+                "Gear could not be equipped at the target hardpoint or hull coordinate.");
+        }
 
-            if (!costHold.TryTake(bill.Lines))
+        if (live)
+        {
+            try
+            {
+                station.Activate();
+            }
+            catch
+            {
+                if (station.Active) station.Deactivate();
+                var equipped = FindEquipped(station, instance);
+                if (equipped != null) station.TryUnequip(equipped);
+                itemManager.Rewind(mark);
+                station.Activate();
+                throw;
+            }
+        }
+
+        if (!costHold.TryTake(bill.Lines))
+        {
+            if (live) station.Deactivate();
+            try
             {
                 var equipped = FindEquipped(station, instance);
                 if (equipped != null) station.TryUnequip(equipped);
                 itemManager.Rewind(mark);
-                return StationCommandResult.Refuse(StationCommandRefusal.InsufficientMaterials,
-                    "Insufficient materials for build bill.");
             }
+            finally
+            {
+                if (live) station.Activate();
+            }
+            return StationCommandResult.Refuse(StationCommandRefusal.InsufficientMaterials,
+                "Insufficient materials for build bill.");
+        }
 
-            return StationCommandResult.Ok;
-        }
-        finally
-        {
-            if (live) station.Activate();
-        }
+        return StationCommandResult.Ok;
     }
 
     public static StationCommandResult RemoveStationGear(CultCache catalog, OrbitalEntity station,
@@ -354,6 +434,10 @@ public static class StationCommands
             var item = station.TryUnequip(target);
             if (item == null)
                 return StationCommandResult.Refuse(StationCommandRefusal.UnsupportedTarget, "Failed to unequip gear.");
+
+            foreach (var behavior in target.Behaviors)
+                if (behavior is ActivatedBehavior activated)
+                    activated.Deactivate();
 
             if (!stockBay.TryStore(item))
             {
@@ -455,16 +539,26 @@ public static class StationCommands
     }
 
     private static EquippableItem CreateEquipmentInstance(CultCache catalog, ItemManager itemManager, Faction faction,
-        CultRecordKey gearDesign, EquippableItemData gearData)
+        CultRecordKey gearDesign, EquippableItemData gearData, Func<CraftedItemData, FactionProductData> choose)
     {
-        var products = catalog.GetAll<FactionProductData>()
-            .Where(p => p.Design.Key.Equals(gearDesign))
-            .OrderBy(p => p.Name, StringComparer.Ordinal)
-            .ToArray();
-        var product = (faction != null ? products.FirstOrDefault(p => catalog.Get(p.Manufacturer) == faction) : null)
-            ?? products.FirstOrDefault();
-        if (product != null)
-            return itemManager.CreateInstance(product) as EquippableItem;
+        if (choose != null)
+        {
+            var chosen = choose(gearData);
+            if (chosen == null || !chosen.Design.Key.Equals(gearDesign)) return null;
+            return itemManager.CreateInstance(chosen) as EquippableItem;
+        }
+
+        if (faction != null)
+        {
+            var product = catalog.GetAll<FactionProductData>()
+                .Where(p => p.Design.Key.Equals(gearDesign)
+                            && catalog.Get(p.Manufacturer) == faction
+                            && LoadoutGenerator.IsOffered(catalog, p))
+                .OrderBy(p => p.Name, StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (product != null)
+                return itemManager.CreateInstance(product) as EquippableItem;
+        }
 
         var maker = faction != null && catalog.TryGetHandle(faction) != null ? catalog.RefOf(faction) : default;
         var lot = itemManager.CreateLot(gearData, maker, Loadouts.UnbrandedQuality);

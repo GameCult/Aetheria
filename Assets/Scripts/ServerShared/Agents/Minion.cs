@@ -34,7 +34,7 @@ public class Minion : Agent
         patrolState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint, true, _rootState, followState, haulState);
         followState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint);
         haulState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint, true, _rootState, followState);
-        moveToPointState.AddTransition(_rootState, () => !(Task is MoveToPointTask mt) || !mt.Point.Equals(moveToPointState.Point));
+        moveToPointState.AddTransition(_rootState, () => !(Task is MoveToPointTask));
 
         var combatState = new CombatState(this);
         _rootState.AddTransition(combatState,

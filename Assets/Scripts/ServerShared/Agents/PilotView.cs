@@ -82,7 +82,15 @@ public sealed class PilotView
     {
         if (sideShips == null) return false;
         var subject = Subject(target);
-        return subject != null && sideShips.Any(s => s != null && s.VisibleEnemies.Contains(subject));
+        if (subject == null) return false;
+        var visible = false;
+        foreach (var s in sideShips)
+        {
+            if (s == null) continue;
+            if (ReferenceEquals(s, subject)) return false;
+            if (s.VisibleEnemies.Contains(subject)) visible = true;
+        }
+        return visible;
     }
 
     internal static bool IsFriendlyOverride(Ship ship, ContactId target)
