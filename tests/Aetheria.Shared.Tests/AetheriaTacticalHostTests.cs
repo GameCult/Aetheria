@@ -318,6 +318,21 @@ policy ""tactical_v3a_dsl"":
         Assert.True(m0["storm_ticks"] > 0);
         Assert.True(m0["heatstroke_max"] > 0.99);
         Assert.Equal(0.0, host.ReadMetrics(1)["eliminations"]);
+
+        // Also verify active shrinking across ShrinkStartSec < ShrinkEndSec < MaxSimSeconds.
+        var ringOpts = new BattleRoyaleOptions(); // ShrinkStartSec=15, ShrinkEndSec=95, MaxSimSeconds=120
+        var ring = new BattleRoyaleStormRing(ringOpts);
+        Assert.True(ringOpts.ShrinkStartSec < ringOpts.ShrinkEndSec);
+        Assert.True(ringOpts.ShrinkEndSec < ringOpts.MaxSimSeconds);
+        Assert.Equal(ringOpts.InitialSafeRadius, ring.GetSafeRadius(0.0));
+        Assert.Equal((byte)0, ring.GetPhase(0.0));
+        Assert.False(ring.IsStormActive(0.0));
+        float midRadius = ring.GetSafeRadius(55.0);
+        Assert.Equal((ringOpts.InitialSafeRadius + ringOpts.FinalSafeRadius) * 0.5f, midRadius, precision: 3);
+        Assert.Equal((byte)1, ring.GetPhase(55.0));
+        Assert.True(ring.IsStormActive(55.0));
+        Assert.Equal(ringOpts.FinalSafeRadius, ring.GetSafeRadius(100.0));
+        Assert.Equal((byte)2, ring.GetPhase(100.0));
     }
 
     [Fact]
@@ -571,6 +586,7 @@ policy ""tactical_v3a_dsl"":
         var fixture = new MatchFixture(0, "replay-rt", seed: 77, variantTag: "rt", league.Roster.Sides.ToArray(), new[] { "u", "g" });
 
         ValhallaReplayEnvelope envelope;
+        string scratchDir2;
         using (var host = new AetheriaTacticalHost(_assets, league, config))
         {
             var run1 = ValhallaMatchRunner.Run(
@@ -582,18 +598,43 @@ policy ""tactical_v3a_dsl"":
             byte[] bytes = run1.Replay.ToBytes();
             envelope = ValhallaReplayEnvelope.Read(bytes);
 
+            Zone zone1 = host.Zone;
+            string scratchDir1 = host.MatchScratchDir;
+            var zone1Ships = zone1.Entities.OfType<Ship>().ToArray();
+            Assert.True(Directory.Exists(scratchDir1));
+            Assert.True(zone1Ships.All(s => ((Subject<GrabEvent>)s.Capabilities.Grab).HasObservers));
+
             // Reuse the same host instance on a second fixture (disposing prior adapters, Rx subs, and OpenMatchCache)
             var fixture2 = new MatchFixture(1, "replay-rt", seed: 78, variantTag: "rt", league.Roster.Sides.ToArray(), new[] { "u", "g" });
-            int blastCallbacks = 0;
             var run2 = ValhallaMatchRunner.Run(
                 host,
                 fixture2,
                 new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() },
                 captureReplay: true);
-            using var sub = host.Zone.BlastDetonated.Subscribe(_ => blastCallbacks++);
-            Assert.Equal(0, blastCallbacks);
+
+            Assert.False(Directory.Exists(scratchDir1));
+            Assert.False(ReferenceEquals(zone1, host.Zone));
+            Assert.False(zone1.BlastDetonated.HasObservers);
+            Assert.False(zone1.ShotCommitted.HasObservers);
+            Assert.False(zone1.ShotResolved.HasObservers);
+            Assert.False(zone1.CargoGained.HasObservers);
+            Assert.True(zone1Ships.All(s => !((Subject<GrabEvent>)s.Capabilities.Grab).HasObservers));
+
+            // Firing a synthetic BlastDetonation on disposed zone1 must not leak into run2 metrics.
+            double run2RawBefore = host.ReadMetrics(0)["raw_damage_dealt"];
+            zone1.BlastDetonated.OnNext(new BlastDetonation(
+                float2.zero, 50f, 999f, DamageType.Thermal, isMine: false,
+                source: zone1Ships[0], target: zone1Ships[1],
+                affectedEntities: new Entity[] { zone1Ships[1] },
+                affectedChunks: Array.Empty<ChunkId>()));
+            Assert.Equal(run2RawBefore, host.ReadMetrics(0)["raw_damage_dealt"]);
             Assert.NotEqual(run1.FinalDigest, run2.FinalDigest);
+
+            scratchDir2 = host.MatchScratchDir;
+            Assert.True(Directory.Exists(scratchDir2));
         }
+
+        Assert.False(Directory.Exists(scratchDir2));
 
         // Verify round-trip against fresh host
         using (var verifyHost = new AetheriaTacticalHost(_assets, league, config))
@@ -698,12 +739,22 @@ policy ""tactical_v3a_dsl"":
             int decideBefore = brain0.DecideCalls;
             Assert.Equal(1, callsBefore);
 
+            var ship0 = host.Zone.Entities.OfType<Ship>().First(s => ReferenceEquals(s.Faction, host.Zone.Entities.OfType<Ship>().First().Faction));
+            Assert.True(((Subject<GrabEvent>)ship0.Capabilities.Grab).HasObservers);
+
             host.OnSideForfeited(0);
             var events = host.DrainSystemEvents();
             Assert.Contains(events, ev => ev.EventKind == RecordedSystemEventKind.SideForfeited);
+            Assert.False(((Subject<GrabEvent>)ship0.Capabilities.Grab).HasObservers);
 
             for (int t = 0; t < 5; t++)
                 host.Step(league.FixedDt, meter);
+
+            Assert.Equal(float2.zero, ship0.MovementDirection);
+            Assert.Equal(0f, ship0.Turn);
+            Assert.Equal(0f, ship0.TractorCommand);
+            foreach (var weapon in ship0.Weapons)
+                Assert.False(weapon.Firing);
 
             Assert.Equal(callsBefore, meter.GetCalls(0));
             Assert.Equal(decideBefore, brain0.DecideCalls);
@@ -727,6 +778,178 @@ policy ""tactical_v3a_dsl"":
             Assert.Equal(MatchEndReason.Faulted, res.EndReason);
             Assert.False(res.SideResults[0].Faulted);
             Assert.True(res.SideResults[1].Faulted);
+        }
+    }
+
+    [Fact]
+    public void TacticalHost_CatalogRev_DeterministicAcrossIndependentLoads_AndCrossLoadReplayVerify()
+    {
+        string repoRoot = TestCatalog.FindRepoRoot();
+        using var assets1 = AetheriaArenaAssets.Load(repoRoot);
+        System.Threading.Thread.Sleep(50);
+        using var assets2 = AetheriaArenaAssets.Load(repoRoot);
+
+        Assert.Matches("^[0-9a-f]{64}$", assets1.CatalogRev);
+        Assert.Equal(assets1.CatalogRev, assets2.CatalogRev);
+
+        var league = new DuelistLeague(new DuelistOptions { MaxSimSeconds = 3.0 });
+        var config1 = league.CreateVerseConfig(CodeRev, assets1.CatalogRev, HostDeterminismClass.Current());
+        var config2 = league.CreateVerseConfig(CodeRev, assets2.CatalogRev, HostDeterminismClass.Current());
+        var fixture = new MatchFixture(0, "cross-load-verify", seed: 55, variantTag: "v1", league.Roster.Sides.ToArray(), new[] { "u", "g" });
+
+        ValhallaReplayEnvelope envelope;
+        using (var host1 = new AetheriaTacticalHost(assets1, league, config1))
+        {
+            var res = ValhallaMatchRunner.Run(
+                host1,
+                fixture,
+                new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() },
+                captureReplay: true);
+            Assert.NotNull(res.Replay);
+            envelope = ValhallaReplayEnvelope.Read(res.Replay.ToBytes());
+        }
+
+        using (var host2 = new AetheriaTacticalHost(assets2, league, config2))
+        {
+            var vr = ValhallaReplayVerifier.Verify(
+                envelope,
+                host2,
+                fixture,
+                new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() });
+            Assert.True(vr.IsMatch, vr.MismatchReason ?? string.Empty);
+        }
+    }
+
+    [Fact]
+    public void TacticalHost_EntityOrdinals_UniqueAcrossShipsAndOrbitals_InDuelistAndBattleRoyale()
+    {
+        var duelist = new DuelistLeague(new DuelistOptions { MaxSimSeconds = 2.0 });
+        var duelistCfg = CreateConfig(duelist);
+        var duelistFix = new MatchFixture(0, "ord-duelist", seed: 33, variantTag: "", duelist.Roster.Sides.ToArray(), new[] { "a", "b" });
+        using (var host = new AetheriaTacticalHost(_assets, duelist, duelistCfg))
+        {
+            host.InitializeForFixture(duelistFix, new IEinherjarBrain[] { new RecordingBrain(), new RecordingBrain() });
+            AssertAllEntityOrdinalsUnique(host);
+        }
+
+        var br = new BattleRoyaleLeague(new BattleRoyaleOptions { SideCount = 4, MaxSimSeconds = 2.0 });
+        var brCfg = CreateConfig(br);
+        var brFix = new MatchFixture(0, "ord-br", seed: 44, variantTag: "", br.Roster.Sides.ToArray(), new[] { "a", "b", "c", "d" });
+        using (var host = new AetheriaTacticalHost(_assets, br, brCfg))
+        {
+            host.InitializeForFixture(brFix, new IEinherjarBrain[] { new RecordingBrain(), new RecordingBrain(), new RecordingBrain(), new RecordingBrain() });
+            AssertAllEntityOrdinalsUnique(host);
+        }
+    }
+
+    [Fact]
+    public void TacticalHost_AssignShipToSide_ReassignsInitialMaxArmorAndRemainingRatio()
+    {
+        var league = new ReassignArmorProbeLeague();
+        var config = CreateConfig(league);
+        var fixture = new MatchFixture(0, "reassign-armor", seed: 61, variantTag: "", league.Roster.Sides.ToArray(), new[] { "a", "b" });
+
+        using var host = new AetheriaTacticalHost(_assets, league, config);
+        host.InitializeForFixture(fixture, new IEinherjarBrain[] { new RecordingBrain(), new RecordingBrain() });
+
+        double expectedSingle = SumMaxArmor(league.Ship0);
+        double expectedBoth = expectedSingle + SumMaxArmor(league.Ship1);
+
+        Assert.Equal(0.0, host.GetInitialSideMaxArmor(0));
+        Assert.Equal(expectedBoth, host.GetInitialSideMaxArmor(1), precision: 3);
+        Assert.Equal(1.0, host.ReadMetrics(1)["remaining_armor_ratio"], precision: 4);
+
+        // Halve Ship0's OuterArmor to prove remaining_armor_ratio reflects both ships on side 1 and none on side 0.
+        for (int p = 0; p < league.Ship0.Parts.Length; p++)
+        {
+            var outer = league.Ship0.Parts[p].OuterArmor;
+            if (outer == null) continue;
+            for (int x = 0; x < outer.GetLength(0); x++)
+                for (int y = 0; y < outer.GetLength(1); y++)
+                    outer[x, y] *= 0.5f;
+        }
+
+        double expectedRatioAfter = (expectedSingle * 0.5 + SumMaxArmor(league.Ship1)) / expectedBoth;
+        Assert.Equal(expectedRatioAfter, host.ReadMetrics(1)["remaining_armor_ratio"], precision: 4);
+    }
+
+    private static void AssertAllEntityOrdinalsUnique(AetheriaTacticalHost host)
+    {
+        Assert.True(host.Zone.Entities.Count >= 2);
+        var seen = new HashSet<int>();
+        for (int i = 0; i < host.Zone.Entities.Count; i++)
+        {
+            var entity = host.Zone.Entities[i];
+            Assert.True(host.EntityOrdinals.TryGetValue(entity, out int ord), $"Missing ordinal for {entity.Name}");
+            Assert.True(ord > 0);
+            Assert.True(seen.Add(ord), $"Duplicate ordinal {ord} on {entity.Name}");
+        }
+        Assert.Equal(host.Zone.Entities.Count, seen.Count);
+    }
+
+    private static double SumMaxArmor(Entity entity)
+    {
+        if (entity?.Parts == null) return 0.0;
+        double sum = 0.0;
+        for (int p = 0; p < entity.Parts.Length; p++)
+        {
+            var part = entity.Parts[p];
+            if (part.MaxOuterArmor != null)
+            {
+                for (int x = 0; x < part.MaxOuterArmor.GetLength(0); x++)
+                    for (int y = 0; y < part.MaxOuterArmor.GetLength(1); y++)
+                        sum += Math.Max(0f, part.MaxOuterArmor[x, y]);
+            }
+            if (part.IsTwoSided && part.MaxInnerArmor != null)
+            {
+                for (int x = 0; x < part.MaxInnerArmor.GetLength(0); x++)
+                    for (int y = 0; y < part.MaxInnerArmor.GetLength(1); y++)
+                        sum += Math.Max(0f, part.MaxInnerArmor[x, y]);
+            }
+        }
+        return sum;
+    }
+
+    private sealed class ReassignArmorProbeLeague : ITacticalLeague
+    {
+        public Ship Ship0 { get; private set; }
+        public Ship Ship1 { get; private set; }
+
+        public string VerseId => "aetheria.tactical";
+        public int Revision => 1;
+        public string LeagueId => "reassign-armor-probe";
+        public VerseRosterSpec Roster { get; } = VerseRosterSpec.Symmetric(2, 1, "duelist");
+        public double MaxSimSeconds => 5.0;
+        public double FixedDt => SimClock.GameStep;
+
+        public VerseConfig CreateVerseConfig(string codeRev, string catalogRev, HostDeterminismClass hostClass, double cpuBudgetMs = 0.0, CpuBudgetPolicy cpuPolicy = CpuBudgetPolicy.Advisory) =>
+            new VerseConfig(VerseId, Revision, LeagueId, codeRev, catalogRev, hostClass, Roster, MaxSimSeconds, FixedDt, cpuBudgetMs, cpuPolicy, AetheriaSmartObjects.Ontology.ComputeCanonicalDigest());
+
+        public ITacticalObjective CreateObjective() => new Objective(this);
+
+        private sealed class Objective : ITacticalObjective
+        {
+            private readonly ReassignArmorProbeLeague _owner;
+            public bool IsCompleted => false;
+            public int WinnerSideId => -1;
+            public Objective(ReassignArmorProbeLeague owner) => _owner = owner;
+
+            public void Stage(TacticalLeagueContext ctx)
+            {
+                var s0 = ctx.SpawnStarterShip(new float2(-80f, 0f), new float2(1f, 0f));
+                var s1 = ctx.SpawnStarterShip(new float2(80f, 0f), new float2(-1f, 0f));
+                ctx.RegisterSideShip(0, s0);
+                ctx.RegisterSideShip(1, s1);
+                ctx.AssignShipToSide(1, s0);
+                _owner.Ship0 = s0;
+                _owner.Ship1 = s1;
+            }
+
+            public void AfterStep(TacticalLeagueContext ctx, float dt) { }
+            public EinheriZonePressure GetZonePressure(int sideId, Ship ship) => EinheriZonePressure.None;
+            public void WriteDigest(BinaryWriter writer) => writer.Write(false);
+            public IReadOnlyList<int> ComputePlacements(IReadOnlyList<TacticalSideMetricsSnapshot> sideMetrics) =>
+                TacticalPlacementHelper.RankSides(sideMetrics);
         }
     }
 
