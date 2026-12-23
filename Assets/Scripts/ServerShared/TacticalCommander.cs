@@ -362,10 +362,11 @@ public sealed class TacticalCommander
         bool forceRetreat,
         Func<float3, float2?> projectToScreen,
         float planeY,
-        float shipOffset)
+        float shipOffset,
+        Func<Ship, bool> retreatFilter = null)
     {
         if (forceRetreat)
-            return IssueRetreatOrder(zone, groundXZ);
+            return IssueRetreatOrder(zone, groundXZ, retreatFilter);
 
         PruneSelection(zone);
         if (zone == null)

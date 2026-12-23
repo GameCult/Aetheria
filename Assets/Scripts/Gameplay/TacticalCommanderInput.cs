@@ -44,6 +44,7 @@ public sealed class TacticalCommanderInput : MonoBehaviour
 
     public IReadOnlyCollection<Entity> Selected => _commander.Selected;
     public IReadOnlyList<Ship> SideShips => _sideShips;
+    public Func<Ship, bool> RetreatFilter { get; set; }
 
     public void Initialize(
         Action<InputAction, Action<InputAction.CallbackContext>, Action<InputAction.CallbackContext>> bind,
@@ -127,7 +128,7 @@ public sealed class TacticalCommanderInput : MonoBehaviour
     public int IssueRetreatOrder(float2 groundXZ, Func<Ship, bool> filter = null)
     {
         var zone = _getZone != null ? _getZone() : null;
-        return zone == null ? 0 : _commander.IssueRetreatOrder(zone, groundXZ, filter).IssuedCount;
+        return zone == null ? 0 : _commander.IssueRetreatOrder(zone, groundXZ, filter ?? RetreatFilter).IssuedCount;
     }
 
     private bool IsPointerOverUi() =>
@@ -189,19 +190,20 @@ public sealed class TacticalCommanderInput : MonoBehaviour
         var forceRetreat = _held(_modifierAction);
         _commander.IssueContextOrder(
             zone, _getFlagship(), _getFaction(), screenPt, PickRadiusPx, groundXZ, forceRetreat,
-            ProjectToScreen, MapPresenter.PlaneY, MapPresenter.ShipOffset);
+            ProjectToScreen, MapPresenter.PlaneY, MapPresenter.ShipOffset, RetreatFilter);
     }
 
     private void OnRetreatPressed(InputAction.CallbackContext _)
     {
         if (_isActive == null || !_isActive() || _camera == null) return;
+        if (IsPointerOverUi()) return;
         var zone = _getZone();
         if (zone == null || !_tryReadPointer(_pointAction, out var ptr)) return;
 
         var screenPt = float2(ptr.x, ptr.y);
         if (!TryScreenPointToMapPlane(screenPt, out var groundXZ)) return;
 
-        _commander.IssueRetreatOrder(zone, groundXZ);
+        _commander.IssueRetreatOrder(zone, groundXZ, RetreatFilter);
     }
 
     private bool TryScreenPointToMapPlane(float2 screenPoint, out float2 groundXZ)

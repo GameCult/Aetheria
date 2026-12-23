@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using Aetheria.BrokkrSchematics;
 using CultMath;
@@ -683,15 +684,8 @@ namespace Aetheria.Thing.Tests
         [Test]
         public void ThingAprOverlay_SquadPanelOnly_RendersFeedbackText_WithoutClipping()
         {
-            Type hudCtrlType = Type.GetType("Aetheria.UI.HUD.ThingHudSchematicController, Assembly-CSharp");
-            Assert.IsNotNull(hudCtrlType);
-            MethodInfo buildSurfaceMethod = hudCtrlType.GetMethod("BuildSurface", BindingFlags.Public | BindingFlags.Static);
-            MethodInfo collectColorsMethod = hudCtrlType.GetMethod("CollectThemeColors", BindingFlags.Public | BindingFlags.Static);
-            Assert.IsNotNull(buildSurfaceMethod);
-            Assert.IsNotNull(collectColorsMethod);
-
             const string feedbackMsg = "Policy GOAP: 1 applied (flagship skipped: 1)";
-            var state = new AprHudState(
+            var squadOnlyState = new AprHudState(
                 new AprWaveSnapshot(AprMatchStatus.InProgress, AprEndReason.None, 1, 3, 42.0, 2, 0.9),
                 zoneTimeSec: 15,
                 isTactical: true,
@@ -706,16 +700,47 @@ namespace Aetheria.Thing.Tests
                 station: null,
                 feedback: feedbackMsg);
 
+            AssertSquadPanelLayoutFits(squadOnlyState, expectStationPanel: false, expectedFeedback: feedbackMsg);
+
+            AprHudState bothPanelsState = MakeFullOverlayState(AprMatchStatus.InProgress, AprEndReason.None);
+            AssertSquadPanelLayoutFits(bothPanelsState, expectStationPanel: true, expectedFeedback: bothPanelsState.Feedback);
+
+            var longBtState = new AprHudState(
+                new AprWaveSnapshot(AprMatchStatus.InProgress, AprEndReason.None, 2, 3, 30.0, 4, 0.75),
+                zoneTimeSec: 25,
+                isTactical: true,
+                stationSelected: true,
+                squadSelected: true,
+                selectedShipCount: 3,
+                selectedEscortCount: 2,
+                flagshipSelected: true,
+                skippedFlagshipCount: 1,
+                squadPolicyLabel: "BT (autonomous, ignores FleetOrder)",
+                squadOrderLabel: "IGNORED (autonomous)",
+                station: bothPanelsState.Station,
+                feedback: "Policy BehaviorTree: 2 applied (flagship skipped: 1)");
+            AssertSquadPanelLayoutFits(longBtState, expectStationPanel: true, expectedFeedback: longBtState.Feedback);
+        }
+
+        private static void AssertSquadPanelLayoutFits(in AprHudState state, bool expectStationPanel, string expectedFeedback)
+        {
+            Type hudCtrlType = Type.GetType("Aetheria.UI.HUD.ThingHudSchematicController, Assembly-CSharp");
+            Assert.IsNotNull(hudCtrlType);
+            MethodInfo buildSurfaceMethod = hudCtrlType.GetMethod("BuildSurface", BindingFlags.Public | BindingFlags.Static);
+            MethodInfo collectColorsMethod = hudCtrlType.GetMethod("CollectThemeColors", BindingFlags.Public | BindingFlags.Static);
+            Assert.IsNotNull(buildSurfaceMethod);
+            Assert.IsNotNull(collectColorsMethod);
+
             var surface = (ProviderSurface)buildSurfaceMethod.Invoke(
                 null,
                 new object[] { 1L, null, null, null, null, null, (AprHudState?)state, (Action<AprHudAction>)(_ => { }) });
 
-            Assert.IsFalse(ContainsNodeId(surface.Document.Root, "apr-station-panel"));
+            Assert.AreEqual(expectStationPanel, ContainsNodeId(surface.Document.Root, "apr-station-panel"));
             Assert.IsTrue(ContainsNodeId(surface.Document.Root, "apr-squad-panel"));
             TextNode feedbackNode = FindNodeById(surface.Document.Root, "apr-sq-feedback") as TextNode;
-            Assert.IsNotNull(feedbackNode, "Squad panel must render apr-sq-feedback when only ships are selected.");
+            Assert.IsNotNull(feedbackNode, "Squad panel must render apr-sq-feedback when ships are selected.");
             Assert.IsInstanceOf<TextLiteral>(feedbackNode.Content);
-            Assert.AreEqual(feedbackMsg, ((TextLiteral)feedbackNode.Content).Value);
+            Assert.AreEqual(expectedFeedback, ((TextLiteral)feedbackNode.Content).Value);
 
             using var host = new ThingHostController(new FakeAtlasSink());
             host.RegisterFace(LoadKryptonBytes(), 0u);
@@ -729,28 +754,285 @@ namespace Aetheria.Thing.Tests
             Assert.AreEqual(ThingNative.THING_OK, rc);
             Assert.AreEqual(0u, fv.diagnostics_len);
 
-            // Squad panel is right-anchored (Inset right=16, bottom=16, width=270, maxHeight=240) at 1280x720
-            float panelLeft = 1280f - 16f - 270f;
-            float panelRight = 1280f - 16f;
+            // Squad panel: width=270, maxHeight=300, bottom=16, right=(stationSelected ? 368 : 16).
+            // Station panel: width=340, maxHeight=300, bottom=16, right=16 (when open: [924..1264]).
+            float squadRight = expectStationPanel ? (1280f - 368f) : (1280f - 16f);
+            float squadLeft = squadRight - 270f;
+            float stationLeft = 1280f - 16f - 340f;
+            float stationRight = 1280f - 16f;
             float panelBottom = 720f - 16f;
-            float panelTopMin = panelBottom - 240f;
+            float panelTopMin = panelBottom - 300f;
+
             bool sawSquadPanelInst = false;
-            for (uint i = 0u; i < gpu.instances_len; i++)
+            bool sawStationPanelInst = false;
+            for (uint b = 0u; b < gpu.batches_len; b++)
             {
-                ThingGpuInstance inst = gpu.instances_ptr[i];
-                if (inst.bounds[0] >= panelLeft - 1f && inst.bounds[2] <= panelRight + 1f &&
-                    inst.bounds[1] >= panelTopMin - 1f && inst.bounds[3] <= panelBottom + 1f)
+                ThingGpuBatch batch = gpu.batches_ptr[b];
+                uint end = batch.start + batch.count;
+                for (uint i = batch.start; i < end; i++)
                 {
-                    sawSquadPanelInst = true;
-                }
-                else if (inst.bounds[0] >= panelLeft - 1f && inst.bounds[1] >= 400f)
-                {
-                    Assert.LessOrEqual(inst.bounds[2], panelRight + 1f, "Squad panel child overflows right edge.");
-                    Assert.GreaterOrEqual(inst.bounds[1], panelTopMin - 1f, "Squad panel child exceeds MaxHeight.");
-                    Assert.LessOrEqual(inst.bounds[3], panelBottom + 1f, "Squad panel child overflows bottom edge.");
+                    ThingGpuInstance inst = gpu.instances_ptr[i];
+                    var (minX, minY, maxX, maxY) = TransformInstanceBounds(in inst);
+                    if (maxY < 350f)
+                    {
+                        continue;
+                    }
+
+                    Assert.GreaterOrEqual(minY, panelTopMin - 1f, $"Bottom-panel instance {i} exceeds MaxHeight (minY={minY:0.##}, panelTopMin={panelTopMin:0.##}).");
+                    Assert.LessOrEqual(maxY, panelBottom + 1f, $"Bottom-panel instance {i} overflows bottom edge (maxY={maxY:0.##}, panelBottom={panelBottom:0.##}).");
+
+                    if (!expectStationPanel || minX < stationLeft - 1f)
+                    {
+                        Assert.AreEqual(0u, batch.has_clip, $"Squad panel instance {i} unexpectedly clipped by clip rect.");
+                        Assert.AreEqual(0u, batch.has_scissor, $"Squad panel instance {i} unexpectedly clipped by scissor.");
+                        Assert.GreaterOrEqual(minX, squadLeft - 1f, $"Squad panel instance {i} overflows left edge: {minX:0.##} < {squadLeft:0.##}.");
+                        Assert.LessOrEqual(maxX, squadRight + 1f, $"Squad panel instance {i} overflows right edge: {maxX:0.##} > {squadRight:0.##} (stationSelected={expectStationPanel}).");
+                        sawSquadPanelInst = true;
+                    }
+                    else
+                    {
+                        if (batch.has_clip != 0u)
+                        {
+                            ThingGpuClipRect clip = gpu.clips_ptr[batch.clip_id];
+                            Assert.GreaterOrEqual(clip.rect.x, stationLeft - 1f);
+                            Assert.LessOrEqual(clip.rect.x + clip.rect.w, stationRight + 1f);
+                        }
+                        else if (batch.has_scissor != 0u)
+                        {
+                            Assert.GreaterOrEqual(batch.scissor.x, stationLeft - 1f);
+                            Assert.LessOrEqual(batch.scissor.x + batch.scissor.w, stationRight + 1f);
+                        }
+                        else
+                        {
+                            Assert.LessOrEqual(maxX, stationRight + 1f, $"Unclipped station panel instance {i} overflows right edge: {maxX:0.##} > {stationRight:0.##}.");
+                        }
+                        sawStationPanelInst = true;
+                    }
                 }
             }
+
             Assert.IsTrue(sawSquadPanelInst, "Expected compiled GPU instances inside apr-squad-panel bounds.");
+            if (expectStationPanel)
+            {
+                Assert.IsTrue(sawStationPanelInst, "Expected compiled GPU instances inside apr-station-panel bounds.");
+            }
+        }
+
+        private static (float minX, float minY, float maxX, float maxY) TransformInstanceBounds(in ThingGpuInstance inst)
+        {
+            float x0 = inst.bounds[0];
+            float y0 = inst.bounds[1];
+            float x1 = inst.bounds[2];
+            float y1 = inst.bounds[3];
+            ThingAffine2D m = inst.transform;
+            float minX = float.MaxValue;
+            float minY = float.MaxValue;
+            float maxX = float.MinValue;
+            float maxY = float.MinValue;
+            for (int c = 0; c < 4; c++)
+            {
+                float px = (c & 1) == 0 ? x0 : x1;
+                float py = (c & 2) == 0 ? y0 : y1;
+                float sx = m.a * px + m.c * py + m.tx;
+                float sy = m.b * px + m.d * py + m.ty;
+                if (sx < minX) minX = sx;
+                if (sx > maxX) maxX = sx;
+                if (sy < minY) minY = sy;
+                if (sy > maxY) maxY = sy;
+            }
+            return (minX, minY, maxX, maxY);
+        }
+
+        private sealed class TacticalInputTestHarness
+        {
+            public bool PointerOverUi;
+            public bool ModifierHeld;
+            public Vector2 PointerPos;
+            public Delegate OnSelectPressed;
+            public Delegate OnSelectReleased;
+            public Delegate OnOrderPressed;
+            public Delegate OnRetreatPressed;
+            private object _selectAction;
+            private object _orderAction;
+            private object _retreatAction;
+            private object _modifierAction;
+
+            public void SetActions(object select, object order, object retreat, object modifier)
+            {
+                _selectAction = select;
+                _orderAction = order;
+                _retreatAction = retreat;
+                _modifierAction = modifier;
+            }
+
+            public void Bind(object action, Delegate performed, Delegate canceled)
+            {
+                if (ReferenceEquals(action, _selectAction))
+                {
+                    OnSelectPressed = performed;
+                    OnSelectReleased = canceled;
+                }
+                else if (ReferenceEquals(action, _orderAction))
+                {
+                    OnOrderPressed = performed;
+                }
+                else if (ReferenceEquals(action, _retreatAction))
+                {
+                    OnRetreatPressed = performed;
+                }
+            }
+
+            public bool Held(object action) => ReferenceEquals(action, _modifierAction) && ModifierHeld;
+
+            public bool TryReadPointer(object action, out Vector2 value)
+            {
+                value = PointerPos;
+                return true;
+            }
+        }
+
+        [Test]
+        public void TacticalCommanderInput_RetreatHotkeyAndMethod_RespectRetreatFilterAndUiGuard()
+        {
+            using var fix = new CatalogRunFixture();
+            var (items, _, zone, staged, homeStation, escort) = fix.StageProfitsRising();
+            using var match = new AprWaveMatch(zone, homeStation, staged.Player, Scenarios.ProfitsRising.AprSpec, new[] { escort }, seed: 5, items: items);
+
+            Ship minionEscort = match.BuildHomeShip(
+                ProfitsRising.LonginusHullKey,
+                out StationCommandResult buildRes,
+                bill: new BuildBill(new[] { (ProfitsRising.SteelKey, 1) }));
+            Assert.IsTrue(buildRes.Succeeded, buildRes.Message);
+            Assert.AreEqual(AprPolicySwapResult.Applied, match.SetShipPolicy(escort, AprSquadPolicy.Goap));
+
+            Type inputType = Type.GetType("TacticalCommanderInput, Assembly-CSharp");
+            Type inputActionType = Type.GetType("UnityEngine.InputSystem.InputAction, Unity.InputSystem");
+            Type callbackCtxType = Type.GetType("UnityEngine.InputSystem.InputAction+CallbackContext, Unity.InputSystem");
+            Assert.IsNotNull(inputType);
+            Assert.IsNotNull(inputActionType);
+            Assert.IsNotNull(callbackCtxType);
+
+            var go = new GameObject("TacticalCommanderInputRetreatTest");
+            var camGo = new GameObject("TestCam");
+            try
+            {
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 100f, 0f);
+                cam.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+                cam.orthographic = true;
+                cam.orthographicSize = 500f;
+
+                Component inputComp = go.AddComponent(inputType);
+                MethodInfo initMethod = inputType.GetMethod("Initialize", BindingFlags.Public | BindingFlags.Instance);
+                ParameterInfo[] initParams = initMethod.GetParameters();
+
+                object selectAct = Activator.CreateInstance(inputActionType);
+                object orderAct = Activator.CreateInstance(inputActionType);
+                object retreatAct = Activator.CreateInstance(inputActionType);
+                object modAct = Activator.CreateInstance(inputActionType);
+                object pointAct = Activator.CreateInstance(inputActionType);
+
+                var harness = new TacticalInputTestHarness();
+                harness.SetActions(selectAct, orderAct, retreatAct, modAct);
+                Vector3 screenTarget = cam.WorldToScreenPoint(new Vector3(homeStation.Position.x, 0f, homeStation.Position.z));
+                harness.PointerPos = new Vector2(screenTarget.x, screenTarget.y);
+
+                Delegate bindDel = MakeCallbackAdapter(initParams[0].ParameterType, harness, nameof(TacticalInputTestHarness.Bind));
+                Delegate heldDel = MakeCallbackAdapter(initParams[1].ParameterType, harness, nameof(TacticalInputTestHarness.Held));
+                Delegate tryReadDel = MakeCallbackAdapter(initParams[2].ParameterType, harness, nameof(TacticalInputTestHarness.TryReadPointer));
+
+                initMethod.Invoke(inputComp, new object[]
+                {
+                    bindDel,
+                    heldDel,
+                    tryReadDel,
+                    selectAct,
+                    orderAct,
+                    retreatAct,
+                    modAct,
+                    pointAct,
+                    cam,
+                    (Func<bool>)(() => true),
+                    (Func<Zone>)(() => zone),
+                    (Func<Ship>)(() => staged.Player),
+                    (Func<Faction>)(() => staged.Player.Faction),
+                    (Func<float>)(() => 0f),
+                    (Func<bool>)(() => harness.PointerOverUi),
+                });
+
+                PropertyInfo retreatFilterProp = inputType.GetProperty("RetreatFilter", BindingFlags.Public | BindingFlags.Instance);
+                Assert.IsNotNull(retreatFilterProp);
+                retreatFilterProp.SetValue(inputComp, (Func<Ship, bool>)match.IsMinionEscort);
+
+                FieldInfo commanderField = inputType.GetField("_commander", BindingFlags.NonPublic | BindingFlags.Instance);
+                Assert.IsNotNull(commanderField);
+                var commander = (TacticalCommander)commanderField.GetValue(inputComp);
+                Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, staged.Player.Position.xz, 1f, false, w => w.xz, 0f, 0f, 0f));
+                Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, escort.Position.xz, 1f, true, w => w.xz, 0f, 0f, 0f));
+                Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, minionEscort.Position.xz, 1f, true, w => w.xz, 0f, 0f, 0f));
+                Assert.AreEqual(3, commander.Selected.Count);
+
+                object emptyCtx = Activator.CreateInstance(callbackCtxType);
+
+                // 1. Hotkey over UI must be ignored
+                harness.PointerOverUi = true;
+                harness.OnRetreatPressed.DynamicInvoke(emptyCtx);
+                Assert.IsNull(zone.OrderOf(staged.Player));
+                Assert.IsNull(zone.OrderOf(escort));
+                Assert.IsNull(zone.OrderOf(minionEscort));
+
+                // 2. Hotkey off UI applies RetreatFilter (only minionEscort receives Retreat)
+                harness.PointerOverUi = false;
+                harness.OnRetreatPressed.DynamicInvoke(emptyCtx);
+                Assert.IsNull(zone.OrderOf(staged.Player));
+                Assert.IsNull(zone.OrderOf(escort));
+                Assert.AreEqual(FleetOrderKind.Retreat, zone.OrderOf(minionEscort)?.Kind);
+
+                // 3. IssueRetreatOrder with filter=null uses RetreatFilter fallback
+                zone.ClearOrder(minionEscort);
+                MethodInfo issueRetreatMethod = inputType.GetMethod("IssueRetreatOrder", BindingFlags.Public | BindingFlags.Instance);
+                int issued = (int)issueRetreatMethod.Invoke(inputComp, new object[] { homeStation.Position.xz, null });
+                Assert.AreEqual(1, issued);
+                Assert.IsNull(zone.OrderOf(staged.Player));
+                Assert.IsNull(zone.OrderOf(escort));
+                Assert.AreEqual(FleetOrderKind.Retreat, zone.OrderOf(minionEscort)?.Kind);
+
+                // 4. Modifier + Order (forceRetreat) also respects RetreatFilter
+                zone.ClearOrder(minionEscort);
+                harness.ModifierHeld = true;
+                harness.OnOrderPressed.DynamicInvoke(emptyCtx);
+                Assert.IsNull(zone.OrderOf(staged.Player));
+                Assert.IsNull(zone.OrderOf(escort));
+                Assert.AreEqual(FleetOrderKind.Retreat, zone.OrderOf(minionEscort)?.Kind);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+                UnityEngine.Object.DestroyImmediate(camGo);
+            }
+        }
+
+        private static Delegate MakeCallbackAdapter(Type delegateType, object target, string methodName)
+        {
+            ParameterInfo[] invokeParams = delegateType.GetMethod("Invoke").GetParameters();
+            var pExprs = new ParameterExpression[invokeParams.Length];
+            for (int i = 0; i < invokeParams.Length; i++)
+            {
+                pExprs[i] = Expression.Parameter(invokeParams[i].ParameterType, invokeParams[i].Name);
+            }
+
+            MethodInfo method = target.GetType().GetMethod(methodName, BindingFlags.Public | BindingFlags.Instance);
+            ParameterInfo[] targetParams = method.GetParameters();
+            var args = new Expression[pExprs.Length];
+            for (int i = 0; i < pExprs.Length; i++)
+            {
+                args[i] = pExprs[i].IsByRef || targetParams[i].ParameterType == pExprs[i].Type
+                    ? (Expression)pExprs[i]
+                    : Expression.Convert(pExprs[i], targetParams[i].ParameterType);
+            }
+
+            Expression call = Expression.Call(Expression.Constant(target), method, args);
+            return Expression.Lambda(delegateType, call, pExprs).Compile();
         }
 
         private static byte[] ClickAndCaptureOutbound(ThingHostController host, in ThingGpuFrameView gpu, ref long nowMs, out float hitX, out float hitY)

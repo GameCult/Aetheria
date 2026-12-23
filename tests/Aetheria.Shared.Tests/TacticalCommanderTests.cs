@@ -436,6 +436,18 @@ public sealed class TacticalCommanderTests : IDisposable
         Assert.Equal(0, retreat.RefusedCount);
         Assert.Equal(FleetOrderKind.Retreat, zone.OrderOf(flagship)?.Kind);
         Assert.Equal(FleetOrderKind.Retreat, zone.OrderOf(wingman)?.Kind);
+
+        // forceRetreat with retreatFilter skips filtered-out ships without touching their existing orders
+        var moveReset = commander.IssueContextOrder(zone, flagship, blue, new float2(100, 100), 24f, new float2(100, 100), false, w => w.xz, 0f, 0.2f);
+        Assert.Equal(2, moveReset.IssuedCount);
+        var filteredRetreat = commander.IssueContextOrder(
+            zone, flagship, blue, new float2(250, 0), 24f, new float2(250, 0), true, w => w.xz, 0f, 0.2f,
+            ship => !ReferenceEquals(ship, flagship));
+        Assert.Equal(FleetOrderKind.Retreat, filteredRetreat.Kind);
+        Assert.Equal(1, filteredRetreat.IssuedCount);
+        Assert.Equal(1, filteredRetreat.RefusedCount);
+        Assert.Equal(FleetOrderKind.MoveTo, zone.OrderOf(flagship)?.Kind);
+        Assert.Equal(FleetOrderKind.Retreat, zone.OrderOf(wingman)?.Kind);
     }
 
     [Fact]

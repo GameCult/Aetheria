@@ -363,6 +363,8 @@ public class ActionGameManager : MonoBehaviour
         _aprMatch = null;
         _aprFeedback = string.Empty;
         _aprSkippedFlagshipCount = 0;
+        if (_commanderInput != null)
+            _commanderInput.RetreatFilter = null;
         HudSchematics?.ClearAprState();
     }
 
@@ -1114,6 +1116,8 @@ public class ActionGameManager : MonoBehaviour
                     prepared.Scenario.AprSpec,
                     initialDefenders,
                     seed: (int)prepared.Scenario.Seed);
+                if (_commanderInput != null)
+                    _commanderInput.RetreatFilter = _aprMatch.IsMinionEscort;
             }
             SfxHooks.EmitAlert(SfxCue.RunStart);
         }

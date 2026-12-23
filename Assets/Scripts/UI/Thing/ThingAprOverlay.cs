@@ -458,9 +458,9 @@ namespace Aetheria.Thing
 
             root.Box(panel =>
             {
-                panel.Text($"SQUAD x{selectedShipCount}{flagshipNote}", TextToken.Body, wrap: false, id: "apr-sq-hdr");
-                panel.Text($"MODE: {squadPolicyLabel}", TextToken.Body, wrap: false, id: "apr-sq-mode");
-                panel.Text($"ORDER: {squadOrderLabel}{skippedNote}", TextToken.Body, wrap: false, id: "apr-sq-order");
+                panel.Text($"SQUAD x{selectedShipCount}{flagshipNote}", TextToken.Body, wrap: true, id: "apr-sq-hdr");
+                panel.Text($"MODE: {squadPolicyLabel}", TextToken.Body, wrap: true, id: "apr-sq-mode");
+                panel.Text($"ORDER: {squadOrderLabel}{skippedNote}", TextToken.Body, wrap: true, id: "apr-sq-order");
 
                 panel.Row(row =>
                 {
@@ -493,7 +493,7 @@ namespace Aetheria.Thing
                 Position = new PositionAbsolute(),
                 Inset = new Edges(Dim.Auto, Dim.Px(rightPx), Dim.Px(16), Dim.Auto),
                 Width = Dim.Px(270),
-                MaxHeight = Dim.Px(240),
+                MaxHeight = Dim.Px(300),
                 Direction = new DirectionColumn(),
                 Gap = 4,
                 Padding = Pad.All(8),
