@@ -77,11 +77,13 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     public RenderTexture WipeSnapshotRT => _wipeSnapshotRT;
     public RenderTexture IsolineTargetRT => _isolineTarget;
     public Material RuntimeIsolineMaterial => _isolineMaterialInstance;
+    public IsolineRenderer RuntimeIsolineRenderer => _isolineRenderer;
 
     private IMenuProgressionSource _progression = new DefaultMenuProgressionSource();
     private DioramaPlanetBaker _planetBaker;
     private GameObject _shipVisualRoot;
     private bool _terminusBuilt;
+    private bool _planetBaked;
     private float _orbitAngle;
     private float _dioramaTime;
 
@@ -127,7 +129,8 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         if (_terminusBuilt)
         {
             DestroyShipVisual();
-            EnsureTerminusBuilt();
+            BuildShipVisual();
+            _terminusBuilt = _shipVisualRoot != null || _planetBaked;
         }
     }
 
@@ -176,6 +179,9 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         DestroyShipVisual();
         _planetBaker?.Dispose();
         _planetBaker = null;
+        if (TerminusPlanetoid != null)
+            TerminusPlanetoid.ReleaseResources();
+        _planetBaked = false;
         if (_wipeFallbackMaterial != null)
         {
             Discard(_wipeFallbackMaterial);
@@ -281,7 +287,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
             {
                 var shader = Shader.Find("UI/MenuWipeOpaque");
                 if (shader != null)
-                    _wipeFallbackMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                    _wipeFallbackMaterial = new Material(shader) { name = "MenuWipeOpaque_Fallback", hideFlags = HideFlags.HideAndDontSave };
             }
             if (_wipeFallbackMaterial != null)
                 WipeOverlay.material = _wipeFallbackMaterial;
@@ -368,19 +374,24 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         if (_terminusBuilt) return;
         if (ShipPivot == null && TerminusPlanetoid == null) return;
 
-        var shipPrefab = ResolveShipPrefab(_progression?.HasReachedNibuShip() ?? false);
-        if (shipPrefab != null && ShipPivot != null)
-        {
-            _shipVisualRoot = BuildVisualHull(shipPrefab, ShipPivot);
-            _terminusBuilt = true;
-        }
+        if (_shipVisualRoot == null)
+            BuildShipVisual();
 
-        if (TerminusPlanetoid != null)
+        if (TerminusPlanetoid != null && !_planetBaked)
         {
             _planetBaker ??= new DioramaPlanetBaker();
             _planetBaker.BakeAndApply(TerminusPlanetoid, "terminus-menu-planetoid", 80f, isPlanetoid: true);
-            _terminusBuilt = true;
+            _planetBaked = true;
         }
+
+        _terminusBuilt = _shipVisualRoot != null || _planetBaked;
+    }
+
+    private void BuildShipVisual()
+    {
+        var shipPrefab = ResolveShipPrefab(_progression?.HasReachedNibuShip() ?? false);
+        if (shipPrefab != null && ShipPivot != null)
+            _shipVisualRoot = BuildVisualHull(shipPrefab, ShipPivot);
     }
 
     private void DestroyShipVisual()
@@ -612,7 +623,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         var ringMr = ringGo.AddComponent<MeshRenderer>();
         if (_overlayMaterial != null)
         {
-            var ringMat = new Material(_overlayMaterial);
+            var ringMat = new Material(_overlayMaterial) { name = "StationRing_Runtime" };
             ringMat.SetColor(ColorId, new Color(0.20f, 0.95f, 1f, 0.85f));
             _ownedMaterials.Add(ringMat);
             ringMr.sharedMaterial = ringMat;
@@ -649,7 +660,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         var mr = go.AddComponent<MeshRenderer>();
         if (template != null)
         {
-            var mat = new Material(template);
+            var mat = new Material(template) { name = name + "_Runtime" };
             if (mat.HasProperty(ColorId)) mat.SetColor(ColorId, tint);
             _ownedMaterials.Add(mat);
             mr.sharedMaterial = mat;
@@ -715,7 +726,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
             Softening = 42f,
             Inner = 0f,
             Outer = float.PositiveInfinity,
-            Reference = 0.5f * Mathf.Log(1200f * 1200f + 42f * 42f)
+            Reference = 80f * 0.5f * Mathf.Log(1200f * 1200f + 42f * 42f)
         };
         _terms[1] = new GravityLowering.TermRecord
         {

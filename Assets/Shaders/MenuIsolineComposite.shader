@@ -49,7 +49,7 @@ Shader "UI/MenuIsolineComposite"
 
             sampler2D _DetailTex;
             float4 _DetailTex_ST;
-            fixed4 _Color;
+            half4 _Color;
             float _DetailGamma;
 
             v2f vert(appdata_t v)

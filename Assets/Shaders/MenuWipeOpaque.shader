@@ -62,14 +62,14 @@ Shader "UI/MenuWipeOpaque"
             struct v2f
             {
                 float4 vertex   : SV_POSITION;
-                fixed4 color    : COLOR;
+                half4 color     : COLOR;
                 float2 texcoord : TEXCOORD0;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
-            fixed4 _Color;
+            half4 _Color;
 
             v2f vert(appdata_t v)
             {
@@ -82,10 +82,10 @@ Shader "UI/MenuWipeOpaque"
                 return OUT;
             }
 
-            fixed4 frag(v2f IN) : SV_Target
+            half4 frag(v2f IN) : SV_Target
             {
                 half4 col = tex2D(_MainTex, IN.texcoord);
-                return fixed4(col.rgb * IN.color.rgb, 1.0);
+                return half4(col.rgb * IN.color.rgb, 1.0);
             }
             ENDCG
         }

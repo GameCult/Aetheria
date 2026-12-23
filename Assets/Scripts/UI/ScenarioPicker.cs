@@ -29,7 +29,7 @@ public sealed class ScenarioPicker
     private ScrollRect _scroll;
     private UnityAction<Vector2> _fit;
     private static readonly Color Accent = new Color(1, .4458f, .05f);
-    private int _selected = -1;
+    private int _selected;
     private bool _launched;
     private readonly FocusHold _focus = new FocusHold();
 
@@ -119,7 +119,7 @@ public sealed class ScenarioPicker
 
         picker.StyleScrollbars();
         picker._focus.Hold();
-        picker.Select(0);
+        picker.Select(0, forceNotify: true);
         // Layout is not live until the frame after Show; edit mode has no frames.
         if (Application.isPlaying) Observable.NextFrame().Subscribe(_ => picker.FitViewport());
         return picker;
@@ -221,7 +221,7 @@ public sealed class ScenarioPicker
     private void Step(int delta) => Select(_selected + delta);
 
     // Makes one row the selection: clamps the index, redraws the highlight, and returns focus to Launch.
-    private void Select(int index)
+    private void Select(int index, bool forceNotify = false)
     {
         var next = Mathf.Clamp(index, 0, _scenarios.Count - 1);
         var changed = next != _selected;
@@ -236,7 +236,7 @@ public sealed class ScenarioPicker
         }
         FocusHold.Focus(_launchButton.gameObject);
         Reveal((RectTransform) _rows[_selected].transform);
-        if (changed) _onSelected?.Invoke(Selected);
+        if (changed || forceNotify) _onSelected?.Invoke(Selected);
     }
 
     // Scrolls the list pane just far enough that the selected row is inside its viewport.

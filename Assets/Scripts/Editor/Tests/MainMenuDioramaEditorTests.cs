@@ -7,6 +7,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Serialization;
 using NUnit.Framework;
 using UnityEditor;
@@ -36,15 +37,39 @@ public class MainMenuDioramaEditorTests
         return Object.FindFirstObjectByType<T>(FindObjectsInactive.Include);
     }
 
+    private sealed class ToggleProgressionSource : IMenuProgressionSource
+    {
+        public bool ReachedNibu;
+        public bool HasReachedNibuShip() => ReachedNibu;
+    }
+
     private static int CountRenderTexturesNamed(string targetName)
     {
         return Resources.FindObjectsOfTypeAll<RenderTexture>()
             .Count(rt => rt != null && rt.name == targetName);
     }
 
+    private static int CountRenderTexturesStartingWith(string prefix)
+    {
+        return Resources.FindObjectsOfTypeAll<RenderTexture>()
+            .Count(rt => rt != null && rt.name.StartsWith(prefix, StringComparison.Ordinal));
+    }
+
     private static int CountMaterialsNamed(string targetName)
     {
         return Resources.FindObjectsOfTypeAll<Material>()
+            .Count(m => m != null && m.name == targetName);
+    }
+
+    private static int CountMaterialsEndingWith(string suffix)
+    {
+        return Resources.FindObjectsOfTypeAll<Material>()
+            .Count(m => m != null && m.name.EndsWith(suffix, StringComparison.Ordinal));
+    }
+
+    private static int CountMeshesNamed(string targetName)
+    {
+        return Resources.FindObjectsOfTypeAll<Mesh>()
             .Count(m => m != null && m.name == targetName);
     }
 
@@ -108,6 +133,50 @@ public class MainMenuDioramaEditorTests
             Assert.IsNotNull(ctrl.IsolineTargetRT);
             Assert.IsTrue(ctrl.IsolineTargetRT.IsCreated());
 
+            // Verify runtime Layer 14 isolation while ProfitsRising is active
+            Assert.AreEqual(1 << 14, ctrl.ProfitsRisingCamera.cullingMask);
+            Assert.AreEqual(0, ctrl.MainCamera.cullingMask & (1 << 14), "MainCamera must exclude Layer 14");
+            Assert.IsFalse(ctrl.TerminusDiorama.activeSelf);
+            Assert.IsFalse(ctrl.MainCamera.enabled);
+            Assert.IsTrue(ctrl.ProfitsRisingDiorama.activeSelf);
+            Assert.IsTrue(ctrl.ProfitsRisingCamera.enabled);
+            foreach (var t in ctrl.ShipPivot.GetComponentsInChildren<Transform>(true))
+                Assert.AreNotEqual(14, t.gameObject.layer, $"Ship hull object '{t.name}' must not be on Layer 14");
+
+            var profitsRuntime = ctrl.ProfitsRisingDiorama.transform.Find("ProfitsRisingRuntime");
+            Assert.IsNotNull(profitsRuntime);
+            foreach (var t in profitsRuntime.GetComponentsInChildren<Transform>(true))
+                Assert.AreEqual(14, t.gameObject.layer, $"ProfitsRising runtime object '{t.name}' must be on Layer 14");
+            var isolineQuad = ctrl.ProfitsRisingCamera.transform.Find("IsolineBackdropQuad");
+            Assert.IsNotNull(isolineQuad);
+            Assert.AreEqual(14, isolineQuad.gameObject.layer);
+
+            // Verify SetProgressionSource rebuilds only ship hull without re-baking TerminusPlanetoid cubemaps
+            var albedoBefore = Resources.FindObjectsOfTypeAll<RenderTexture>()
+                .FirstOrDefault(rt => rt != null && rt.name.StartsWith("PlanetAlbedo_", StringComparison.Ordinal));
+            var dispBefore = Resources.FindObjectsOfTypeAll<RenderTexture>()
+                .FirstOrDefault(rt => rt != null && rt.name.StartsWith("PlanetDisp_", StringComparison.Ordinal));
+            Assert.IsNotNull(albedoBefore, "TerminusPlanetoid albedo cubemap should be baked once");
+            Assert.IsNotNull(dispBefore, "TerminusPlanetoid displacement cubemap should be baked once");
+
+            var prog = new ToggleProgressionSource { ReachedNibu = true };
+            ctrl.SetProgressionSource(prog);
+            Assert.AreEqual(MenuShipKind.Nibu, ctrl.ActiveShipKind);
+            Assert.AreEqual(1, ctrl.ShipPivot.childCount);
+            prog.ReachedNibu = false;
+            ctrl.SetProgressionSource(prog);
+            Assert.AreEqual(MenuShipKind.Tutorial, ctrl.ActiveShipKind);
+            Assert.AreEqual(1, ctrl.ShipPivot.childCount);
+
+            var albedoAfter = Resources.FindObjectsOfTypeAll<RenderTexture>()
+                .FirstOrDefault(rt => rt != null && rt.name.StartsWith("PlanetAlbedo_", StringComparison.Ordinal));
+            var dispAfter = Resources.FindObjectsOfTypeAll<RenderTexture>()
+                .FirstOrDefault(rt => rt != null && rt.name.StartsWith("PlanetDisp_", StringComparison.Ordinal));
+            Assert.AreSame(albedoBefore, albedoAfter, "SetProgressionSource must not re-bake TerminusPlanetoid albedo cubemap");
+            Assert.AreSame(dispBefore, dispAfter, "SetProgressionSource must not re-bake TerminusPlanetoid displacement cubemap");
+            Assert.AreEqual(1, CountRenderTexturesStartingWith("PlanetAlbedo_"));
+            Assert.AreEqual(1, CountRenderTexturesStartingWith("PlanetDisp_"));
+
             ctrl.EndWipe();
             Assert.IsFalse(ctrl.IsWiping);
             Assert.IsNull(ctrl.WipeSnapshotRT);
@@ -117,15 +186,35 @@ public class MainMenuDioramaEditorTests
             Assert.IsNull(ctrl.WipeSnapshotRT);
             Assert.IsNull(ctrl.IsolineTargetRT);
 
-            // Re-enable, start another wipe, then OnDestroy releases everything
+            // Re-enable, exercise fallback wipe material and another switch, then OnDestroy releases everything
             ctrl.gameObject.SetActive(true);
+            var savedWipeMat = ctrl.WipeOpaqueMaterial;
+            ctrl.WipeOpaqueMaterial = null;
             ctrl.RequestMode(MenuDioramaMode.Terminus, false, 0.5f, 2f);
             ctrl.RequestMode(MenuDioramaMode.ProfitsRising, true, 0.5f, 2f);
+            ctrl.StepProfitsRising(0.016f);
+            Assert.AreEqual(1, CountMaterialsNamed("MenuWipeOpaque_Fallback"));
+            Assert.GreaterOrEqual(CountMaterialsEndingWith("_Runtime"), 1);
+            Assert.AreEqual(1, CountMaterialsNamed("ProfitsRisingOverlay"));
+            Assert.AreEqual(1, CountMeshesNamed("DioramaQuad"));
+            Assert.AreEqual(1, CountMeshesNamed("DioramaRing"));
+            Assert.AreEqual(1, CountMeshesNamed("ProfitsRisingOrders"));
+            ctrl.WipeOpaqueMaterial = savedWipeMat;
+
             Object.DestroyImmediate(ctrl.gameObject);
 
             Assert.AreEqual(0, CountRenderTexturesNamed("MenuDioramaWipeSnapshot"));
             Assert.AreEqual(0, CountRenderTexturesNamed("ProfitsRisingIsolineTarget"));
+            Assert.AreEqual(0, CountRenderTexturesStartingWith("PlanetAlbedo_"));
+            Assert.AreEqual(0, CountRenderTexturesStartingWith("PlanetDisp_"));
             Assert.AreEqual(0, CountMaterialsNamed("MenuIsolineComposite_Runtime"));
+            Assert.AreEqual(0, CountMaterialsNamed("ProfitsRisingOverlay"));
+            Assert.AreEqual(0, CountMaterialsNamed("StationRing_Runtime"));
+            Assert.AreEqual(0, CountMaterialsNamed("MenuWipeOpaque_Fallback"));
+            Assert.AreEqual(0, CountMaterialsEndingWith("_Runtime"));
+            Assert.AreEqual(0, CountMeshesNamed("DioramaQuad"));
+            Assert.AreEqual(0, CountMeshesNamed("DioramaRing"));
+            Assert.AreEqual(0, CountMeshesNamed("ProfitsRisingOrders"));
         }
         finally
         {
@@ -336,6 +425,101 @@ public class MainMenuDioramaEditorTests
             yield return null;
     }
 
+    [UnityTest]
+    public IEnumerator MainMenu_ScenarioPickerOnSelected_SwitchesDioramaAndShowHomeReturns()
+    {
+        RequireGpu();
+        var previousSetup = EditorSceneManager.GetSceneManagerSetup();
+        var prevGalaxy = ActionGameManager.CurrentGalaxy;
+        MainMenuDioramaController ctrl = null;
+        Exception failure = null;
+        try
+        {
+            EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
+            var menu = FindSceneObject<MainMenu>();
+            ctrl = FindSceneObject<MainMenuDioramaController>();
+            Assert.IsNotNull(menu, "MainMenu must exist in Main Menu.unity");
+            Assert.IsNotNull(ctrl, "MainMenuDioramaController must exist in Main Menu.unity");
+            Assert.IsNotNull(ctrl.WipeOverlay, "WipeOverlay must be wired in Main Menu.unity");
+            Assert.IsNotNull(ctrl.MainCamera, "MainCamera must be wired in Main Menu.unity");
+            Assert.IsNotNull(ctrl.ProfitsRisingCamera, "ProfitsRisingCamera must be wired in Main Menu.unity");
+
+            ActionGameManager.CurrentGalaxy = null;
+            menu.ShowHome(true);
+            Assert.AreEqual(MenuDioramaMode.Terminus, menu.HomeMode);
+            Assert.AreEqual(MenuDioramaMode.Terminus, ctrl.ActiveMode);
+
+            var mainPanel = FindActiveMenuPanel(menu);
+            Assert.IsNotNull(mainPanel);
+            var newGameBtn = FindButton(mainPanel, "New Game");
+            Assert.IsNotNull(newGameBtn);
+            newGameBtn.onClick.Invoke();
+
+            var pickerPanel = FindActiveMenuPanel(menu);
+            Assert.IsNotNull(pickerPanel);
+            Assert.AreEqual(MainMenu.TitleSubtitle("new game", "scenarios"), pickerPanel.Title.text);
+            Assert.AreEqual(MenuDioramaMode.Terminus, ctrl.ActiveMode);
+
+            // Selecting Profits Rising in ScenarioPicker drives onSelected -> SetDioramaMode -> Wipe
+            var profitsRow = FindButton(pickerPanel, Scenarios.ProfitsRising.Name);
+            Assert.IsNotNull(profitsRow, "Profits Rising scenario row must exist in ScenarioPicker");
+            profitsRow.onClick.Invoke();
+            Assert.AreEqual(MenuDioramaMode.ProfitsRising, ctrl.ActiveMode);
+            Assert.AreEqual(MenuDioramaMode.Terminus, menu.HomeMode, "Scenario preview must not mutate HomeMode");
+            Assert.IsTrue(ctrl.IsWiping);
+            Assert.IsTrue(ctrl.WipeOverlay.enabled);
+            Assert.IsNotNull(ctrl.WipeSnapshotRT);
+            Assert.IsNotNull(ctrl.IsolineTargetRT);
+
+            // Selecting Terminus switches diorama back via SetDioramaMode
+            var terminusRow = FindButton(pickerPanel, Scenarios.Terminus.Name);
+            Assert.IsNotNull(terminusRow);
+            terminusRow.onClick.Invoke();
+            Assert.AreEqual(MenuDioramaMode.Terminus, ctrl.ActiveMode);
+            Assert.IsTrue(ctrl.IsWiping);
+
+            // Re-select Profits Rising, then Back -> ShowHome(false) restores Terminus home & diorama
+            profitsRow.onClick.Invoke();
+            Assert.AreEqual(MenuDioramaMode.ProfitsRising, ctrl.ActiveMode);
+            var backBtn = FindButton(pickerPanel, "Back");
+            Assert.IsNotNull(backBtn);
+            backBtn.onClick.Invoke();
+
+            mainPanel = FindActiveMenuPanel(menu);
+            Assert.AreEqual(MainMenu.TitleSubtitle("aetheria", "terminus"), mainPanel.Title.text);
+            Assert.AreEqual(MenuDioramaMode.Terminus, menu.HomeMode);
+            Assert.AreEqual(MenuDioramaMode.Terminus, ctrl.ActiveMode);
+            Assert.IsTrue(ctrl.IsWiping);
+
+            ctrl.EndWipe();
+            Assert.IsFalse(ctrl.IsWiping);
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+        finally
+        {
+            ActionGameManager.CurrentGalaxy = prevGalaxy;
+            if (ctrl != null)
+            {
+                ctrl.EndWipe();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
+        }
+
+        while (!ShipModShips.Loading.IsCompleted)
+            yield return null;
+
+        if (previousSetup != null && previousSetup.Length > 0)
+            EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
+        else
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+        if (failure != null)
+            ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
     [Test]
     public void BuildVisualHull_Longinus_PreservesNestedPodsAndSkipsInactive()
     {
@@ -400,21 +584,65 @@ public class MainMenuDioramaEditorTests
 
             dst = new RenderTexture(4, 4, 0, RenderTextureFormat.ARGB32);
             dst.Create();
-            Graphics.Blit(transparentSrc, dst, ctrl.WipeOverlay.material);
-
             var prevActive = RenderTexture.active;
-            RenderTexture.active = dst;
-            var readTex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
-            readTex.ReadPixels(new Rect(0, 0, 4, 4), 0, 0);
-            readTex.Apply();
-            RenderTexture.active = prevActive;
-            var pixel = readTex.GetPixel(2, 2);
-            Object.DestroyImmediate(readTex);
-            Assert.AreEqual(1f, pixel.a, 0.01f, "MenuWipeOpaque must force alpha to 1.0");
+            Texture2D readTex = null;
+            try
+            {
+                Graphics.Blit(transparentSrc, dst, ctrl.WipeOverlay.material);
+
+                RenderTexture.active = dst;
+                readTex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+                readTex.ReadPixels(new Rect(0, 0, 4, 4), 0, 0);
+                readTex.Apply();
+                var pixel = readTex.GetPixel(2, 2);
+                Assert.AreEqual(1f, pixel.a, 0.01f, "MenuWipeOpaque must force alpha to 1.0");
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+                if (readTex != null) Object.DestroyImmediate(readTex);
+            }
 
             ctrl.StepProfitsRising(0.016f);
             Assert.IsNotNull(ctrl.RuntimeIsolineMaterial);
             Assert.AreEqual(2990, ctrl.RuntimeIsolineMaterial.renderQueue);
+
+            // Verify IsolineRenderer GPU extraction/rasterization stats and non-zero contour pixels
+            Assert.IsNotNull(ctrl.RuntimeIsolineRenderer);
+            var stats = new uint[6];
+            ctrl.RuntimeIsolineRenderer.Stats.GetData(stats);
+            Assert.Greater(stats[4], 0u, "IsolineExtractor must emit non-zero segments for ProfitsRising");
+            Assert.Greater(stats[3], 0u, "IsolineRenderer must draw non-zero segments for ProfitsRising");
+            Assert.AreEqual(stats[5], stats[4], "IsolineExtractor must not overflow segment capacity");
+            Assert.AreEqual(0u, stats[2], "IsolineRenderer must not truncate tile pool entries");
+
+            var isoRt = ctrl.IsolineTargetRT;
+            Assert.IsNotNull(isoRt);
+            Assert.IsTrue(isoRt.IsCreated());
+            var isoPrevActive = RenderTexture.active;
+            Texture2D readIso = null;
+            int nonZeroPixels = 0;
+            try
+            {
+                RenderTexture.active = isoRt;
+                readIso = new Texture2D(isoRt.width, isoRt.height, TextureFormat.RGBAHalf, false, true);
+                readIso.ReadPixels(new Rect(0, 0, isoRt.width, isoRt.height), 0, 0);
+                readIso.Apply(false, false);
+                var pixels = readIso.GetPixels();
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    var p = pixels[i];
+                    if (p.a > 0.001f && (p.r > 0.001f || p.g > 0.001f || p.b > 0.001f))
+                        nonZeroPixels++;
+                }
+            }
+            finally
+            {
+                RenderTexture.active = isoPrevActive;
+                if (readIso != null) Object.DestroyImmediate(readIso);
+            }
+            Debug.Log($"[MainMenuDioramaEditorTests] ProfitsRisingIsolineTarget {isoRt.width}x{isoRt.height}: nonZeroPixels={nonZeroPixels}, stats=[{string.Join(", ", stats)}]");
+            Assert.Greater(nonZeroPixels, 0, "ProfitsRisingIsolineTarget must contain rendered isoline contour pixels");
 
             var mapGravityMat = AssetDatabase.LoadAssetAtPath<Material>(MapGravityLinesPath);
             Assert.IsNotNull(mapGravityMat);
