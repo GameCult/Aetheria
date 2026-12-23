@@ -588,10 +588,11 @@ public abstract class Entity
         _active = true;
         Heatstroke = 0;
 
+        PresencePermitted?.Dispose();
         // The entity's presence is permitted when its faction owns the zone, or the current security level at its location is low enough
         PresencePermitted = new ReadOnlyReactiveProperty<bool>(CurrentSecurityLevel.Select(security =>
         {
-            var factionRelationship = GetFactionRelationship(Zone.GalaxyZone.Owner);
+            var factionRelationship = GetFactionRelationship(Zone?.GalaxyZone?.Owner);
             var presencePermitted = IsPresencePermitted(factionRelationship, security);
             return presencePermitted;
         }), initialValue: true);
@@ -1628,7 +1629,7 @@ public abstract class Entity
         if (Faction != null && other.Faction == Faction) return false;
         if (!_telemetry.TryGetValue(other, out var claimed)) return false;
         if (Regard(Faction, claimed) == FactionRelationship.Hated) return true;
-        var owner = Zone.GalaxyZone.Owner;
+        var owner = Zone?.GalaxyZone?.Owner;
         if (owner == null) return false;
         return (claimed == owner && !(PresencePermitted?.Value ?? true)) || (Faction == owner && BelievesTrespassing(other));
     }
@@ -2029,6 +2030,14 @@ public abstract class Entity
             if (ownCellsFree && !holdsAnother) return hardpoint;
         }
         return null;
+    }
+
+    // Check whether the given item will fit at the given coordinate on the given part, even while the entity is active.
+    public bool CanFit(EquippableItem item, int partIndex, int2 hullCoord)
+    {
+        if (item == null || partIndex < 0 || partIndex >= Parts.Length) return false;
+        if (!(ItemManager.GetData(item) is EquippableItemData itemData)) return false;
+        return ItemFits(itemData, Parts[partIndex], item, hullCoord, out _);
     }
 
     // Check whether the given item will fit when its origin is placed at the given coordinate on the hull.

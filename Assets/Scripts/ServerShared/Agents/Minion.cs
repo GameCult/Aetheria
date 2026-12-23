@@ -9,24 +9,32 @@ public class Minion : Agent
     {
         var patrolState = new PatrolOrbitsState(this);
         var followState = new FollowState(this);
+        var moveToPointState = new MoveToPointState(this);
         void Patrol() => patrolState.Task = Task as PatrolOrbitsTask;
+        void MoveToPoint() { if (Task is MoveToPointTask mt) moveToPointState.Point = mt.Point; }
         _rootState.AddTransition(patrolState, () => Task is PatrolOrbitsTask, Patrol);
         _rootState.AddTransition(followState, () => Task is FollowTask);
 
         // A Task change switches the substate in one update, from wherever the pilot is in the old task. includeChildren
         // reaches the patrol sub-states (MoveToOrbit) that Update actually sits in; the walk never enters the other task's state.
-        patrolState.AddTransition(followState, () => Task is FollowTask, null, true, _rootState);
-        patrolState.AddTransition(_rootState, () => !(Task is PatrolOrbitsTask), null, true, _rootState, followState);
+        patrolState.AddTransition(followState, () => Task is FollowTask, null, true, _rootState, moveToPointState);
+        patrolState.AddTransition(_rootState, () => !(Task is PatrolOrbitsTask), null, true, _rootState, followState, moveToPointState);
         followState.AddTransition(patrolState, () => Task is PatrolOrbitsTask, Patrol);
         followState.AddTransition(_rootState, () => !(Task is FollowTask));
 
         // The hauler's task (HaulRun.TaskOf): the same switch as patrol's, ignoring the other task states each walk could reach.
         var haulState = new HaulState(this);
         _rootState.AddTransition(haulState, () => Task is HaulingTask);
-        haulState.AddTransition(followState, () => Task is FollowTask, null, true, _rootState);
-        haulState.AddTransition(_rootState, () => !(Task is HaulingTask), null, true, _rootState, followState);
+        haulState.AddTransition(followState, () => Task is FollowTask, null, true, _rootState, moveToPointState);
+        haulState.AddTransition(_rootState, () => !(Task is HaulingTask), null, true, _rootState, followState, moveToPointState);
         followState.AddTransition(haulState, () => Task is HaulingTask);
-        patrolState.AddTransition(haulState, () => Task is HaulingTask, null, true, _rootState, followState);
+        patrolState.AddTransition(haulState, () => Task is HaulingTask, null, true, _rootState, followState, moveToPointState);
+
+        _rootState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint);
+        patrolState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint, true, _rootState, followState, haulState);
+        followState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint);
+        haulState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint, true, _rootState, followState);
+        moveToPointState.AddTransition(_rootState, () => !(Task is MoveToPointTask mt) || !mt.Point.Equals(moveToPointState.Point));
 
         var combatState = new CombatState(this);
         _rootState.AddTransition(combatState,

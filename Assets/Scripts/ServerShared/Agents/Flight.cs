@@ -32,16 +32,21 @@ public class Flight
 
     private readonly FactionDoctrine _doctrine;
     private readonly GameplaySettings _settings;
+    private readonly Func<Ship, FleetOrder?> _orderOf;
+    private readonly Action<Ship> _clearOrder;
     private readonly List<Member> _members = new List<Member>();
     private readonly Dictionary<ContactId, Track> _tracks = new Dictionary<ContactId, Track>();
     private double _time;
 
     // No doctrine fights as FactionDoctrine.Default; a doctrine that leaves a role unauthored gets that role's default.
-    public Flight(FactionDoctrine doctrine, GameplaySettings settings)
+    public Flight(FactionDoctrine doctrine, GameplaySettings settings,
+        Func<Ship, FleetOrder?> orderOf = null, Action<Ship> clearOrder = null)
     {
         var fallback = FactionDoctrine.Default(settings);
         _doctrine = doctrine ?? fallback;
         _settings = settings;
+        _orderOf = orderOf;
+        _clearOrder = clearOrder;
         Combatant = _doctrine.Combatant ?? fallback.Combatant;
     }
 
@@ -50,6 +55,7 @@ public class Flight
     public PilotView View { get; } = new PilotView();
     public int Count => _members.Count;
     public bool Contains(Agent agent) => _members.Any(m => m.Agent == agent);
+    public bool Contains(Ship ship) => ship != null && _members.Any(m => ReferenceEquals(m.Agent.Ship, ship));
 
     public Phase PhaseOf(ContactId track) => _tracks.TryGetValue(track, out var t) ? t.Phase : Phase.None;
 
@@ -65,6 +71,16 @@ public class Flight
     public void Leave(Agent agent)
     {
         if (_members.RemoveAll(m => m.Agent == agent) > 0) View.Remove(agent.Ship);
+    }
+
+    public bool SetBaseline(Ship ship, AgentTask baseline)
+    {
+        if (ship == null) return false;
+        var member = _members.FirstOrDefault(m => ReferenceEquals(m.Agent.Ship, ship));
+        if (member == null) return false;
+        member.Baseline = baseline;
+        member.Agent.Task = baseline;
+        return true;
     }
 
     public void Update(float dt)
@@ -148,6 +164,50 @@ public class Flight
     private void Order(Member member, List<ContactId> picture)
     {
         var ship = member.Agent.Ship;
+
+        var order = _orderOf?.Invoke(ship);
+        if (order is { Kind: FleetOrderKind.MoveTo } || order is { Kind: FleetOrderKind.Retreat })
+        {
+            var activeOrder = order.Value;
+            View.Designate(ship, null);
+            if (length(activeOrder.Point - ship.Position.xz) <= activeOrder.ArrivalRadius)
+            {
+                _clearOrder?.Invoke(ship);
+                if (!ReferenceEquals(member.Agent.Task, member.Baseline))
+                    member.Agent.Task = member.Baseline;
+                return;
+            }
+            if (!(member.Agent.Task is MoveToPointTask move) || !move.Point.Equals(activeOrder.Point) || move.ArrivalRadius != activeOrder.ArrivalRadius)
+                member.Agent.Task = new MoveToPointTask { Point = activeOrder.Point, ArrivalRadius = activeOrder.ArrivalRadius };
+            return;
+        }
+
+        if (order is { Kind: FleetOrderKind.FocusFire } focus)
+        {
+            if (!picture.Contains(focus.Target) || View.IffOverride(ship, focus.Target) == false)
+            {
+                _clearOrder?.Invoke(ship);
+                View.Designate(ship, null);
+                if (!ReferenceEquals(member.Agent.Task, member.Baseline))
+                    member.Agent.Task = member.Baseline;
+                return;
+            }
+            if (member.Agent.Task is MoveToPointTask)
+                member.Agent.Task = member.Baseline;
+            if (View.Sees(ship, focus.Target))
+            {
+                if (member.Agent.Task is FollowTask)
+                    member.Agent.Task = member.Baseline;
+                View.Designate(ship, focus.Target);
+            }
+            else
+            {
+                View.Designate(ship, null);
+                if (!(member.Agent.Task is FollowTask follow) || follow.Anchor != focus.Target)
+                    member.Agent.Task = new FollowTask { Anchor = focus.Target, Standoff = Standoff(ship) };
+            }
+            return;
+        }
 
         // Engage: keep the current target while it stays engaged, else the nearest engaged track this member can see.
         var engaged = picture.Where(c => _tracks[c].Phase == Phase.Engaged && View.Sees(ship, c)).ToList();
