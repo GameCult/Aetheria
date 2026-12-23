@@ -106,6 +106,12 @@ public sealed class PilotView
         return picture;
     }
 
+    internal bool TryGetOrbitalEntity(ContactId contact, out OrbitalEntity station)
+    {
+        station = Subject(contact) as OrbitalEntity;
+        return station != null;
+    }
+
     public bool Sees(Ship member, ContactId contact) => Holds(member) && member.VisibleEnemies.Contains(Subject(contact));
 
     // The member's own track of the contact, or null while it does not track it.

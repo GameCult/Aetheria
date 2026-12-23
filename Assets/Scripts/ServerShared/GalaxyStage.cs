@@ -42,8 +42,13 @@ public sealed class GalaxyStage
 
     internal void SeedFrom(Scenario scenario)
     {
+        if (scenario.Seed != 0)
+        {
+            Seed = scenario.Seed;
+            return;
+        }
         var clock = _clock();
-        Seed = scenario.Seed != 0 ? scenario.Seed : clock != 0 ? clock : 1;
+        Seed = clock != 0 ? clock : 1;
     }
 
     // A main galaxy: the sector settings, factions drawn from the catalog, an exit to reach.

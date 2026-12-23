@@ -12,6 +12,14 @@ using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
 
+internal interface IZoneSideDriver
+{
+    object SideKey { get; }
+    bool IsEmpty { get; }
+    void Step(float deltaTime);
+    void OnShipRemoved(Ship ship);
+}
+
 public class Zone
 {
     public Action<string> Log;
@@ -76,6 +84,12 @@ public class Zone
     // (brain-one-per-side-r2). A flight owns what its members target and do (Agents/Flight.cs).
     private readonly Dictionary<object, Flight> _flights = new Dictionary<object, Flight>();
     public IEnumerable<Flight> Flights => _flights.Values;
+
+    // External side-level pilot drivers (e.g. Einheri arena brains) registered per ship while retaining Zone's
+    // single-apply PilotApplier authority and per-side metering hook.
+    private readonly Dictionary<Ship, IZoneSideDriver> _shipDrivers = new Dictionary<Ship, IZoneSideDriver>();
+    private readonly List<IZoneSideDriver> _sideDrivers = new List<IZoneSideDriver>();
+    internal Action<object, Action> SideAgentStepHook;
 
     // Cut 2 (docs/mining-cut.md): chunk wear, keyed by chunk. Zone.Wear is the only writer; ChunkExists,
     // ChunkRadius and ChunkHealthFraction are the only readers besides the pack/unpack round trip below.
@@ -196,16 +210,21 @@ public class Zone
         _entities.ObserveRemove().Subscribe(remove => _departures.Add(new Departure(remove.Value, remove.Value.Position.xz,
             remove.Value.Visibility)));
 
-        // Leaving Entities, by death, docking or a transfer, is leaving the zone's pilots: the agent and its flight
-        // membership go with the ship, so nothing keeps flying a hull that is not here.
+        // Leaving Entities, by death, docking or a transfer, is leaving the zone's pilots: the agent, its flight
+        // membership, and any registered side driver go with the ship, so nothing keeps flying a hull that is not here.
         Entities.ObserveRemove().Subscribe(remove =>
         {
+            if (remove.Value is Ship removedShip)
+                DetachDriver(removedShip);
+
             var agent = Agents.FirstOrDefault(a => a.Ship == remove.Value);
-            if (agent == null) return;
-            Agents.Remove(agent);
-            foreach (var flight in _flights.Values) flight.Leave(agent);
-            // A side of one is gone with its ship.
-            if (remove.Value.Faction == null) _flights.Remove(remove.Value);
+            if (agent != null)
+            {
+                Agents.Remove(agent);
+                foreach (var flight in _flights.Values) flight.Leave(agent);
+            }
+
+            PruneEmptyFlights();
         });
 
         Targets.Add(new EntityTargets());
@@ -343,15 +362,99 @@ public class Zone
 
     private static object SideOf(Ship ship) => (object) ship.Faction ?? ship;
 
-    private Agent CreateAgent(Ship ship, AgentTask stated)
+    private void PruneEmptyFlights()
+    {
+        if (_flights.Count == 0) return;
+        List<object> emptyKeys = null;
+        foreach (var kv in _flights)
+        {
+            if (kv.Value.Count == 0)
+            {
+                emptyKeys ??= new List<object>();
+                emptyKeys.Add(kv.Key);
+            }
+        }
+        if (emptyKeys != null)
+            for (var i = 0; i < emptyKeys.Count; i++)
+                _flights.Remove(emptyKeys[i]);
+    }
+
+    private void DetachDriver(Ship ship)
+    {
+        if (_shipDrivers.Remove(ship, out var driver))
+        {
+            driver.OnShipRemoved(ship);
+            if (driver.IsEmpty) _sideDrivers.Remove(driver);
+        }
+    }
+
+    private Agent CreateAgent(Ship ship, AgentTask stated, FactionDoctrine doctrine = null)
     {
         var key = SideOf(ship);
         if (!_flights.TryGetValue(key, out var flight))
-            _flights[key] = flight = new Flight(ship.Faction?.Doctrine, _itemManager.GameplaySettings);
+            _flights[key] = flight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings);
         var id = NextAgentId();
         var agent = new Minion(ship, flight.Combatant) { Id = id };
         flight.Join(agent, stated ?? (AgentTask) HaulRun.TaskOf(ship) ?? PatrolCircuit(id));
         return agent;
+    }
+
+    internal void RebindSide(Ship ship, Faction faction, FactionDoctrine doctrine = null)
+    {
+        if (ship == null) throw new ArgumentNullException(nameof(ship));
+        var oldKey = SideOf(ship);
+        ship.Faction = faction;
+        var newKey = SideOf(ship);
+
+        var agentIndex = Agents.FindIndex(a => ReferenceEquals(a.Ship, ship));
+        if (agentIndex < 0) return;
+
+        var oldAgent = Agents[agentIndex];
+        var preservedTask = oldAgent.Task;
+        if (_flights.TryGetValue(oldKey, out var oldFlight))
+        {
+            oldFlight.Leave(oldAgent);
+            if (oldFlight.Count == 0) _flights.Remove(oldKey);
+        }
+
+        if (!_flights.TryGetValue(newKey, out var newFlight))
+            _flights[newKey] = newFlight = new Flight(doctrine ?? ship.Faction?.Doctrine, _itemManager.GameplaySettings);
+
+        var rebound = new Minion(ship, newFlight.Combatant) { Id = oldAgent.Id };
+        newFlight.Join(rebound, preservedTask);
+        Agents[agentIndex] = rebound;
+    }
+
+    internal Agent EnsureAgent(Ship ship, FactionDoctrine doctrine = null)
+    {
+        if (ship == null) throw new ArgumentNullException(nameof(ship));
+        var existing = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
+        if (existing != null) return existing;
+        DetachDriver(ship);
+        var agent = CreateAgent(ship, null, doctrine);
+        Agents.Add(agent);
+        return agent;
+    }
+
+    internal void ReplaceAgentWithDriver(Ship ship, IZoneSideDriver driver)
+    {
+        if (ship == null) throw new ArgumentNullException(nameof(ship));
+        if (driver == null) throw new ArgumentNullException(nameof(driver));
+
+        var agent = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
+        if (agent != null)
+        {
+            Agents.Remove(agent);
+            foreach (var kv in _flights) kv.Value.Leave(agent);
+            PruneEmptyFlights();
+        }
+
+        if (_shipDrivers.TryGetValue(ship, out var prevDriver) && !ReferenceEquals(prevDriver, driver))
+            DetachDriver(ship);
+
+        _shipDrivers[ship] = driver;
+        if (!_sideDrivers.Contains(driver))
+            _sideDrivers.Add(driver);
     }
 
     private PatrolOrbitsTask PatrolCircuit(uint id)
@@ -415,18 +518,81 @@ public class Zone
         }
 
         foreach (var flight in _flights.Values) flight.Update(deltaTime);
-        // Every pilot's command is applied by PilotApplier, once per step. Entities with no agent (the player, a scripted
-        // pilot, a lone ship) first, as the player's input lands before the step; then each agent applies right after it
-        // decides, so the next agent sees it as it saw the direct writes this replaced.
+        // Every pilot's command is applied by PilotApplier, once per step. Entities with no agent or side driver
+        // (the player, a scripted pilot, a lone ship) first, as the player's input lands before the step; then
+        // each side's agents/driver apply right after their step hook returns.
         var agents = Agents.ToArray();
         var piloted = new HashSet<Entity>();
         foreach (var agent in agents) piloted.Add(agent.Ship);
+        foreach (var drivenShip in _shipDrivers.Keys) piloted.Add(drivenShip);
         foreach (var entity in Entities.ToArray())
             if (!piloted.Contains(entity)) PilotApplier.Apply(entity);
-        foreach (var agent in agents)
+
+        if (agents.Length > 0)
         {
-            agent.Update(deltaTime);
-            PilotApplier.Apply(agent.Ship);
+            var sideOrder = new List<object>();
+            var sideGroups = new Dictionary<object, List<Agent>>();
+            for (var i = 0; i < agents.Length; i++)
+            {
+                var agent = agents[i];
+                var sideKey = SideOf(agent.Ship);
+                if (!sideGroups.TryGetValue(sideKey, out var group))
+                {
+                    sideGroups[sideKey] = group = new List<Agent>();
+                    sideOrder.Add(sideKey);
+                }
+                group.Add(agent);
+            }
+
+            for (var s = 0; s < sideOrder.Count; s++)
+            {
+                var sideKey = sideOrder[s];
+                var group = sideGroups[sideKey];
+                Action stepSide = () =>
+                {
+                    for (var i = 0; i < group.Count; i++)
+                        group[i].Update(deltaTime);
+                };
+                if (SideAgentStepHook != null)
+                    SideAgentStepHook(sideKey, stepSide);
+                else
+                    stepSide();
+
+                for (var i = 0; i < group.Count; i++)
+                    PilotApplier.Apply(group[i].Ship);
+            }
+        }
+
+        if (_sideDrivers.Count > 0)
+        {
+            var drivers = _sideDrivers.ToArray();
+            var driverShips = new Dictionary<IZoneSideDriver, List<Ship>>();
+            foreach (var kv in _shipDrivers)
+            {
+                if (!driverShips.TryGetValue(kv.Value, out var list))
+                    driverShips[kv.Value] = list = new List<Ship>();
+                list.Add(kv.Key);
+            }
+
+            for (var d = 0; d < drivers.Length; d++)
+            {
+                var driver = drivers[d];
+                Action stepDriver = () => driver.Step(deltaTime);
+                if (SideAgentStepHook != null)
+                    SideAgentStepHook(driver.SideKey, stepDriver);
+                else
+                    stepDriver();
+
+                if (driverShips.TryGetValue(driver, out var ships))
+                {
+                    for (var i = 0; i < ships.Count; i++)
+                    {
+                        var ship = ships[i];
+                        if (_entities.Contains(ship))
+                            PilotApplier.Apply(ship);
+                    }
+                }
+            }
         }
 
         var entities = Entities.ToArray();
