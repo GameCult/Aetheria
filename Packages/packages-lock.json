@@ -265,13 +265,13 @@
       "hash": "42dce3611a81adc5c5fac54cadbaa5637d6022d3"
     },
     "org.gamecult.cultlib": {
-      "version": "https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.cultlib#cultlib-unity-v3.0.0",
+      "version": "https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.cultlib#cultlib-unity-v4.0.0",
       "depth": 0,
       "source": "git",
       "dependencies": {
         "org.gamecult.cultmath": "0.5.1"
       },
-      "hash": "7225835d11fd08a3de2a2ef24742fc351b3b08fb"
+      "hash": "e3bb1fe426f5c710a66b69dfd95b91349aec7318"
     },
     "org.gamecult.cultmath": {
       "version": "https://github.com/GameCult/CultLib.git?path=/packages/cultmath/unity/org.gamecult.cultmath#cultmath-unity-v0.5.1",
@@ -279,6 +279,13 @@
       "source": "git",
       "dependencies": {},
       "hash": "f1edfa458dd8e7e107214e9d9884254359475b8c"
+    },
+    "org.gamecult.einherjar": {
+      "version": "https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.3.0",
+      "depth": 0,
+      "source": "git",
+      "dependencies": {},
+      "hash": "57f9d9c04d381ce0d78526dd02a07bc81d2777a8"
     },
     "com.unity.modules.accessibility": {
       "version": "1.0.0",

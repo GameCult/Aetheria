@@ -1,0 +1,17 @@
+{
+    "name": "Aetheria.Thing",
+    "rootNamespace": "Aetheria.Thing",
+    "references": [
+        "GameCult.CultLib",
+        "Unity.InputSystem"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": true,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
