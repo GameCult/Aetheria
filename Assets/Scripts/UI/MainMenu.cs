@@ -154,6 +154,7 @@ public class MainMenu : MonoBehaviour
     // Starts the next screen on an empty panel with a title and its scenario detail pane hidden and empty.
     private void Next(string title)
     {
+        EnsureInitialized();
         _nextMenu.panel.Clear();
         _nextMenu.panel.Title.text = title;
         _nextMenu.detail.Clear();

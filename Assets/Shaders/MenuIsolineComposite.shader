@@ -64,7 +64,8 @@ Shader "UI/MenuIsolineComposite"
 
             half4 frag(v2f IN) : SV_Target
             {
-                float2 uv = TRANSFORM_TEX(IN.screenPos.xy / IN.screenPos.w, _DetailTex);
+                float2 screenUv = IN.screenPos.xy / IN.screenPos.w;
+                float2 uv = TRANSFORM_TEX(screenUv, _DetailTex);
                 half4 col = tex2D(_DetailTex, uv);
                 return pow(max(col, 0.0), _DetailGamma) * _Color;
             }

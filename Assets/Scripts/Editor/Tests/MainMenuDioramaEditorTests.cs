@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -13,6 +14,7 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using UnityEngine.TestTools;
 using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
@@ -209,8 +211,8 @@ public class MainMenuDioramaEditorTests
         }
     }
 
-    [Test]
-    public void MainMenu_SeparateSettingsHubs_AndHomeModeReturns()
+    [UnityTest]
+    public IEnumerator MainMenu_SeparateSettingsHubs_AndHomeModeReturns()
     {
         var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(MainMenuCanvasPrefabPath);
         Assert.IsNotNull(prefab);
@@ -328,6 +330,10 @@ public class MainMenuDioramaEditorTests
             if (instance != null) Object.DestroyImmediate(instance);
             if (ctrlGo != null) Object.DestroyImmediate(ctrlGo);
         }
+
+        // Wait for async ShipModShips.Preload triggered by ActionGameManager.CultCache before the next test opens a scene.
+        while (!ShipModShips.Loading.IsCompleted)
+            yield return null;
     }
 
     [Test]

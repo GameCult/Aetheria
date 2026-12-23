@@ -3106,7 +3106,7 @@ MonoBehaviour:
   ProfitsRisingCamera: {fileID: 1900000114}
   Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
   IsolineExtract: {fileID: 7200000, guid: 31ef7108234b45d4f8639d22197cea27, type: 3}
-  IsolineRender: {fileID: 7200000, guid: 2ee6aee2e7c44b0459623668, type: 3}
+  IsolineRender: {fileID: 7200000, guid: 2ee6aee2e7c44b04596a297e59623668, type: 3}
   IsolineCompositeMaterial: {fileID: 2100000, guid: 71f2c2f2e0bf44a9892d36822eafce10,
     type: 2}
   SunIconMaterial: {fileID: 2100000, guid: 500a9213de99289478677535cace747e, type: 2}

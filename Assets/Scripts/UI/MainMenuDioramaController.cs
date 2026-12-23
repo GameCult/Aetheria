@@ -22,6 +22,7 @@ public sealed class DefaultMenuProgressionSource : IMenuProgressionSource
     public bool HasReachedNibuShip() => false;
 }
 
+[ExecuteAlways]
 public sealed class MainMenuDioramaController : MonoBehaviour
 {
     private const int MinimapLayer = 14;
@@ -140,6 +141,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
     private void Awake()
     {
+        if (!Application.isPlaying) return;
         ApplyModeVisibility(ActiveMode);
         if (WipeOverlay != null)
         {
@@ -151,6 +153,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
     private void OnEnable()
     {
+        if (!Application.isPlaying) return;
         EnsureTerminusBuilt();
         ApplyModeVisibility(ActiveMode);
         if (ActiveMode == MenuDioramaMode.Terminus)
@@ -182,6 +185,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
     private void Update()
     {
+        if (!Application.isPlaying) return;
         float dt = Time.deltaTime;
         _dioramaTime += dt;
 
