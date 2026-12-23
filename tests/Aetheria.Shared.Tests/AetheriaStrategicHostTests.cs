@@ -202,7 +202,6 @@ public sealed class AetheriaStrategicHostTests
                     .ToList();
                 if (landing.Count == 0) continue;
                 if (!world.Ledger.TryGetMarketConfig(pCandidate, njKey, out _)) continue;
-
                 PlaceKey other = places.First(p => p != pCandidate);
                 if (world.GetStationOwner(other) != side0Actor)
                 {
@@ -471,16 +470,25 @@ public sealed class AetheriaStrategicHostTests
             {
                 return new[] { MakeDraft(f, 0, new TradeOrder(seller, TradeSide.Sell, wantComm, 2, 1L), "sell2") };
             }
+            if (f.Tick == 5)
+            {
+                return new[] { MakeDraft(f, 0, new TradeOrder(seller, TradeSide.Sell, wantComm, 2, 1L), "sell-insolv") };
+            }
             return Array.Empty<StrategicOrderDraft>();
         });
+        ActorKey npcActor = w2.GetAllPlaces().Select(w2.GetStationOwner).First(a => a != s0 && a != s1);
         var b1Multi = new ScriptedBrain("multi-s1", f =>
             f.Cell == multiCell && f.Tick == 1
-                ? new[] { MakeDraft(f, 0, new TransferOwnershipOrder(seller, s0, AetheriaNjordrWorld.OfficeKeyFor(s0, multiCell)), "xfer-seller") }
+                ? new[]
+                {
+                    MakeDraft(f, 0, new TransferOwnershipOrder(seller, s0, AetheriaNjordrWorld.OfficeKeyFor(s0, multiCell)), "a-xfer-seller"),
+                    MakeDraft(f, 1, new TransferOwnershipOrder(peerQ2b, npcActor, null), "b-xfer-npc")
+                }
                 : Array.Empty<StrategicOrderDraft>());
         var map2 = BuildOfficeBrainMap(w2, g2, b0Multi, b1Multi);
 
-        d2.Step(map2); // tick 1 -> side1 admits TransferOwnershipOrder(seller -> side0)
-        d2.Step(map2); // tick 2 -> seller flips to side0, OwnershipChanged emitted
+        d2.Step(map2); // tick 1 -> side1 admits TransferOwnershipOrder(seller -> side0, peerQ2b -> npcActor)
+        d2.Step(map2); // tick 2 -> seller flips to side0, peerQ2b flips to npcActor
         d2.Step(map2); // tick 3 -> gate ingests OwnershipChanged & grants seller to side0; side0 emits Buy(wantComm)
         long q2BeforeBuy = w2.Ledger.GetStock(peerQ2b, wantComm);
         d2.Step(map2); // tick 4 -> Buy executes! peerQ1b skipped (empty), peerQ2b fills! side0 emits Sell(wantComm)
@@ -494,6 +502,7 @@ public sealed class AetheriaStrategicHostTests
         Assert.True(w2.Ledger.TryCommit(new LedgerCommit("q1-highbid", new LedgerOp[]
         {
             new IssueStockOp(seller, wantComm, sellerUnits, StockFlowKind.Genesis, "seller-sell-stock"),
+            new IssueFundsOp(multiCell, npcActor, AetheriaNjordrWorld.SolCurrency, 100_000L, FundsFlowKind.Genesis, "npc-float"),
             new ConfigureMarketBandOp(peerQ1b, wantComm, s1, AetheriaNjordrWorld.SolCurrency,
                 90L, PriceSpreadBps.Symmetric(500), new PriceBand(70L, 120L, 20L), "q1-high-bid")
         })).Succeeded);
@@ -502,10 +511,44 @@ public sealed class AetheriaStrategicHostTests
         Assert.True(q1HighQ.BidPrice > q2SellQ.BidPrice);
 
         long s0SolBeforeSell = w2.Ledger.GetBalance(multiCell, s0, AetheriaNjordrWorld.SolCurrency);
-        d2.Step(map2); // tick 5 -> Sell executes! peerQ1b skipped (full Landing), peerQ2b fills!
+        d2.Step(map2); // tick 5 -> Sell executes! peerQ1b skipped (full Landing), peerQ2b fills! side0 emits sell-insolv
         Assert.Equal(2.0, w2.GetSideMetrics(0)["trades_settled"]);
         long s0SolDelta = w2.Ledger.GetBalance(multiCell, s0, AetheriaNjordrWorld.SolCurrency) - s0SolBeforeSell;
         Assert.Equal(2L * q2SellQ.BidPrice, s0SolDelta);
+
+        // Now clear peerQ1b's filler so peerQ1b HAS physical Landing room, BUT drain s1's Sol < BidPrice so peerQ1b is INSOLVENT!
+        foreach (var l in StationWants.Landing(q1Ent, wantRec).Where(l => l.Bays.Count > 0))
+        {
+            foreach (EquippedCargoBay bay in l.Bays)
+            {
+                foreach (ItemInstance item in bay.Cargo.Keys.Where(k => k.Data.Key.Equals(fillerKey)).ToList())
+                {
+                    bay.Remove(item);
+                }
+            }
+        }
+        long q1FillerLedger = w2.Ledger.GetStock(peerQ1b, fillerComm) - w2.CountTotalBayStock(peerQ1b, fillerComm);
+        long s1SolNow = w2.Ledger.GetBalance(multiCell, s1, AetheriaNjordrWorld.SolCurrency);
+        var insolvOps = new List<LedgerOp>();
+        if (q1FillerLedger > 0L)
+        {
+            insolvOps.Add(new ConsumeStockOp(peerQ1b, fillerComm, q1FillerLedger, StockSinkKind.Destruction, "clear-q1-filler"));
+        }
+        if (s1SolNow > 1L)
+        {
+            insolvOps.Add(new SinkFundsOp(multiCell, s1, AetheriaNjordrWorld.SolCurrency, s1SolNow - 1L, FundsSinkKind.Destruction, "drain-s1-sol"));
+        }
+        Assert.True(sellerProd.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(wantRec), Quantity = 2 }));
+        insolvOps.Add(new IssueStockOp(seller, wantComm, 2L, StockFlowKind.Genesis, "seller-insolv-stock"));
+        Assert.True(w2.Ledger.TryCommit(new LedgerCommit("q1-insolvent-prep", insolvOps)).Succeeded);
+        Assert.True(AetheriaNjordrWorld.TryDeliverToLanding(q1Ent, wantData, wantRec, 2, allowUnorderedProductsFallback: false, commit: false) >= 2);
+        Assert.True(w2.Ledger.GetBalance(multiCell, s1, AetheriaNjordrWorld.SolCurrency) < q1HighQ.BidPrice);
+
+        Assert.True(w2.Ledger.TryQuoteBand(peerQ2b, wantComm, out PriceQuote q2InsolvSellQ));
+        long s0SolBeforeInsolvSell = w2.Ledger.GetBalance(multiCell, s0, AetheriaNjordrWorld.SolCurrency);
+        d2.Step(map2); // tick 6 -> sell-insolv executes! peerQ1b skipped (insolvent s1), solvent npcActor peerQ2b fills!
+        Assert.Equal(3.0, w2.GetSideMetrics(0)["trades_settled"]);
+        Assert.Equal(2L * q2InsolvSellQ.BidPrice, w2.Ledger.GetBalance(multiCell, s0, AetheriaNjordrWorld.SolCurrency) - s0SolBeforeInsolvSell);
         Assert.True(w2.Ledger.VerifyConservation());
     }
 
@@ -521,30 +564,38 @@ public sealed class AetheriaStrategicHostTests
         ActorKey side0 = world.GetSideActor(0);
         ActorKey side1 = world.GetSideActor(1);
 
-        // Find a contested place owned by side 0, and a DIFFERENT contested cell for cross-cell rejection test
-        CellKey cellA = world.ContestedCells.First(c => world.GetPlacesInCell(c).Any(p => world.GetStationOwner(p) == side0));
+        // Find a contested place owned by side 0 with >= 1 peer in cellA, and a DIFFERENT contested cell for cross-cell rejection test
+        CellKey cellA = world.ContestedCells.First(c =>
+            world.GetPlacesInCell(c).Any(p => world.GetStationOwner(p) == side0) &&
+            world.GetPlacesInCell(c).Any(p => world.GetStationOwner(p) != side0));
         CellKey cellB = world.ContestedCells.First(c => c != cellA);
         PlaceKey targetPlace = world.GetPlacesInCell(cellA).First(p => world.GetStationOwner(p) == side0);
+        PlaceKey peerInCellA = world.GetPlacesInCell(cellA).First(p => world.GetStationOwner(p) != side0);
         OfficeKey wrongCellOffice = AetheriaNjordrWorld.OfficeKeyFor(side1, cellB);
         OfficeKey rightCellOffice = AetheriaNjordrWorld.OfficeKeyFor(side1, cellA);
         ActorKey unknownActor = new ActorKey(new ImportKey("aetheria.faction", "non-existent-faction"));
 
-        // Find a configured commodity on targetPlace to verify atomic MarketBandConfig.Operator rebind & same-tick TradeOrder owner guard
+        // Find a configured commodity on targetPlace with Landing room so a post-transfer Buy WOULD fill if owner guard failed
         CommodityKey sampleComm = default;
+        CultRecordKey sampleRecKey = default;
+        OrbitalEntity targetEnt = world.GetStationEntity(targetPlace);
         foreach (SimpleCommodityData item in world.Cache.GetAll<SimpleCommodityData>())
         {
-            CommodityKey ck = world.ToNjordrCommodity(world.Cache.RefOf(item).Key);
-            if (world.Ledger.TryGetMarketConfig(targetPlace, ck, out _))
+            CultRecordKey rk = world.Cache.RefOf(item).Key;
+            CommodityKey ck = world.ToNjordrCommodity(rk);
+            if (world.Ledger.TryGetMarketConfig(targetPlace, ck, out _) &&
+                StationWants.Landing(targetEnt, rk).Any(l => l.Bays.Count > 0 && l.Room >= 1))
             {
                 sampleComm = ck;
+                sampleRecKey = rk;
                 break;
             }
         }
         Assert.False(sampleComm.IsEmpty);
 
         // Tick 1: submit cross-cell ReceivingOffice and unknown-actor NewOwner -> must NOT mutate ownership
-        // Tick 2: submit valid TransferOwnershipOrder with ReceivingOffice == null (tests guarded GrantPlace!),
-        //         PLUS duplicate same-tick flip, PLUS same-tick TradeOrder by old owner after transfer!
+        // Tick 2: submit valid TransferOwnershipOrder with ReceivingOffice == null (ordered FIRST via "a-validnull"),
+        //         PLUS duplicate same-tick flip ("b-dupxfer"), PLUS same-tick TradeOrder ("c-postxfertrade") by old owner!
         var side0Brain = new ScriptedBrain("xfer-test", facts =>
         {
             if (facts.Cell != cellA) return Array.Empty<StrategicOrderDraft>();
@@ -560,9 +611,9 @@ public sealed class AetheriaStrategicHostTests
             {
                 return new[]
                 {
-                    MakeDraft(facts, 0, new TransferOwnershipOrder(targetPlace, side1, null), "validnull"),
-                    MakeDraft(facts, 1, new TransferOwnershipOrder(targetPlace, side1, null), "dupxfer"),
-                    MakeDraft(facts, 2, new TradeOrder(targetPlace, TradeSide.Buy, sampleComm, 1, 999999L), "postxfertrade")
+                    MakeDraft(facts, 0, new TransferOwnershipOrder(targetPlace, side1, null), "a-validnull"),
+                    MakeDraft(facts, 1, new TransferOwnershipOrder(targetPlace, side1, null), "b-dupxfer"),
+                    MakeDraft(facts, 2, new TradeOrder(targetPlace, TradeSide.Buy, sampleComm, 1, 999999L), "c-postxfertrade")
                 };
             }
             return Array.Empty<StrategicOrderDraft>();
@@ -572,12 +623,28 @@ public sealed class AetheriaStrategicHostTests
         world = host.World;
         gate = host.Gate;
 
+        // Seed a fillable peer for sampleComm in cellA (Owned by NPC/peerInCellA, NOT side0) so postxfertrade would settle if unguarded!
+        OrbitalEntity peerEntA = world.GetStationEntity(peerInCellA);
+        EquippedCargoBay peerProdA = StationWants.RoleBays(peerEntA, BayRole.Products).FirstOrDefault();
+        if (peerProdA != null && peerProdA.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(sampleRecKey), Quantity = 1 }))
+        {
+            var opsA = new List<LedgerOp> { new IssueStockOp(peerInCellA, sampleComm, 1L, StockFlowKind.Genesis, "peer-a-stock") };
+            if (!world.Ledger.TryGetMarketConfig(peerInCellA, sampleComm, out _))
+            {
+                opsA.Add(new ConfigureMarketBandOp(peerInCellA, sampleComm, world.GetStationOwner(peerInCellA),
+                    AetheriaNjordrWorld.SolCurrency, 50L, PriceSpreadBps.Symmetric(500), new PriceBand(20L, 100L, 20L), "peer-a-cfg"));
+            }
+            Assert.True(world.Ledger.TryCommit(new LedgerCommit("peer-a-prep", opsA)).Succeeded);
+        }
+        Assert.True(world.CountProductsStock(peerInCellA, sampleComm) >= 1);
+
         host.Step(RegionClock.Span, null); // Tick 1: emits crosscell & unknown
         host.Step(RegionClock.Span, null); // Tick 2: executes crosscell & unknown -> must NOT flip!
         Assert.Equal(side0, world.GetStationOwner(targetPlace));
         Assert.Equal(world.Cache.RefOf(world.GetStationEntity(targetPlace).Faction).Key, world.Cache.RefOf(world.Galaxy.Factions[0]).Key);
 
-        host.Step(RegionClock.Span, null); // Tick 3: executes validnull (flips owner, emits OwnershipChanged), skips dupxfer & postxfertrade!
+        host.DrainSystemEvents();
+        host.Step(RegionClock.Span, null); // Tick 3: executes a-validnull (flips owner, emits OwnershipChanged), skips b-dupxfer & c-postxfertrade!
         Assert.Equal(side1, world.GetStationOwner(targetPlace));
         Assert.Equal(world.Cache.RefOf(world.GetStationEntity(targetPlace).Faction).Key, world.Cache.RefOf(world.Galaxy.Factions[1]).Key);
         Assert.True(world.Ledger.TryGetMarketConfig(targetPlace, sampleComm, out MarketBandConfig reboundCfg));
@@ -585,13 +652,28 @@ public sealed class AetheriaStrategicHostTests
         Assert.Equal(0.0, world.GetSideMetrics(0)["trades_settled"]);
 
         // Tick 4: gate ingests OwnershipChangedRecord -> AssignToUniqueAcceptingOffice returns null (multiple offices for side1),
-        //         and AetheriaStrategicHost runs guarded gate.GrantPlace(rightCellOffice, targetPlace)!
+        //         and AetheriaStrategicHost runs guarded gate.GrantPlace(rightCellOffice, targetPlace) and emits evt.v1 kind=1!
         host.Step(RegionClock.Span, null);
         Assert.True(gate.TryGetPlaceOwner(targetPlace, out ActorKey gateOwner));
         Assert.Equal(side1, gateOwner);
         Assert.Contains(targetPlace, gate.GetDelegatedPlaces(rightCellOffice));
         Assert.DoesNotContain(targetPlace, gate.GetDelegatedPlaces(AetheriaNjordrWorld.OfficeKeyFor(side0, cellA)));
         Assert.Equal(1.0, world.GetSideMetrics(1)["transfers_applied"]);
+
+        IReadOnlyList<RecordedSystemEvent> xferEvents = host.DrainSystemEvents();
+        RecordedSystemEvent xferEvt = Assert.Single(xferEvents, ev => ev.EventKind == RecordedSystemEventKind.HostDiagnostic);
+        using (var ms = new MemoryStream(xferEvt.Payload))
+        using (var reader = new BinaryReader(ms, new UTF8Encoding(false), leaveOpen: true))
+        {
+            Assert.Equal(AetheriaStrategicHost.EvtWireTag, reader.ReadString());
+            Assert.Equal((byte)1, reader.ReadByte());
+            Assert.Equal(targetPlace.ToString(), reader.ReadString());
+            Assert.Equal(side0.ToString(), reader.ReadString());
+            Assert.Equal(side1.ToString(), reader.ReadString());
+            Assert.Contains("a-validnull", reader.ReadString());
+            Assert.Equal(string.Empty, reader.ReadString()); // nullable assignedOffice encoded as ""
+            Assert.Equal(ms.Length, ms.Position);
+        }
     }
 
     [Fact]
@@ -610,70 +692,17 @@ public sealed class AetheriaStrategicHostTests
 
         var ckNoEscrow = new CommitmentKey(side0, "ob-noescrow", 0);
         var ckEscrow = new CommitmentKey(side0, "ob-escrow", 0);
+        var ckRaceDefault = new CommitmentKey(side0, "ob-racedefault", 0);
 
-        var brain = new ScriptedBrain("contract", facts =>
-        {
-            if (facts.Cell != cellA) return Array.Empty<StrategicOrderDraft>();
-
-            if (facts.Tick == 1)
-            {
-                return new[]
-                {
-                    new StrategicOrderDraft(
-                        new OrderId(officeA, "post1", 0),
-                        ckNoEscrow,
-                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.CancelOrDefault, null, null, 0L, 0L, null)),
-                    new StrategicOrderDraft(
-                        new OrderId(officeA, "post2", 0),
-                        ckEscrow,
-                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.SettleFromEscrow, null, null, 0L, 100L, cellA))
-                };
-            }
-            if (facts.Tick == 3)
-            {
-                // Settle ckNoEscrow (escrow-free -> succeeds without SettleEscrowOp),
-                // and try settling ckEscrow with PaidAmount>0 & SettledBy==null -> fails with missing-party-actor!
-                return new[]
-                {
-                    new StrategicOrderDraft(
-                        new OrderId(officeA, "settle1", 0),
-                        ckNoEscrow,
-                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, side1, 0L, "done")),
-                    new StrategicOrderDraft(
-                        new OrderId(officeA, "settle2-bad", 0),
-                        ckEscrow,
-                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, null, 50L, "badparty"))
-                };
-            }
-            if (facts.Tick == 5)
-            {
-                // Retry ckEscrow with valid SettledBy -> settles via SettleEscrowOp!
-                return new[]
-                {
-                    new StrategicOrderDraft(
-                        new OrderId(officeA, "settle2-ok", 0),
-                        ckEscrow,
-                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, side1, 80L, "settled"))
-                };
-            }
-            return Array.Empty<StrategicOrderDraft>();
-        });
-
-        host.InitializeForFixture(CreateFixture(2, seed: 1), new IStrategicBrain[] { brain, PassiveBaselineBrain.Instance });
-        world = host.World;
-        LocalAuthorityGate gate = host.Gate;
-
-        // Tick 1: posts obligations
-        // Tick 2: executes PostObligationOrders (locks escrow for ckEscrow; ckNoEscrow has no escrow and is discharged by DrainFulfilledObligations?
-        // Wait: on Tick 2, ckNoEscrow has Quantity=0 and no escrow, so DrainFulfilledObligations would discharge ckNoEscrow if we don't keep it open,
-        // OR if we test ckNoEscrow with Quantity=999999 so DrainFulfilledObligations does NOT auto-discharge it before Tick 3!)
-        // Let's re-run with Commodity != null and Quantity = 999999 on ckNoEscrow so it stays open for ContractSettlementOrder on Tick 3!
         CommodityKey anyComm = default;
+        CultRecordKey anyRecKey = default;
         foreach (SimpleCommodityData item in world.Cache.GetAll<SimpleCommodityData>())
         {
-            CommodityKey ck = world.ToNjordrCommodity(world.Cache.RefOf(item).Key);
-            if (world.Ledger.TryGetMarketConfig(placeA, ck, out _)) { anyComm = ck; break; }
+            CultRecordKey rk = world.Cache.RefOf(item).Key;
+            CommodityKey ck = world.ToNjordrCommodity(rk);
+            if (world.Ledger.TryGetMarketConfig(placeA, ck, out _)) { anyComm = ck; anyRecKey = rk; break; }
         }
+        Assert.False(anyComm.IsEmpty);
 
         var brain2 = new ScriptedBrain("contract2", facts =>
         {
@@ -689,7 +718,11 @@ public sealed class AetheriaStrategicHostTests
                     new StrategicOrderDraft(
                         new OrderId(officeA, "post2", 0),
                         ckEscrow,
-                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.SettleFromEscrow, null, anyComm, 999_999L, 100L, cellA))
+                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.SettleFromEscrow, null, anyComm, 1L, 100L, cellA)),
+                    new StrategicOrderDraft(
+                        new OrderId(officeA, "post3", 0),
+                        ckRaceDefault,
+                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.CancelOrDefault, null, anyComm, 999_999L, 0L, null))
                 };
             }
             if (facts.Tick == 3)
@@ -703,10 +736,25 @@ public sealed class AetheriaStrategicHostTests
                     new StrategicOrderDraft(
                         new OrderId(officeA, "settle2-bad", 0),
                         ckEscrow,
-                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, null, 50L, "badparty"))
+                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, null, 50L, "badparty")),
+                    new StrategicOrderDraft(
+                        new OrderId(officeA, "settle3-default", 0),
+                        ckRaceDefault,
+                        new ContractSettlementOrder(placeA, CommitmentStatus.Defaulted, side1, 0L, "defaulted"))
                 };
             }
-            if (facts.Tick == 5)
+            if (facts.Tick == 4)
+            {
+                // PaidAmount > escrow.Amount (150 > 100) must fail without releasing escrow!
+                return new[]
+                {
+                    new StrategicOrderDraft(
+                        new OrderId(officeA, "settle2-overpay", 0),
+                        ckEscrow,
+                        new ContractSettlementOrder(placeA, CommitmentStatus.Discharged, side1, 150L, "overpay"))
+                };
+            }
+            if (facts.Tick == 6)
             {
                 return new[]
                 {
@@ -721,32 +769,119 @@ public sealed class AetheriaStrategicHostTests
 
         host.InitializeForFixture(CreateFixture(2, seed: 1), new IStrategicBrain[] { brain2, PassiveBaselineBrain.Instance });
         world = host.World;
-        gate = host.Gate;
+        LocalAuthorityGate gate = host.Gate;
 
+        long side0SolStart = world.Ledger.GetBalance(cellA, side0, AetheriaNjordrWorld.SolCurrency);
         long side1SolStart = world.Ledger.GetBalance(cellA, side1, AetheriaNjordrWorld.SolCurrency);
 
         host.Step(RegionClock.Span, null); // tick 1: PostObligations emitted
-        host.Step(RegionClock.Span, null); // tick 2: PostObligations executed -> escrow locked for ckEscrow
+        host.Step(RegionClock.Span, null); // tick 2: PostObligations executed -> escrow locked for ckEscrow (side0 - 100)
         Assert.True(world.Ledger.TryGetEscrow(ckEscrow, out EscrowHold locked) && locked.Amount == 100L);
+        Assert.Equal(side0SolStart - 100L, world.Ledger.GetBalance(cellA, side0, AetheriaNjordrWorld.SolCurrency));
         Assert.True(gate.TryGetCommitment(ckNoEscrow, out CommitmentRecord rec1) && rec1.Status == CommitmentStatus.Active);
         Assert.True(gate.TryGetCommitment(ckEscrow, out CommitmentRecord rec2) && rec2.Status == CommitmentStatus.Active);
+        Assert.True(gate.TryGetCommitment(ckRaceDefault, out CommitmentRecord rec3) && rec3.Status == CommitmentStatus.Active);
 
-        host.Step(RegionClock.Span, null); // tick 3: ContractSettlements emitted
-        host.Step(RegionClock.Span, null); // tick 4: settle1 & settle2-bad executed -> receipts emitted; DrainFulfilledObligations skips both!
-        // Still escrow locked because settle2-bad failed!
+        // Make ckEscrow stock >= Quantity (1) AND test DrainFulfilledObligations does NOT discharge escrowed ckEscrow,
+        // AND test same-tick ContractSettlementOrder(Defaulted) on ckRaceDefault is NOT preempted when stock >= Quantity!
+        EquippedCargoBay placeAProd = StationWants.RoleBays(world.GetStationEntity(placeA), BayRole.Products).FirstOrDefault()
+            ?? world.GetStationEntity(placeA).CargoBays[0];
+        Assert.True(placeAProd.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(anyRecKey), Quantity = 1 }));
+        Assert.True(world.Ledger.TryCommit(new LedgerCommit("contract-stock", new LedgerOp[]
+        {
+            new IssueStockOp(placeA, anyComm, 1L, StockFlowKind.Genesis, "contract-stock")
+        })).Succeeded);
+        // Also ensure ckRaceDefault's Quantity (via fresh world test below) is tested against stock >= Quantity directly!
+
+        host.Step(RegionClock.Span, null); // tick 3: settle1, settle2-bad, settle3-default admitted
+        host.Step(RegionClock.Span, null); // tick 4: settle1, settle2-bad, settle3-default executed; settle2-overpay admitted
         Assert.True(world.Ledger.TryGetEscrow(ckEscrow, out _));
 
-        host.Step(RegionClock.Span, null); // tick 5: gate ingests tick 4 receipts (ckNoEscrow -> Discharged, ckEscrow stays Active); settle2-ok emitted
+        host.Step(RegionClock.Span, null); // tick 5: gate ingests tick 4 receipts -> ckNoEscrow Discharged, ckRaceDefault Defaulted, ckEscrow Active!
         Assert.True(gate.TryGetCommitment(ckNoEscrow, out CommitmentRecord rec1After) && rec1After.Status == CommitmentStatus.Discharged);
+        Assert.True(gate.TryGetCommitment(ckRaceDefault, out CommitmentRecord rec3After) && rec3After.Status == CommitmentStatus.Defaulted);
         Assert.True(gate.TryGetCommitment(ckEscrow, out CommitmentRecord rec2After) && rec2After.Status == CommitmentStatus.Active);
+        Assert.True(world.Ledger.TryGetEscrow(ckEscrow, out _)); // overpay failed, escrow still locked!
 
-        host.Step(RegionClock.Span, null); // tick 6: settle2-ok executed -> SettleEscrowOp pays 80 to side1, refunds 20 to side0
+        host.Step(RegionClock.Span, null); // tick 6: settle2-ok admitted
+        host.Step(RegionClock.Span, null); // tick 7: settle2-ok executed -> SettleEscrowOp pays 80 to side1, refunds 20 to side0!
         Assert.False(world.Ledger.TryGetEscrow(ckEscrow, out _));
         Assert.Equal(side1SolStart + 80L, world.Ledger.GetBalance(cellA, side1, AetheriaNjordrWorld.SolCurrency));
+        Assert.Equal(side0SolStart - 80L, world.Ledger.GetBalance(cellA, side0, AetheriaNjordrWorld.SolCurrency));
 
-        host.Step(RegionClock.Span, null); // tick 7: gate ingests receipt -> ckEscrow Discharged!
+        host.Step(RegionClock.Span, null); // tick 8: gate ingests receipt -> ckEscrow Discharged!
         Assert.True(gate.TryGetCommitment(ckEscrow, out CommitmentRecord rec2Final) && rec2Final.Status == CommitmentStatus.Discharged);
         Assert.True(world.Ledger.VerifyConservation());
+
+        // Regression test for cut-n3a.s1.drain-preempts-admitted-settlement:
+        // Escrow-free obligation with Quantity=1; stock reaches 1 on tick 3 when ContractSettlementOrder(Defaulted) is admitted.
+        // DrainFulfilledObligations MUST skip it so tick 4 executes Defaulted (NOT preempted to Discharged on tick 3)!
+        var ckPreempt = new CommitmentKey(side0, "ob-nopreempt", 0);
+        var raceBrain = new ScriptedBrain("race-default", facts =>
+        {
+            if (facts.Cell != cellA) return Array.Empty<StrategicOrderDraft>();
+            if (facts.Tick == 1)
+            {
+                return new[]
+                {
+                    new StrategicOrderDraft(
+                        new OrderId(officeA, "race-post", 0),
+                        ckPreempt,
+                        new PostObligationOrder(placeA, CommitmentKind.Obligation, side1, new FictionalMinutes(50), null, DormancyPolicy.CancelOrDefault, null, anyComm, 1L, 0L, null))
+                };
+            }
+            if (facts.Tick == 3)
+            {
+                return new[]
+                {
+                    new StrategicOrderDraft(
+                        new OrderId(officeA, "race-settle", 0),
+                        ckPreempt,
+                        new ContractSettlementOrder(placeA, CommitmentStatus.Defaulted, side1, 0L, "late"))
+                };
+            }
+            return Array.Empty<StrategicOrderDraft>();
+        });
+        host.InitializeForFixture(CreateFixture(2, seed: 1), new IStrategicBrain[] { raceBrain, PassiveBaselineBrain.Instance });
+        world = host.World;
+        gate = host.Gate;
+
+        // Ensure placeA starts with 0 of anyComm so tick 2 does not drain ckPreempt
+        OrbitalEntity raceEnt = world.GetStationEntity(placeA);
+        foreach (EquippedCargoBay bay in raceEnt.CargoBays)
+        {
+            foreach (ItemInstance item in bay.Cargo.Keys.Where(k => k.Data.Key.Equals(anyRecKey)).ToList())
+            {
+                bay.Remove(item);
+            }
+        }
+        long raceClear = world.Ledger.GetStock(placeA, anyComm) - world.CountTotalBayStock(placeA, anyComm);
+        if (raceClear > 0L)
+        {
+            Assert.True(world.Ledger.TryCommit(new LedgerCommit("race-clear", new LedgerOp[]
+            {
+                new ConsumeStockOp(placeA, anyComm, raceClear, StockSinkKind.Destruction, "clear")
+            })).Succeeded);
+        }
+
+        host.Step(RegionClock.Span, null); // tick 1: post emitted
+        host.Step(RegionClock.Span, null); // tick 2: post executed, stock=0 -> stays Active
+        Assert.True(gate.TryGetCommitment(ckPreempt, out CommitmentRecord rT2) && rT2.Status == CommitmentStatus.Active);
+
+        // Bring stock >= 1 before tick 3 so DrainFulfilledObligations WOULD discharge if not skipped for admitted ContractSettlementOrder!
+        EquippedCargoBay raceProd = StationWants.RoleBays(raceEnt, BayRole.Products).FirstOrDefault() ?? raceEnt.CargoBays[0];
+        Assert.True(raceProd.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(anyRecKey), Quantity = 1 }));
+        Assert.True(world.Ledger.TryCommit(new LedgerCommit("race-arrive", new LedgerOp[]
+        {
+            new IssueStockOp(placeA, anyComm, 1L, StockFlowKind.Genesis, "arrive")
+        })).Succeeded);
+
+        host.Step(RegionClock.Span, null); // tick 3: ContractSettlementOrder(Defaulted) admitted -> MUST stay Active!
+        Assert.True(gate.TryGetCommitment(ckPreempt, out CommitmentRecord rT3) && rT3.Status == CommitmentStatus.Active);
+
+        host.Step(RegionClock.Span, null); // tick 4: Defaulted executed, receipt emitted
+        host.Step(RegionClock.Span, null); // tick 5: gate ingests receipt -> Defaulted!
+        Assert.True(gate.TryGetCommitment(ckPreempt, out CommitmentRecord rT5) && rT5.Status == CommitmentStatus.Defaulted);
     }
 
     [Fact]
@@ -912,13 +1047,74 @@ public sealed class AetheriaStrategicHostTests
             Assert.Equal(0.0, m["domination_win"]);
         }
 
-        // Verify tie-rank sharing when two sides have equal scores
-        var tieHost = host;
-        if (Math.Abs(result.SideResults[0].Metrics["economic_power_score"] - result.SideResults[1].Metrics["economic_power_score"]) < 1e-12)
+        // Non-tie placements verified strictly (no dead conditional)
+        Assert.NotEqual(result.SideResults[0].Metrics["economic_power_score"], result.SideResults[1].Metrics["economic_power_score"]);
+        Assert.Equal(1, result.SideResults[0].Metrics["economic_power_score"] > result.SideResults[1].Metrics["economic_power_score"] ? result.SideResults[0].Rank : result.SideResults[1].Rank);
+        Assert.Equal(2, result.SideResults[0].Metrics["economic_power_score"] > result.SideResults[1].Metrics["economic_power_score"] ? result.SideResults[1].Rank : result.SideResults[0].Rank);
+    }
+
+    [Fact]
+    public void StrategicHost_GetPlacements_TieSharesRank()
+    {
+        // On DemoTerminus seed 1 with 4 sides, sides 2 and 3 start with welfare_ratio=1.0 and industrial_output=0.
+        // Transferring side 2's stations to side 0 and side 3's stations to side 1 and sinking sides 2/3 treasuries
+        // yields exact equal score=300.0 for sides 2 and 3 without triggering domination, proving competition tie-rank sharing.
+        VerseConfig tieCfg = CreateShortConfig(sideCount: 4, maxTicks: 5);
+        using var tieHost = new AetheriaStrategicHost(Root, tieCfg);
+        var initBrains = new IStrategicBrain[]
         {
-            Assert.Equal(1, result.SideResults[0].Rank);
-            Assert.Equal(1, result.SideResults[1].Rank);
+            PassiveBaselineBrain.Instance,
+            PassiveBaselineBrain.Instance,
+            PassiveBaselineBrain.Instance,
+            PassiveBaselineBrain.Instance
+        };
+        tieHost.InitializeForFixture(CreateFixture(4, seed: 1), initBrains);
+        AetheriaNjordrWorld tieWorld = tieHost.World;
+        ActorKey ts0 = tieWorld.GetSideActor(0);
+        ActorKey ts1 = tieWorld.GetSideActor(1);
+        ActorKey ts2 = tieWorld.GetSideActor(2);
+        ActorKey ts3 = tieWorld.GetSideActor(3);
+        var s2Places = tieWorld.GetAllPlaces().Where(p => tieWorld.GetStationOwner(p) == ts2).ToList();
+        var s3Places = tieWorld.GetAllPlaces().Where(p => tieWorld.GetStationOwner(p) == ts3).ToList();
+
+        var tieB2 = new ScriptedBrain("tie2", f =>
+        {
+            if (f.Tick != 1) return Array.Empty<StrategicOrderDraft>();
+            var mine = s2Places.Where(p => tieWorld.GetPlaceCell(p) == f.Cell).ToList();
+            return mine.Select((p, idx) => MakeDraft(f, (uint)idx, new TransferOwnershipOrder(p, ts0, null), "tie-s2")).ToArray();
+        });
+        var tieB3 = new ScriptedBrain("tie3", f =>
+        {
+            if (f.Tick != 1) return Array.Empty<StrategicOrderDraft>();
+            var mine = s3Places.Where(p => tieWorld.GetPlaceCell(p) == f.Cell).ToList();
+            return mine.Select((p, idx) => MakeDraft(f, (uint)idx, new TransferOwnershipOrder(p, ts1, null), "tie-s3")).ToArray();
+        });
+        tieHost.InitializeForFixture(
+            CreateFixture(4, seed: 1),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance, tieB2, tieB3 });
+        tieWorld = tieHost.World;
+        tieHost.Step(RegionClock.Span, null); // tick 1: emit transfers (both sides 2 & 3 have welfare=1.0, ind=0)
+        tieHost.Step(RegionClock.Span, null); // tick 2: execute transfers (both sides 2 & 3 now own 0 stations)
+        Assert.False(tieHost.IsCompleted);
+
+        var eqOps = new List<LedgerOp>();
+        foreach (CellKey c in tieWorld.AllCells)
+        {
+            long b2 = tieWorld.Ledger.GetBalance(c, ts2, AetheriaNjordrWorld.SolCurrency);
+            long b3 = tieWorld.Ledger.GetBalance(c, ts3, AetheriaNjordrWorld.SolCurrency);
+            if (b2 > 0L) eqOps.Add(new SinkFundsOp(c, ts2, AetheriaNjordrWorld.SolCurrency, b2, FundsSinkKind.Destruction, "eq2"));
+            if (b3 > 0L) eqOps.Add(new SinkFundsOp(c, ts3, AetheriaNjordrWorld.SolCurrency, b3, FundsSinkKind.Destruction, "eq3"));
         }
+        Assert.True(tieWorld.Ledger.TryCommit(new LedgerCommit("tie-eq", eqOps)).Succeeded);
+
+        double score2 = tieWorld.GetSideMetrics(2)["economic_power_score"];
+        double score3 = tieWorld.GetSideMetrics(3)["economic_power_score"];
+        Assert.Equal(300.0, score2, precision: 12);
+        Assert.Equal(300.0, score3, precision: 12);
+
+        IReadOnlyList<int> placements = tieHost.GetPlacements();
+        Assert.Equal(3, placements[2]);
+        Assert.Equal(3, placements[3]);
     }
 
     [Fact]
@@ -1109,7 +1305,16 @@ public sealed class AetheriaStrategicHostTests
 
         host.OnSideForfeited(0);
         IReadOnlyList<RecordedSystemEvent> events = host.DrainSystemEvents();
-        Assert.Contains(events, ev => ev.EventKind == RecordedSystemEventKind.SideForfeited);
+        RecordedSystemEvent forfeitEvt = Assert.Single(events, ev => ev.EventKind == RecordedSystemEventKind.SideForfeited);
+        using (var ms = new MemoryStream(forfeitEvt.Payload))
+        using (var reader = new BinaryReader(ms, new UTF8Encoding(false), leaveOpen: true))
+        {
+            Assert.Equal(AetheriaStrategicHost.EvtWireTag, reader.ReadString());
+            Assert.Equal((byte)3, reader.ReadByte());
+            Assert.Equal(0, reader.ReadInt32());
+            Assert.Equal(2L, reader.ReadInt64());
+            Assert.Equal(ms.Length, ms.Position);
+        }
 
         int side0CallsBeforeTick3 = side0Calls;
         host.Step(RegionClock.Span, meter);
@@ -1212,6 +1417,126 @@ public sealed class AetheriaStrategicHostTests
 
         // Cell A observations must remain bit-identical despite perturbation in Cell B!
         Assert.Equal(obsA[cellA], obsB[cellA]);
+    }
+
+    [Fact]
+    public void StrategicWorld_OptionalGateFlow_PreservesBayLedgerParity_AndSolBudget()
+    {
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 6);
+        using var host = new AetheriaStrategicHost(Root, cfg, new AetheriaGateConfig(enabled: true, maxUnitsPerTick: 500L));
+        host.InitializeForFixture(
+            CreateFixture(2, seed: 1),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+
+        AetheriaNjordrWorld world = host.World;
+        IReadOnlyList<PlaceKey> places = world.GetAllPlaces();
+        double treasuryBefore = world.GetSideMetrics(0)["treasury"] + world.GetSideMetrics(1)["treasury"];
+
+        for (int t = 1; t <= 6; t++)
+        {
+            host.Step(RegionClock.Span, null);
+            Assert.True(world.Ledger.VerifyConservation());
+            foreach (PlaceKey place in places)
+            {
+                foreach (SimpleCommodityData item in world.Cache.GetAll<SimpleCommodityData>())
+                {
+                    CommodityKey njKey = world.ToNjordrCommodity(world.Cache.RefOf(item).Key);
+                    Assert.Equal(world.CountTotalBayStock(place, njKey), world.Ledger.GetStock(place, njKey));
+                }
+            }
+        }
+
+        double treasuryAfter = world.GetSideMetrics(0)["treasury"] + world.GetSideMetrics(1)["treasury"];
+        Assert.True(treasuryAfter < treasuryBefore, "Expected enabled gate flow to spend Sol importing under-target commodities.");
+    }
+
+    [Fact]
+    public void StrategicWorld_TryDeliverToLanding_MultiBayFragmentedFill_AndExactRollback()
+    {
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 5);
+        using var host = new AetheriaStrategicHost(Root, cfg);
+        host.InitializeForFixture(
+            CreateFixture(2, seed: 1),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+        AetheriaNjordrWorld world = host.World;
+
+        OrbitalEntity targetStation = null;
+        CultRecordKey targetRecKey = default;
+        SimpleCommodityData targetData = null;
+        IReadOnlyList<EquippedCargoBay> twoBays = null;
+
+        foreach (PlaceKey place in world.GetAllPlaces())
+        {
+            OrbitalEntity ent = world.GetStationEntity(place);
+            foreach (CultRecordKey k in StationWants.Of(ent))
+            {
+                SimpleCommodityData sc = world.Cache.Get<SimpleCommodityData>(k);
+                if (sc == null || sc.MaxStack < 5) continue;
+                var match = StationWants.Landing(ent, k).FirstOrDefault(l => l.Bays.Count >= 2 && l.Room >= sc.MaxStack * 2);
+                if (match.Bays != null)
+                {
+                    targetStation = ent;
+                    targetRecKey = k;
+                    targetData = sc;
+                    twoBays = match.Bays;
+                    break;
+                }
+            }
+            if (targetStation != null) break;
+        }
+
+        Assert.NotNull(targetStation);
+        Assert.NotNull(twoBays);
+
+        EquippedCargoBay bay0 = twoBays[0];
+        EquippedCargoBay bay1 = twoBays[1];
+        for (int b = 0; b < twoBays.Count; b++)
+        {
+            foreach (ItemInstance existing in twoBays[b].Cargo.Keys.ToList())
+            {
+                twoBays[b].Remove(existing);
+            }
+        }
+
+        SimpleCommodityData fillerData = world.Cache.GetAll<SimpleCommodityData>()
+            .First(d => !world.Cache.RefOf(d).Key.Equals(targetRecKey));
+        CultRecordKey fillerKey = world.Cache.RefOf(fillerData).Key;
+
+        // Fragmented multi-bay layout: bay0Free=2, bay1Free=3, all remaining cells across bays filled -> req=5 must fill 5!
+        var stack0 = new SimpleCommodity { Data = new CultRecordRef<ItemData>(targetRecKey), Quantity = targetData.MaxStack - 2 };
+        var stack1 = new SimpleCommodity { Data = new CultRecordRef<ItemData>(targetRecKey), Quantity = targetData.MaxStack - 3 };
+        Assert.True(bay0.TryStore(stack0));
+        Assert.True(bay1.TryStore(stack1));
+        var origin0 = bay0.Cargo[stack0];
+        var origin1 = bay1.Cargo[stack1];
+
+        for (int b = 0; b < twoBays.Count; b++)
+        {
+            while (twoBays[b].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(fillerKey), Quantity = 1 })) { }
+        }
+
+        float m0 = bay0.Mass;
+        float t0 = bay0.ThermalMass;
+        float m1 = bay1.Mass;
+        float t1 = bay1.ThermalMass;
+
+        int fit = AetheriaNjordrWorld.TryDeliverToLanding(
+            targetStation, targetData, targetRecKey, 5, allowUnorderedProductsFallback: false, commit: false);
+        Assert.Equal(5, fit);
+        Assert.Equal(targetData.MaxStack - 2, stack0.Quantity);
+        Assert.Equal(targetData.MaxStack - 3, stack1.Quantity);
+        Assert.Equal(origin0, bay0.Cargo[stack0]);
+        Assert.Equal(origin1, bay1.Cargo[stack1]);
+        Assert.Equal(m0, bay0.Mass);
+        Assert.Equal(t0, bay0.ThermalMass);
+        Assert.Equal(m1, bay1.Mass);
+        Assert.Equal(t1, bay1.ThermalMass);
+
+        int committed = AetheriaNjordrWorld.TryDeliverToLanding(
+            targetStation, targetData, targetRecKey, 5, allowUnorderedProductsFallback: false, commit: true);
+        Assert.Equal(5, committed);
+        Assert.Equal(targetData.MaxStack, stack0.Quantity);
+        Assert.Equal(targetData.MaxStack, stack1.Quantity);
     }
 
     private static Dictionary<OfficeKey, IStrategicBrain> BuildOfficeBrainMap(
