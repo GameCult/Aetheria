@@ -27,9 +27,37 @@ public sealed class AetheriaGateConfig
     public static readonly AetheriaGateConfig Closed = new AetheriaGateConfig(false, 0L);
 }
 
+public readonly struct OrderExecutionRejection
+{
+    public OrderId OrderId { get; }
+    public OrderKind OrderKind { get; }
+    public PlaceKey PlaceKey { get; }
+    public StationCommandRefusal Refusal { get; }
+    public string Detail { get; }
+
+    public OrderExecutionRejection(
+        OrderId orderId,
+        OrderKind orderKind,
+        PlaceKey placeKey,
+        StationCommandRefusal refusal,
+        string detail)
+    {
+        OrderId = orderId;
+        OrderKind = orderKind;
+        PlaceKey = placeKey;
+        Refusal = refusal;
+        Detail = detail ?? string.Empty;
+    }
+}
+
 public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 {
+    public const string ItemSchema = "aetheria.item";
+    public const string RecipeSchema = "aetheria.recipe";
     public static readonly ImportKey SolCurrency = new ImportKey("aetheria.currency", "sol");
+
+    public static ImportKey ToItemImportKey(CultRecordKey recordKey) => new ImportKey(ItemSchema, recordKey.Value);
+    public static ImportKey ToRecipeImportKey(CultRecordKey recordKey) => new ImportKey(RecipeSchema, recordKey.Value);
 
     private const long InitialCreditsPerCell = 100_000L;
     private const int DefaultSpreadBps = 500;
@@ -116,6 +144,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private readonly SortedDictionary<PlaceKey, CellKey> _placeCells = new SortedDictionary<PlaceKey, CellKey>();
     private readonly SortedDictionary<PlaceKey, OrbitalEntity> _stationEntities = new SortedDictionary<PlaceKey, OrbitalEntity>();
+    private readonly Dictionary<PlaceKey, Zone> _stationZones = new Dictionary<PlaceKey, Zone>();
     private readonly SortedDictionary<PlaceKey, ActorKey> _stationOwners = new SortedDictionary<PlaceKey, ActorKey>();
     private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
     private readonly List<CellKey> _allCells = new List<CellKey>();
@@ -136,6 +165,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly long[] _transfersAppliedBySide;
     private readonly SortedDictionary<OrderKind, long> _unwiredOrderCounts = new SortedDictionary<OrderKind, long>();
 
+    private readonly int? _activeZoneIndex;
+    private readonly IReadOnlyDictionary<CultRecordKey, BuildBill> _fallbackBuildBills;
+    private readonly Dictionary<PlaceKey, long> _lastSyncedCargoRevision = new Dictionary<PlaceKey, long>();
+    private readonly Dictionary<PlaceCommodityKey, PriceQuote> _lastPublishedQuotes = new Dictionary<PlaceCommodityKey, PriceQuote>();
+    private readonly List<OrderExecutionRejection> _lastTickRejections = new List<OrderExecutionRejection>();
+    private long _reactiveSyncSeq;
+
     private readonly SortedDictionary<CommitmentKey, TrackedObligation> _openObligations =
         new SortedDictionary<CommitmentKey, TrackedObligation>();
     private readonly SortedSet<CommitmentKey> _pendingContractSettlements = new SortedSet<CommitmentKey>();
@@ -151,12 +187,32 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     public Galaxy Galaxy => _galaxy;
     public int SideCount => _sideCount;
     public long TickCount => _tickCount;
+    public int? ActiveZoneIndex => _activeZoneIndex;
     public int ContestedZoneCount => _contestedCells.Count;
     public IReadOnlyList<CellKey> ContestedCells => _contestedCells;
     public IReadOnlyDictionary<OrderKind, long> UnwiredOrderCounts => _unwiredOrderCounts;
+    public IReadOnlyList<OrderExecutionRejection> LastTickRejections => _lastTickRejections;
+    public event Action<PlaceKey, CommodityKey, PriceQuote> PriceQuoteChanged;
     internal CultCache Cache => _cache;
+    internal ItemManager Items => _items;
     internal IReadOnlyList<CellKey> AllCells => _allCells;
     internal OrbitalEntity GetStationEntity(PlaceKey place) => _stationEntities[place];
+
+    public bool IsStationLive(PlaceKey place)
+    {
+        return _stationEntities.TryGetValue(place, out OrbitalEntity station) &&
+               _stationZones.TryGetValue(place, out Zone zone) &&
+               station != null &&
+               zone != null &&
+               zone.Entities.Contains(station) &&
+               station.Hull != null &&
+               !station.Hull.IsDestroyed;
+    }
+
+    public bool TryQuotePrice(PlaceKey place, CommodityKey commodity, out PriceQuote quote)
+    {
+        return _ledger.TryQuoteBand(place, commodity, out quote);
+    }
 
     public AetheriaNjordrWorld(
         string root,
@@ -167,12 +223,21 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         AuthoredSettings authored = null,
         string startingHull = null,
         NjordrMatchRules matchRules = null,
-        AetheriaGateConfig gateConfig = null)
+        AetheriaGateConfig gateConfig = null,
+        int? activeZoneIndex = null,
+        bool trackEntranceAsActiveZone = false,
+        IReadOnlyDictionary<CultRecordKey, BuildBill> fallbackBuildBills = null)
     {
         if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
         if (string.IsNullOrWhiteSpace(composedCatalogPath)) throw new ArgumentException("ComposedCatalogPath cannot be null or whitespace.", nameof(composedCatalogPath));
         if (string.IsNullOrWhiteSpace(runPath)) throw new ArgumentException("RunPath cannot be null or whitespace.", nameof(runPath));
         if (fixture == null) throw new ArgumentNullException(nameof(fixture));
+        if (activeZoneIndex.HasValue && trackEntranceAsActiveZone)
+        {
+            throw new ArgumentException("Cannot specify both activeZoneIndex and trackEntranceAsActiveZone.", nameof(activeZoneIndex));
+        }
+
+        _fallbackBuildBills = fallbackBuildBills;
 
         _matchRules = matchRules ?? NjordrMatchRules.DefaultStrategic;
         _gateConfig = gateConfig ?? AetheriaGateConfig.Closed;
@@ -227,6 +292,27 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
 
             RunStart.GenerateArena(_items, zoneSettings, planetSettings, _galaxy, scenario);
+            if (trackEntranceAsActiveZone)
+            {
+                int entranceIdx = _galaxy.Entrance != null ? Array.IndexOf(_galaxy.Zones, _galaxy.Entrance) : -1;
+                if (entranceIdx < 0)
+                {
+                    throw new InvalidOperationException("Galaxy entrance zone could not be resolved.");
+                }
+                _activeZoneIndex = entranceIdx;
+            }
+            else if (activeZoneIndex.HasValue)
+            {
+                if (activeZoneIndex.Value < 0 || activeZoneIndex.Value >= _galaxy.Zones.Length)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(activeZoneIndex),
+                        activeZoneIndex.Value,
+                        $"activeZoneIndex must be in [0, {_galaxy.Zones.Length - 1}].");
+                }
+                _activeZoneIndex = activeZoneIndex.Value;
+            }
+
             var arena = RunStart.BuildArena(_items, planetSettings, _galaxy);
             var failures = new List<string>();
             var staged = RunStart.Stage(_items, arena, scenario, startingHull, failures);
@@ -238,9 +324,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             RunStart.Materialize(_items, zoneSettings, planetSettings, _galaxy);
             Tooling.Deal(_items, _galaxy);
 
-            // Remove any Ship carrying an autonomous Haul order across all zones (strategic world uses Njordr orders only).
+            // Remove any Ship carrying an autonomous Haul order in off-screen zones (strategic world uses Njordr orders only; active zone keeps live haulers).
             for (int z = 0; z < _galaxy.Zones.Length; z++)
             {
+                if (_activeZoneIndex.HasValue && z == _activeZoneIndex.Value) continue;
                 Zone contents = _galaxy.Zones[z].Contents;
                 if (contents == null) continue;
                 var haulers = contents.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
@@ -278,7 +365,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     ? extPrice
                     : commodity.Price;
                 anchor = Math.Max(1L, anchor);
-                var njKey = new CommodityKey(new ImportKey("aetheria.item", recKey.Value));
+                var njKey = new CommodityKey(ToItemImportKey(recKey));
                 var entry = new CommodityEntry(recKey, njKey, commodity, anchor);
                 _commodities.Add(entry);
                 _commodityByRecord[recKey] = entry;
@@ -307,6 +394,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
                     _placeCells[placeKey] = cellKey;
                     _stationEntities[placeKey] = station;
+                    _stationZones[placeKey] = contents;
                     _stationOwners[placeKey] = ownerActor;
                     cellPlaces.Add(placeKey);
 
@@ -493,6 +581,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _pendingContractSettlements.Clear();
         _sameTickOwnershipFlipped.Clear();
         _tickRecordOrdinals.Clear();
+        _lastTickRejections.Clear();
+
+        // Sync any live active-zone bay changes BEFORE Phase 1 so Phase 1 orders see current stock
+        // and never bundle unrelated bay mutations into Phase 1 gear-build commits.
+        SyncActiveZoneStock();
 
         var tickSettledVolume = new Dictionary<PlaceCommodityKey, long>();
         var factsOut = new List<StrategicRecord>();
@@ -504,6 +597,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             string commitPrefix = $"t{tick}-o{i}";
             switch (order.Payload)
             {
+                case FacilitySettingOrder facilitySetting:
+                    ExecuteFacilitySettingOrder(commitPrefix, order, facilitySetting);
+                    break;
+
+                case BuildOrRemoveGearOrder buildOrRemove:
+                    ExecuteBuildOrRemoveGearOrder(commitPrefix, order, buildOrRemove);
+                    break;
+
                 case PriceBandOrder priceBand:
                     ExecutePriceBandOrder(commitPrefix, order, priceBand);
                     break;
@@ -535,13 +636,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        // Phase 2: Snapshot stock, advance RegionClock(60s), commit net deltas
+        // Phase 2: Snapshot stock, advance RegionClock(60s) on off-screen zones only, commit net deltas
         var beforeStock = SnapshotAllStationStock();
-        RegionClock.Advance(_galaxy, null, tick * RegionClock.Span);
+        Zone activeZone = _activeZoneIndex.HasValue ? _galaxy.Zones[_activeZoneIndex.Value].Contents : null;
+        RegionClock.Advance(_galaxy, activeZone, tick * RegionClock.Span);
         var afterStock = SnapshotAllStationStock();
 
         CommitNetSimulationDeltas(tick, beforeStock, afterStock);
         bool gateMoved = ApplyOptionalGateFlow(tick);
+        RefreshAllLiveCargoRevisions();
 
         if (!_ledger.VerifyConservation())
         {
@@ -901,6 +1004,328 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 throw new InvalidOperationException($"Genesis ledger commit failed ({res.FailureReason}): {res.Detail}");
             }
         }
+
+        foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
+        {
+            _lastSyncedCargoRevision[kvp.Key] = kvp.Value.CargoRevision;
+        }
+
+        foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
+        {
+            PlaceKey place = kvp.Key;
+            foreach (CommodityKey commodity in kvp.Value)
+            {
+                if (_ledger.TryQuoteBand(place, commodity, out PriceQuote quote))
+                {
+                    _lastPublishedQuotes[new PlaceCommodityKey(place, commodity)] = quote;
+                }
+            }
+        }
+    }
+
+    private void ExecuteFacilitySettingOrder(string commitPrefix, StrategicOrder order, FacilitySettingOrder facilitySetting)
+    {
+        PlaceKey place = facilitySetting.TargetSlot.Place;
+        if (!_stationEntities.TryGetValue(place, out OrbitalEntity station) ||
+            !_stationOwners.TryGetValue(place, out ActorKey currentOwner) ||
+            currentOwner != order.Actor)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.InvalidOrder,
+                "Target place is unknown or not owned by the order actor."));
+            return;
+        }
+
+        if (!string.Equals(facilitySetting.RecipeKey.Schema, RecipeSchema, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(facilitySetting.RecipeKey.Record))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.InvalidOrder,
+                $"Expected recipe import schema '{RecipeSchema}', got '{facilitySetting.RecipeKey.Schema}'."));
+            return;
+        }
+
+        if (!IsStationLive(place))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.UnknownFacility,
+                "Target station is not live."));
+            return;
+        }
+
+        var recipeKey = new CultRecordKey(facilitySetting.RecipeKey.Record);
+        StationCommandResult res = StationCommands.RetoolFacility(_cache, station, facilitySetting.TargetSlot.SlotOrdinal, recipeKey);
+        if (!res.Succeeded)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                res.Refusal,
+                res.Message));
+        }
+    }
+
+    private void ExecuteBuildOrRemoveGearOrder(string commitPrefix, StrategicOrder order, BuildOrRemoveGearOrder gearOrder)
+    {
+        PlaceKey place = gearOrder.TargetSlot.Place;
+        if (!_stationEntities.TryGetValue(place, out OrbitalEntity station) ||
+            !_stationOwners.TryGetValue(place, out ActorKey currentOwner) ||
+            currentOwner != order.Actor)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.InvalidOrder,
+                "Target place is unknown or not owned by the order actor."));
+            return;
+        }
+
+        if (!string.Equals(gearOrder.GearDesign.Schema, ItemSchema, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(gearOrder.GearDesign.Record))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.InvalidOrder,
+                $"Expected item import schema '{ItemSchema}', got '{gearOrder.GearDesign.Schema}'."));
+            return;
+        }
+
+        if (!IsStationLive(place))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.UnsupportedTarget,
+                "Target station is not live."));
+            return;
+        }
+
+        var gearKey = new CultRecordKey(gearOrder.GearDesign.Record);
+        ItemData itemData = _cache.Get<ItemData>(gearKey);
+        if (itemData == null || itemData is HullData || itemData is CargoBayData || !(itemData is EquippableItemData gearData))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.UnsupportedTarget,
+                $"Design '{gearKey.Value}' is not supported station gear."));
+            return;
+        }
+
+        if (gearOrder.Operation == GearOperation.Install)
+        {
+            BuildBill bill = StationCommands.ResolveBuildBill(_cache, gearKey, _fallbackBuildBills);
+            string billReason = null;
+            if (bill == null || !bill.ValidateAgainst(_cache, out billReason))
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    StationCommandRefusal.InvalidBill,
+                    billReason ?? $"No valid build bill for '{gearKey.Value}'."));
+                return;
+            }
+
+            var hold = new EntityHold(station);
+            if (!StationCommands.CanAfford(hold, bill))
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    StationCommandRefusal.InsufficientMaterials,
+                    "Insufficient materials for build bill."));
+                return;
+            }
+
+            if (!TryFindGearSlot(station, gearKey, gearData, out int partIndex, out int2 hullCoord))
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    StationCommandRefusal.HardpointBlocked,
+                    $"No compatible hardpoint or interior slot available for '{gearKey.Value}'."));
+                return;
+            }
+
+            StationCommandResult res = StationCommands.InstallStationGear(_cache, _items, station, gearKey, partIndex, hullCoord, hold, bill);
+            if (!res.Succeeded)
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    res.Refusal,
+                    res.Message));
+                return;
+            }
+
+            var commitOps = new List<LedgerOp>(bill.Lines.Count);
+            for (int i = 0; i < bill.Lines.Count; i++)
+            {
+                var (design, units) = bill.Lines[i];
+                if (_commodityByRecord.TryGetValue(design, out CommodityEntry commEntry))
+                {
+                    commitOps.Add(new ConsumeStockOp(place, commEntry.Key, units, StockSinkKind.EntityOutflow, "gear-build"));
+                }
+            }
+
+            if (commitOps.Count > 0)
+            {
+                LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix + "-gear", commitOps));
+                if (!commit.Succeeded)
+                {
+                    throw new InvalidOperationException(
+                        $"Bay/Ledger divergence committing gear-build at {place} ({commit.FailureReason}): {commit.Detail}");
+                }
+
+                for (int i = 0; i < bill.Lines.Count; i++)
+                {
+                    if (_commodityByRecord.TryGetValue(bill.Lines[i].Design, out CommodityEntry commEntry))
+                    {
+                        PublishChangedQuotes(place, commEntry.Key);
+                    }
+                }
+            }
+
+            _lastSyncedCargoRevision[place] = station.CargoRevision;
+        }
+        else if (gearOrder.Operation == GearOperation.Remove)
+        {
+            EquippedItem target = null;
+            int slotOrdinal = gearOrder.TargetSlot.SlotOrdinal;
+            if (StationKinds.IsRecipeFacility(gearData))
+            {
+                var facilities = station.Equipment
+                    .Where(equipped => StationKinds.IsRecipeFacility(_cache.Get<ItemData>(equipped.EquippableItem.Data)))
+                    .ToList();
+                if (slotOrdinal >= 0 && slotOrdinal < facilities.Count)
+                {
+                    EquippedItem candidate = facilities[slotOrdinal];
+                    if (candidate.EquippableItem != null && candidate.EquippableItem.Data.Key.Equals(gearKey))
+                    {
+                        target = candidate;
+                    }
+                }
+            }
+            else if (slotOrdinal >= 0 && slotOrdinal < station.Equipment.Count)
+            {
+                EquippedItem candidate = station.Equipment[slotOrdinal];
+                if (candidate.EquippableItem != null && candidate.EquippableItem.Data.Key.Equals(gearKey))
+                {
+                    target = candidate;
+                }
+            }
+
+            if (target == null)
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    StationCommandRefusal.UnsupportedTarget,
+                    $"No equipped '{gearKey.Value}' matches slot ordinal {slotOrdinal}."));
+                return;
+            }
+
+            StationCommandResult res = StationCommands.RemoveStationGear(_cache, station, target, out _);
+            if (!res.Succeeded)
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    place,
+                    res.Refusal,
+                    res.Message));
+                return;
+            }
+
+            _lastSyncedCargoRevision[place] = station.CargoRevision;
+        }
+        else
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                place,
+                StationCommandRefusal.InvalidOrder,
+                $"Unsupported gear operation '{gearOrder.Operation}'."));
+        }
+    }
+
+    private static bool TryFindGearSlot(
+        OrbitalEntity station,
+        CultRecordKey gearKey,
+        EquippableItemData gearData,
+        out int partIndex,
+        out int2 hullCoord)
+    {
+        var probe = new EquippableItem
+        {
+            Data = new CultRecordRef<ItemData>(gearKey),
+            Durability = gearData.Durability
+        };
+
+        for (int p = 0; p < station.Parts.Length; p++)
+        {
+            HullPartState part = station.Parts[p];
+            if (gearData.HardpointType == HardpointType.Tool)
+            {
+                foreach (int2 coord in part.InteriorCells.Coordinates)
+                {
+                    if (station.CanFit(probe, p, coord))
+                    {
+                        partIndex = p;
+                        hullCoord = coord;
+                        return true;
+                    }
+                }
+            }
+            else
+            {
+                foreach (HardpointData hardpoint in part.HardpointList)
+                {
+                    if (hardpoint.Type != gearData.HardpointType) continue;
+                    int2 turned = hardpoint.Rotation == ItemRotation.Clockwise || hardpoint.Rotation == ItemRotation.CounterClockwise
+                        ? new int2(gearData.Shape.Height, gearData.Shape.Width)
+                        : new int2(gearData.Shape.Width, gearData.Shape.Height);
+                    for (int x = 1 - turned.x; x < hardpoint.Shape.Width; x++)
+                    {
+                        for (int y = 1 - turned.y; y < hardpoint.Shape.Height; y++)
+                        {
+                            int2 coord = hardpoint.Position + new int2(x, y);
+                            if (station.CanFit(probe, p, coord))
+                            {
+                                partIndex = p;
+                                hullCoord = coord;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        partIndex = 0;
+        hullCoord = default;
+        return false;
     }
 
     private void ExecutePriceBandOrder(string commitPrefix, StrategicOrder order, PriceBandOrder bandOrder)
@@ -915,10 +1340,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
-        _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+        LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
         {
             new SetPriceBandOp(bandOrder.Place, bandOrder.Commodity, PriceBand.FromOrder(bandOrder), "order-price-band")
         }));
+        if (commit.Succeeded)
+        {
+            PublishChangedQuotes(bandOrder.Place, bandOrder.Commodity);
+        }
     }
 
     private void ExecuteHaulOrder(string commitPrefix, StrategicOrder order, HaulOrder haul)
@@ -929,6 +1358,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         if (!_stationOwners.TryGetValue(haul.Origin, out ActorKey originOwner) || originOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!IsStationLive(haul.Origin) || !IsStationLive(haul.Destination))
         {
             return;
         }
@@ -978,6 +1412,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             throw new InvalidOperationException($"Bay/Ledger divergence delivering {moveQty} of {entry.RecordKey} to {haul.Destination}: delivered {delivered}.");
         }
 
+        _lastSyncedCargoRevision[haul.Origin] = originStation.CargoRevision;
+        _lastSyncedCargoRevision[haul.Destination] = destStation.CargoRevision;
+        PublishChangedQuotes(haul.Origin, haul.Commodity.Value);
+        PublishChangedQuotes(haul.Destination, haul.Commodity.Value);
+
         if (_actorToSide.TryGetValue(order.Actor, out int sideId))
         {
             _haulsSettledBySide[sideId]++;
@@ -991,6 +1430,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         Dictionary<PlaceCommodityKey, long> tickSettledVolume)
     {
         if (!_stationOwners.TryGetValue(trade.Place, out ActorKey placeOwner) || placeOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!IsStationLive(trade.Place))
         {
             return;
         }
@@ -1017,6 +1461,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             {
                 PlaceKey q = peers[i];
                 if (q == trade.Place) continue;
+                if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
@@ -1063,6 +1508,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             {
                 PlaceKey q = peers[i];
                 if (q == trade.Place) continue;
+                if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
@@ -1128,6 +1574,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             throw new InvalidOperationException($"Bay/Ledger divergence delivering {bestFillQty} of {entry.RecordKey} for trade: delivered {delivered}.");
         }
+
+        _lastSyncedCargoRevision[trade.Place] = placeStation.CargoRevision;
+        _lastSyncedCargoRevision[bestPeer] = _stationEntities[bestPeer].CargoRevision;
+        PublishChangedQuotes(bestPeer, trade.Commodity);
+        PublishChangedQuotes(trade.Place, trade.Commodity);
 
         var pc = new PlaceCommodityKey(bestPeer, trade.Commodity);
         tickSettledVolume.TryGetValue(pc, out long prevVol);
@@ -1296,12 +1747,136 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             new OwnershipChangedRecord(transfer.Place, currentOwner, transfer.NewOwner, order.Id)));
     }
 
+    public int SyncActiveZoneStock()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AetheriaNjordrWorld));
+        if (!_activeZoneIndex.HasValue)
+        {
+            return 0;
+        }
+
+        CellKey activeCell = _allCells[_activeZoneIndex.Value];
+        List<PlaceKey> places = _placesByCell[activeCell];
+        if (places.Count == 0)
+        {
+            return 0;
+        }
+
+        var changedPlaces = new List<(PlaceKey Place, OrbitalEntity Station)>();
+        for (int i = 0; i < places.Count; i++)
+        {
+            PlaceKey place = places[i];
+            if (!IsStationLive(place)) continue;
+            OrbitalEntity station = _stationEntities[place];
+            if (!_lastSyncedCargoRevision.TryGetValue(place, out long lastRev) || lastRev != station.CargoRevision)
+            {
+                changedPlaces.Add((place, station));
+            }
+        }
+
+        if (changedPlaces.Count == 0)
+        {
+            return 0;
+        }
+
+        var before = new SortedDictionary<PlaceCommodityKey, long>();
+        var after = new SortedDictionary<PlaceCommodityKey, long>();
+
+        for (int p = 0; p < changedPlaces.Count; p++)
+        {
+            (PlaceKey place, OrbitalEntity station) = changedPlaces[p];
+            var seenCommodities = new HashSet<CommodityKey>();
+
+            for (int b = 0; b < station.CargoBays.Count; b++)
+            {
+                foreach (KeyValuePair<CultRecordKey, List<ItemInstance>> itemKvp in station.CargoBays[b].ItemsOfType)
+                {
+                    if (!_commodityByRecord.TryGetValue(itemKvp.Key, out CommodityEntry entry)) continue;
+                    int qty = 0;
+                    List<ItemInstance> items = itemKvp.Value;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        qty += items[i] is ICommodityStack stack ? stack.Quantity : 1;
+                    }
+                    if (qty > 0)
+                    {
+                        var pc = new PlaceCommodityKey(place, entry.Key);
+                        after.TryGetValue(pc, out long cur);
+                        after[pc] = cur + qty;
+                        seenCommodities.Add(entry.Key);
+                    }
+                }
+            }
+
+            if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> configured))
+            {
+                foreach (CommodityKey commodity in configured)
+                {
+                    seenCommodities.Add(commodity);
+                }
+            }
+
+            foreach (CommodityKey commodity in seenCommodities)
+            {
+                var pc = new PlaceCommodityKey(place, commodity);
+                before[pc] = _ledger.GetStock(place, commodity);
+            }
+        }
+
+        int committedDeltas = CommitStockDeltas(
+            $"rz-{_tickCount}-{_reactiveSyncSeq}",
+            before,
+            after,
+            StockFlowKind.EntityInflow,
+            StockSinkKind.EntityOutflow,
+            "zone-sync",
+            "zone-sync",
+            countIndustrialOutput: false,
+            incrementSeqOnCommit: true);
+
+        for (int p = 0; p < changedPlaces.Count; p++)
+        {
+            _lastSyncedCargoRevision[changedPlaces[p].Place] = changedPlaces[p].Station.CargoRevision;
+        }
+
+        return committedDeltas;
+    }
+
+    private void RefreshAllLiveCargoRevisions()
+    {
+        foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
+        {
+            if (IsStationLive(kvp.Key))
+            {
+                _lastSyncedCargoRevision[kvp.Key] = kvp.Value.CargoRevision;
+            }
+        }
+    }
+
+    private void PublishChangedQuotes(PlaceKey place, CommodityKey commodity)
+    {
+        if (!_ledger.TryQuoteBand(place, commodity, out PriceQuote quote))
+        {
+            return;
+        }
+
+        var key = new PlaceCommodityKey(place, commodity);
+        if (_lastPublishedQuotes.TryGetValue(key, out PriceQuote prev) && prev.Equals(quote))
+        {
+            return;
+        }
+
+        _lastPublishedQuotes[key] = quote;
+        PriceQuoteChanged?.Invoke(place, commodity, quote);
+    }
+
     private SortedDictionary<PlaceCommodityKey, long> SnapshotAllStationStock()
     {
         var snapshot = new SortedDictionary<PlaceCommodityKey, long>();
         foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
         {
             PlaceKey place = kvp.Key;
+            if (!IsStationLive(place)) continue;
             OrbitalEntity station = kvp.Value;
 
             for (int b = 0; b < station.CargoBays.Count; b++)
@@ -1333,11 +1908,35 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         SortedDictionary<PlaceCommodityKey, long> before,
         SortedDictionary<PlaceCommodityKey, long> after)
     {
+        CommitStockDeltas(
+            $"t{tick}-sim",
+            before,
+            after,
+            StockFlowKind.ProductionOutput,
+            StockSinkKind.ProductionInput,
+            "sim-output",
+            "sim-input",
+            countIndustrialOutput: true,
+            incrementSeqOnCommit: false);
+    }
+
+    private int CommitStockDeltas(
+        string commitId,
+        SortedDictionary<PlaceCommodityKey, long> before,
+        SortedDictionary<PlaceCommodityKey, long> after,
+        StockFlowKind flowKind,
+        StockSinkKind sinkKind,
+        string inflowReasonCode,
+        string outflowReasonCode,
+        bool countIndustrialOutput,
+        bool incrementSeqOnCommit)
+    {
         var keys = new SortedSet<PlaceCommodityKey>();
         foreach (PlaceCommodityKey k in before.Keys) keys.Add(k);
         foreach (PlaceCommodityKey k in after.Keys) keys.Add(k);
 
         var ops = new List<LedgerOp>();
+        var changedKeys = new List<PlaceCommodityKey>();
         foreach (PlaceCommodityKey pc in keys)
         {
             before.TryGetValue(pc, out long prevQty);
@@ -1345,6 +1944,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             long delta = nextQty - prevQty;
             if (delta == 0L) continue;
 
+            changedKeys.Add(pc);
             if (delta > 0L)
             {
                 if (!_ledger.TryGetMarketConfig(pc.Place, pc.Commodity, out _))
@@ -1365,27 +1965,39 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     _configuredMarketsByPlace[pc.Place].Add(pc.Commodity);
                 }
 
-                ops.Add(new IssueStockOp(pc.Place, pc.Commodity, delta, StockFlowKind.ProductionOutput, "sim-output"));
+                ops.Add(new IssueStockOp(pc.Place, pc.Commodity, delta, flowKind, inflowReasonCode));
 
-                if (_actorToSide.TryGetValue(_stationOwners[pc.Place], out int sideId))
+                if (countIndustrialOutput && _actorToSide.TryGetValue(_stationOwners[pc.Place], out int sideId))
                 {
                     _industrialOutputBySide[sideId] += delta;
                 }
             }
             else
             {
-                ops.Add(new ConsumeStockOp(pc.Place, pc.Commodity, -delta, StockSinkKind.ProductionInput, "sim-input"));
+                ops.Add(new ConsumeStockOp(pc.Place, pc.Commodity, -delta, sinkKind, outflowReasonCode));
             }
         }
 
         if (ops.Count > 0)
         {
-            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit($"t{tick}-sim", ops));
+            if (incrementSeqOnCommit)
+            {
+                _reactiveSyncSeq++;
+            }
+
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit(commitId, ops));
             if (!res.Succeeded)
             {
-                throw new InvalidOperationException($"Tick {tick} sim delta commit failed ({res.FailureReason}): {res.Detail}");
+                throw new InvalidOperationException($"Commit '{commitId}' stock delta failed ({res.FailureReason}): {res.Detail}");
+            }
+
+            for (int i = 0; i < changedKeys.Count; i++)
+            {
+                PublishChangedQuotes(changedKeys[i].Place, changedKeys[i].Commodity);
             }
         }
+
+        return changedKeys.Count;
     }
 
     private bool ApplyOptionalGateFlow(long tick)
@@ -1403,6 +2015,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             if (remaining <= 0L) break;
             PlaceKey place = kvp.Key;
+            if (!IsStationLive(place)) continue;
             OrbitalEntity station = _stationEntities[place];
             CellKey cell = _placeCells[place];
             ActorKey owner = _stationOwners[place];
@@ -1440,6 +2053,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         $"Gate flow bay/ledger divergence delivering {fit} of {entry.RecordKey} to {place}: delivered {delivered}.");
                 }
 
+                _lastSyncedCargoRevision[place] = station.CargoRevision;
+                PublishChangedQuotes(place, commodity);
+
                 remaining -= delivered;
                 anyCommitted = true;
             }
@@ -1455,6 +2071,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stationOwners)
         {
+            if (!IsStationLive(kvp.Key)) continue;
             if (!_actorToSide.TryGetValue(kvp.Value, out int sideId)) continue;
             OrbitalEntity station = _stationEntities[kvp.Key];
 
@@ -1497,6 +2114,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
         {
             PlaceKey place = kvp.Key;
+            if (!IsStationLive(place)) continue;
             CellKey cell = _placeCells[place];
             ActorKey owner = _stationOwners[place];
             OrbitalEntity station = _stationEntities[place];
@@ -1679,6 +2297,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
         {
             PlaceKey place = kvp.Key;
+            if (!IsStationLive(place)) continue;
             foreach (CommodityKey commodity in kvp.Value)
             {
                 var pc = new PlaceCommodityKey(place, commodity);
