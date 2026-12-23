@@ -71,7 +71,8 @@ public class MainMenu : MonoBehaviour
         _currentMenu.panel.gameObject.SetActive(false);
         _nextMenu.panel.gameObject.SetActive(false);
         //_saveDirectory = ActionGameManager.GameDataDirectory.CreateSubdirectory("Saves");
-        SfxRouter.EnsureInitialized(ActionGameManager.PlayerSettings.AudioSettings);
+        if (Application.isPlaying)
+            SfxRouter.EnsureInitialized(ActionGameManager.PlayerSettings.AudioSettings);
         UiSfxBinder.BindTree(this);
         _initialized = true;
     }
@@ -799,7 +800,8 @@ public class MainMenu : MonoBehaviour
     {
         Next(TitleSubtitle("audio", "settings"));
         var audio = ActionGameManager.PlayerSettings.AudioSettings;
-        SfxRouter.EnsureInitialized(audio);
+        if (Application.isPlaying)
+            SfxRouter.EnsureInitialized(audio);
 
         _nextMenu.panel.AddField("Master Volume",
             () => audio.MasterVolume,

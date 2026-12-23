@@ -78,7 +78,10 @@ public class PropertiesPanel : MonoBehaviour
     {
 	    //RemoveListener();
         foreach(var property in Properties)
-            Destroy(property);
+        {
+            if (Application.isPlaying) Destroy(property);
+            else DestroyImmediate(property);
+        }
         Title.text = "Properties";
         Properties.Clear();
         RefreshPropertyValues = null;
