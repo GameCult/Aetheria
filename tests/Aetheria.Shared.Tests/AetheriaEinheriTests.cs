@@ -1144,8 +1144,9 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.Equal(customPressure, overrideObs.Zone);
         Assert.Equal(98765, overrideObs.Tick.MatchSeed);
 
-        // Reset ship to origin and test all ClassifyLoot branches + reusable _contactBuffer shrink.
+        // Reset ship to origin, step once so equipped sensors activate, and test all ClassifyLoot branches + reusable _contactBuffer shrink.
         ship.Position = new float3(0f, ship.LayerHeight, 0f);
+        zone.Update(SimClock.GameStep);
         var fAmmo = zone.Release(new SimpleCommodity { Data = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Ammo")), Quantity = 1 }, float2.zero, float2.zero);
         var fMissiles = zone.Release(new SimpleCommodity { Data = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Missiles")), Quantity = 1 }, float2.zero, float2.zero);
         var fMines = zone.Release(new SimpleCommodity { Data = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Mines")), Quantity = 1 }, float2.zero, float2.zero);
@@ -1282,6 +1283,249 @@ public sealed class AetheriaEinheriTests : IDisposable
     }
 
     [Fact]
+    public void Observe_DeduplicatesSidemateHostileOrbitalAndGatesCanEngageOnSees()
+    {
+        var faction = new Faction { Name = "Wardens" };
+        var enemyFaction = new Faction { Name = "Raiders" };
+        var (cache, items, zone) = CreateZone();
+
+        var observer = SpawnShip(cache, items, zone, faction: faction);
+        var sidemate = SpawnShip(cache, items, zone, faction: faction);
+        observer.Position = new float3(0f, observer.LayerHeight, 0f);
+        sidemate.Position = new float3(50f, sidemate.LayerHeight, 0f);
+
+        var enemyFort = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), default, new EntitySettings())
+        {
+            Name = "EnemyFort",
+            Faction = enemyFaction
+        };
+        Assert.True(enemyFort.TryEquip(MakeEquippable(items, cache, "TestDockBay"), new int2(3, 3)));
+        Assert.True(enemyFort.TryEquip(MakeEquippable(items, cache, "TestRefinery"), new int2(0, 0)));
+        zone.Admit(enemyFort, piloted: false);
+        enemyFort.Position = new float3(250f, enemyFort.LayerHeight, 0f);
+
+        // Observer tracks enemyFort in VisibleEntities (not yet in observer.VisibleEnemies),
+        // while sidemate reports it in VisibleEnemies.
+        observer.VisibleEntities.Add(enemyFort);
+        sidemate.VisibleEntities.Add(enemyFort);
+        sidemate.VisibleEnemies.Add(enemyFort);
+
+        var view = new PilotView(observer, sidemate);
+        using var adapter = new AetheriaEinheriAdapter(observer, view);
+        var obs = adapter.Observe();
+
+        var contact = Assert.Single(obs.Contacts.ToArray());
+        Assert.Equal(EinheriContactKind.Structure, contact.Kind);
+        Assert.False(contact.SmartObject.HasArchetype);
+        Assert.True(contact.IsVisible);
+        Assert.False(contact.CanEngage);
+
+        var blockedFb = adapter.Execute(TacticalIntent.AttackStructure(contact.HandleId, contact.Position, contact.Position));
+        Assert.Equal(EinheriIntentStatus.Blocked, blockedFb.Status);
+        Assert.Equal(EinheriFailureReason.InvalidTarget, blockedFb.FailureReason);
+        Assert.True(blockedFb.IsTerminal);
+
+        // Once observer.VisibleEnemies includes enemyFort, Observe() advertises CanEngage and AttackStructure succeeds.
+        observer.VisibleEnemies.Add(enemyFort);
+        obs = adapter.Observe();
+        contact = Assert.Single(obs.Contacts.ToArray());
+        Assert.True(contact.CanEngage);
+        var engageFb = adapter.Execute(TacticalIntent.AttackStructure(contact.HandleId, contact.Position, contact.Position));
+        Assert.Equal(EinheriIntentStatus.InProgress, engageFb.Status);
+    }
+
+    [Fact]
+    public void ExecuteLoot_RespectsLootFilterOnCompletionAndPreservesHandleAcrossHandlelessTick()
+    {
+        var (cache, items, zone) = CreateZone(seedCatalog: c =>
+        {
+            c.Upsert(new GearData
+            {
+                Name = "TestTractor",
+                Hardpoint = HardpointType.Tool,
+                Shape = new Shape(),
+                Durability = 10,
+                MinimumTemperature = -100,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 280,
+                PlateauWidth = 500,
+                Behaviors =
+                {
+                    new PickupData
+                    {
+                        Range = new PerformanceStat { Min = 100f, Max = 100f },
+                        BeamRadius = new PerformanceStat { Min = 20f, Max = 20f },
+                        GrabPower = new PerformanceStat { Min = 0.5f, Max = 0.5f },
+                        ExtendTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        EnvelopTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        PullTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        SpinRate = new PerformanceStat { Min = 30f, Max = 30f }
+                    }
+                }
+            });
+            c.Upsert(new WeaponItemData
+            {
+                Name = "LootCannon",
+                Hardpoint = HardpointType.Sensors,
+                Shape = new Shape(),
+                Durability = 10,
+                MinimumTemperature = -100,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 280,
+                PlateauWidth = 500
+            });
+        });
+
+        var ship = new Ship(items, zone, MakeEquippable(items, cache, "TestSkiff"), new EntitySettings()) { Name = "Looter" };
+        Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestDrive"), new int2(1, 0)));
+        Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestCargoBay"), new int2(1, 1)));
+        Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestSensor")));
+        Assert.True(ship.TryEquip(MakeEquippable(items, cache, "TestTractor")));
+        zone.Admit(ship, piloted: false);
+        ship.Position = new float3(0f, ship.LayerHeight, 0f);
+        zone.Update(SimClock.GameStep);
+
+        var oreKey = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Iron Ore"));
+        var weaponKey = cache.RefOf<ItemData>(cache.GetByName<WeaponItemData>("LootCannon"));
+        var ore1 = zone.Release(new SimpleCommodity { Data = oreKey, Quantity = 1 }, new float2(5f, 0f), float2.zero);
+        var weapon = zone.Release(new EquippableItem { Data = weaponKey, Durability = 10, Lot = 1 }, new float2(25f, 0f), float2.zero);
+
+        using var adapter = new AetheriaEinheriAdapter(ship);
+        adapter.Observe();
+        Assert.True(adapter.TryGetHandle(ore1, out var hOre1));
+        Assert.Equal(EinheriIntentStatus.InProgress, adapter.Execute(TacticalIntent.LootNearest(preferredHandle: hOre1)).Status);
+
+        // Complete Grab on ore1 (Salvage).
+        ship.Capabilities.PublishGrab(new GrabEvent(ore1.Id, GrabPhase.Completed, float3.zero, 0f));
+        zone.FloatingItems.Remove(ore1);
+
+        // Cross-filter handleless LootNearest(Weapon) must NOT return Completed for ore1; it must target the floating weapon.
+        var weaponFb = adapter.Execute(TacticalIntent.LootNearest(filter: EinheriLootFilter.Weapon, preferredHandle: 0));
+        Assert.Equal(EinheriIntentStatus.InProgress, weaponFb.Status);
+        Assert.Equal(1f, ship.Command.Tractor);
+
+        // Complete Grab on weapon, then verify matching filter handleless LootNearest(Weapon) completes.
+        ship.Capabilities.PublishGrab(new GrabEvent(weapon.Id, GrabPhase.Completed, float3.zero, 0f));
+        zone.FloatingItems.Remove(weapon);
+        var weaponDone = adapter.Execute(TacticalIntent.LootNearest(filter: EinheriLootFilter.Weapon, preferredHandle: 0));
+        Assert.Equal(EinheriIntentStatus.Completed, weaponDone.Status);
+        Assert.Equal(0f, ship.Command.Tractor);
+
+        // Starting with an explicit handle, polling handleless (0) in the middle, then finishing with the explicit handle must complete.
+        var ore2 = zone.Release(new SimpleCommodity { Data = oreKey, Quantity = 1 }, new float2(6f, 0f), float2.zero);
+        adapter.Observe();
+        Assert.True(adapter.TryGetHandle(ore2, out var hOre2));
+        Assert.Equal(EinheriIntentStatus.InProgress, adapter.Execute(TacticalIntent.LootNearest(preferredHandle: hOre2)).Status);
+        Assert.Equal(EinheriIntentStatus.InProgress, adapter.Execute(TacticalIntent.LootNearest(preferredHandle: 0)).Status);
+
+        ship.Capabilities.PublishGrab(new GrabEvent(ore2.Id, GrabPhase.Completed, float3.zero, 0f));
+        zone.FloatingItems.Remove(ore2);
+        var hOre2Done = adapter.Execute(TacticalIntent.LootNearest(preferredHandle: hOre2));
+        Assert.Equal(EinheriIntentStatus.Completed, hOre2Done.Status);
+        Assert.Equal(0f, ship.Command.Tractor);
+    }
+
+    [Fact]
+    public void Adapter_HandlesOverflowingAimAndRequiresActiveSensorForColocatedLoot()
+    {
+        var enemyFaction = new Faction { Name = "Raiders" };
+        var (cache, items, zone) = CreateZone();
+        var blindShip = SpawnShip(cache, items, zone, equipGun: true, equipCargo: true, equipSensor: false);
+        blindShip.Position = new float3(0f, blindShip.LayerHeight, 0f);
+        var enemy = SpawnShip(cache, items, zone, faction: enemyFaction, equipGun: false);
+        enemy.Position = new float3(100f, enemy.LayerHeight, 0f);
+        blindShip.VisibleEntities.Add(enemy);
+        blindShip.VisibleEnemies.Add(enemy);
+
+        var oreKey = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Iron Ore"));
+        zone.Release(new SimpleCommodity { Data = oreKey, Quantity = 1 }, new float2(0f, 0f), float2.zero);
+        zone.Update(SimClock.GameStep);
+
+        using var adapter = new AetheriaEinheriAdapter(blindShip);
+        var obs = adapter.Observe();
+        Assert.DoesNotContain(obs.Contacts.ToArray(), c => c.Kind == EinheriContactKind.LootDrop);
+
+        var lootBlocked = adapter.Execute(TacticalIntent.LootNearest());
+        Assert.Equal(EinheriIntentStatus.Blocked, lootBlocked.Status);
+        Assert.Equal(EinheriFailureReason.InvalidTarget, lootBlocked.FailureReason);
+
+        // Disabled sensor also must not detect co-located loot.
+        var sensorShip = SpawnShip(cache, items, zone, equipGun: false, equipCargo: true, equipSensor: true);
+        sensorShip.Position = new float3(0f, sensorShip.LayerHeight, 0f);
+        zone.Update(SimClock.GameStep);
+        using (var sensorAdapter = new AetheriaEinheriAdapter(sensorShip))
+        {
+            Assert.Contains(sensorAdapter.Observe().Contacts.ToArray(), c => c.Kind == EinheriContactKind.LootDrop);
+            sensorShip.GetBehaviors<Sensor>().Single().Item.Enabled.Value = false;
+            Assert.DoesNotContain(sensorAdapter.Observe().Contacts.ToArray(), c => c.Kind == EinheriContactKind.LootDrop);
+        }
+
+        // Overflowing RawOverride AimDirection scales without writing float3.zero or NaN.
+        var sentinel = new float3(0f, 0f, 1f);
+        blindShip.Command.Aim = sentinel;
+        adapter.Execute(TacticalIntent.RawOverride(new EinheriRawInput(Vector3.Zero, new Vector3(1e30f, 0f, 0f), hasAimDirection: true)));
+        Assert.NotNull(blindShip.Command.Aim);
+        Assert.InRange(math.length(blindShip.Command.Aim.Value), 0.999f, 1.001f);
+        Assert.True(math.dot(new float3(1f, 0f, 0f), blindShip.Command.Aim.Value) > 0.999f);
+
+        // Overflowing ExecuteCombat target position also normalizes cleanly.
+        Assert.True(adapter.TryGetContactHandle(adapter.View.Picture()[0], out var enemyHandle));
+        blindShip.Command.Aim = sentinel;
+        adapter.Execute(TacticalIntent.EngageTarget(enemyHandle, new Vector3(1e30f, blindShip.LayerHeight, 0f), Vector3.Zero));
+        Assert.NotNull(blindShip.Command.Aim);
+        Assert.InRange(math.length(blindShip.Command.Aim.Value), 0.999f, 1.001f);
+        Assert.True(math.dot(new float3(1f, 0f, 0f), blindShip.Command.Aim.Value) > 0.999f);
+    }
+
+    [Fact]
+    public void Zone_EnforcesRebindAndDriverMembershipSeamInvariants()
+    {
+        var (cache, items, zone) = CreateZone();
+        var factionA = new Faction { Name = "Alpha" };
+        var factionB = new Faction { Name = "Beta" };
+
+        var ship1 = SpawnShip(cache, items, zone, faction: factionA, equipGun: false);
+        var ship2 = SpawnShip(cache, items, zone, faction: factionA, equipGun: false);
+        var unadmitted = new Ship(items, zone, MakeEquippable(items, cache, "TestSkiff"), new EntitySettings()) { Faction = factionA };
+
+        var driver1 = new ValueEqualSideDriver(factionA, ship1);
+        var driver2 = new ValueEqualSideDriver(factionA, ship2);
+        Assert.True(driver1.Equals(driver2));
+
+        // Unadmitted ship cannot attach a driver.
+        Assert.Throws<InvalidOperationException>(() => zone.ReplaceAgentWithDriver(unadmitted, driver1));
+
+        zone.ReplaceAgentWithDriver(ship1, driver1);
+        zone.ReplaceAgentWithDriver(ship2, driver2);
+
+        // RebindSide after attaching a driver is rejected.
+        Assert.Throws<InvalidOperationException>(() => zone.RebindSide(ship1, factionB));
+
+        // ReferenceEquals deduplication keeps both Equals-equal drivers active, and removing one leaves the other active.
+        zone.Update(SimClock.GameStep);
+        Assert.Equal(1, driver1.Steps);
+        Assert.Equal(1, driver2.Steps);
+
+        zone.Remove(ship1);
+        zone.Update(SimClock.GameStep);
+        Assert.Equal(1, driver1.Steps);
+        Assert.Equal(2, driver2.Steps);
+
+        // If an agent's ship is removed during SideAgentStepHook, Zone.Update skips PilotApplier.Apply for that removed ship.
+        var agentShip = SpawnShip(cache, items, zone, faction: factionB, equipGun: false);
+        zone.EnsureAgent(agentShip);
+        agentShip.Command.CycleAim();
+        zone.SideAgentStepHook = (sideKey, step) =>
+        {
+            if (ReferenceEquals(sideKey, factionB))
+                zone.Remove(agentShip);
+            step();
+        };
+        zone.Update(SimClock.GameStep);
+        Assert.Equal(1, agentShip.Command.AimCycles);
+    }
+
+    [Fact]
     public void GalaxyStage_SeedFromEvaluatesClockLazily()
     {
         var sector = new SectorGenerationSettings();
@@ -1363,5 +1607,26 @@ public sealed class AetheriaEinheriTests : IDisposable
             _ships.Remove(ship);
             RemovedShips.Add(ship);
         }
+    }
+
+    private sealed class ValueEqualSideDriver : IZoneSideDriver
+    {
+        private readonly HashSet<Ship> _ships = new HashSet<Ship>();
+
+        public ValueEqualSideDriver(object sideKey, Ship initialShip)
+        {
+            SideKey = sideKey;
+            _ships.Add(initialShip);
+        }
+
+        public object SideKey { get; }
+        public bool IsEmpty => _ships.Count == 0;
+        public int Steps { get; private set; }
+
+        public void Step(float deltaTime) => Steps++;
+        public void OnShipRemoved(Ship ship) => _ships.Remove(ship);
+
+        public override bool Equals(object obj) => obj is ValueEqualSideDriver other && ReferenceEquals(SideKey, other.SideKey);
+        public override int GetHashCode() => SideKey?.GetHashCode() ?? 0;
     }
 }

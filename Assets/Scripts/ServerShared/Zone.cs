@@ -384,7 +384,15 @@ public class Zone
         if (_shipDrivers.Remove(ship, out var driver))
         {
             driver.OnShipRemoved(ship);
-            if (driver.IsEmpty) _sideDrivers.Remove(driver);
+            if (driver.IsEmpty)
+            {
+                for (var i = _sideDrivers.Count - 1; i >= 0; i--)
+                    if (ReferenceEquals(_sideDrivers[i], driver))
+                    {
+                        _sideDrivers.RemoveAt(i);
+                        break;
+                    }
+            }
         }
     }
 
@@ -402,6 +410,8 @@ public class Zone
     internal void RebindSide(Ship ship, Faction faction, FactionDoctrine doctrine = null)
     {
         if (ship == null) throw new ArgumentNullException(nameof(ship));
+        if (_shipDrivers.ContainsKey(ship))
+            throw new InvalidOperationException("ship: cannot rebind side after a side driver is attached");
         var oldKey = SideOf(ship);
         ship.Faction = faction;
         var newKey = SideOf(ship);
@@ -440,6 +450,8 @@ public class Zone
     {
         if (ship == null) throw new ArgumentNullException(nameof(ship));
         if (driver == null) throw new ArgumentNullException(nameof(driver));
+        if (!_entities.Contains(ship))
+            throw new InvalidOperationException("ship: must be a member of this zone before attaching a side driver");
 
         var agent = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
         if (agent != null)
@@ -453,7 +465,16 @@ public class Zone
             DetachDriver(ship);
 
         _shipDrivers[ship] = driver;
-        if (!_sideDrivers.Contains(driver))
+        var hasDriver = false;
+        for (var i = 0; i < _sideDrivers.Count; i++)
+        {
+            if (ReferenceEquals(_sideDrivers[i], driver))
+            {
+                hasDriver = true;
+                break;
+            }
+        }
+        if (!hasDriver)
             _sideDrivers.Add(driver);
     }
 
@@ -559,7 +580,11 @@ public class Zone
                     stepSide();
 
                 for (var i = 0; i < group.Count; i++)
-                    PilotApplier.Apply(group[i].Ship);
+                {
+                    var ship = group[i].Ship;
+                    if (_entities.Contains(ship))
+                        PilotApplier.Apply(ship);
+                }
             }
         }
 

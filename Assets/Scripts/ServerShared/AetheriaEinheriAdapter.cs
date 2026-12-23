@@ -95,6 +95,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly Dictionary<object, ulong> _objectHandles = new Dictionary<object, ulong>(ReferenceIdentityComparer.Instance);
     private readonly Dictionary<ulong, TargetEntry> _targets = new Dictionary<ulong, TargetEntry>();
     private readonly List<EinheriContact> _contacts = new List<EinheriContact>();
+    private readonly HashSet<OrbitalEntity> _emittedHostileOrbitals = new HashSet<OrbitalEntity>();
     private readonly Func<EinheriZonePressure> _zonePressureProvider;
     private readonly int? _matchSeedOverride;
     private readonly IDisposable _grabSub;
@@ -102,6 +103,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
     private ulong _activeLootHandle;
+    private EinheriLootFilter _activeLootCategory;
     private bool _activeLootCollected;
     private ulong _nextHandle = 1;
     private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
@@ -212,6 +214,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         _contacts.Clear();
         _targets.Clear();
+        _emittedHostileOrbitals.Clear();
 
         var picture = _view.Picture();
         for (var i = 0; i < picture.Count; i++)
@@ -230,7 +233,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             if (ownTrack != null)
             {
                 var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
-                flags = EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.IsThreatening |
+                var canEngage = _view.Sees(_ship, contactId);
+                flags = EinheriContactFlags.Visible | EinheriContactFlags.IsThreatening |
+                        (canEngage ? EinheriContactFlags.CanEngage : EinheriContactFlags.None) |
                         (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
                 uncertainty = 0f;
             }
@@ -240,7 +245,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 uncertainty = float.PositiveInfinity;
             }
 
-            var isStation = _view.TryGetOrbitalEntity(contactId, out _);
+            var isStation = _view.TryGetOrbitalEntity(contactId, out var orbital);
+            if (isStation && orbital != null)
+                _emittedHostileOrbitals.Add(orbital);
             var handle = GetOrAddContactHandle(contactId);
             _targets[handle] = TargetEntry.ForContact(contactId);
             _contacts.Add(new EinheriContact(
@@ -269,7 +276,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         for (var i = 0; i < _ship.VisibleEntities.Count; i++)
         {
             if (!(_ship.VisibleEntities[i] is OrbitalEntity station)) continue;
-            if (_ship.VisibleEnemies.Contains(station)) continue;
+            if (_ship.VisibleEnemies.Contains(station) || _emittedHostileOrbitals.Contains(station)) continue;
 
             var pos = new Vector3(station.Position.x, station.LayerHeight, station.Position.z);
             var vel = new Vector3(station.Velocity.x, 0f, station.Velocity.y);
@@ -578,8 +585,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         else
         {
             var toAim = new float3(aimPos.X, aimPos.Y, aimPos.Z) - _ship.Position;
-            if (lengthsq(toAim) > 1e-6f)
-                _ship.Command.Aim = normalize(toAim);
+            if (TryNormalize(toAim, out var unitAim))
+                _ship.Command.Aim = unitAim;
             foreach (var weapon in _ship.Weapons)
             {
                 if (weapon.Item == null || !weapon.Item.Active.Value)
@@ -601,13 +608,20 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
     private EinheriExecutionFeedback ExecuteLoot(in TacticalIntent intent)
     {
-        if (_activeLootCollected &&
-            _activeLootId.HasValue &&
-            (intent.TargetHandle == 0 || intent.TargetHandle == _activeLootHandle))
+        if (_activeLootCollected && _activeLootId.HasValue)
         {
-            _ship.Command.Tractor = 0f;
-            ResetActiveLootState();
-            return EinheriExecutionFeedback.Completed(TacticalIntentKind.LootNearest, intent.TargetHandle);
+            var matchesCollected = intent.TargetHandle != 0
+                ? intent.TargetHandle == _activeLootHandle
+                : (intent.LootFilter & _activeLootCategory) != 0;
+            if (matchesCollected)
+            {
+                _ship.Command.Tractor = 0f;
+                ResetActiveLootState();
+                return EinheriExecutionFeedback.Completed(TacticalIntentKind.LootNearest, intent.TargetHandle);
+            }
+
+            if (intent.TargetHandle == 0)
+                ResetActiveLootState();
         }
 
         var zone = _ship.Zone;
@@ -691,17 +705,21 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (!_activeLootId.HasValue || !_activeLootId.Value.Equals(loot.Id))
         {
             _activeLootId = loot.Id;
+            _activeLootHandle = intent.TargetHandle;
+            _activeLootCategory = ClassifyLoot(loot.Item);
             _activeLootCollected = false;
         }
-        _activeLootHandle = intent.TargetHandle;
+        else if (intent.TargetHandle != 0)
+        {
+            _activeLootHandle = intent.TargetHandle;
+        }
 
         ReleaseAllWeapons();
         CommandOrbitalVelocity(loot.Body.Position, loot.Body.TotalVelocity, intent.SpeedScale, matchTargetVelocity: true, faceTarget: loot.Body.Position);
 
         var toAimXz = loot.Body.Position - _ship.Position.xz;
-        if (lengthsq(toAimXz) > 1e-6f)
+        if (TryNormalize(toAimXz, out var aimDir))
         {
-            var aimDir = normalize(toAimXz);
             _ship.Command.Aim = new float3(aimDir.x, 0f, aimDir.y);
         }
         else
@@ -792,12 +810,12 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (raw.HasAimDirection && IsFinite(raw.AimDirection))
         {
             var aimDir = new float2(raw.AimDirection.X, raw.AimDirection.Z);
-            if (lengthsq(aimDir) > 1e-6f)
-                _ship.Command.Turn = TurnCommand.Toward(aimDir);
+            if (TryNormalize(aimDir, out var unitDir2))
+                _ship.Command.Turn = TurnCommand.Toward(unitDir2);
 
             var aim3 = new float3(raw.AimDirection.X, raw.AimDirection.Y, raw.AimDirection.Z);
-            if (lengthsq(aim3) > 1e-6f)
-                _ship.Command.Aim = normalize(aim3);
+            if (TryNormalize(aim3, out var unitAim3))
+                _ship.Command.Aim = unitAim3;
         }
 
         foreach (var weapon in _ship.Weapons)
@@ -911,14 +929,16 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     {
         _activeLootId = null;
         _activeLootHandle = 0;
+        _activeLootCategory = EinheriLootFilter.None;
         _activeLootCollected = false;
     }
 
     private bool CanDetectFloatingItem(Vector3 selfPos, Vector3 itemPos, float2 itemXz, float detectThreshold)
     {
-        // Guard against Sensor.PassiveRate 0/0 NaN when co-located with the target.
+        // Guard against Sensor.PassiveRate 0/0 NaN when co-located with the target,
+        // while still requiring at least one active sensor.
         if (lengthsq(itemXz - _ship.Position.xz) <= 1e-6f)
-            return true;
+            return _ship.GetBehaviors<Sensor>().Any(s => s.Item != null && s.Item.Active.Value);
         return _motionModel.HasLineOfSight(selfPos, itemPos) &&
                _ship.PassiveInfo(itemXz, FloatingItemSensorSignature) > detectThreshold;
     }
@@ -1044,7 +1064,49 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     }
 
     private static float2 SafeNormalize(float2 v) =>
-        lengthsq(v) > 1e-8f ? normalize(v) : new float2(0f, 1f);
+        TryNormalize(v, out var unit, 1e-8f) ? unit : new float2(0f, 1f);
+
+    private static bool TryNormalize(float2 v, out float2 unit, float minLenSq = 1e-6f)
+    {
+        var maxComp = max(abs(v.x), abs(v.y));
+        if (!float.IsFinite(maxComp) || maxComp <= 0f || lengthsq(v) <= minLenSq)
+        {
+            unit = default;
+            return false;
+        }
+
+        var scaled = v / maxComp;
+        var scaledLenSq = lengthsq(scaled);
+        if (!float.IsFinite(scaledLenSq) || scaledLenSq <= 1e-12f)
+        {
+            unit = default;
+            return false;
+        }
+
+        unit = normalize(scaled);
+        return float.IsFinite(unit.x) && float.IsFinite(unit.y);
+    }
+
+    private static bool TryNormalize(float3 v, out float3 unit, float minLenSq = 1e-6f)
+    {
+        var maxComp = max(abs(v.x), max(abs(v.y), abs(v.z)));
+        if (!float.IsFinite(maxComp) || maxComp <= 0f || lengthsq(v) <= minLenSq)
+        {
+            unit = default;
+            return false;
+        }
+
+        var scaled = v / maxComp;
+        var scaledLenSq = lengthsq(scaled);
+        if (!float.IsFinite(scaledLenSq) || scaledLenSq <= 1e-12f)
+        {
+            unit = default;
+            return false;
+        }
+
+        unit = normalize(scaled);
+        return float.IsFinite(unit.x) && float.IsFinite(unit.y) && float.IsFinite(unit.z);
+    }
 
     private static float2 XzOf(Vector3 v) => new float2(v.X, v.Z);
 
