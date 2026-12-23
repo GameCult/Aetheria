@@ -1214,7 +1214,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             if (StationKinds.IsRecipeFacility(gearData))
             {
                 var facilities = station.Equipment
-                    .Where(equipped => StationKinds.IsRecipeFacility(_cache.Get<ItemData>(equipped.EquippableItem.Data)))
+                    .Where(equipped => equipped.EquippableItem != null &&
+                                       StationKinds.IsRecipeFacility(_cache.Get<ItemData>(equipped.EquippableItem.Data)))
                     .ToList();
                 if (slotOrdinal >= 0 && slotOrdinal < facilities.Count)
                 {
@@ -1331,6 +1332,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private void ExecutePriceBandOrder(string commitPrefix, StrategicOrder order, PriceBandOrder bandOrder)
     {
         if (!_stationOwners.TryGetValue(bandOrder.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!IsStationLive(bandOrder.Place))
         {
             return;
         }
@@ -1592,6 +1598,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private void ExecutePostObligationOrder(string commitPrefix, StrategicOrder order, PostObligationOrder post)
     {
+        if (!IsStationLive(post.IssuingPlace))
+        {
+            return;
+        }
+
         if (post.EscrowReward > 0L && post.EscrowCell.HasValue)
         {
             long balance = _ledger.GetBalance(post.EscrowCell.Value, order.Actor, SolCurrency);
@@ -1614,6 +1625,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         ContractSettlementOrder settle,
         List<StrategicRecord> factsOut)
     {
+        if (!IsStationLive(settle.Place))
+        {
+            return;
+        }
+
         _pendingContractSettlements.Add(order.Commitment);
         CellKey placeCell = _placeCells[settle.Place];
 
@@ -1678,6 +1694,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         if (!_stationOwners.TryGetValue(transfer.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
+        {
+            return;
+        }
+
+        if (!IsStationLive(transfer.Place))
         {
             return;
         }
@@ -1811,6 +1832,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> configured))
             {
                 foreach (CommodityKey commodity in configured)
+                {
+                    seenCommodities.Add(commodity);
+                }
+            }
+
+            for (int c = 0; c < _commodities.Count; c++)
+            {
+                CommodityKey commodity = _commodities[c].Key;
+                if (_ledger.GetStock(place, commodity) != 0L)
                 {
                     seenCommodities.Add(commodity);
                 }
@@ -2277,7 +2307,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             payload);
     }
 
-    private void VerifyBayLedgerParity(SortedDictionary<PlaceCommodityKey, long> currentStock = null)
+    internal void VerifyBayLedgerParity() => VerifyBayLedgerParity(null);
+
+    private void VerifyBayLedgerParity(SortedDictionary<PlaceCommodityKey, long> currentStock)
     {
         if (currentStock == null)
         {
@@ -2303,6 +2335,23 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 var pc = new PlaceCommodityKey(place, commodity);
                 currentStock.TryGetValue(pc, out long bayHeld);
                 long ledgerHeld = _ledger.GetStock(place, commodity);
+                if (bayHeld != ledgerHeld)
+                {
+                    throw new InvalidOperationException(
+                        $"Bay/Ledger parity violation at ({place}, {commodity}) on tick {_tickCount}: EntityHold.Held={bayHeld}, Ledger.GetStock={ledgerHeld}.");
+                }
+            }
+        }
+
+        foreach (PlaceKey place in _stationEntities.Keys)
+        {
+            if (!IsStationLive(place)) continue;
+            for (int c = 0; c < _commodities.Count; c++)
+            {
+                CommodityKey commodity = _commodities[c].Key;
+                long ledgerHeld = _ledger.GetStock(place, commodity);
+                if (ledgerHeld == 0L) continue;
+                currentStock.TryGetValue(new PlaceCommodityKey(place, commodity), out long bayHeld);
                 if (bayHeld != ledgerHeld)
                 {
                     throw new InvalidOperationException(
