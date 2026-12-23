@@ -124,10 +124,10 @@ public sealed class TacticalCommanderInput : MonoBehaviour
         _sideShips.Clear();
     }
 
-    public int IssueRetreatOrder(float2 groundXZ)
+    public int IssueRetreatOrder(float2 groundXZ, Func<Ship, bool> filter = null)
     {
         var zone = _getZone != null ? _getZone() : null;
-        return zone == null ? 0 : _commander.IssueRetreatOrder(zone, groundXZ).IssuedCount;
+        return zone == null ? 0 : _commander.IssueRetreatOrder(zone, groundXZ, filter).IssuedCount;
     }
 
     private bool IsPointerOverUi() =>

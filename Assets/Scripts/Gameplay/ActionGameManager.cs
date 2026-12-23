@@ -314,11 +314,7 @@ public class ActionGameManager : MonoBehaviour
     public void DetachDiscardedSimulation()
     {
         _paused = true;
-        _aprMatch?.Dispose();
-        _aprMatch = null;
-        _aprFeedback = string.Empty;
-        _aprSkippedFlagshipCount = 0;
-        HudSchematics?.ClearAprState();
+        ClearAprMatchState();
         HudSchematics?.Clear();
         _commanderInput?.Clear();
         _commanderZone = null;
@@ -360,6 +356,15 @@ public class ActionGameManager : MonoBehaviour
     private AprWaveMatch _aprMatch;
     private string _aprFeedback = string.Empty;
     private int _aprSkippedFlagshipCount;
+
+    private void ClearAprMatchState()
+    {
+        _aprMatch?.Dispose();
+        _aprMatch = null;
+        _aprFeedback = string.Empty;
+        _aprSkippedFlagshipCount = 0;
+        HudSchematics?.ClearAprState();
+    }
 
     private void OnDestroy()
     {
@@ -948,11 +953,7 @@ public class ActionGameManager : MonoBehaviour
     public void LeaveSimulation()
     {
         _paused = true;
-        _aprMatch?.Dispose();
-        _aprMatch = null;
-        _aprFeedback = string.Empty;
-        _aprSkippedFlagshipCount = 0;
-        HudSchematics?.ClearAprState();
+        ClearAprMatchState();
         DisablePlayerInput();
         if (UiRoot != null) UiRoot.SetActive(false);
         MainMenu.Launch(Scenarios.Terminus);
@@ -963,11 +964,7 @@ public class ActionGameManager : MonoBehaviour
         _paused = true;
         DisablePlayerInput();
         if (UiRoot != null) UiRoot.SetActive(false);
-        _aprMatch?.Dispose();
-        _aprMatch = null;
-        _aprFeedback = string.Empty;
-        _aprSkippedFlagshipCount = 0;
-        HudSchematics?.ClearAprState();
+        ClearAprMatchState();
         HudSchematics?.Clear();
         if (MainMenu == null) return;
         MainMenu.Launch(Scenarios.ProfitsRising);
@@ -1066,11 +1063,7 @@ public class ActionGameManager : MonoBehaviour
     private void StartGame(PreparedRun prepared)
     {
         if (prepared == null) return;
-        _aprMatch?.Dispose();
-        _aprMatch = null;
-        _aprFeedback = string.Empty;
-        _aprSkippedFlagshipCount = 0;
-        HudSchematics?.ClearAprState();
+        ClearAprMatchState();
         Simulation = prepared.Simulation;
         if (prepared.Staged != null)
         {
@@ -1700,9 +1693,9 @@ public class ActionGameManager : MonoBehaviour
             case AprHudActionKind.Retreat:
             {
                 int issued = _commanderInput != null && _aprMatch.HomeStation != null
-                    ? _commanderInput.IssueRetreatOrder(_aprMatch.HomeStation.Position.xz)
+                    ? _commanderInput.IssueRetreatOrder(_aprMatch.HomeStation.Position.xz, _aprMatch.IsMinionEscort)
                     : 0;
-                _aprFeedback = issued > 0 ? $"Retreat ordered ({issued})." : "No Minion escort selected.";
+                _aprFeedback = AprWaveMatch.FormatRetreatFeedback(issued);
                 break;
             }
             case AprHudActionKind.SwapPolicy:
@@ -1788,6 +1781,9 @@ public class ActionGameManager : MonoBehaviour
     private void EndRun()
     {
         if (IsLaunching) return;
+        ClearAprMatchState();
+        _commanderInput?.Clear();
+        _commanderZone = null;
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
         SfxHooks.UpdateFlight(default);

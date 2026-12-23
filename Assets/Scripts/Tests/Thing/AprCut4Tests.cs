@@ -18,7 +18,8 @@ namespace Aetheria.Thing.Tests
     {
         private sealed class FakeAtlasSink : IThingAtlasSink
         {
-            public uint TotalTexels => ThingHostController.DefaultTotalTexels;
+            public uint TotalTexels { get; }
+            public FakeAtlasSink(uint totalTexels = ThingHostController.DefaultTotalTexels) => TotalTexels = totalTexels;
             public void Reset(uint totalTexels) { }
             public void WriteChunk(uint dstTexelOffset, uint texelLen, byte* srcBytes, uint byteLen) { }
         }
@@ -497,6 +498,261 @@ namespace Aetheria.Thing.Tests
             Assert.IsTrue(view.BuildableHulls.Any(h => h.CanAfford), "Starter BayRole.Stock should cover initial defense ship.");
         }
 
+        [Test]
+        public void AprWaveMatch_RetreatFilter_RejectsFlagshipAndAutonomousEscorts_AcceptsMinionEscort()
+        {
+            using var fix = new CatalogRunFixture();
+            var (items, _, zone, staged, homeStation, escort) = fix.StageProfitsRising();
+            using var match = new AprWaveMatch(zone, homeStation, staged.Player, Scenarios.ProfitsRising.AprSpec, new[] { escort }, seed: 5, items: items);
+
+            Ship minionEscort = match.BuildHomeShip(
+                ProfitsRising.LonginusHullKey,
+                out StationCommandResult buildRes,
+                bill: new BuildBill(new[] { (ProfitsRising.SteelKey, 1) }));
+            Assert.IsTrue(buildRes.Succeeded, buildRes.Message);
+            Assert.IsNotNull(minionEscort);
+
+            var commander = new TacticalCommander();
+
+            // 1. Flagship alone -> rejected, no dead FleetOrder written
+            Assert.False(match.IsMinionEscort(staged.Player));
+            Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, staged.Player.Position.xz, 1f, false, w => w.xz, 0f, 0f, 0f));
+            TacticalOrderDispatch flagshipOnly = commander.IssueRetreatOrder(zone, homeStation.Position.xz, match.IsMinionEscort);
+            Assert.AreEqual(0, flagshipOnly.IssuedCount);
+            Assert.AreEqual(1, flagshipOnly.RefusedCount);
+            Assert.IsNull(zone.OrderOf(staged.Player));
+            Assert.AreEqual("No Minion escort selected.", AprWaveMatch.FormatRetreatFeedback(flagshipOnly.IssuedCount));
+
+            // 2. Autonomous GOAP / Utility / BT escort -> rejected, no dead FleetOrder written
+            foreach (AprSquadPolicy policy in new[] { AprSquadPolicy.Goap, AprSquadPolicy.Utility, AprSquadPolicy.BehaviorTree })
+            {
+                Assert.AreEqual(AprPolicySwapResult.Applied, match.SetShipPolicy(escort, policy));
+                Assert.False(match.IsMinionEscort(escort), $"Policy {policy} must not qualify as Minion escort.");
+                Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, escort.Position.xz, 1f, false, w => w.xz, 0f, 0f, 0f));
+                TacticalOrderDispatch autoOnly = commander.IssueRetreatOrder(zone, homeStation.Position.xz, match.IsMinionEscort);
+                Assert.AreEqual(0, autoOnly.IssuedCount);
+                Assert.AreEqual(1, autoOnly.RefusedCount);
+                Assert.IsNull(zone.OrderOf(escort), $"Policy {policy} must not leave a dead Retreat order in Zone._fleetOrders.");
+                Assert.AreEqual("No Minion escort selected.", AprWaveMatch.FormatRetreatFeedback(autoOnly.IssuedCount));
+            }
+
+            // 3. Mixed selection [flagship, GOAP escort, Minion escort] -> only Minion escort gets Retreat
+            Assert.AreEqual(AprPolicySwapResult.Applied, match.SetShipPolicy(escort, AprSquadPolicy.Goap));
+            Assert.True(match.IsMinionEscort(minionEscort));
+            Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, staged.Player.Position.xz, 1f, false, w => w.xz, 0f, 0f, 0f));
+            Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, escort.Position.xz, 1f, true, w => w.xz, 0f, 0f, 0f));
+            Assert.True(commander.SelectAt(zone, staged.Player, staged.Player.Faction, minionEscort.Position.xz, 1f, true, w => w.xz, 0f, 0f, 0f));
+            Assert.AreEqual(3, commander.Selected.Count);
+
+            TacticalOrderDispatch mixed = commander.IssueRetreatOrder(zone, homeStation.Position.xz, match.IsMinionEscort);
+            Assert.AreEqual(1, mixed.IssuedCount);
+            Assert.AreEqual(2, mixed.RefusedCount);
+            Assert.IsNull(zone.OrderOf(staged.Player));
+            Assert.IsNull(zone.OrderOf(escort));
+            Assert.AreEqual(FleetOrderKind.Retreat, zone.OrderOf(minionEscort)?.Kind);
+            Assert.AreEqual("Retreat ordered (1).", AprWaveMatch.FormatRetreatFeedback(mixed.IssuedCount));
+        }
+
+        [Test]
+        public void ThingHostBehaviour_ResetPending_StillDispatchesOutboundClick_AndAdmitsResult()
+        {
+            var go = new GameObject("ThingHostResetPendingTest");
+            var hostBehaviour = go.AddComponent<ThingHostBehaviour>();
+            using var controller = new ThingHostController(
+                new FakeAtlasSink(65536u),
+                persistentTexels: 49152u,
+                resetWatermarkTexels: 512u);
+
+            try
+            {
+                controller.RegisterFace(LoadKryptonBytes(), 0u);
+                var theme = new List<ThingThemeColorEntry>(ThingSmokeSurface.MakeThemePalette(new ThingRgba(255, 132, 48, 255)));
+                ThingAprOverlay.AppendThemeColors(theme);
+                controller.SetThemeColors(theme);
+                hostBehaviour.AttachControllerForTest(controller);
+
+                var router = new AprCommandRouter();
+                int restartClicks = 0;
+                int outboundCallbacks = 0;
+                int admitResultCalls = 0;
+
+                AprHudState state = MakeFullOverlayState(AprMatchStatus.Victory, AprEndReason.AllWavesCleared);
+                ProviderSurface surface = ProviderSurface.Define(
+                    "aetheria.hud.schematics",
+                    "hud_schematics",
+                    1L,
+                    "APR ResetPending Test",
+                    ui => ui.Box(root => ThingAprOverlay.BuildOverlay(root, in state, a =>
+                        {
+                            if (a.Kind == AprHudActionKind.Restart) restartClicks++;
+                        }),
+                        new LayoutStyle { Width = Dim.Percent(100), Height = Dim.Percent(100), Position = new PositionRelative() },
+                        id: "hud-root"),
+                    ThingWire.Default);
+
+                router.Record(surface);
+                controller.AdmitSurface(surface.Document, show: true);
+
+                hostBehaviour.OutboundCommand += wire =>
+                {
+                    outboundCallbacks++;
+                    if (router.HandleInvocationWire(wire, out string key, out byte[] resBytes, out _))
+                    {
+                        hostBehaviour.AdmitResult(surface.Document.ProviderId, key, resBytes);
+                        admitResultCalls++;
+                    }
+                };
+
+                // Frame 1 (completed=0): compiles OK, seeds atlas beyond watermark
+                long nowMs = 10L;
+                int rc1 = hostBehaviour.StepCompileAndDispatch(
+                    nowMs, 1280f, 720f, 1f, 1280, 720, completed: 0UL, renderGpu: false,
+                    out _, out ThingGpuFrameView gpu1, out _);
+                Assert.AreEqual(ThingNative.THING_OK, rc1);
+
+                // Locate Restart button bounds in compiled GPU instances
+                float hitX = 0f;
+                float hitY = 0f;
+                bool foundBtn = false;
+                for (uint i = 0u; i < gpu1.instances_len; i++)
+                {
+                    ThingGpuInstance inst = gpu1.instances_ptr[i];
+                    float bw = inst.bounds[2] - inst.bounds[0];
+                    float bh = inst.bounds[3] - inst.bounds[1];
+                    if (inst.bounds[1] >= 10f && inst.bounds[3] <= 80f &&
+                        inst.bounds[0] >= 780f && inst.bounds[2] <= 930f &&
+                        bw >= 20f && bw <= 160f && bh >= 12f && bh <= 48f)
+                    {
+                        hitX = (inst.bounds[0] + inst.bounds[2]) * 0.5f;
+                        hitY = (inst.bounds[1] + inst.bounds[3]) * 0.5f;
+                        foundBtn = true;
+                        break;
+                    }
+                }
+                if (!foundBtn)
+                {
+                    hitX = 895f;
+                    hitY = 28f;
+                }
+
+                // Frame 2 (completed=0): trips THING_COMPILE_ERR_RESET_PENDING
+                nowMs += 10L;
+                int rc2 = hostBehaviour.StepCompileAndDispatch(
+                    nowMs, 1280f, 720f, 1f, 1280, 720, completed: 0UL, renderGpu: false,
+                    out _, out _, out ThingCompileError err2);
+                Assert.AreEqual(ThingNative.THING_ERR_COMPILE, rc2);
+                Assert.AreEqual(ThingNative.THING_COMPILE_ERR_RESET_PENDING, err2.kind);
+
+                // Click Restart across frames that STILL get RESET_PENDING (completed=0)
+                nowMs += 10L;
+                controller.PushInput(new ThingInput { kind = ThingNative.THING_INPUT_POINTER_MOVE, x = hitX, y = hitY });
+                hostBehaviour.StepCompileAndDispatch(nowMs, 1280f, 720f, 1f, 1280, 720, completed: 0UL, renderGpu: false, out _, out _, out _);
+
+                nowMs += 10L;
+                controller.PushInput(new ThingInput { kind = ThingNative.THING_INPUT_POINTER_DOWN, x = hitX, y = hitY, button = ThingNative.THING_BUTTON_PRIMARY });
+                hostBehaviour.StepCompileAndDispatch(nowMs, 1280f, 720f, 1f, 1280, 720, completed: 0UL, renderGpu: false, out _, out _, out _);
+
+                nowMs += 10L;
+                controller.PushInput(new ThingInput { kind = ThingNative.THING_INPUT_POINTER_UP, x = hitX, y = hitY, button = ThingNative.THING_BUTTON_PRIMARY });
+                int rcUp = hostBehaviour.StepCompileAndDispatch(
+                    nowMs, 1280f, 720f, 1f, 1280, 720, completed: 0UL, renderGpu: false,
+                    out ThingFrameView fvUp, out _, out ThingCompileError errUp);
+
+                Assert.AreEqual(ThingNative.THING_ERR_COMPILE, rcUp);
+                Assert.AreEqual(ThingNative.THING_COMPILE_ERR_RESET_PENDING, errUp.kind);
+                Assert.AreEqual(0u, fvUp.diagnostics_len);
+                Assert.AreEqual(1, outboundCallbacks, "OutboundCommand must not be dropped on RESET_PENDING.");
+                Assert.AreEqual(1, restartClicks);
+                Assert.AreEqual(1, admitResultCalls, "Invocation must be resolved via AdmitResult.");
+
+                // Advance past the 5s invocation timeout and retire frame 1 -> zero diagnostics (no code 22)
+                nowMs += 5500L;
+                int rcAfter5s = hostBehaviour.StepCompileAndDispatch(
+                    nowMs, 1280f, 720f, 1f, 1280, 720, completed: 1UL, renderGpu: false,
+                    out ThingFrameView fvAfter5s, out _, out _);
+                Assert.AreEqual(ThingNative.THING_OK, rcAfter5s);
+                Assert.AreEqual(0u, fvAfter5s.diagnostics_len, "Resolved invocation must not emit InvocationTimedOut diagnostic 22.");
+            }
+            finally
+            {
+                hostBehaviour.AttachControllerForTest(null);
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void ThingAprOverlay_SquadPanelOnly_RendersFeedbackText_WithoutClipping()
+        {
+            Type hudCtrlType = Type.GetType("Aetheria.UI.HUD.ThingHudSchematicController, Assembly-CSharp");
+            Assert.IsNotNull(hudCtrlType);
+            MethodInfo buildSurfaceMethod = hudCtrlType.GetMethod("BuildSurface", BindingFlags.Public | BindingFlags.Static);
+            MethodInfo collectColorsMethod = hudCtrlType.GetMethod("CollectThemeColors", BindingFlags.Public | BindingFlags.Static);
+            Assert.IsNotNull(buildSurfaceMethod);
+            Assert.IsNotNull(collectColorsMethod);
+
+            const string feedbackMsg = "Policy GOAP: 1 applied (flagship skipped: 1)";
+            var state = new AprHudState(
+                new AprWaveSnapshot(AprMatchStatus.InProgress, AprEndReason.None, 1, 3, 42.0, 2, 0.9),
+                zoneTimeSec: 15,
+                isTactical: true,
+                stationSelected: false,
+                squadSelected: true,
+                selectedShipCount: 2,
+                selectedEscortCount: 1,
+                flagshipSelected: true,
+                skippedFlagshipCount: 1,
+                squadPolicyLabel: "GOAP (autonomous, ignores FleetOrder)",
+                squadOrderLabel: "IGNORED (autonomous)",
+                station: null,
+                feedback: feedbackMsg);
+
+            var surface = (ProviderSurface)buildSurfaceMethod.Invoke(
+                null,
+                new object[] { 1L, null, null, null, null, null, (AprHudState?)state, (Action<AprHudAction>)(_ => { }) });
+
+            Assert.IsFalse(ContainsNodeId(surface.Document.Root, "apr-station-panel"));
+            Assert.IsTrue(ContainsNodeId(surface.Document.Root, "apr-squad-panel"));
+            TextNode feedbackNode = FindNodeById(surface.Document.Root, "apr-sq-feedback") as TextNode;
+            Assert.IsNotNull(feedbackNode, "Squad panel must render apr-sq-feedback when only ships are selected.");
+            Assert.IsInstanceOf<TextLiteral>(feedbackNode.Content);
+            Assert.AreEqual(feedbackMsg, ((TextLiteral)feedbackNode.Content).Value);
+
+            using var host = new ThingHostController(new FakeAtlasSink());
+            host.RegisterFace(LoadKryptonBytes(), 0u);
+            var theme = new List<ThingThemeColorEntry>();
+            collectColorsMethod.Invoke(null, new object[] { null, null, null, 1f, theme });
+            ThingAprOverlay.AppendThemeColors(theme);
+            host.SetThemeColors(theme);
+
+            host.AdmitSurface(surface.Document, show: true);
+            int rc = host.StepAndCompile(10L, 1280f, 720f, 1f, host.LastSubmittedFrameId, out ThingFrameView fv, out ThingGpuFrameView gpu, out _);
+            Assert.AreEqual(ThingNative.THING_OK, rc);
+            Assert.AreEqual(0u, fv.diagnostics_len);
+
+            // Squad panel is right-anchored (Inset right=16, bottom=16, width=270, maxHeight=240) at 1280x720
+            float panelLeft = 1280f - 16f - 270f;
+            float panelRight = 1280f - 16f;
+            float panelBottom = 720f - 16f;
+            float panelTopMin = panelBottom - 240f;
+            bool sawSquadPanelInst = false;
+            for (uint i = 0u; i < gpu.instances_len; i++)
+            {
+                ThingGpuInstance inst = gpu.instances_ptr[i];
+                if (inst.bounds[0] >= panelLeft - 1f && inst.bounds[2] <= panelRight + 1f &&
+                    inst.bounds[1] >= panelTopMin - 1f && inst.bounds[3] <= panelBottom + 1f)
+                {
+                    sawSquadPanelInst = true;
+                }
+                else if (inst.bounds[0] >= panelLeft - 1f && inst.bounds[1] >= 400f)
+                {
+                    Assert.LessOrEqual(inst.bounds[2], panelRight + 1f, "Squad panel child overflows right edge.");
+                    Assert.GreaterOrEqual(inst.bounds[1], panelTopMin - 1f, "Squad panel child exceeds MaxHeight.");
+                    Assert.LessOrEqual(inst.bounds[3], panelBottom + 1f, "Squad panel child overflows bottom edge.");
+                }
+            }
+            Assert.IsTrue(sawSquadPanelInst, "Expected compiled GPU instances inside apr-squad-panel bounds.");
+        }
+
         private static byte[] ClickAndCaptureOutbound(ThingHostController host, in ThingGpuFrameView gpu, ref long nowMs, out float hitX, out float hitY)
         {
             var candidates = new List<(float x, float y)>();
@@ -574,9 +830,11 @@ namespace Aetheria.Thing.Tests
             }
         }
 
-        private static bool ContainsNodeId(Node node, string id)
+        private static bool ContainsNodeId(Node node, string id) => FindNodeById(node, id) != null;
+
+        private static Node FindNodeById(Node node, string id)
         {
-            if (node == null) return false;
+            if (node == null) return null;
             string nid = node switch
             {
                 BoxNode b => b.Common.Id,
@@ -585,23 +843,25 @@ namespace Aetheria.Thing.Tests
                 PathNode p => p.Common.Id,
                 _ => null,
             };
-            if (string.Equals(nid, id, StringComparison.Ordinal)) return true;
+            if (string.Equals(nid, id, StringComparison.Ordinal)) return node;
 
             if (node is BoxNode box && !box.Children.IsDefault)
             {
                 for (int i = 0; i < box.Children.Length; i++)
                 {
-                    if (ContainsNodeId(box.Children[i], id)) return true;
+                    Node found = FindNodeById(box.Children[i], id);
+                    if (found != null) return found;
                 }
             }
             else if (node is ButtonNode button && !button.Content.IsDefault)
             {
                 for (int i = 0; i < button.Content.Length; i++)
                 {
-                    if (ContainsNodeId(button.Content[i], id)) return true;
+                    Node found = FindNodeById(button.Content[i], id);
+                    if (found != null) return found;
                 }
             }
-            return false;
+            return null;
         }
     }
 }

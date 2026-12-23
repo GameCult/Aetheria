@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using GameCult.Thing.Contract;
@@ -13,6 +14,8 @@ using UnityEngine.Rendering;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
+
+[assembly: InternalsVisibleTo("Aetheria.Thing.Tests")]
 
 namespace Aetheria.Thing
 {
@@ -548,7 +551,28 @@ namespace Aetheria.Thing
                 ? fenceCompleted
                 : Math.Max(fenceCompleted, fallbackLag);
 
-            _controller.Step(nowMs, logicalW, logicalH, scale, out ThingFrameView frameView);
+            StepCompileAndDispatch(nowMs, logicalW, logicalH, scale, targetW, targetH, completed, renderGpu: true, out _, out _, out _);
+        }
+
+        internal void AttachControllerForTest(ThingHostController controller)
+        {
+            _controller = controller;
+        }
+
+        internal int StepCompileAndDispatch(
+            long nowMs,
+            float logicalW,
+            float logicalH,
+            float scale,
+            int targetW,
+            int targetH,
+            ulong completed,
+            bool renderGpu,
+            out ThingFrameView frameView,
+            out ThingGpuFrameView gpu,
+            out ThingCompileError compileError)
+        {
+            _controller.Step(nowMs, logicalW, logicalH, scale, out frameView);
             WantsPointer = frameView.wants_pointer != 0u;
 
             if (frameView.diagnostics_len > 0u)
@@ -556,29 +580,36 @@ namespace Aetheria.Thing
 
             CopyOutbound(in frameView);
 
-            int rc = _controller.CompileGpu(completed, out ThingGpuFrameView gpu, out ThingCompileError compileError);
+            int rc = _controller.CompileGpu(completed, out gpu, out compileError);
             if (rc != ThingNative.THING_OK)
             {
-                _outboundCopy.Clear();
+                DispatchOutboundCommands();
                 if (rc == ThingNative.THING_ERR_COMPILE && compileError.kind == ThingNative.THING_COMPILE_ERR_RESET_PENDING)
-                    return;
+                    return rc;
 
                 Debug.LogWarning($"Thing compile returned {rc} (kind={compileError.kind}): {_controller.GetLastError()}", this);
-                return;
+                return rc;
             }
 
-            RenderGpuFrame(in gpu, targetW, targetH, logicalW, logicalH, scale);
+            if (renderGpu)
+                RenderGpuFrame(in gpu, targetW, targetH, logicalW, logicalH, scale);
 
-            if (_outboundCopy.Count > 0)
+            DispatchOutboundCommands();
+            return rc;
+        }
+
+        private void DispatchOutboundCommands()
+        {
+            if (_outboundCopy.Count == 0)
+                return;
+
+            byte[][] snapshot = _outboundCopy.ToArray();
+            _outboundCopy.Clear();
+            Action<byte[]> handler = OutboundCommand;
+            if (handler != null)
             {
-                byte[][] snapshot = _outboundCopy.ToArray();
-                _outboundCopy.Clear();
-                Action<byte[]> handler = OutboundCommand;
-                if (handler != null)
-                {
-                    for (int i = 0; i < snapshot.Length; i++)
-                        handler(snapshot[i]);
-                }
+                for (int i = 0; i < snapshot.Length; i++)
+                    handler(snapshot[i]);
             }
         }
 

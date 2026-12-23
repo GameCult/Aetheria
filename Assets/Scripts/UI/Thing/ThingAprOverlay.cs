@@ -448,6 +448,7 @@ namespace Aetheria.Thing
             int skippedFlagshipCount = state.SkippedFlagshipCount;
             string squadPolicyLabel = state.SquadPolicyLabel;
             string squadOrderLabel = state.SquadOrderLabel;
+            string feedback = state.Feedback;
             string flagshipNote = flagshipSelected
                 ? $" (incl. flagship, escorts: {selectedEscortCount})"
                 : string.Empty;
@@ -481,13 +482,18 @@ namespace Aetheria.Thing
                     row.Button("Utility", _ => { onAction?.Invoke(AprHudAction.SwapPolicy(AprSquadPolicy.Utility)); return Reply.Complete(); }, enabled: true, id: "apr-pol-utility");
                     row.Button("BT", _ => { onAction?.Invoke(AprHudAction.SwapPolicy(AprSquadPolicy.BehaviorTree)); return Reply.Complete(); }, enabled: true, id: "apr-pol-bt");
                 }, new LayoutStyle { Gap = 4, Wrap = new WrapWrap() }, id: $"apr-sq-policies");
+
+                if (!string.IsNullOrEmpty(feedback))
+                {
+                    panel.Text(feedback, TextToken.Body, wrap: true, id: "apr-sq-feedback");
+                }
             },
             new LayoutStyle
             {
                 Position = new PositionAbsolute(),
                 Inset = new Edges(Dim.Auto, Dim.Px(rightPx), Dim.Px(16), Dim.Auto),
                 Width = Dim.Px(270),
-                MaxHeight = Dim.Px(200),
+                MaxHeight = Dim.Px(240),
                 Direction = new DirectionColumn(),
                 Gap = 4,
                 Padding = Pad.All(8),

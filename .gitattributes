@@ -66,3 +66,5 @@ tools/blender/tests/fixtures/*.glb filter=lfs diff=lfs merge=lfs -text
 *AkWaapiClient filter=lfs diff=lfs merge=lfs -text
 *.ilk filter=lfs diff=lfs merge=lfs -text
 *.csv filter=lfs diff=lfs merge=lfs -text
+# Shaders (verbatim LF parity required by ThingNative / HlslVerbatimParity)
+Assets/Shaders/Thing/*.hlsl text eol=lf

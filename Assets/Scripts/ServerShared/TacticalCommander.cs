@@ -419,7 +419,7 @@ public sealed class TacticalCommander
         }
     }
 
-    public TacticalOrderDispatch IssueRetreatOrder(Zone zone, float2 groundXZ)
+    public TacticalOrderDispatch IssueRetreatOrder(Zone zone, float2 groundXZ, Func<Ship, bool> filter = null)
     {
         PruneSelection(zone);
         if (zone == null)
@@ -431,6 +431,11 @@ public sealed class TacticalCommander
         for (var i = 0; i < _selected.Count; i++)
         {
             if (!(_selected[i] is Ship ship)) continue;
+            if (filter != null && !filter(ship))
+            {
+                refused++;
+                continue;
+            }
             if (zone.IssueOrder(ship, in order)) issued++;
             else refused++;
         }

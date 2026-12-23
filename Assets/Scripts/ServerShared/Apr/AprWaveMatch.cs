@@ -753,6 +753,15 @@ public sealed class AprWaveMatch : IDisposable
                (PlayerFaction != null && ReferenceEquals(ship.Faction, PlayerFaction));
     }
 
+    public bool IsMinionEscort(Ship ship) =>
+        IsPlayerDefender(ship) &&
+        GetShipPolicy(ship) == AprSquadPolicy.Minion &&
+        !_zone.HasSideDriver(ship) &&
+        _zone.HasMinionAgent(ship);
+
+    public static string FormatRetreatFeedback(int issued) =>
+        issued > 0 ? $"Retreat ordered ({issued})." : "No Minion escort selected.";
+
     public void Dispose()
     {
         if (_disposed) return;

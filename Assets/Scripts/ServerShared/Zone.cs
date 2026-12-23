@@ -107,6 +107,17 @@ public class Zone
     public FleetOrder? OrderOf(Ship ship) =>
         ship != null && _fleetOrders.TryGetValue(ship, out var order) ? order : (FleetOrder?) null;
 
+    public bool HasSideDriver(Ship ship) => ship != null && _shipDrivers.ContainsKey(ship);
+
+    public bool HasMinionAgent(Ship ship)
+    {
+        if (ship == null) return false;
+        for (var i = 0; i < Agents.Count; i++)
+            if (ReferenceEquals(Agents[i].Ship, ship))
+                return true;
+        return false;
+    }
+
     public void ClearOrder(Ship ship)
     {
         if (ship != null) _fleetOrders.Remove(ship);
