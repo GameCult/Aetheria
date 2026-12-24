@@ -769,7 +769,6 @@ namespace Aetheria.Aetherlight.Sifter
                 _channels[c.EntityId] = new ChannelEntry(c.EntityId, c.Reach, c.Controller);
             }
 
-            var declaredEconomyRecordFacts = new List<EntityId>();
             for (int i = 0; i < patch.Facts.Count; i++)
             {
                 ResolvedFact f = patch.Facts[i];
@@ -787,53 +786,11 @@ namespace Aetheria.Aetherlight.Sifter
                     LinkFactSubject(f.EntityId, rep.Subject, fromActedEffect: false);
                     RecordReputationEvent(rep.Subject, rep.Aspect, rep.EventRef, f.EntityId, revision);
                 }
-                else if (parsedKey is ParsedFactKey.EconomyRecordKey)
-                {
-                    declaredEconomyRecordFacts.Add(f.EntityId);
-                }
-            }
-
-            // Explicit same-commit linkage for declared aetheria.record facts without bystander fan-out.
-            if (declaredEconomyRecordFacts.Count > 0 && patch.Operations.Count > 0)
-            {
-                for (int i = 0; i < patch.Operations.Count; i++)
-                {
-                    ResolvedOp op = patch.Operations[i];
-                    if (op is ResolvedOp.CreateCommitmentOp cc)
-                    {
-                        LinkAllEconomyRecords(declaredEconomyRecordFacts, cc.Subject);
-                        if (cc.Counterparty.HasValue)
-                        {
-                            LinkAllEconomyRecords(declaredEconomyRecordFacts, cc.Counterparty.Value);
-                        }
-                    }
-                    else if (op is ResolvedOp.TransferOp tr)
-                    {
-                        LinkAllEconomyRecords(declaredEconomyRecordFacts, tr.From);
-                        LinkAllEconomyRecords(declaredEconomyRecordFacts, tr.To);
-                    }
-                    else if (op is ResolvedOp.RevokeAuthorityOp ra)
-                    {
-                        LinkAllEconomyRecords(declaredEconomyRecordFacts, ra.Holder);
-                    }
-                    else if (op is ResolvedOp.AdvancePressureOp ap)
-                    {
-                        LinkAllEconomyRecords(declaredEconomyRecordFacts, ap.Target);
-                    }
-                }
             }
 
             for (int i = 0; i < patch.Operations.Count; i++)
             {
                 transitions.Add(ApplyOperation(i, patch.Operations[i], revision));
-            }
-        }
-
-        private void LinkAllEconomyRecords(List<EntityId> recordFacts, SubjectId subject)
-        {
-            for (int i = 0; i < recordFacts.Count; i++)
-            {
-                LinkFactSubject(recordFacts[i], subject, fromActedEffect: false);
             }
         }
 
@@ -999,6 +956,7 @@ namespace Aetheria.Aetherlight.Sifter
             }
             else if (op is ResolvedOp.AssertClaimOp claim)
             {
+                _entities[claim.Fact] = new EntityEntry(claim.Fact, EntityKind.Fact, null, null);
                 var entry = new FactEntry(
                     claim.Fact,
                     ParsedFactKey.None,

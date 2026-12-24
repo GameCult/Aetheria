@@ -712,7 +712,7 @@ namespace Aetheria.Aetherlight.Sifter
         }
     }
 
-    public abstract class ObservableClause
+    public abstract class ObservableClause : IEquatable<ObservableClause>
     {
         private ObservableClause() { }
 
@@ -726,7 +726,17 @@ namespace Aetheria.Aetherlight.Sifter
         public static ObservableClause DirectSubjectAny(IReadOnlyList<SubjectId> subjects) =>
             new DirectSubjectAnyClause(subjects);
 
+        public static ObservableClause PressureOrProvenanceForVictimOrEmployer(
+            SubjectId victim,
+            SubjectId employer,
+            SubjectId attributedActor,
+            EntityId fact) =>
+            new PressureOrProvenanceForVictimOrEmployerClause(victim, employer, attributedActor, fact);
+
         internal abstract bool IsSatisfiedBy(ObserverSnapshot snap, Confidence minConfidence);
+        public abstract bool Equals(ObservableClause other);
+        public override bool Equals(object obj) => Equals(obj as ObservableClause);
+        public abstract override int GetHashCode();
 
         public sealed class FactKnownClause : ObservableClause
         {
@@ -750,6 +760,11 @@ namespace Aetheria.Aetherlight.Sifter
 
                 return false;
             }
+
+            public override bool Equals(ObservableClause other) =>
+                other is FactKnownClause c && Fact == c.Fact;
+
+            public override int GetHashCode() => HashCode.Combine(1, Fact);
         }
 
         public sealed class CommitmentHeldClause : ObservableClause
@@ -785,6 +800,11 @@ namespace Aetheria.Aetherlight.Sifter
 
                 return false;
             }
+
+            public override bool Equals(ObservableClause other) =>
+                other is CommitmentHeldClause c && Key == c.Key && RequirePastDue == c.RequirePastDue;
+
+            public override int GetHashCode() => HashCode.Combine(2, Key, RequirePastDue);
         }
 
         public sealed class DirectSubjectClause : ObservableClause
@@ -800,6 +820,11 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 return snap.SubjectId == Subject;
             }
+
+            public override bool Equals(ObservableClause other) =>
+                other is DirectSubjectClause c && Subject == c.Subject;
+
+            public override int GetHashCode() => HashCode.Combine(3, Subject);
         }
 
         public sealed class DirectSubjectAnyClause : ObservableClause
@@ -834,6 +859,112 @@ namespace Aetheria.Aetherlight.Sifter
 
                 return false;
             }
+
+            public override bool Equals(ObservableClause other)
+            {
+                if (!(other is DirectSubjectAnyClause c) || _subjects.Length != c._subjects.Length)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < _subjects.Length; i++)
+                {
+                    if (_subjects[i] != c._subjects[i])
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            public override int GetHashCode()
+            {
+                var hc = new HashCode();
+                hc.Add(4);
+                for (int i = 0; i < _subjects.Length; i++)
+                {
+                    hc.Add(_subjects[i]);
+                }
+                return hc.ToHashCode();
+            }
+        }
+
+        public sealed class PressureOrProvenanceForVictimOrEmployerClause : ObservableClause
+        {
+            public SubjectId Victim { get; }
+            public SubjectId Employer { get; }
+            public SubjectId AttributedActor { get; }
+            public EntityId Fact { get; }
+
+            public PressureOrProvenanceForVictimOrEmployerClause(
+                SubjectId victim,
+                SubjectId employer,
+                SubjectId attributedActor,
+                EntityId fact)
+            {
+                Victim = victim;
+                Employer = employer;
+                AttributedActor = attributedActor;
+                Fact = fact;
+            }
+
+            internal override bool IsSatisfiedBy(ObserverSnapshot snap, Confidence minConfidence)
+            {
+                if (snap.SubjectId == Employer)
+                {
+                    return true;
+                }
+
+                if (snap.SubjectId != Victim)
+                {
+                    return false;
+                }
+
+                IReadOnlyList<PressureView> pressures = snap.Pressures;
+                for (int i = 0; i < pressures.Count; i++)
+                {
+                    PressureView p = pressures[i];
+                    if (p.Magnitude.Value > 0u
+                        && p.Source is PressureSource.SubjectSource ss
+                        && ss.Id == AttributedActor)
+                    {
+                        return true;
+                    }
+                }
+
+                IReadOnlyList<KnowledgeView> known = snap.Knowledge;
+                for (int i = 0; i < known.Count; i++)
+                {
+                    KnowledgeView k = known[i];
+                    if (k.Fact != Fact || k.Confidence < minConfidence)
+                    {
+                        continue;
+                    }
+
+                    if (k.Standing is FactStandingView.ClaimedStanding cs && cs.By == AttributedActor)
+                    {
+                        return true;
+                    }
+
+                    if (k.Source is KnowledgeSourceView.ToldSource ts && ts.By == AttributedActor)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            public override bool Equals(ObservableClause other) =>
+                other is PressureOrProvenanceForVictimOrEmployerClause c
+                && Victim == c.Victim
+                && Employer == c.Employer
+                && AttributedActor == c.AttributedActor
+                && Fact == c.Fact;
+
+            public override int GetHashCode() =>
+                HashCode.Combine(5, Victim, Employer, AttributedActor, Fact);
         }
     }
 
