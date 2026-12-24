@@ -179,6 +179,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
 
     private LocalAuthorityGate _gate;
+    private Func<CommitmentKey, long?> _commitmentEscrowLookup;
     private long _tickCount;
     private int? _dominatorSide;
     private bool _disposed;
@@ -197,6 +198,18 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     internal ItemManager Items => _items;
     internal IReadOnlyList<CellKey> AllCells => _allCells;
     internal OrbitalEntity GetStationEntity(PlaceKey place) => _stationEntities[place];
+
+    internal IReadOnlyList<ActorKey> GetAllActors()
+    {
+        var actors = _actorToFaction.Keys.ToArray();
+        Array.Sort(actors);
+        return actors;
+    }
+
+    internal void AttachCommitmentEscrowLookup(Func<CommitmentKey, long?> lookup)
+    {
+        _commitmentEscrowLookup = lookup;
+    }
 
     public bool IsStationLive(PlaceKey place)
     {
@@ -531,6 +544,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return CountStationStock(station, recKey);
     }
 
+    /// <summary>
+    /// Creates and attaches a <see cref="LocalAuthorityGate"/> for the FFI-free Valhalla and unit-test
+    /// authority path pending AL6 plugin staging. Aetherlight-backed strategic runs use
+    /// <see cref="AetherlightTickBridge"/> instead.
+    /// </summary>
     public LocalAuthorityGate CreateInitialGate()
     {
         var registrations = new List<OfficeRegistration>(_sideCount * _contestedCells.Count);
@@ -1718,7 +1736,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             bool expectsEscrow = _gate != null
                 ? _gate.TryGetCommitment(order.Commitment, out CommitmentRecord rec) && rec != null && rec.EscrowAmount > 0L
-                : settle.PaidAmount > 0L;
+                : (_commitmentEscrowLookup?.Invoke(order.Commitment) ?? 0L) > 0L || settle.PaidAmount > 0L;
             if (expectsEscrow || settle.PaidAmount > 0L)
             {
                 factsOut.Add(CreateOriginRecord(
