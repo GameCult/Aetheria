@@ -3,7 +3,7 @@
 //! Exposes 8 `#[unsafe(no_mangle)] extern "C"` exports backed by boxed-slice `AlBuffer`s
 //! and an opaque `!Sync` `*mut AlWorld` handle.
 
-use crate::action::{self, ActionMismatch, MAX_ORDER_PAYLOAD_BYTES};
+use crate::action::{self, ActionMismatch};
 use crate::clock::{FictionalMinutes, TickMinutes};
 use crate::docs::DocKey;
 use crate::grammar::{GrammarBinding, GrammarVerb, RenderPath};
@@ -410,122 +410,159 @@ impl<'a> MsgPackScanner<'a> {
         self.read_str(len)
     }
 
-    fn scan_value(&mut self, depth: usize) -> Result<(), AbiError> {
+    fn scan_value(&mut self, depth: usize, out: &mut Vec<u8>) -> Result<(), AbiError> {
+        let start = self.pos;
         let marker = self.read_u8()?;
         match marker {
-            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Ok(()),
+            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                Ok(())
+            }
             0xc1 => Err(AbiError::new(
                 AlStatus::BadInput,
                 "invalid MessagePack never-used marker 0xc1",
             )),
             0xcc | 0xd0 => {
                 self.read_exact(1)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xcd | 0xd1 | 0xd4 => {
                 self.read_exact(2)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xd5 => {
                 self.read_exact(3)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xca | 0xce | 0xd2 => {
                 self.read_exact(4)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xd6 => {
                 self.read_exact(5)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xcb | 0xcf | 0xd3 => {
                 self.read_exact(8)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xd7 => {
                 self.read_exact(9)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xd8 => {
                 self.read_exact(17)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xa0..=0xbf => {
                 self.read_str(usize::from(marker & 0x1f))?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xd9 => {
                 let len = usize::from(self.read_u8()?);
                 self.read_str(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xda => {
                 let len = usize::from(self.read_u16()?);
                 self.read_str(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xdb => {
                 let len = usize::try_from(self.read_u32()?)
                     .map_err(|_| AbiError::new(AlStatus::BadInput, "string length overflow"))?;
                 self.read_str(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc4 => {
                 let len = usize::from(self.read_u8()?);
                 self.read_exact(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc5 => {
                 let len = usize::from(self.read_u16()?);
                 self.read_exact(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc6 => {
                 let len = usize::try_from(self.read_u32()?)
                     .map_err(|_| AbiError::new(AlStatus::BadInput, "bin length overflow"))?;
                 self.read_exact(len)?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc7 => {
                 let len = usize::from(self.read_u8()?);
                 self.read_exact(len.saturating_add(1))?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc8 => {
                 let len = usize::from(self.read_u16()?);
                 self.read_exact(len.saturating_add(1))?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
             0xc9 => {
                 let len = usize::try_from(self.read_u32()?)
                     .map_err(|_| AbiError::new(AlStatus::BadInput, "ext length overflow"))?;
                 self.read_exact(len.saturating_add(1))?;
+                out.extend_from_slice(&self.bytes[start..self.pos]);
                 Ok(())
             }
-            0x90..=0x9f => self.scan_array(usize::from(marker & 0x0f), depth + 1),
+            0x90..=0x9f => {
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_array(usize::from(marker & 0x0f), depth + 1, out)
+            }
             0xdc => {
                 let len = usize::from(self.read_u16()?);
-                self.scan_array(len, depth + 1)
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_array(len, depth + 1, out)
             }
             0xdd => {
                 let len = usize::try_from(self.read_u32()?)
                     .map_err(|_| AbiError::new(AlStatus::BadInput, "array length overflow"))?;
-                self.scan_array(len, depth + 1)
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_array(len, depth + 1, out)
             }
-            0x80..=0x8f => self.scan_map(usize::from(marker & 0x0f), depth + 1),
+            0x80..=0x8f => {
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_map(usize::from(marker & 0x0f), depth + 1, out)
+            }
             0xde => {
                 let len = usize::from(self.read_u16()?);
-                self.scan_map(len, depth + 1)
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_map(len, depth + 1, out)
             }
             0xdf => {
                 let len = usize::try_from(self.read_u32()?)
                     .map_err(|_| AbiError::new(AlStatus::BadInput, "map length overflow"))?;
-                self.scan_map(len, depth + 1)
+                out.extend_from_slice(&self.bytes[start..self.pos]);
+                self.scan_map(len, depth + 1, out)
             }
         }
     }
 
-    fn scan_array(&mut self, len: usize, next_depth: usize) -> Result<(), AbiError> {
+    fn scan_array(
+        &mut self,
+        len: usize,
+        next_depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AbiError> {
         if next_depth > MAX_FRAME_DEPTH {
             return Err(AbiError::new(
                 AlStatus::BadInput,
@@ -539,12 +576,17 @@ impl<'a> MsgPackScanner<'a> {
             ));
         }
         for _ in 0..len {
-            self.scan_value(next_depth)?;
+            self.scan_value(next_depth, out)?;
         }
         Ok(())
     }
 
-    fn scan_map(&mut self, len: usize, next_depth: usize) -> Result<(), AbiError> {
+    fn scan_map(
+        &mut self,
+        len: usize,
+        next_depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AbiError> {
         if next_depth > MAX_FRAME_DEPTH {
             return Err(AbiError::new(
                 AlStatus::BadInput,
@@ -558,30 +600,54 @@ impl<'a> MsgPackScanner<'a> {
             ));
         }
         let mut keys = HashSet::with_capacity(len);
-        for _ in 0..len {
+        let mut entries = Vec::with_capacity(len);
+        let mut values_buf = Vec::new();
+        let mut type_idx: Option<usize> = None;
+        for idx in 0..len {
+            let key_start = self.pos;
             let key = self.read_map_key()?;
+            let key_end = self.pos;
             if !keys.insert(key) {
                 return Err(AbiError::new(
                     AlStatus::NotCanonical,
                     format!("duplicate MessagePack map key '{key}'"),
                 ));
             }
-            self.scan_value(next_depth)?;
+            if key == "type" {
+                type_idx = Some(idx);
+            }
+            let val_start = values_buf.len();
+            self.scan_value(next_depth, &mut values_buf)?;
+            let val_end = values_buf.len();
+            entries.push((key_start, key_end, val_start, val_end));
+        }
+        if let Some(t_idx) = type_idx {
+            let (ks, ke, vs, ve) = entries[t_idx];
+            out.extend_from_slice(&self.bytes[ks..ke]);
+            out.extend_from_slice(&values_buf[vs..ve]);
+        }
+        for (idx, (ks, ke, vs, ve)) in entries.into_iter().enumerate() {
+            if Some(idx) == type_idx {
+                continue;
+            }
+            out.extend_from_slice(&self.bytes[ks..ke]);
+            out.extend_from_slice(&values_buf[vs..ve]);
         }
         Ok(())
     }
 }
 
-fn validate_msgpack_frame(bytes: &[u8]) -> Result<(), AbiError> {
+fn validate_and_normalize_msgpack_frame(bytes: &[u8]) -> Result<Vec<u8>, AbiError> {
     let mut scanner = MsgPackScanner::new(bytes);
-    scanner.scan_value(0)?;
+    let mut normalized = Vec::with_capacity(bytes.len());
+    scanner.scan_value(0, &mut normalized)?;
     if scanner.pos != bytes.len() {
         return Err(AbiError::new(
             AlStatus::NotCanonical,
             "trailing bytes after MessagePack frame",
         ));
     }
-    Ok(())
+    Ok(normalized)
 }
 
 /// Recursive `Deserializer` wrapper forcing every `deserialize_struct` (including
@@ -998,17 +1064,19 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDe<D> {
 }
 
 fn decode_request<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AbiError> {
-    validate_msgpack_frame(bytes)?;
-    let mut de = rmp_serde::Deserializer::new(Cursor::new(bytes));
+    let normalized = validate_and_normalize_msgpack_frame(bytes)?;
+    let mut de = rmp_serde::Deserializer::new(Cursor::new(normalized.as_slice()));
     let value = T::deserialize(MapOnlyDe(&mut de)).map_err(|err| {
         let msg = err.to_string();
-        if msg.contains(ARRAY_STRUCT_ERR) {
+        if msg.contains(ARRAY_STRUCT_ERR)
+            || msg.contains("invalid type: sequence, expected struct")
+        {
             AbiError::new(AlStatus::NotCanonical, msg)
         } else {
             AbiError::new(AlStatus::BadInput, msg)
         }
     })?;
-    if de.get_ref().position() as usize != bytes.len() {
+    if de.get_ref().position() as usize != normalized.len() {
         return Err(AbiError::new(
             AlStatus::NotCanonical,
             "trailing bytes after MessagePack request",
@@ -1510,8 +1578,8 @@ impl From<BoundPreconditionDto> for BoundPrecondition {
 }
 
 impl BoundPreconditionDto {
-    fn into_precondition_ref(self) -> PreconditionRef {
-        match self {
+    fn into_precondition_ref(self) -> Result<PreconditionRef, AbiError> {
+        Ok(match self {
             Self::Present { at } => PreconditionRef::Present {
                 at: Ref::Existing(at),
             },
@@ -1527,10 +1595,12 @@ impl BoundPreconditionDto {
                 over: match over {
                     TargetDto::Subject { id } => AuthorityTargetRef::Subject(Ref::Existing(id)),
                     TargetDto::Entity { id } => AuthorityTargetRef::PlaceSubtree(Ref::Existing(id)),
-                    TargetDto::Edge { id } => AuthorityTargetRef::PlaceSubtree(Ref::Existing(
-                        // Edges are not valid AuthorityTargetRef; let resolver reject UnknownCanonical
-                        EntityId(id.0),
-                    )),
+                    TargetDto::Edge { .. } => {
+                        return Err(AbiError::new(
+                            AlStatus::BadInput,
+                            "authority target in commitment precondition cannot be an edge",
+                        ));
+                    }
                 },
                 kind: AuthorityKindName(kind),
             },
@@ -1558,7 +1628,7 @@ impl BoundPreconditionDto {
                 to: Ref::Existing(to),
                 kind,
             },
-        }
+        })
     }
 }
 
@@ -3882,7 +3952,7 @@ fn lower_narrative_command(command: NarrativeCommand) -> Result<CommandBody, Abi
                     checks: checks
                         .into_iter()
                         .map(BoundPreconditionDto::into_precondition_ref)
-                        .collect(),
+                        .collect::<Result<Vec<_>, _>>()?,
                     statement,
                 }],
                 Vec::new(),
@@ -3946,27 +4016,17 @@ fn lower_narrative_command(command: NarrativeCommand) -> Result<CommandBody, Abi
             speech,
             display,
             order_payload,
-        } => {
-            if let Some(bytes) = &order_payload
-                && bytes.len() > MAX_ORDER_PAYLOAD_BYTES
-            {
-                return Err(AbiError::new(
-                    AlStatus::ActionRejected,
-                    format!("order_payload exceeds {MAX_ORDER_PAYLOAD_BYTES} bytes"),
-                ));
-            }
-            Ok(CommandBody::Act {
-                actor,
-                invocation: DecisionInvocation {
-                    affordance,
-                    bindings: bindings.into_iter().map(RoleBinding::from).collect(),
-                    proposed: proposed.into_iter().map(ProposedEffect::from).collect(),
-                    speech,
-                    display,
-                    order_payload,
-                },
-            })
-        }
+        } => Ok(CommandBody::Act {
+            actor,
+            invocation: DecisionInvocation {
+                affordance,
+                bindings: bindings.into_iter().map(RoleBinding::from).collect(),
+                proposed: proposed.into_iter().map(ProposedEffect::from).collect(),
+                speech,
+                display,
+                order_payload,
+            },
+        }),
     }
 }
 

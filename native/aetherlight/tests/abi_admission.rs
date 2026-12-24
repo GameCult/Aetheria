@@ -908,7 +908,7 @@ fn has_msgpack_bin_marker(bytes: &[u8], payload: &[u8]) -> bool {
 
 #[test]
 fn request_framing_accepts_reordered_maps_rejects_arrays_dupes_trailing() {
-    let (world, _) = standard_world();
+    let (world, ids) = standard_world();
     let head0 = query_head(&world);
 
     // 1. Reordered map keys at top-level, nested command, AND tagged variant fields!
@@ -930,16 +930,48 @@ fn request_framing_accepts_reordered_maps_rejects_arrays_dupes_trailing() {
     assert_eq!(head1.0, 1);
     assert_ne!(head1.1, head0.1);
 
+    // Valid nested data-before-type maps on QueryRequest::System(LookupImportKey) must succeed
+    let reordered_query = Msg::map(vec![
+        (
+            "data",
+            Msg::map(vec![
+                (
+                    "data",
+                    Msg::map(vec![(
+                        "key",
+                        Msg::map(vec![
+                            ("record", Msg::s("subj-alpha")),
+                            ("schema", Msg::s("aetheria.subject")),
+                        ]),
+                    )]),
+                ),
+                ("type", Msg::s("lookup_import_key")),
+            ]),
+        ),
+        ("type", Msg::s("system")),
+    ]);
+    let found = ffi_query_raw(&world, &reordered_query.encode())
+        .expect("valid data-before-type nested maps must succeed");
+    assert_eq!(
+        found
+            .get("found")
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("id")
+            .unwrap()
+            .as_uuid_str()
+            .as_deref(),
+        Some(ids["subj_a"].as_str())
+    );
+
     // 2. Array-encoded top-level SubmitRequest
     let arr_top = Msg::Array(vec![
         Msg::Uint(1),
         Msg::tagged("advance_time", Msg::map(vec![("minutes", Msg::Uint(5))])),
     ]);
     let (status, _) = ffi_submit_raw(&world, &arr_top.encode()).unwrap_err();
-    assert!(
-        status == AlStatus::NotCanonical as i32 || status == AlStatus::BadInput as i32,
-        "got {status}"
-    );
+    assert_eq!(status, AlStatus::NotCanonical as i32);
     assert_eq!(query_head(&world), head1);
 
     // 3. Array-encoded nested enum variant payload (AdvanceTime { minutes })
@@ -951,13 +983,10 @@ fn request_framing_accepts_reordered_maps_rejects_arrays_dupes_trailing() {
         ),
     ]);
     let (status, _) = ffi_submit_raw(&world, &arr_variant.encode()).unwrap_err();
-    assert!(
-        status == AlStatus::NotCanonical as i32 || status == AlStatus::BadInput as i32,
-        "got {status}"
-    );
+    assert_eq!(status, AlStatus::NotCanonical as i32);
     assert_eq!(query_head(&world), head1);
 
-    // 4. Array-encoded nested struct inside query (LookupImportKey { key: [schema, record] })
+    // 4. Array-encoded nested struct inside query (type-then-data AND data-before-type)
     let arr_nested_struct = Msg::tagged(
         "system",
         Msg::tagged(
@@ -969,10 +998,129 @@ fn request_framing_accepts_reordered_maps_rejects_arrays_dupes_trailing() {
         ),
     );
     let (status, _) = ffi_query_raw(&world, &arr_nested_struct.encode()).unwrap_err();
-    assert!(
-        status == AlStatus::NotCanonical as i32 || status == AlStatus::BadInput as i32,
-        "got {status}"
-    );
+    assert_eq!(status, AlStatus::NotCanonical as i32);
+
+    let data_first_lookup = Msg::map(vec![
+        (
+            "data",
+            Msg::map(vec![
+                (
+                    "data",
+                    Msg::map(vec![(
+                        "key",
+                        Msg::Array(vec![Msg::s("aetheria.subject"), Msg::s("subj-alpha")]),
+                    )]),
+                ),
+                ("type", Msg::s("lookup_import_key")),
+            ]),
+        ),
+        ("type", Msg::s("system")),
+    ]);
+    let (status, _) = ffi_query_raw(&world, &data_first_lookup.encode()).unwrap_err();
+    assert_eq!(status, AlStatus::NotCanonical as i32);
+
+    // 4b. data-before-type with array-encoded FactBatchItemDto in DeclareFactsBatch
+    let data_first_batch = Msg::map(vec![
+        ("expected_revision", Msg::Uint(1)),
+        (
+            "command",
+            Msg::map(vec![
+                (
+                    "data",
+                    Msg::map(vec![(
+                        "records",
+                        Msg::Array(vec![Msg::Array(vec![
+                            Msg::Nil,
+                            Msg::s("Batch"),
+                            Msg::unit_tag("none"),
+                            Msg::s("Statement."),
+                            Msg::unit_tag("ruled"),
+                            Msg::Array(vec![]),
+                            Msg::Nil,
+                            Msg::Array(vec![]),
+                            Msg::s("certain"),
+                        ])]),
+                    )]),
+                ),
+                ("type", Msg::s("declare_facts_batch")),
+            ]),
+        ),
+    ]);
+    let (status, _) = ffi_submit_raw(&world, &data_first_batch.encode()).unwrap_err();
+    assert_eq!(status, AlStatus::NotCanonical as i32);
+    assert_eq!(query_head(&world), head1);
+
+    // 4c. data-before-type with array-encoded RoleBindingDto in Act
+    let data_first_act = Msg::map(vec![
+        ("expected_revision", Msg::Uint(1)),
+        (
+            "command",
+            Msg::map(vec![
+                (
+                    "data",
+                    Msg::map(vec![
+                        ("actor", Msg::s(&ids["subj_a"])),
+                        ("affordance", Msg::s(&ids["aff_issue_order"])),
+                        (
+                            "bindings",
+                            Msg::Array(vec![Msg::Array(vec![
+                                Msg::s("target"),
+                                Msg::tagged(
+                                    "subject",
+                                    Msg::map(vec![("id", Msg::s(&ids["subj_b"]))]),
+                                ),
+                            ])]),
+                        ),
+                        ("order_payload", Msg::Bin(vec![1, 2, 3])),
+                    ]),
+                ),
+                ("type", Msg::s("act")),
+            ]),
+        ),
+    ]);
+    let (status, _) = ffi_submit_raw(&world, &data_first_act.encode()).unwrap_err();
+    assert_eq!(status, AlStatus::NotCanonical as i32);
+    assert_eq!(query_head(&world), head1);
+
+    // 4d. Nested tagged enum with data-before-type and array-encoded inner struct (FactKeyDto::Reputation)
+    let data_first_nested_enum = Msg::map(vec![
+        ("expected_revision", Msg::Uint(1)),
+        (
+            "command",
+            Msg::map(vec![
+                (
+                    "data",
+                    Msg::map(vec![(
+                        "records",
+                        Msg::Array(vec![Msg::map(vec![
+                            ("label", Msg::s("Nested")),
+                            (
+                                "key",
+                                Msg::map(vec![
+                                    (
+                                        "data",
+                                        Msg::Array(vec![
+                                            Msg::s(&ids["subj_a"]),
+                                            Msg::s("capability"),
+                                            Msg::s("ev-1"),
+                                        ]),
+                                    ),
+                                    ("type", Msg::s("reputation")),
+                                ]),
+                            ),
+                            ("statement", Msg::s("Nested enum array test.")),
+                            ("standing", Msg::unit_tag("ruled")),
+                            ("confidence", Msg::s("certain")),
+                        ])]),
+                    )]),
+                ),
+                ("type", Msg::s("declare_facts_batch")),
+            ]),
+        ),
+    ]);
+    let (status, _) = ffi_submit_raw(&world, &data_first_nested_enum.encode()).unwrap_err();
+    assert_eq!(status, AlStatus::NotCanonical as i32);
+    assert_eq!(query_head(&world), head1);
 
     // 5. Duplicate map keys
     let dup_map = Msg::Map(vec![
@@ -1171,8 +1319,8 @@ fn order_payload_bin_and_carries_order_enforced() {
         Some("empty_order_payload")
     );
 
-    // 6. >4096B order_payload => ActionRejected
-    let (status, _) = ffi_submit(
+    // 6. >4096B order_payload => ActionRejected with OrderPayloadTooLarge (and OrderNotCarried on non-order affordance)
+    let (status, err) = ffi_submit(
         &world,
         1,
         Msg::tagged(
@@ -1186,6 +1334,37 @@ fn order_payload_bin_and_carries_order_enforced() {
     )
     .unwrap_err();
     assert_eq!(status, AlStatus::ActionRejected as i32);
+    assert_eq!(
+        err.get("action_mismatches").unwrap().as_array().unwrap()[0]
+            .get("type")
+            .unwrap()
+            .as_str(),
+        Some("order_payload_too_large")
+    );
+    assert_eq!(query_head(&world), head1);
+
+    let (status, err) = ffi_submit(
+        &world,
+        1,
+        Msg::tagged(
+            "act",
+            Msg::map(vec![
+                ("actor", Msg::s(subj_a)),
+                ("affordance", Msg::s(ping_aff)),
+                ("speech", Msg::s("ping!")),
+                ("order_payload", Msg::Bin(vec![0xAA; 4097])),
+            ]),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(status, AlStatus::ActionRejected as i32);
+    assert_eq!(
+        err.get("action_mismatches").unwrap().as_array().unwrap()[0]
+            .get("type")
+            .unwrap()
+            .as_str(),
+        Some("order_not_carried")
+    );
     assert_eq!(query_head(&world), head1);
 
     // 7. Forged order_payload_digest with recomputed WorldCommit.digest fails al_open with CorruptJournal
@@ -1469,6 +1648,34 @@ fn forged_ids_principal_and_import_key_collisions_refused_atomically() {
     ]);
     let (status, _) = ffi_create(&res_with_key).unwrap_err();
     assert_eq!(status, AlStatus::BadInput as i32);
+
+    // 8. Edge target inside CreateCommitment Authorized precondition is rejected with BadInput (no EdgeId->EntityId cast)
+    let edge_in_auth = Msg::tagged(
+        "create_commitment",
+        Msg::map(vec![
+            ("subject", Msg::s(&ids["subj_a"])),
+            ("kind", Msg::s("routine")),
+            ("due", Msg::Uint(10)),
+            ("period", Msg::Uint(10)),
+            (
+                "checks",
+                Msg::Array(vec![Msg::tagged(
+                    "authorized",
+                    Msg::map(vec![
+                        (
+                            "over",
+                            Msg::tagged("edge", Msg::map(vec![("id", Msg::s(&ids["hatch"]))])),
+                        ),
+                        ("kind", Msg::s("docking")),
+                    ]),
+                )]),
+            ),
+            ("statement", Msg::s("Keep watch on hatch.")),
+        ]),
+    );
+    let (status, _) = ffi_submit(&world, 0, edge_in_auth).unwrap_err();
+    assert_eq!(status, AlStatus::BadInput as i32);
+    assert_eq!(query_head(&world), head0);
 }
 
 #[test]
