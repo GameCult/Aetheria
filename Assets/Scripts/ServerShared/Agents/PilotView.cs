@@ -129,6 +129,18 @@ public sealed class PilotView
         return picture;
     }
 
+    // All visible contacts (neutral, friendly, and hostile) across the side's members' VisibleEntities in member order,
+    // deduplicated, excluding members of the side itself.
+    public List<ContactId> VisibleContacts()
+    {
+        var contacts = new List<ContactId>();
+        var seen = new HashSet<Entity>();
+        foreach (var member in _members)
+            foreach (var entity in member.VisibleEntities)
+                if (!_members.Any(m => ReferenceEquals(m, entity)) && seen.Add(entity)) contacts.Add(new ContactId(entity));
+        return contacts;
+    }
+
     internal bool TryGetOrbitalEntity(ContactId contact, out OrbitalEntity station)
     {
         station = Subject(contact) as OrbitalEntity;
@@ -158,6 +170,16 @@ public sealed class PilotView
     }
 
     public bool? IffOverride(Ship member, ContactId contact) => Holds(member) ? member.IffOverride(Subject(contact)) : null;
+
+    public bool IsHostile(Ship member, ContactId contact) =>
+        Holds(member) && Subject(contact) is Entity s && member.IsHostileTo(s);
+
+    public void SetIff(Ship member, ContactId contact, bool? hostile)
+    {
+        var subject = Subject(contact);
+        if (Holds(member) && Tracks(member, subject))
+            member.Command.Iff(subject, hostile);
+    }
 
     public float? Info(Ship member, ContactId contact) =>
         Holds(member) && member.EntityInfoGathered.TryGetValue(Subject(contact), out var info) ? info : (float?) null;

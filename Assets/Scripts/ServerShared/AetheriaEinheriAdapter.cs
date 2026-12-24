@@ -28,6 +28,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     {
         None,
         HostileContact,
+        NeutralShip,
         Station,
         Facility,
         Loot,
@@ -65,8 +66,11 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         public static TargetEntry ForContact(PilotView.ContactId contact) =>
             new TargetEntry(TargetKind.HostileContact, contact: contact);
 
-        public static TargetEntry ForStation(OrbitalEntity station) =>
-            new TargetEntry(TargetKind.Station, station: station);
+        public static TargetEntry ForNeutralShip(PilotView.ContactId contact) =>
+            new TargetEntry(TargetKind.NeutralShip, contact: contact);
+
+        public static TargetEntry ForStation(OrbitalEntity station, PilotView.ContactId contact = default) =>
+            new TargetEntry(TargetKind.Station, contact: contact, station: station);
 
         public static TargetEntry ForFacility(OrbitalEntity station, EquippedItem item, Facility facility) =>
             new TargetEntry(TargetKind.Facility, station: station, facilityItem: item, facility: facility);
@@ -98,13 +102,21 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly HashSet<OrbitalEntity> _emittedHostileOrbitals = new HashSet<OrbitalEntity>();
     private readonly Func<EinheriZonePressure> _zonePressureProvider;
     private readonly int? _matchSeedOverride;
+    private readonly bool _livingZone;
     private readonly IDisposable _grabSub;
+
+    private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
+    private readonly Queue<ulong> _pendingScanCompleted = new Queue<ulong>();
 
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
     private ulong _activeLootHandle;
     private EinheriLootFilter _activeLootCategory;
     private bool _activeLootCollected;
+    private PilotView.ContactId? _scanTarget;
+    private ulong _scanTargetHandle;
+    private double? _scanBaselineAt;
+    private bool _scanHasBaseline;
     private ulong _nextHandle = 1;
     private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
 
@@ -114,13 +126,15 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         uint actorId = 0,
         uint teamId = 0,
         Func<EinheriZonePressure> zonePressureProvider = null,
-        int? matchSeedOverride = null)
+        int? matchSeedOverride = null,
+        bool livingZone = false)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
         _motionModel = new AetheriaEinheriMotionModel(ship);
         _zonePressureProvider = zonePressureProvider;
         _matchSeedOverride = matchSeedOverride;
+        _livingZone = livingZone;
 
         if (actorId != 0)
         {
@@ -169,6 +183,88 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public bool TryGetContactHandle(PilotView.ContactId contact, out ulong handle) =>
         _contactHandles.TryGetValue(contact, out handle);
 
+    internal bool SetScanTarget(ulong handle)
+    {
+        if (!_livingZone) return false;
+        if (_targets.Count == 0) Observe();
+        if (!_targets.TryGetValue(handle, out var entry)) return false;
+        if (entry.Kind != TargetKind.HostileContact &&
+            entry.Kind != TargetKind.NeutralShip &&
+            entry.Kind != TargetKind.Station)
+            return false;
+
+        var contact = entry.Contact;
+        _scanTarget = contact;
+        _scanTargetHandle = handle;
+        _scanBaselineAt = _view.TryGetOrbitalEntity(contact, out _)
+            ? _view.ObservedStationIntel(_ship, contact)?.LastScannedAt
+            : _view.ObservedShipIntel(_ship, contact)?.ObservedAt;
+        _scanHasBaseline = true;
+        return true;
+    }
+
+    internal void ClearScanTarget()
+    {
+        _scanTarget = null;
+        _scanTargetHandle = 0;
+        _scanBaselineAt = null;
+        _scanHasBaseline = false;
+    }
+
+    internal bool TryGetScanStatus(out ulong targetHandle, out float progress)
+    {
+        if (!_livingZone || !_scanTarget.HasValue)
+        {
+            targetHandle = 0;
+            progress = 0f;
+            return false;
+        }
+
+        targetHandle = _scanTargetHandle;
+        var scanner = _ship.GetBehaviors<Scanner>().FirstOrDefault(s => s.Item != null && s.Item.Active.Value);
+        progress = scanner != null ? scanner.Progress : 0f;
+        return true;
+    }
+
+    internal bool TryResolveContact(ulong handle, out PilotView.ContactId contact)
+    {
+        if (_targets.TryGetValue(handle, out var entry) &&
+            (entry.Kind == TargetKind.HostileContact ||
+             entry.Kind == TargetKind.NeutralShip ||
+             entry.Kind == TargetKind.Station))
+        {
+            contact = entry.Contact;
+            return true;
+        }
+
+        contact = default;
+        return false;
+    }
+
+    internal bool TryResolveStation(ulong handle, out OrbitalEntity station)
+    {
+        if (_targets.TryGetValue(handle, out var entry))
+        {
+            if (entry.Station != null)
+            {
+                station = entry.Station;
+                return true;
+            }
+            if (entry.Kind == TargetKind.HostileContact && _view.TryGetOrbitalEntity(entry.Contact, out station))
+                return true;
+        }
+
+        station = null;
+        return false;
+    }
+
+    internal void ConsumeScanCompletedHandles(List<ulong> destination)
+    {
+        if (destination == null || _pendingScanCompleted.Count == 0) return;
+        while (_pendingScanCompleted.Count > 0)
+            destination.Add(_pendingScanCompleted.Dequeue());
+    }
+
     public EinheriObservation Observe()
     {
         var zone = _ship.Zone;
@@ -215,118 +311,187 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _contacts.Clear();
         _targets.Clear();
         _emittedHostileOrbitals.Clear();
+        _emittedContacts.Clear();
 
-        var picture = _view.Picture();
-        for (var i = 0; i < picture.Count; i++)
+        if (_livingZone)
+            TryCompleteActiveScan(out _);
+
+        if (!(_livingZone && _ship.Parent is OrbitalEntity))
         {
-            var contactId = picture[i];
-            var ownTrack = _view.TrackOf(_ship, contactId);
-            var sideTrack = ownTrack ?? _view.SideTrack(contactId);
-            if (sideTrack == null) continue;
-
-            var track = sideTrack.Value;
-            var pos = AetheriaEinheriMotionModel.ToVector3(track.Position);
-            var vel = new Vector3(track.Velocity.x, 0f, track.Velocity.y);
-
-            EinheriContactFlags flags;
-            float uncertainty;
-            if (ownTrack != null)
+            var picture = _view.Picture();
+            for (var i = 0; i < picture.Count; i++)
             {
-                var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
-                var canEngage = _view.Sees(_ship, contactId);
-                flags = EinheriContactFlags.Visible | EinheriContactFlags.IsThreatening |
-                        (canEngage ? EinheriContactFlags.CanEngage : EinheriContactFlags.None) |
-                        (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
-                uncertainty = 0f;
+                var contactId = picture[i];
+                var ownTrack = _view.TrackOf(_ship, contactId);
+                var sideTrack = ownTrack ?? _view.SideTrack(contactId);
+                if (sideTrack == null) continue;
+
+                var track = sideTrack.Value;
+                var pos = AetheriaEinheriMotionModel.ToVector3(track.Position);
+                var vel = new Vector3(track.Velocity.x, 0f, track.Velocity.y);
+
+                EinheriContactFlags flags;
+                float uncertainty;
+                if (ownTrack != null)
+                {
+                    var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
+                    var canEngage = _view.Sees(_ship, contactId);
+                    flags = EinheriContactFlags.Visible | EinheriContactFlags.IsThreatening |
+                            (canEngage ? EinheriContactFlags.CanEngage : EinheriContactFlags.None) |
+                            (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
+                    uncertainty = 0f;
+                }
+                else
+                {
+                    flags = EinheriContactFlags.BearingOnly | EinheriContactFlags.IsThreatening;
+                    uncertainty = float.PositiveInfinity;
+                }
+
+                var isStation = _view.TryGetOrbitalEntity(contactId, out var orbital);
+                if (isStation && orbital != null)
+                    _emittedHostileOrbitals.Add(orbital);
+                var handle = _livingZone && isStation && orbital != null
+                    ? RecordStationContactHandle(orbital, contactId)
+                    : GetOrAddContactHandle(contactId);
+                _emittedContacts.Add(contactId);
+                _targets[handle] = TargetEntry.ForContact(contactId);
+                _contacts.Add(new EinheriContact(
+                    handleId: handle,
+                    kind: isStation ? EinheriContactKind.Structure : EinheriContactKind.HostileCombatant,
+                    flags: flags,
+                    position: pos,
+                    velocity: vel,
+                    aimPosition: pos,
+                    // Unknown-until-scanned sentinel: Pass 1 never leaks ground-truth enemy hull/facility state.
+                    healthRatio: 1f,
+                    threatScore: 0.75f,
+                    valueScore: 0.5f,
+                    smartObject: SmartObjectSnapshot.Empty,
+                    positionUncertaintyM: uncertainty,
+                    isLiveSensed: true));
+            }
+
+            var haulOrder = _ship.Haul.IsSet() && _ship.ItemManager != null
+                ? HaulRun.OrderOf(_ship.ItemManager, _ship.Haul.Key)
+                : null;
+            var haulWaypoint = haulOrder != null && zone != null
+                ? HaulRun.Waypoint(_ship, haulOrder)
+                : default;
+
+            if (_livingZone)
+            {
+                var visible = _view.VisibleContacts();
+                for (var i = 0; i < visible.Count; i++)
+                {
+                    var contactId = visible[i];
+                    if (_emittedContacts.Contains(contactId)) continue;
+
+                    var track = _view.TrackOf(_ship, contactId);
+                    if (track == null) continue;
+
+                    var pos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
+                    var vel = new Vector3(track.Value.Velocity.x, 0f, track.Value.Velocity.y);
+                    var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
+                    var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
+
+                    if (_view.TryGetOrbitalEntity(contactId, out var station))
+                    {
+                        if (_emittedHostileOrbitals.Contains(station)) continue;
+                        var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
+                        var stationHandle = RecordStationContactHandle(station, contactId);
+                        var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
+                        var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
+
+                        _targets[stationHandle] = TargetEntry.ForStation(station, contactId);
+                        _contacts.Add(new EinheriContact(
+                            handleId: stationHandle,
+                            kind: EinheriContactKind.Objective,
+                            flags: stationFlags,
+                            position: pos,
+                            velocity: vel,
+                            aimPosition: pos,
+                            healthRatio: 1f,
+                            valueScore: valueScore,
+                            smartObject: SmartObjectSnapshot.Empty));
+                    }
+                    else
+                    {
+                        var shipHandle = GetOrAddContactHandle(contactId);
+                        _targets[shipHandle] = TargetEntry.ForNeutralShip(contactId);
+                        _contacts.Add(new EinheriContact(
+                            handleId: shipHandle,
+                            kind: EinheriContactKind.Unknown,
+                            flags: baseFlags,
+                            position: pos,
+                            velocity: vel,
+                            aimPosition: pos,
+                            healthRatio: 1f,
+                            threatScore: 0f,
+                            valueScore: 0.4f,
+                            smartObject: SmartObjectSnapshot.Empty,
+                            positionUncertaintyM: 0f,
+                            isLiveSensed: true));
+                    }
+                }
             }
             else
             {
-                flags = EinheriContactFlags.BearingOnly | EinheriContactFlags.IsThreatening;
-                uncertainty = float.PositiveInfinity;
-            }
+                for (var i = 0; i < _ship.VisibleEntities.Count; i++)
+                {
+                    if (!(_ship.VisibleEntities[i] is OrbitalEntity station)) continue;
+                    if (_ship.VisibleEnemies.Contains(station) || _emittedHostileOrbitals.Contains(station)) continue;
 
-            var isStation = _view.TryGetOrbitalEntity(contactId, out var orbital);
-            if (isStation && orbital != null)
-                _emittedHostileOrbitals.Add(orbital);
-            var handle = GetOrAddContactHandle(contactId);
-            _targets[handle] = TargetEntry.ForContact(contactId);
-            _contacts.Add(new EinheriContact(
-                handleId: handle,
-                kind: isStation ? EinheriContactKind.Structure : EinheriContactKind.HostileCombatant,
-                flags: flags,
-                position: pos,
-                velocity: vel,
-                aimPosition: pos,
-                // Unknown-until-scanned sentinel: Pass 1 never leaks ground-truth enemy hull/facility state.
-                healthRatio: 1f,
-                threatScore: 0.75f,
-                valueScore: 0.5f,
-                smartObject: SmartObjectSnapshot.Empty,
-                positionUncertaintyM: uncertainty,
-                isLiveSensed: true));
-        }
+                    var pos = new Vector3(station.Position.x, station.LayerHeight, station.Position.z);
+                    var vel = new Vector3(station.Velocity.x, 0f, station.Velocity.y);
+                    var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
+                    var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
+                    var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
 
-        var haulOrder = _ship.Haul.IsSet() && _ship.ItemManager != null
-            ? HaulRun.OrderOf(_ship.ItemManager, _ship.Haul.Key)
-            : null;
-        var haulWaypoint = haulOrder != null && zone != null
-            ? HaulRun.Waypoint(_ship, haulOrder)
-            : default;
+                    var hasFacilities = false;
+                    for (var e = 0; e < station.Equipment.Count; e++)
+                    {
+                        var eq = station.Equipment[e];
+                        var facility = eq.Behaviors?.OfType<Facility>().FirstOrDefault();
+                        if (facility == null) continue;
+                        hasFacilities = true;
 
-        for (var i = 0; i < _ship.VisibleEntities.Count; i++)
-        {
-            if (!(_ship.VisibleEntities[i] is OrbitalEntity station)) continue;
-            if (_ship.VisibleEnemies.Contains(station) || _emittedHostileOrbitals.Contains(station)) continue;
+                        var facHandle = GetOrAddObjectHandle(eq);
+                        var facSnap = AetheriaSmartObjects.SnapshotOf(eq, facility);
+                        _targets[facHandle] = TargetEntry.ForFacility(station, eq, facility);
+                        _contacts.Add(new EinheriContact(
+                            handleId: facHandle,
+                            kind: EinheriContactKind.Objective,
+                            flags: baseFlags,
+                            position: pos,
+                            velocity: vel,
+                            aimPosition: pos,
+                            healthRatio: ArmorRatioOf(station),
+                            valueScore: 0.5f,
+                            smartObject: facSnap));
+                    }
 
-            var pos = new Vector3(station.Position.x, station.LayerHeight, station.Position.z);
-            var vel = new Vector3(station.Velocity.x, 0f, station.Velocity.y);
-            var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
-            var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
-            var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
+                    if (station.DockingBays.Count > 0 || !hasFacilities)
+                    {
+                        var stationHandle = GetOrAddObjectHandle(station);
+                        var stationSnap = station.DockingBays.Count > 0
+                            ? AetheriaSmartObjects.SnapshotOf(station)
+                            : SmartObjectSnapshot.Empty;
+                        var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
+                        var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
 
-            var hasFacilities = false;
-            for (var e = 0; e < station.Equipment.Count; e++)
-            {
-                var eq = station.Equipment[e];
-                var facility = eq.Behaviors?.OfType<Facility>().FirstOrDefault();
-                if (facility == null) continue;
-                hasFacilities = true;
-
-                var facHandle = GetOrAddObjectHandle(eq);
-                var facSnap = AetheriaSmartObjects.SnapshotOf(eq, facility);
-                _targets[facHandle] = TargetEntry.ForFacility(station, eq, facility);
-                _contacts.Add(new EinheriContact(
-                    handleId: facHandle,
-                    kind: EinheriContactKind.Objective,
-                    flags: baseFlags,
-                    position: pos,
-                    velocity: vel,
-                    aimPosition: pos,
-                    healthRatio: ArmorRatioOf(station),
-                    valueScore: 0.5f,
-                    smartObject: facSnap));
-            }
-
-            if (station.DockingBays.Count > 0 || !hasFacilities)
-            {
-                var stationHandle = GetOrAddObjectHandle(station);
-                var stationSnap = station.DockingBays.Count > 0
-                    ? AetheriaSmartObjects.SnapshotOf(station)
-                    : SmartObjectSnapshot.Empty;
-                var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
-                var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
-
-                _targets[stationHandle] = TargetEntry.ForStation(station);
-                _contacts.Add(new EinheriContact(
-                    handleId: stationHandle,
-                    kind: EinheriContactKind.Objective,
-                    flags: stationFlags,
-                    position: pos,
-                    velocity: vel,
-                    aimPosition: pos,
-                    healthRatio: ArmorRatioOf(station),
-                    valueScore: valueScore,
-                    smartObject: stationSnap));
+                        _targets[stationHandle] = TargetEntry.ForStation(station);
+                        _contacts.Add(new EinheriContact(
+                            handleId: stationHandle,
+                            kind: EinheriContactKind.Objective,
+                            flags: stationFlags,
+                            position: pos,
+                            velocity: vel,
+                            aimPosition: pos,
+                            healthRatio: ArmorRatioOf(station),
+                            valueScore: valueScore,
+                            smartObject: stationSnap));
+                    }
+                }
             }
         }
 
@@ -425,6 +590,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         switch (intent.Kind)
         {
             case TacticalIntentKind.Hold:
+                if (_livingZone && _scanTarget.HasValue)
+                    return ExecuteScanHold(in intent);
                 ReleaseAllWeapons();
                 _ship.Command.Movement = float2.zero;
                 _ship.Command.Turn = IsFinite(intent.TargetPosition) && lengthsq(XzOf(intent.TargetPosition) - _ship.Position.xz) > 1e-4f
@@ -433,6 +600,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 return EinheriExecutionFeedback.Accepted(TacticalIntentKind.Hold);
 
             case TacticalIntentKind.MoveTo:
+                if (_livingZone && _scanTarget.HasValue && intent.TargetHandle == _scanTargetHandle)
+                    return ExecuteScanHold(in intent);
                 return ExecuteMoveTo(in intent);
 
             case TacticalIntentKind.RetreatAndRepair:
@@ -478,10 +647,13 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         if (intent.TargetHandle != 0 && _targets.TryGetValue(intent.TargetHandle, out var entry))
         {
-            var snap = SnapshotOfEntry(entry);
-            if (snap.HasArchetype && (AetheriaSmartObjects.Ontology.GetWorldEffects(snap) & SmartObjectWorldEffects.BlocksNavigation) != 0)
+            if (!_livingZone)
             {
-                return BlockedByObstacle(TacticalIntentKind.MoveTo, intent.TargetHandle, intent.TargetHandle, intent.TargetPosition);
+                var snap = SnapshotOfEntry(entry);
+                if (snap.HasArchetype && (AetheriaSmartObjects.Ontology.GetWorldEffects(snap) & SmartObjectWorldEffects.BlocksNavigation) != 0)
+                {
+                    return BlockedByObstacle(TacticalIntentKind.MoveTo, intent.TargetHandle, intent.TargetHandle, intent.TargetPosition);
+                }
             }
         }
 
@@ -1035,6 +1207,83 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             default:
                 return EinheriLootFilter.Salvage;
         }
+    }
+
+    private ulong RecordStationContactHandle(OrbitalEntity station, PilotView.ContactId contact)
+    {
+        var handle = GetOrAddObjectHandle(station);
+        _contactHandles[contact] = handle;
+        return handle;
+    }
+
+    private bool TryCompleteActiveScan(out ulong completedHandle)
+    {
+        completedHandle = 0;
+        if (!_scanTarget.HasValue || !_scanHasBaseline)
+            return false;
+
+        var contact = _scanTarget.Value;
+        var currentAt = _view.TryGetOrbitalEntity(contact, out _)
+            ? _view.ObservedStationIntel(_ship, contact)?.LastScannedAt
+            : _view.ObservedShipIntel(_ship, contact)?.ObservedAt;
+        var completed = _scanBaselineAt == null
+            ? currentAt.HasValue
+            : (currentAt.HasValue && currentAt.Value > _scanBaselineAt.Value);
+        if (!completed)
+            return false;
+
+        completedHandle = _scanTargetHandle;
+        _pendingScanCompleted.Enqueue(completedHandle);
+        ClearScanTarget();
+        return true;
+    }
+
+    private EinheriExecutionFeedback ExecuteScanHold(in TacticalIntent intent)
+    {
+        ReleaseAllWeapons();
+
+        var scanner = _ship.GetBehaviors<Scanner>().FirstOrDefault(s => s.Item != null && s.Item.Active.Value);
+        if (scanner == null)
+        {
+            var failedHandle = _scanTargetHandle;
+            ClearScanTarget();
+            return EinheriExecutionFeedback.Blocked(
+                intent.Kind,
+                failedHandle,
+                failureReason: EinheriFailureReason.PreconditionNotMet,
+                isTerminal: true);
+        }
+
+        if (TryCompleteActiveScan(out var completedHandle))
+            return EinheriExecutionFeedback.Completed(intent.Kind, intent.TargetHandle != 0 ? intent.TargetHandle : completedHandle);
+
+        if (!_scanTarget.HasValue)
+            return EinheriExecutionFeedback.Accepted(intent.Kind);
+
+        var contact = _scanTarget.Value;
+        var handle = _scanTargetHandle;
+        var track = _view.TrackOf(_ship, contact);
+        if (track == null)
+        {
+            ClearScanTarget();
+            return EinheriExecutionFeedback.Blocked(
+                intent.Kind,
+                handle,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
+        }
+
+        _view.Designate(_ship, contact);
+
+        var scannerRange = scanner.Data is ScannerData sData ? scanner.Evaluate(sData.Range) : 200f;
+        var holdRange = max(0f, min(scannerRange * 0.75f, scannerRange - 10f));
+        var toShip = _ship.Position.xz - track.Value.Position.xz;
+        var dir = TryNormalize(toShip, out var unitDir) ? unitDir : SafeNormalize(-_ship.Direction);
+        var holdXz = track.Value.Position.xz + dir * holdRange;
+        var speedScale = intent.Kind == TacticalIntentKind.MoveTo ? intent.SpeedScale : 1f;
+        CommandOrbitalVelocity(holdXz, track.Value.Velocity, speedScale, matchTargetVelocity: true, faceTarget: track.Value.Position.xz);
+
+        return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, handle);
     }
 
     private ulong GetOrAddContactHandle(PilotView.ContactId contact)
