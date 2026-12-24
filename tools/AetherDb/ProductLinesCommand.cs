@@ -102,8 +102,51 @@ public static class ProductLinesCommand
 
     internal static IReadOnlyList<TierRow> TierTable() => Tiers;
 
+    private static readonly Row[] WorldExpansion =
+    {
+        new("Light Railgun", "Gauss Needle", "Adrasteia", "Cryo-chilled rail tolerances and a steady magnetic release."),
+        new("Light Railgun", "Pattern 18 Rail", "Forge", "Open-frame rail mount: every busbar and rail swap takes standard yard stock."),
+        new("Light Railgun", "Common Bolt", "Aya", "Removable copper rails, field-serviceable feed, and drawings in the crate."),
+        new("Light Railgun", "Slipstream", "Alakrita", "Fast-cycling rail mount machined for interceptors that refuse to slow down."),
+        new("Light Railgun", "Breechline", "AU", "A long-lane rail gun sold on reliability over spectacle."),
+        new("Heavy Railgun", "Iron Axiom", "Megiddo", "One answer, delivered downrange faster than armour expects."),
+        new("Heavy Railgun", "Pattern 40 Long", "Forge", "Four coil stages and twin feeds built to outlast a Belt foundry's shift."),
+        new("Heavy Railgun", "Cold Shear", "Adrasteia", "Supercooled coil stages tuned for crisp, repeatable muzzle velocity."),
+        new("Heavy Railgun", "Kuznets", "Zhestokost", "Heavy bore, heavy feed, and built to punch through whatever stands in the column's lane."),
+        new("Heavy Railgun", "RG-9 Calibrated", "R&D", "Precision-shimmed heavy rail assembly certified to published dispersion limits.*"),
+        new("Split-Warhead Missile Pod", "Cluster Choir", "Lucent", "Four-up salvos that light up the sky before they ever ask for lock."),
+        new("Split-Warhead Missile Pod", "Fencepost", "Megiddo", "Four warheads per salvo to clear the boundary of incoming hulls."),
+        new("Split-Warhead Missile Pod", "Community Volley", "Aya", "Shared-frame salvo pod built so convoy escorts can field layered fire."),
+        new("Split-Warhead Missile Pod", "four for the price of oops", "DME", "one pull/ four problems/ none of them ours"),
+        new("Plasma Torch", "Event Horizon", "Adrasteia", "Containment-focused plasma lance that keeps its heat inside the nozzle."),
+        new("Plasma Torch", "Pattern 7 Lance", "Forge", "Yard cutter turned close-range weapon; same busbars, shorter temper."),
+        new("Plasma Torch", "Hearthbreaker", "Aya", "A salvage torch repurposed for escorts that fight at boarding distance."),
+        new("Plasma Torch", "Flaregun", "Alakrita", "Close-in thermal jet tuned for fast passes across an enemy hull."),
+        new("Plasma Torch", "Afterburn+-", "NiteLife", "Runs straight off the reactor and leaves everyone else sweating."),
+        new("Thermal Sink", "Entropy Well", "Adrasteia", "Deep thermal reservoir engineered to soak an entire engagement without drifting."),
+        new("Thermal Sink", "Pattern 9 Sink", "Forge", "Heavy manifold block and cast fins that take heat before they ever ask for power."),
+        new("Thermal Sink", "Shade Vat", "Aya", "High-capacity fluid sink built to keep small crews cool under sustained fire."),
+        new("Thermal Sink", "Bulkhead Sump", "Zhestokost", "An unglamorous block of metal and fluid bolted straight into the hull's heat loop."),
+        new("Precision Sensor Pod", "CryoEye", "Adrasteia", "Thermally stabilised receiver pod that keeps baseline noise flat."),
+        new("Precision Sensor Pod", "Sentinel Pip", "Megiddo", "Disciplined active-passive sensor head that sees cleanly without shouting."),
+        new("Precision Sensor Pod", "Windvane", "Alakrita", "Light sensor pod for scouts that read the lane before anyone knows they arrived."),
+        new("Precision Sensor Pod", "Shrike", "Finch", "Sharp eyes, quiet beak, and very selective about who it answers."),
+        new("High-Bypass Ion Drive", "Pattern 5 Ion", "Forge", "Broad-nozzle electric drive that trades raw roar for quiet endurance."),
+        new("High-Bypass Ion Drive", "Courier Silk", "Alakrita", "Whisper-cold ion thruster for couriers that live on low-signature transits."),
+        new("High-Bypass Ion Drive", "Long Breath", "Lightsail", "Steady, cool-running drive built for freighters that hate paying for fuel."),
+        new("High-Bypass Ion Drive", "Quiet Hour", "NiteLife", "For the slip out of port after the show closes."),
+        new("Targeting Computer", "Cold Logic", "Adrasteia", "Low-drift fire-control unit calibrated for narrow dispersion."),
+        new("Compact Reactor", "Ironworks Spec", "Forge", "Sturdy, over-built yard reactor with drawings stamped inside the casing."),
+    };
+
     // Every line the command knows, by the word that follows "product-lines".
-    private static readonly Dictionary<string, Row[]> Lines = new() { ["weapons"] = Weapons, ["minor-powers"] = MinorPowers, ["gear"] = Gear };
+    private static readonly Dictionary<string, Row[]> Lines = new()
+    {
+        ["weapons"] = Weapons,
+        ["minor-powers"] = MinorPowers,
+        ["gear"] = Gear,
+        ["world-expansion"] = WorldExpansion,
+    };
 
     // A line's rows, for the catalog tests that check the shipped records against the table the command authors from.
     internal static IReadOnlyList<Row> Table(string line) => Lines[line];
@@ -184,13 +227,21 @@ public static class ProductLinesCommand
             foreach (var (row, design, maker, _) in missing)
             {
                 var (mean, dev) = Program.MakerProfiles[row.Maker];
+                var isSensor = design is EquippableItemData eq && eq.Behaviors.OfType<SensorData>().Any();
                 batch.Upsert(typeof(FactionProductData), new FactionProductData
                 {
                     Name = row.Name,
                     Description = row.Description,
                     Design = db.Cache.RefOf(design),
                     Manufacturer = db.Cache.RefOf(maker),
-                    Roles = (design.Roles ?? new()).Select(r => new ProductRole { Role = r.Name, Mean = mean, StandardDeviation = dev }).ToList(),
+                    Roles = (design.Roles ?? new()).Select(r => new ProductRole
+                    {
+                        Role = r.Name,
+                        Mean = isSensor && r.Name == "emission-discipline"
+                            ? row.Maker == "Finch" ? 0.80f : row.Maker == "Lucent" ? 0.20f : 0.50f
+                            : mean,
+                        StandardDeviation = dev
+                    }).ToList(),
                 }, KeyOf(row));
             }
         }))
