@@ -827,6 +827,80 @@ public sealed class AetherlightStoryPilotsTests : IDisposable
     }
 
     [Fact]
+    public void CrossZoneTransfer_DisposesOldWatchAndPreservesBindingAcrossSourceDetach()
+    {
+        using var f = BuildFixture();
+        Zone zone0 = f.Zones[0];
+        Zone zone1 = MaterializeZone(f, 1);
+
+        using var host = AetherlightRunHost.CreateForRun(
+            f.Cache,
+            f.Galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("xfer-a", "TransferA", f.PlayerFaction, zoneIndex: 0),
+                new RunPilotSeed("xfer-b", "TransferB", f.PlayerFaction, zoneIndex: 0),
+            });
+
+        SubjectId pilotA = host.LookupPilot("xfer-a");
+        SubjectId pilotB = host.LookupPilot("xfer-b");
+        Ship shipA = SpawnShip(f, zone0, f.PlayerFaction, "Transfer Ship A");
+        Ship shipB = SpawnShip(f, zone0, f.PlayerFaction, "Transfer Ship B");
+
+        host.Attach(zone0);
+        host.Attach(zone1);
+        host.BindEntity(shipA, pilotA);
+        host.BindEntity(shipB, pilotB);
+
+        // Mirror HaulRun.Transfer for both ships while zone0 and zone1 are both attached.
+        zone0.Remove(shipA);
+        shipA.Deactivate();
+        shipA.Zone = zone1;
+        zone1.Admit(shipA, piloted: true);
+
+        zone0.Remove(shipB);
+        shipB.Deactivate();
+        shipB.Zone = zone1;
+        zone1.Admit(shipB, piloted: true);
+
+        // Even with zone0 still attached, death on shipA in zone1 emits only 1 loss fact.
+        ulong revBeforeDeath = host.HeadRevision;
+        shipA.HeatstrokeDeath.OnNext(Unit.Default);
+        Assert.Equal(revBeforeDeath + 1UL, host.HeadRevision);
+        int lossFacts = host.Observer.GetKnowledge(pilotA).Knowledge
+            .Count(k => k.Statement.Value.Contains("lost hull", StringComparison.Ordinal));
+        Assert.Equal(1, lossFacts);
+
+        // Detaching zone0 must not evict shipB now living in zone1; detaching zone1 must evict it.
+        host.Detach(zone0);
+        Assert.True(host.TryGetBoundSubject(shipB, out SubjectId boundAfterZone0Detach));
+        Assert.Equal(pilotB, boundAfterZone0Detach);
+
+        host.Detach(zone1);
+        Assert.False(host.TryGetBoundSubject(shipB, out _));
+    }
+
+    [Fact]
+    public void RegisterPilot_InvalidFactionWithOffice_ThrowsWithoutCommittingPilot()
+    {
+        using var f = BuildFixture();
+        using var host = AetherlightRunHost.CreateForRun(f.Cache, f.Galaxy);
+
+        ulong revBefore = host.HeadRevision;
+        var unregisteredFaction = new Faction { Name = "Ghost Guild", ShortName = "GHG" };
+        var seed = new RunPilotSeed(
+            "orphan-check",
+            "Orphan Pilot",
+            unregisteredFaction,
+            zoneIndex: 0,
+            office: new OfficeName("Harbor Master"));
+
+        Assert.Throws<InvalidOperationException>(() => host.RegisterPilot(seed));
+        Assert.Equal(revBefore, host.HeadRevision);
+        Assert.Throws<KeyNotFoundException>(() => host.LookupPilot("orphan-check"));
+    }
+
+    [Fact]
     public void SourceHygiene_EnforcesNegativeChecksAndFfiFreeSim()
     {
         string repoRoot = TestCatalog.FindRepoRoot();

@@ -627,7 +627,7 @@ namespace Aetheria.Aetherlight
             var toEvict = new List<Entity>();
             foreach (Entity entity in _entityToSubject.Keys)
             {
-                if (ReferenceEquals(entity.Zone, zone) || attachment.WatchedEntities.Contains(entity))
+                if (ReferenceEquals(entity.Zone, zone))
                 {
                     toEvict.Add(entity);
                 }
@@ -665,6 +665,10 @@ namespace Aetheria.Aetherlight
             ValidatePilotKey(seed.PilotKey);
 
             EntityId zonePlace = LookupZonePlace(seed.ZoneIndex);
+            SubjectId? institutionId = seed.Office.HasValue
+                ? LookupFaction(_cache, seed.Faction)
+                : (SubjectId?)null;
+
             var pilotAffordances = new[]
             {
                 RequireAffordance(AffordanceSpeakKind),
@@ -686,8 +690,8 @@ namespace Aetheria.Aetherlight
 
             if (seed.Office.HasValue)
             {
-                SubjectId institutionId = LookupFaction(_cache, seed.Faction);
-                ObserverSnapshot instSnap = _bridge.Observer.GetKnowledge(institutionId);
+                SubjectId officeInstitutionId = institutionId.Value;
+                ObserverSnapshot instSnap = _bridge.Observer.GetKnowledge(officeInstitutionId);
                 bool alreadyOpen = false;
                 for (int i = 0; i < instSnap.OfficesGranted.Count; i++)
                 {
@@ -703,10 +707,10 @@ namespace Aetheria.Aetherlight
                     IReadOnlyList<AuthorityKindName> delegated = seed.DelegatedAuthority.Count > 0
                         ? seed.DelegatedAuthority
                         : new[] { new AuthorityKindName(seed.Office.Value.Value) };
-                    SubmitPlay(NarrativeCommand.OpenOffice(institutionId, seed.Office.Value, delegated));
+                    SubmitPlay(NarrativeCommand.OpenOffice(officeInstitutionId, seed.Office.Value, delegated));
                 }
 
-                SubmitPlay(NarrativeCommand.InstallIncumbent(institutionId, seed.Office.Value, pilotId));
+                SubmitPlay(NarrativeCommand.InstallIncumbent(officeInstitutionId, seed.Office.Value, pilotId));
             }
 
             return pilotId;
@@ -1263,9 +1267,10 @@ namespace Aetheria.Aetherlight
                 return;
             }
 
-            if (attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch))
+            attachment.WatchedEntities.Remove(entity);
+            if (attachment.EntityWatches.Remove(entity, out EntityWatchState watch))
             {
-                watch.DisposeDockWatches();
+                watch.DisposeAll();
             }
         }
 
