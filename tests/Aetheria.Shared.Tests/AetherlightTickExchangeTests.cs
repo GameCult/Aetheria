@@ -329,6 +329,28 @@ public sealed class AetherlightTickExchangeTests
             new CommitmentKey(actor, "ck-huge", 0),
             new HaulOrder(placeA, placeB, null, 0L, null, hugeRecords));
         Assert.Throws<ArgumentException>(() => AetherlightOrderCodec.Encode(hugeDraft));
+
+        // Encode/Decode symmetry: mismatched Promisor and SelfCommitment throw on Encode too
+        Assert.Throws<ArgumentException>(() => AetherlightOrderCodec.Encode(
+            new OrderId(office, "cmd-mismatch", 0),
+            new CommitmentKey(peer, "ck-mismatch", 0),
+            new PriceBandOrder(placeA, commodity, 10L, 20L, 5L)));
+
+        Assert.Throws<ArgumentException>(() => AetherlightOrderCodec.Encode(
+            new OrderId(office, "cmd-self", 0),
+            new CommitmentKey(actor, "ck-self", 0),
+            new PostObligationOrder(
+                placeA,
+                Nj.CommitmentKind.Obligation,
+                counterparty: actor,
+                dueAt: new Nj.FictionalMinutes(60),
+                period: null,
+                dormancy: DormancyPolicy.CancelOrDefault,
+                dormancyRecipient: null,
+                commodity: commodity,
+                quantity: 1L,
+                escrowReward: 0L,
+                escrowCell: null)));
     }
 
     [Fact]
@@ -351,7 +373,7 @@ public sealed class AetherlightTickExchangeTests
             bool sawCommitmentTransition = false;
             bool sawPositiveEscrow = false;
 
-            for (long t = 1; t <= 12; t++)
+            for (long t = 1; t <= 15; t++)
             {
                 NjordrTickResult res = driver.Step(brains);
                 Assert.Empty(world.LastTickRejections);
@@ -374,40 +396,52 @@ public sealed class AetherlightTickExchangeTests
                 }
             }
 
-            Assert.True(totalAdmitted > 0, "Expected StrategicSchemeBrain to emit admitted orders across 12 ticks.");
+            Assert.True(totalAdmitted > 0, "Expected StrategicSchemeBrain to emit admitted orders across 15 ticks.");
             Assert.True(sawPositiveEscrow, "Expected at least one escrowed PostObligation order with TryGetCommitmentEscrow parity.");
             Assert.True(sawCommitmentTransition, "Expected at least one commitment lifecycle transition.");
 
             // Verify F_k MarketReport/Shortage/DeliveryReceipt landed as aetheria.record facts with non-numeric statements & cell isolation
             IReadOnlyDictionary<RecordId, StrategicRecord> carried = bridge.SnapshotRecords();
             Assert.Contains(carried.Values, r => r.Payload is MarketReportRecord);
+            Assert.Contains(carried.Values, r => r.Payload is ShortageRecord);
             Assert.Contains(carried.Values, r => r.Payload is DeliveryReceiptRecord);
 
-            Al.DeltaBatch deltas = bridge.PullDeltas(0, 512);
             var actedCommits = new List<Al.CommitEffect.ActedEffect>();
-            foreach (Al.CommitDelta commit in deltas.Commits)
+            ulong fromRev = 0UL;
+            bool hasMore = true;
+            int pages = 0;
+            while (hasMore)
             {
-                if (commit.Effect is Al.CommitEffect.PatchAdmittedEffect patchAdmitted)
+                Al.DeltaBatch deltas = bridge.PullDeltas(fromRev, 512);
+                pages++;
+                foreach (Al.CommitDelta commit in deltas.Commits)
                 {
-                    foreach (Al.ResolvedFact rf in patchAdmitted.Resolved.Facts)
+                    if (commit.Effect is Al.CommitEffect.PatchAdmittedEffect patchAdmitted)
                     {
-                        if (rf.ImportKey.HasValue && rf.ImportKey.Value.Schema == "aetheria.record")
+                        foreach (Al.ResolvedFact rf in patchAdmitted.Resolved.Facts)
                         {
-                            Assert.False(Regex.IsMatch(rf.Statement.Value, @"\d"), $"Numeric leak in statement: '{rf.Statement.Value}'");
+                            if (rf.ImportKey.HasValue && rf.ImportKey.Value.Schema == "aetheria.record")
+                            {
+                                Assert.False(Regex.IsMatch(rf.Statement.Value, @"\d"), $"Numeric leak in statement: '{rf.Statement.Value}'");
+                            }
                         }
                     }
+                    else if (commit.Effect is Al.CommitEffect.ActedEffect acted)
+                    {
+                        actedCommits.Add(acted);
+                        byte[] raw = acted.Invocation.OrderPayload;
+                        Assert.NotNull(raw);
+                        Assert.Equal(AetherlightOrderCodec.ComputeSha256Prefixed(raw), acted.OrderPayloadDigest);
+                        AetherlightDecodedOrder decoded = AetherlightOrderCodec.Decode(raw);
+                        Assert.True(AetherlightOrderCodec.IsWiredOrderKind(decoded.Payload.Kind));
+                    }
                 }
-                else if (commit.Effect is Al.CommitEffect.ActedEffect acted)
-                {
-                    actedCommits.Add(acted);
-                    byte[] raw = acted.Invocation.OrderPayload;
-                    Assert.NotNull(raw);
-                    Assert.Equal(AetherlightOrderCodec.ComputeSha256Prefixed(raw), acted.OrderPayloadDigest);
-                    AetherlightDecodedOrder decoded = AetherlightOrderCodec.Decode(raw);
-                    Assert.True(AetherlightOrderCodec.IsWiredOrderKind(decoded.Payload.Kind));
-                }
+
+                fromRev = deltas.NextRevision;
+                hasMore = deltas.HasMore;
             }
 
+            Assert.True(pages >= 2, $"Expected paginated PullDeltas (>=2 pages at maxCommits=512), saw {pages} page(s).");
             Assert.Equal(totalAdmitted, actedCommits.Count);
 
             // Cell isolation check across two distinct contested cells if present
@@ -426,14 +460,19 @@ public sealed class AetherlightTickExchangeTests
                     new Al.OpenMeta(new Al.ExpectedHead(head.Revision, head.StateDigest)),
                     out _);
                 Al.ObserverSnapshot snapA = reopenedSys.Observer.GetKnowledge(incA);
+                Assert.NotEmpty(snapA.Knowledge);
+                int checkedRecords = 0;
                 foreach (Al.KnowledgeView kv in snapA.Knowledge)
                 {
                     if (kv.ImportKey.HasValue && kv.ImportKey.Value.Schema == "aetheria.record")
                     {
                         StrategicRecord rec = carried.Values.Single(r => r.Id.ToString() == kv.ImportKey.Value.RecordKey);
                         Assert.NotEqual(cellB, rec.Cell);
+                        Assert.Equal(cellA, rec.Cell);
+                        checkedRecords++;
                     }
                 }
+                Assert.True(checkedRecords > 0, "Expected incumbent snapA.Knowledge to contain cellA aetheria.record facts.");
             }
         }
         finally
@@ -580,6 +619,9 @@ public sealed class AetherlightTickExchangeTests
             bool hasQuoteRival = world.TryQuotePrice(rivalPlace, commRival, out PriceQuote quoteRivalBefore);
             long stockBBefore = world.Ledger.GetStock(ownPlaceB, commB);
 
+            ActorKey side1 = world.GetSideActor(1);
+            OfficeKey office1B = AetheriaNjordrWorld.OfficeKeyFor(side1, cellB);
+
             var driver = new NjordrTickDriver(world, bridge, rootSeed, Nj.TickMinutes.OneMinute, rules);
             var badBrain = new ScriptedBrain("cross-cell-probe", facts => new[]
             {
@@ -591,15 +633,21 @@ public sealed class AetherlightTickExchangeTests
                     new OrderId(officeA, "deny-rival", 1),
                     new CommitmentKey(side0, "ck-dr", 0),
                     new PriceBandOrder(rivalPlace, commRival, 10L, 20L, 99L)),
+                new StrategicOrderDraft(
+                    new OrderId(officeA, "deny-recv-cross-cell", 2),
+                    new CommitmentKey(side0, "ck-rx", 0),
+                    new TransferOwnershipOrder(ownPlaceA, side1, office1B)),
             });
 
             NjordrTickResult tick1 = driver.Step(BuildPassiveBrainsByOffice(world, (officeA, badBrain)));
             Assert.Empty(tick1.AdmittedOrders);
-            Assert.Equal(2, tick1.DeniedOrders.Count);
+            Assert.Equal(3, tick1.DeniedOrders.Count);
             Assert.All(tick1.DeniedOrders, d => Assert.Equal(OrderDenialReason.OutsideJurisdiction, d.Reason));
 
             // Step once more so any hypothetical admitted order would have executed in Phase 1
             NjordrTickResult tick2 = driver.Step(BuildPassiveBrainsByOffice(world));
+            Assert.Empty(tick2.AppliedTransfers);
+            Assert.Equal(side0, world.GetStationOwner(ownPlaceA));
             Assert.Equal(hasQuoteB, world.TryQuotePrice(ownPlaceB, commB, out PriceQuote quoteBAfter));
             Assert.Equal(hasQuoteRival, world.TryQuotePrice(rivalPlace, commRival, out PriceQuote quoteRivalAfter));
             if (hasQuoteB) Assert.Equal(quoteBBefore, quoteBAfter);
@@ -636,6 +684,8 @@ public sealed class AetherlightTickExchangeTests
             var driver = new NjordrTickDriver(world, bridge, rootSeed, Nj.TickMinutes.OneMinute, rules);
 
             var validCk = new CommitmentKey(side0, "preval-escrow-ok", 0);
+            var zeroEscrowCk = new CommitmentKey(side0, "preval-zero-escrow", 0);
+            var probeMissingEscrowCk = new CommitmentKey(side0, "preval-probe-missing", 0);
 
             var brain = new ScriptedBrain("preval-brain", facts =>
             {
@@ -679,7 +729,7 @@ public sealed class AetherlightTickExchangeTests
 
                 if (facts.Tick == 2)
                 {
-                    // Post valid escrowed obligation
+                    // Post valid escrowed obligation + zero-escrow obligation + second zero-escrow obligation for lookup test
                     return new[]
                     {
                         new StrategicOrderDraft(
@@ -697,18 +747,53 @@ public sealed class AetherlightTickExchangeTests
                                 2L,
                                 100L,
                                 cell0)),
+                        new StrategicOrderDraft(
+                            new OrderId(office0, "post-zero", 1),
+                            zeroEscrowCk,
+                            new PostObligationOrder(
+                                place0,
+                                Nj.CommitmentKind.Obligation,
+                                side1,
+                                new Nj.FictionalMinutes(facts.Now.Value + 20),
+                                null,
+                                DormancyPolicy.CancelOrDefault,
+                                null,
+                                comm,
+                                1L,
+                                0L,
+                                null)),
+                        new StrategicOrderDraft(
+                            new OrderId(office0, "post-probe-missing", 2),
+                            probeMissingEscrowCk,
+                            new PostObligationOrder(
+                                place0,
+                                Nj.CommitmentKind.Obligation,
+                                side1,
+                                new Nj.FictionalMinutes(facts.Now.Value + 20),
+                                null,
+                                DormancyPolicy.CancelOrDefault,
+                                null,
+                                comm,
+                                1L,
+                                0L,
+                                null)),
                     };
                 }
 
                 if (facts.Tick == 3)
                 {
                     // Settle with PaidAmount > 0 and SettledBy = null -> World emits DeliveryReceiptRecord(Succeeded = false)
+                    // Also settle zeroEscrowCk with PaidAmount == 0L -> expectsEscrow == false -> no-escrow-settled!
                     return new[]
                     {
                         new StrategicOrderDraft(
                             new OrderId(office0, "settle-fail", 0),
                             validCk,
                             new ContractSettlementOrder(place0, CommitmentStatus.Discharged, settledBy: null, paidAmount: 50L, reasonCode: "missing-payee")),
+                        new StrategicOrderDraft(
+                            new OrderId(office0, "settle-zero", 1),
+                            zeroEscrowCk,
+                            new ContractSettlementOrder(place0, CommitmentStatus.Cancelled, settledBy: null, paidAmount: 0L, reasonCode: "zero-escrow-cancel")),
                     };
                 }
 
@@ -721,6 +806,17 @@ public sealed class AetherlightTickExchangeTests
                             new OrderId(office0, "settle-retry", 0),
                             validCk,
                             new ContractSettlementOrder(place0, CommitmentStatus.Discharged, settledBy: side1, paidAmount: 50L, reasonCode: "retry-ok")),
+                    };
+                }
+
+                if (facts.Tick == 6)
+                {
+                    return new[]
+                    {
+                        new StrategicOrderDraft(
+                            new OrderId(office0, "settle-missing-lookup", 0),
+                            probeMissingEscrowCk,
+                            new ContractSettlementOrder(place0, CommitmentStatus.Cancelled, settledBy: null, paidAmount: 0L, reasonCode: "probe-missing")),
                     };
                 }
 
@@ -738,18 +834,19 @@ public sealed class AetherlightTickExchangeTests
             Al.DeltaBatch d1 = bridge.PullDeltas(0, 512);
             Assert.DoesNotContain(d1.Commits, c => c.Effect is Al.CommitEffect.ActedEffect);
 
-            // Tick 2: valid PostObligation admitted
+            // Tick 2: valid PostObligations admitted
             NjordrTickResult r2 = driver.Step(brains);
-            Assert.Single(r2.AdmittedOrders);
+            Assert.Equal(3, r2.AdmittedOrders.Count);
 
-            // Tick 3: failing ContractSettlementOrder admitted (executes on tick 4 World.Step)
+            // Tick 3: failing ContractSettlementOrder + zero-escrow PaidAmount==0L ContractSettlementOrder admitted
             NjordrTickResult r3 = driver.Step(brains);
-            Assert.Single(r3.AdmittedOrders);
+            Assert.Equal(2, r3.AdmittedOrders.Count);
 
-            // Tick 4: failed DeliveryReceiptRecord ingested -> consumes _pendingSettlements, leaves commitment Active!
+            // Tick 4: failed DeliveryReceiptRecord keeps validCk Active; zeroEscrowCk settles with no-escrow-settled!
             NjordrTickResult r4 = driver.Step(brains);
-            Assert.Contains(r4.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && !dr.Succeeded);
-            Assert.Empty(r4.AppliedCommitmentTransitions);
+            Assert.Contains(r4.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && dr.Commitment == validCk && !dr.Succeeded);
+            Assert.Contains(r4.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && dr.Commitment == zeroEscrowCk && dr.Succeeded && dr.ReasonCode == "no-escrow-settled");
+            Assert.Single(r4.AppliedCommitmentTransitions, t => t.Commitment == zeroEscrowCk && t.FinalStatus == CommitmentStatus.Cancelled);
             Assert.True(bridge.TryGetCommitment(validCk, out CommitmentRecord recAfterFail));
             Assert.Equal(CommitmentStatus.Active, recAfterFail.Status);
 
@@ -758,14 +855,22 @@ public sealed class AetherlightTickExchangeTests
             Assert.Single(r5.AdmittedOrders);
             Assert.Empty(r5.DeniedOrders);
 
-            // Tick 6: succeeded DeliveryReceiptRecord discharges commitment
+            // Tick 6: succeeded DeliveryReceiptRecord discharges validCk; admit probeMissingEscrowCk with PaidAmount == 0L
             NjordrTickResult r6 = driver.Step(brains);
-            Assert.Contains(r6.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && dr.Succeeded);
+            Assert.Contains(r6.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && dr.Commitment == validCk && dr.Succeeded);
             CommitmentTransitionApplied transition = Assert.Single(r6.AppliedCommitmentTransitions);
             Assert.Equal(validCk, transition.Commitment);
             Assert.Equal(CommitmentStatus.Discharged, transition.FinalStatus);
             Assert.True(bridge.TryGetCommitment(validCk, out CommitmentRecord recAfterRetry));
             Assert.Equal(CommitmentStatus.Discharged, recAfterRetry.Status);
+
+            // Tick 7: temporarily supply positive escrow lookup for probeMissingEscrowCk (not in _ledger) with PaidAmount == 0L -> missing-escrow!
+            world.AttachCommitmentEscrowLookup(ck => ck == probeMissingEscrowCk ? 250L : bridge.TryGetCommitmentEscrow(ck));
+            NjordrTickResult r7 = driver.Step(brains);
+            Assert.Contains(r7.FactsOut, f => f.Payload is DeliveryReceiptRecord dr && dr.Commitment == probeMissingEscrowCk && !dr.Succeeded && dr.ReasonCode == "missing-escrow");
+            Assert.Empty(r7.AppliedCommitmentTransitions);
+            Assert.True(bridge.TryGetCommitment(probeMissingEscrowCk, out CommitmentRecord recStillActive));
+            Assert.Equal(CommitmentStatus.Active, recStillActive.Status);
         }
         finally
         {
@@ -832,6 +937,7 @@ public sealed class AetherlightTickExchangeTests
             OfficeKey office0 = AetheriaNjordrWorld.OfficeKeyFor(side0, targetCell);
             CommodityKey comm = baseBandsA.Keys.First();
             var ckMid = new CommitmentKey(side0, "midflight-ck", 0);
+            var colonCk = new CommitmentKey(side0, "cmd:with:colon", 0);
 
             IStrategicBrain MakeMidFlightBrain() => new ScriptedBrain("midflight-script", facts =>
             {
@@ -853,6 +959,21 @@ public sealed class AetherlightTickExchangeTests
                                 comm,
                                 2L,
                                 80L,
+                                targetCell)),
+                        new StrategicOrderDraft(
+                            new OrderId(office0, "t1-post-colon", 1),
+                            colonCk,
+                            new PostObligationOrder(
+                                keepPlace,
+                                Nj.CommitmentKind.Obligation,
+                                side1,
+                                new Nj.FictionalMinutes(35),
+                                null,
+                                DormancyPolicy.SettleFromEscrow,
+                                null,
+                                comm,
+                                1L,
+                                45L,
                                 targetCell)),
                     };
                 }
@@ -936,8 +1057,22 @@ public sealed class AetherlightTickExchangeTests
             {
                 Assert.Equal(snapB.StateDigest, reopenedHead.StateDigest);
                 Assert.Equal(80L, standalone.TryGetCommitmentEscrow(ckMid));
+                Assert.True(standalone.TryGetCommitment(colonCk, out CommitmentRecord colonRec));
+                Assert.Equal(45L, colonRec.EscrowAmount);
+                Assert.Equal(45L, standalone.TryGetCommitmentEscrow(colonCk));
                 Assert.False(standalone.SnapshotRecords().ContainsKey(extraId));
             }
+
+            // Failed ReopenSession (missing carriedRecords) MUST be atomic: leave bridgeB intact!
+            int preFailRecordCount = bridgeB.SnapshotRecords().Count;
+            Assert.Throws<InvalidOperationException>(() =>
+                bridgeB.ReopenSession(
+                    journalBytes,
+                    new Al.OpenMeta(new Al.ExpectedHead(snapB.Revision, snapB.StateDigest)),
+                    missingCarried));
+            Assert.Equal(preFailRecordCount, bridgeB.SnapshotRecords().Count);
+            Assert.Equal(80L, bridgeB.TryGetCommitmentEscrow(ckMid));
+            Assert.Equal(45L, bridgeB.TryGetCommitmentEscrow(colonCk));
 
             // Live ReopenSession() on bridgeB clearing ALL caches & rebuilding from PullDeltas
             Al.HeadSnapshot swappedHead = bridgeB.ReopenSession(
@@ -945,6 +1080,7 @@ public sealed class AetherlightTickExchangeTests
                 new Al.OpenMeta(new Al.ExpectedHead(snapB.Revision, snapB.StateDigest)),
                 carriedB);
             Assert.Equal(bridgeA.CurrentHead.StateDigest, swappedHead.StateDigest);
+            Assert.Equal(45L, bridgeB.TryGetCommitmentEscrow(colonCk));
 
             // Step ticks 3..6: both in-flight ContractSettlementOrder & TransferOwnershipOrder reconcile identically!
             for (long t = 3; t <= 6; t++)
@@ -1071,7 +1207,7 @@ public sealed class AetherlightTickExchangeTests
                         new StrategicOrderDraft(
                             new OrderId(office0, "xfer-s0-s1", 0),
                             new CommitmentKey(side0, "ck-xfer", 0),
-                            new TransferOwnershipOrder(side0Place, side1)),
+                            new TransferOwnershipOrder(side0Place, side1, receivingOffice: office1)),
                     };
                 }
 
@@ -1126,6 +1262,7 @@ public sealed class AetherlightTickExchangeTests
             OwnershipTransferApplied applied = Assert.Single(r2.AppliedTransfers);
             Assert.Equal(side0Place, applied.Place);
             Assert.Equal(side1, applied.NewOwner);
+            Assert.Equal(office1, applied.AssignedOffice);
             Assert.True(bridge.TryGetStationAuthorityHolder(side0Place, out Al.SubjectId newHolder));
             Assert.Equal(office1Inst, newHolder);
             Assert.NotEqual(office0Inst, newHolder);
