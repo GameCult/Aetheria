@@ -8,6 +8,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Aetheria.Aetherlight;
+using Aetheria.Aetherlight.Weaver;
 using CultMath;
 using GameCult.Caching;
 using GameCult.Einherjar;
@@ -43,6 +45,9 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     private readonly int _seed;
     private readonly double _fixedDt;
     private readonly HamrActorProxy _actorProxy;
+    private readonly AetherlightRunHost _narrativeHost;
+    private readonly SubjectId _playerNarrativeSubject;
+    private readonly Action<AetherlightRunHost, LivingZoneSandboxBuilder.SandboxWorld> _narrativeBinder;
 
     private readonly List<HamrCollisionEvent> _pendingCollisions = new List<HamrCollisionEvent>();
     private readonly List<string> _pendingEvents = new List<string>();
@@ -59,6 +64,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     private Ship _player;
     private PilotView _view;
     private AetheriaEinheriAdapter _adapter;
+    private AetheriaNarrativeBinding _narrative;
+    private DeliverySurface _lastNarrativeSurface = DeliverySurface.ContractBoard;
     private CompositeDisposable _rxSubs;
 
     private int _credits;
@@ -88,14 +95,24 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     internal ItemManager ItemManager => _itemManager;
     internal Ship Player => _player;
     internal int Credits => _credits;
+    internal AetheriaEinheriAdapter Adapter => _adapter;
 
-    public AetheriaLivingZoneHamrHost(AetheriaArenaAssets assets, int seed, double? fixedDt = null)
+    public AetheriaLivingZoneHamrHost(
+        AetheriaArenaAssets assets,
+        int seed,
+        double? fixedDt = null,
+        AetherlightRunHost narrativeHost = null,
+        SubjectId playerNarrativeSubject = default,
+        Action<AetherlightRunHost, LivingZoneSandboxBuilder.SandboxWorld> narrativeBinder = null)
     {
         _assets = assets ?? throw new ArgumentNullException(nameof(assets));
         _seed = seed;
         _fixedDt = fixedDt.HasValue && double.IsFinite(fixedDt.Value) && fixedDt.Value > 0.0
             ? fixedDt.Value
             : SimClock.GameStep;
+        _narrativeHost = narrativeHost;
+        _playerNarrativeSubject = playerNarrativeSubject;
+        _narrativeBinder = narrativeBinder;
         _actorProxy = new HamrActorProxy(this);
         InitializeSandbox();
     }
@@ -104,6 +121,14 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     {
         _rxSubs?.Dispose();
         _rxSubs = null;
+        if (_narrativeHost != null && _zone != null)
+        {
+            _narrativeHost.Detach(_zone);
+        }
+        _narrative = null;
+        _lastNarrativeSurface = DeliverySurface.ContractBoard;
+        _adapter?.Dispose();
+        _adapter = null;
         _world?.Dispose();
         _world = null;
 
@@ -123,6 +148,17 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         _player = _world.Player;
         _credits = _world.StartingCredits;
 
+        if (_narrativeHost != null)
+        {
+            SubjectId subject = !_playerNarrativeSubject.IsEmpty
+                ? _playerNarrativeSubject
+                : _narrativeHost.LookupPilot("player");
+            _narrativeHost.Attach(_zone);
+            _narrativeHost.BindEntity(_player, subject);
+            _narrativeBinder?.Invoke(_narrativeHost, _world);
+            _narrative = new AetheriaNarrativeBinding(subject, _narrativeHost);
+        }
+
         _view = new PilotView(_player);
         _adapter = new AetheriaEinheriAdapter(
             _player,
@@ -130,7 +166,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             actorId: _cachedActorId,
             teamId: _cachedTeamId,
             matchSeedOverride: _seed,
-            livingZone: true);
+            livingZone: true,
+            narrativeBinding: _narrative);
 
         var initialObs = _adapter.Observe();
         _cachedActorId = initialObs.Tick.ActorId;
@@ -254,10 +291,17 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         _disposed = true;
         _rxSubs?.Dispose();
         _rxSubs = null;
+        if (_narrativeHost != null && _zone != null)
+        {
+            _narrativeHost.Detach(_zone);
+        }
+        _narrative = null;
         _adapter?.Dispose();
         _adapter = null;
         _world?.Dispose();
         _world = null;
+        _zone = null;
+        _player = null;
     }
 
     private void ThrowIfDisposed()
@@ -574,8 +618,210 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                 return "unequip:ok";
             }
 
+            case "narrative_query":
+                return HandleNarrativeQuery(hasJson, root);
+
+            case "narrative_act":
+                return HandleNarrativeAct(hasJson, root);
+
+            case "narrative_hail":
+                return HandleNarrativeHail(hasJson, root);
+
+            case "narrative_deliver_hails":
+                return HandleNarrativeDeliverHails();
+
             default:
                 return "error:unknown_op";
+        }
+    }
+
+    private string HandleNarrativeQuery(bool hasJson, JsonElement root)
+    {
+        if (_narrative == null)
+            return "narrative_query:unavailable";
+
+        if (hasJson && root.TryGetProperty("surface", out var surfaceEl) && surfaceEl.ValueKind != JsonValueKind.Null)
+        {
+            if (surfaceEl.ValueKind != JsonValueKind.String ||
+                !TryParseDeliverySurface(surfaceEl.GetString(), out DeliverySurface parsedSurface))
+            {
+                return "narrative_query:invalid_surface";
+            }
+
+            _lastNarrativeSurface = parsedSurface;
+        }
+
+        _narrative.QueryBeats(_lastNarrativeSurface);
+        return "narrative_query:ok";
+    }
+
+    private string HandleNarrativeAct(bool hasJson, JsonElement root)
+    {
+        if (_narrative == null)
+            return "narrative_act:unavailable";
+        if (!hasJson || !TryReadString(root, "thread_id", out string threadIdRaw) || string.IsNullOrWhiteSpace(threadIdRaw))
+            return "narrative_act:missing_thread_id";
+        if (!TryReadString(root, "action_id", out string actionId) || string.IsNullOrWhiteSpace(actionId))
+            return "narrative_act:missing_action_id";
+        if (!TryReadUlong(root, "expected_revision", out ulong expectedRevision))
+            return "narrative_act:missing_expected_revision";
+
+        DeliverySurface surface = _lastNarrativeSurface;
+        if (root.TryGetProperty("surface", out var surfaceEl) && surfaceEl.ValueKind != JsonValueKind.Null)
+        {
+            if (surfaceEl.ValueKind != JsonValueKind.String ||
+                !TryParseDeliverySurface(surfaceEl.GetString(), out surface))
+            {
+                return "narrative_act:invalid_surface";
+            }
+        }
+
+        byte[] orderPayload = null;
+        if (root.TryGetProperty("order_payload_base64", out var payloadEl) && payloadEl.ValueKind != JsonValueKind.Null)
+        {
+            if (payloadEl.ValueKind != JsonValueKind.String)
+                return "narrative_act:invalid_order_payload";
+            string b64 = payloadEl.GetString();
+            if (!string.IsNullOrEmpty(b64))
+            {
+                try
+                {
+                    orderPayload = Convert.FromBase64String(b64);
+                }
+                catch (FormatException)
+                {
+                    return "narrative_act:invalid_order_payload";
+                }
+            }
+            else
+            {
+                orderPayload = Array.Empty<byte>();
+            }
+        }
+
+        string targetThreadId = threadIdRaw.Trim();
+        string targetActionId = actionId.Trim();
+        IReadOnlyList<WovenBeat> beats = _narrative.QueryBeats(surface);
+        ProposedWeaverAction matched = null;
+        int matchCount = 0;
+
+        for (int i = 0; i < beats.Count; i++)
+        {
+            WovenBeat beat = beats[i];
+            if (!string.Equals(beat.CausalReceipt.ThreadId.ToString(), targetThreadId, StringComparison.Ordinal))
+                continue;
+
+            for (int j = 0; j < beat.ProposedActions.Count; j++)
+            {
+                ProposedWeaverAction candidate = beat.ProposedActions[j];
+                if (string.Equals(candidate.ActionId, targetActionId, StringComparison.Ordinal))
+                {
+                    matched = candidate;
+                    matchCount++;
+                }
+            }
+        }
+
+        if (matchCount == 0)
+            return "narrative_act:not_found";
+        if (matchCount > 1)
+            return "narrative_act:ambiguous";
+
+        if (matched.RequiresOrderPayload)
+        {
+            if (orderPayload == null || orderPayload.Length == 0)
+                return "narrative_act:invalid_order_payload";
+        }
+        else
+        {
+            if (orderPayload != null && orderPayload.Length > 0)
+                return "narrative_act:invalid_order_payload";
+        }
+
+        byte[] effectivePayload = matched.RequiresOrderPayload ? orderPayload : null;
+        try
+        {
+            SubmitReceipt receipt = _narrative.ExecuteAction(matched, expectedRevision, effectivePayload);
+            return $"narrative_act:ok:rev={receipt.ResultingRevision}";
+        }
+        catch (AetherlightException ex) when (ex.Status == AlStatus.RevisionMismatch)
+        {
+            return "narrative_act:revision_mismatch";
+        }
+        catch (AetherlightException ex)
+        {
+            return $"narrative_act:rejected:{Ascii(ex.Code)}";
+        }
+    }
+
+    private string HandleNarrativeHail(bool hasJson, JsonElement root)
+    {
+        if (_player.Parent is OrbitalEntity)
+            return "narrative_hail:docked";
+        if (!hasJson || !root.TryGetProperty("text", out var textEl) || textEl.ValueKind != JsonValueKind.String)
+            return "narrative_hail:missing_text";
+
+        string trimmed = (textEl.GetString() ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return "narrative_hail:blank_text";
+
+        _player.Command.Hail(trimmed);
+        return "narrative_hail:pending_tick";
+    }
+
+    private string HandleNarrativeDeliverHails()
+    {
+        if (_narrativeHost == null)
+            return "narrative_deliver_hails:unavailable";
+        if (_zone == null)
+            return "narrative_deliver_hails:no_zone";
+
+        int deliveredCount = 0;
+        foreach (var entity in _zone.Entities)
+        {
+            if (!(entity is Ship ship) || ReferenceEquals(ship, _player))
+                continue;
+            if (!_narrativeHost.TryGetBoundSubject(ship, out SubjectId npcSubject))
+                continue;
+
+            IReadOnlyList<WovenBeat> delivered = _narrativeHost.DeliverInterceptHails(ship, npcSubject);
+            deliveredCount += delivered.Count;
+        }
+
+        return $"narrative_deliver_hails:ok:count={deliveredCount}";
+    }
+
+    private static bool TryParseDeliverySurface(string value, out DeliverySurface surface)
+    {
+        switch (value)
+        {
+            case "contract_board":
+                surface = DeliverySurface.ContractBoard;
+                return true;
+            case "dock_dialogue":
+                surface = DeliverySurface.DockDialogue;
+                return true;
+            case "zone_radio":
+                surface = DeliverySurface.ZoneRadio;
+                return true;
+            case "intercept_hail":
+                surface = DeliverySurface.InterceptHail;
+                return true;
+            default:
+                surface = DeliverySurface.ContractBoard;
+                return false;
+        }
+    }
+
+    private static string SurfaceToWireName(DeliverySurface surface)
+    {
+        switch (surface)
+        {
+            case DeliverySurface.ContractBoard: return "contract_board";
+            case DeliverySurface.DockDialogue: return "dock_dialogue";
+            case DeliverySurface.ZoneRadio: return "zone_radio";
+            case DeliverySurface.InterceptHail: return "intercept_hail";
+            default: return "contract_board";
         }
     }
 
@@ -924,10 +1170,70 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             observed_stations = observedStationsList,
             active_scan_handle = activeScanHandle,
             scan_progress = scanProgress,
-            last_action_result = Ascii(_lastActionResult)
+            last_action_result = Ascii(_lastActionResult),
+            narrative = BuildNarrativeStateObject()
         };
 
         return Ascii(JsonSerializer.Serialize(payload, AsciiJsonOptions));
+    }
+
+    private object BuildNarrativeStateObject()
+    {
+        if (_narrative == null)
+            return null;
+
+        IReadOnlyList<WovenBeat> wovenBeats = _narrative.QueryBeats(_lastNarrativeSurface);
+        var beatList = new List<object>(wovenBeats.Count);
+        for (int i = 0; i < wovenBeats.Count; i++)
+        {
+            WovenBeat beat = wovenBeats[i];
+            var actionList = new List<object>(beat.ProposedActions.Count);
+            for (int j = 0; j < beat.ProposedActions.Count; j++)
+            {
+                ProposedWeaverAction act = beat.ProposedActions[j];
+                actionList.Add(new
+                {
+                    action_id = Ascii(act.ActionId),
+                    label = Ascii(act.Label),
+                    requires_order_payload = act.RequiresOrderPayload
+                });
+            }
+
+            object contractOfferObj = null;
+            if (beat.ContractOffer != null)
+            {
+                WovenContractOffer offer = beat.ContractOffer;
+                contractOfferObj = new
+                {
+                    commitment_key = offer.CommitmentKey.HasValue ? Ascii(offer.CommitmentKey.Value.ToString()) : null,
+                    is_owed_by_self = offer.IsOwedBySelf,
+                    counterparty = offer.Counterparty.HasValue ? Ascii(offer.Counterparty.Value.ToString()) : null,
+                    due_minutes = offer.Due.HasValue ? offer.Due.Value.Value : (ulong?)null,
+                    past_due = offer.PastDue,
+                    statement = offer.Statement.HasValue ? Ascii(offer.Statement.Value.Value) : null,
+                    action_id = offer.Action != null ? Ascii(offer.Action.ActionId) : null
+                };
+            }
+
+            beatList.Add(new
+            {
+                storylet_id = Ascii(beat.StoryletId.Value),
+                surface = SurfaceToWireName(beat.Surface),
+                title = Ascii(beat.Title),
+                text = Ascii(beat.FormattedText),
+                thread_id = Ascii(beat.CausalReceipt.ThreadId.ToString()),
+                pattern_id = Ascii(beat.CausalReceipt.PatternId.Value),
+                actions = actionList,
+                contract_offer = contractOfferObj
+            });
+        }
+
+        return new
+        {
+            head_revision = _narrative.HeadRevision,
+            last_surface = SurfaceToWireName(_lastNarrativeSurface),
+            beats = beatList
+        };
     }
 
     private object ProjectObservedItem(ObservedItemIntel entry)
