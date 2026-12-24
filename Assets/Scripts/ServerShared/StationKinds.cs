@@ -34,6 +34,10 @@ public class StationKindData
     [JsonProperty("ring"), Key(4)]
     public int Ring;
 
+    // Generation-time faction habitation module defaults for stations of this kind. Records written before key 5 read it empty.
+    [JsonProperty("habitationDefaults"), Key(5)]
+    public List<StationKindHabitation> HabitationDefaults = new List<StationKindHabitation>();
+
     public static CultRecordKey KeyOf(string id) => new CultRecordKey("station-kind:" + id);
 }
 
@@ -46,6 +50,20 @@ public class StationKindStandIn
     // The kind whose model this faction builds in place of the owning kind's.
     [JsonProperty("kind"), Key(1)]
     public CultRecordRef<StationKindData> Kind;
+
+    // Element identity: minted by the cache on write; "" means unset.
+    [Key(2)] [CultElementId] public string Id = "";
+}
+
+[MessagePackObject, JsonObject(MemberSerialization.OptIn)]
+public class StationKindHabitation
+{
+    [JsonProperty("faction"), Key(0)]
+    public CultRecordRef<Faction> Faction;
+
+    // The habitation module this faction seats on its stations of this kind at generation time.
+    [JsonProperty("module"), Key(1)]
+    public CultRecordRef<ItemData> Module;
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(2)] [CultElementId] public string Id = "";
@@ -120,42 +138,98 @@ public static class StationKinds
         item is GearData gear && gear.HardpointType == HardpointType.Facility && gear.Behaviors != null && gear.Behaviors.Any(behavior => behavior is WorkshopData);
 
     // What a station of the kind installs on its Facility rows, in the order rows are counted and seated: the kind's facilities, largest
-    // shape first then by name, then the one Crew Quarters (the first by name). The one owner of that list, read by FacilityRoomFaults
-    // and LoadoutGenerator.EquipFacilities. A null kind has only the quarters.
-    public static EquippableItemData[] InstalledDesigns(CultCache catalog, StationKindData kind)
+    // shape first then by name, then the habitation module — the faction's HabitationDefaults entry if matched (replacing any
+    // IsCrewQuarters design in Facilities), else any IsCrewQuarters already in Facilities, else the first unclaimed IsCrewQuarters
+    // design by name (falling back to the first IsCrewQuarters by name if all are claimed). The one owner of that list, read by
+    // FacilityRoomFaults and LoadoutGenerator.EquipFacilities. A null kind has only the fallback quarters.
+    public static EquippableItemData[] InstalledDesigns(CultCache catalog, StationKindData kind, Faction faction = null)
     {
         var designs = (kind?.Facilities ?? new List<CultRecordRef<ItemData>>()).Select(facility => catalog.Get(facility)).OfType<EquippableItemData>()
             .OrderByDescending(design => design.Shape.Coordinates.Length).ThenBy(design => design.Name, StringComparer.Ordinal).ToList();
-        var quarters = catalog.GetAll<EquippableItemData>().Where(IsCrewQuarters).OrderBy(design => design.Name, StringComparer.Ordinal).FirstOrDefault();
-        if (quarters != null) designs.Add(quarters);
+        var factionDefault = faction != null && kind?.HabitationDefaults != null
+            ? kind.HabitationDefaults.FirstOrDefault(entry => catalog.Get(entry.Faction) == faction)
+            : null;
+        var defaultModule = factionDefault != null ? catalog.Get(factionDefault.Module) as EquippableItemData : null;
+        if (defaultModule != null)
+        {
+            designs.RemoveAll(IsCrewQuarters);
+            designs.Add(defaultModule);
+        }
+        else if (!designs.Any(IsCrewQuarters))
+        {
+            var quarters = FallbackHabitationDesign(catalog);
+            if (quarters != null) designs.Add(quarters);
+        }
         return designs.ToArray();
     }
 
-    // Every offered station hull takes the facilities of every kind it serves, one station at a time (a station is one kind, so the
-    // designs of one kind each take a distinct Facility row; two kinds may share a row). A hull of kind H serves H itself and every
-    // kind some faction places whose hull kind is H (HullKindFor). One line per design that finds no row, naming the hull, the kind and
-    // the design, ordered by hull name then kind key. Reads the catalog and nothing else.
+    private static EquippableItemData FallbackHabitationDesign(CultCache catalog)
+    {
+        var allQuarters = catalog.GetAll<EquippableItemData>()
+            .Where(IsCrewQuarters)
+            .OrderBy(design => design.Name, StringComparer.Ordinal)
+            .ToArray();
+        if (allQuarters.Length == 0) return null;
+        var claimed = new HashSet<CultRecordKey>();
+        foreach (var kind in catalog.GetAll<StationKindData>())
+        {
+            if (kind.Facilities != null)
+                foreach (var facility in kind.Facilities)
+                    if (facility.IsSet()) claimed.Add(facility.Key);
+            if (kind.HabitationDefaults != null)
+                foreach (var entry in kind.HabitationDefaults)
+                    if (entry.Module.IsSet()) claimed.Add(entry.Module.Key);
+        }
+        return allQuarters.FirstOrDefault(design => !claimed.Contains(catalog.RefOf(design).Key)) ?? allQuarters[0];
+    }
+
+    // Every offered station hull takes the facilities of every kind (and faction habitation default) it serves, one station at a time
+    // (a station is one kind, so the designs of one (kind, faction) each take a distinct Facility row; two kinds may share a row). A hull
+    // of kind H serves (H, null) and every (kind, faction) whose hull kind is H (HullKindFor). One line per design that finds no row,
+    // naming the hull, the kind and the design, ordered deterministically without duplicate lines. Reads the catalog and nothing else.
     public static string[] FacilityRoomFaults(CultCache catalog)
     {
-        var served = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var served = new Dictionary<string, HashSet<(string KindKey, Faction Faction)>>(StringComparer.Ordinal);
+        void AddServed(string hullKind, string kindKey, Faction faction)
+        {
+            if (!served.TryGetValue(hullKind, out var pairs))
+                served[hullKind] = pairs = new HashSet<(string KindKey, Faction Faction)>();
+            pairs.Add((kindKey, faction));
+        }
+
         foreach (var faction in catalog.GetAll<Faction>())
             foreach (var kind in KindsOf(catalog, faction))
+                AddServed(HullKindFor(catalog, faction, kind).Key.Value, kind.Key.Value, faction);
+
+        foreach (var kind in catalog.GetAll<StationKindData>())
+        {
+            if (kind.HabitationDefaults == null) continue;
+            var kindRef = catalog.RefOf(kind);
+            foreach (var entry in kind.HabitationDefaults)
             {
-                var hullKind = HullKindFor(catalog, faction, kind).Key.Value;
-                if (!served.TryGetValue(hullKind, out var kinds)) served[hullKind] = kinds = new HashSet<string>(StringComparer.Ordinal);
-                kinds.Add(kind.Key.Value);
+                var faction = catalog.Get(entry.Faction);
+                if (faction == null) continue;
+                AddServed(HullKindFor(catalog, faction, kindRef).Key.Value, kindRef.Key.Value, faction);
             }
+        }
+
         var faults = new List<(string Hull, string Kind, string Line)>();
         foreach (var hull in DrawableStationProducts(catalog).Select(entry => entry.hull).Distinct().OrderBy(hull => hull.Name, StringComparer.Ordinal))
         {
             var own = hull.Kind.Key.Value;
-            var kinds = new HashSet<string>(served.TryGetValue(own, out var found) ? found : new HashSet<string>(), StringComparer.Ordinal) { own };
-            foreach (var kindKey in kinds.OrderBy(key => key, StringComparer.Ordinal))
+            var pairs = new HashSet<(string KindKey, Faction Faction)>(
+                served.TryGetValue(own, out var found) ? found : Enumerable.Empty<(string KindKey, Faction Faction)>())
+            {
+                (own, null)
+            };
+            foreach (var (kindKey, faction) in pairs
+                .OrderBy(pair => pair.KindKey, StringComparer.Ordinal)
+                .ThenBy(pair => pair.Faction == null ? string.Empty : catalog.RefOf(pair.Faction).Key.Value, StringComparer.Ordinal))
             {
                 var kind = catalog.Get<StationKindData>(new CultRecordKey(kindKey));
                 if (kind == null) continue;
                 var rows = hull.Hardpoints.Where(hardpoint => hardpoint.Type == HardpointType.Facility).ToList();
-                foreach (var design in InstalledDesigns(catalog, kind))
+                foreach (var design in InstalledDesigns(catalog, kind, faction))
                 {
                     var row = rows.FirstOrDefault(hardpoint => hardpoint.Takes(design));
                     if (row != null) rows.Remove(row);
@@ -163,7 +237,13 @@ public static class StationKinds
                 }
             }
         }
-        return faults.OrderBy(fault => fault.Hull, StringComparer.Ordinal).ThenBy(fault => fault.Kind, StringComparer.Ordinal).Select(fault => fault.Line).ToArray();
+        return faults
+            .OrderBy(fault => fault.Hull, StringComparer.Ordinal)
+            .ThenBy(fault => fault.Kind, StringComparer.Ordinal)
+            .ThenBy(fault => fault.Line, StringComparer.Ordinal)
+            .Select(fault => fault.Line)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
     }
 
     // What is wrong with a hull's station facts, or null: a Station hull names a kind the catalog holds, and no other hull names one
@@ -215,6 +295,19 @@ public static class StationKinds
                 if (entry.Kind.Key.Equals(self)) throw new InvalidOperationException($"{at}.Kind is the kind itself; a kind cannot stand in for itself.");
                 if (other.StandIns.Any(next => catalog.Get(next.Faction) == faction))
                     throw new InvalidOperationException($"{at}.Kind stands in for the same faction itself; a stand-in is one hop.");
+            }
+            if (kind.HabitationDefaults == null) continue;
+            var seenFactions = new HashSet<Faction>();
+            for (var i = 0; i < kind.HabitationDefaults.Count; i++)
+            {
+                var entry = kind.HabitationDefaults[i];
+                var at = $"Station kind '{kind.Name}' HabitationDefaults[{i}]";
+                var faction = catalog.Get(entry.Faction);
+                if (faction == null) throw new InvalidOperationException($"{at}.Faction names no faction this catalog holds.");
+                if (!seenFactions.Add(faction)) throw new InvalidOperationException($"{at}.Faction duplicates an earlier faction on this station kind.");
+                var module = catalog.Get(entry.Module);
+                if (module == null) throw new InvalidOperationException($"{at}.Module names no item this catalog holds.");
+                if (!IsCrewQuarters(module)) throw new InvalidOperationException($"{at}.Module '{module.Name}' is not a habitation module.");
             }
         }
     }

@@ -55,21 +55,48 @@ public class Habitants
     [JsonProperty("owed"), Key(1)] public double[] Owed = Array.Empty<double>();
 }
 
+public readonly struct UpkeepStep
+{
+    public Habitants State { get; }
+    public IReadOnlyList<CultRecordKey> Shortfall { get; }
+    public IReadOnlyList<CultRecordKey> BasicShortfall { get; }
+    public IReadOnlyList<CultRecordKey> DiscretionaryShortfall { get; }
+    public double DiscretionarySatisfaction { get; }
+
+    public UpkeepStep(
+        Habitants state,
+        IReadOnlyList<CultRecordKey> shortfall,
+        IReadOnlyList<CultRecordKey> basicShortfall,
+        IReadOnlyList<CultRecordKey> discretionaryShortfall,
+        double discretionarySatisfaction)
+    {
+        State = state;
+        Shortfall = shortfall;
+        BasicShortfall = basicShortfall;
+        DiscretionaryShortfall = discretionaryShortfall;
+        DiscretionarySatisfaction = discretionarySatisfaction;
+    }
+}
+
 // The one rule for what a population consumes: the occupants of a unit accrue Size x rate x seconds / 3600 of each row, the hold is
 // asked for the whole units, and a unit the hold cannot give is dropped, never carried as a debt (idea planets-blooms-map.rejected-carry-unmet-debt).
 // On screen its one caller is Habitation.Execute with one zone step; off screen RegionClock.AdvanceInstalled calls that with the span
 // the zone missed. It reads no random, no clock and no crew.
 public static class Upkeep
 {
-    // The population after `seconds`, and the rows of the table that went short (a row whose hold gave fewer whole units than the
-    // occupants owed). A null state is a unit that has not stepped yet: full capacity, nothing owed. Pure over its arguments but for the
-    // hold it takes from.
-    public static (Habitants state, IReadOnlyList<CultRecordKey> shortfall) Advance(HabitationData data, Habitants state, double seconds, IProductionHold hold)
+    // The population after `seconds`, and the rows of the table that went short (split by Basic vs discretionary, plus union Shortfall
+    // and per-step DiscretionarySatisfaction). A null state is a unit that has not stepped yet: full capacity, nothing owed. Pure over
+    // its arguments but for the hold it takes from.
+    public static UpkeepStep AdvanceDetailed(HabitationData data, Habitants state, double seconds, IProductionHold hold)
     {
         var size = state?.Size ?? data.Capacity;
         if (!(seconds > 0)) seconds = 0;
         var owed = new double[data.Table.Count];
         var shortfall = new List<CultRecordKey>();
+        var basicShortfall = new List<CultRecordKey>();
+        var discretionaryShortfall = new List<CultRecordKey>();
+        long discDemanded = 0;
+        long discTaken = 0;
         for (var at = 0; at < owed.Length; at++)
         {
             var row = data.Table[at];
@@ -86,10 +113,32 @@ public static class Upkeep
                 taken = Math.Min(whole, hold.Held(key));
                 if (taken > 0 && !hold.TryTake(new[] { (key, taken) })) taken = 0;
                 shortfall.Add(key);
+                if (row.Basic) basicShortfall.Add(key);
+                else discretionaryShortfall.Add(key);
+            }
+            if (!row.Basic)
+            {
+                discDemanded += whole;
+                discTaken += taken;
             }
             owed[at] -= whole;
         }
-        return (new Habitants { Size = size, Owed = owed }, shortfall);
+        var discretionarySatisfaction = discDemanded == 0 ? 1.0 : (double) discTaken / discDemanded;
+        return new UpkeepStep(
+            new Habitants { Size = size, Owed = owed },
+            shortfall,
+            basicShortfall,
+            discretionaryShortfall,
+            discretionarySatisfaction);
+    }
+
+    // The population after `seconds`, and the rows of the table that went short (a row whose hold gave fewer whole units than the
+    // occupants owed). A null state is a unit that has not stepped yet: full capacity, nothing owed. Pure over its arguments but for the
+    // hold it takes from.
+    public static (Habitants state, IReadOnlyList<CultRecordKey> shortfall) Advance(HabitationData data, Habitants state, double seconds, IProductionHold hold)
+    {
+        var step = AdvanceDetailed(data, state, seconds, hold);
+        return (step.State, step.Shortfall);
     }
 }
 
@@ -102,6 +151,10 @@ public class Habitation : Behavior
 
     // The commodities the last step could not fully take: derived by Execute every step, never stored on the unit.
     public IReadOnlyList<CultRecordKey> Shortfall { get; private set; } = Array.Empty<CultRecordKey>();
+    public IReadOnlyList<CultRecordKey> BasicShortfall { get; private set; } = Array.Empty<CultRecordKey>();
+    public IReadOnlyList<CultRecordKey> DiscretionaryShortfall { get; private set; } = Array.Empty<CultRecordKey>();
+    // Per-step satisfaction across Basic == false whole units demanded this step (1.0 when zero discretionary whole units are demanded, e.g. small dt), not a rolling average.
+    public double DiscretionarySatisfaction { get; private set; } = 1.0;
 
     public Habitation(HabitationData data, EquippedItem item) : base(data, item)
     {
@@ -111,9 +164,12 @@ public class Habitation : Behavior
     public override bool Execute(float dt)
     {
         _hold ??= new EntityHold(Entity);
-        var (state, shortfall) = Upkeep.Advance(_data, Item.EquippableItem.Habitants, dt, _hold);
-        Item.EquippableItem.Habitants = state;
-        Shortfall = shortfall;
+        var step = Upkeep.AdvanceDetailed(_data, Item.EquippableItem.Habitants, dt, _hold);
+        Item.EquippableItem.Habitants = step.State;
+        Shortfall = step.Shortfall;
+        BasicShortfall = step.BasicShortfall;
+        DiscretionaryShortfall = step.DiscretionaryShortfall;
+        DiscretionarySatisfaction = step.DiscretionarySatisfaction;
         return true;
     }
 }

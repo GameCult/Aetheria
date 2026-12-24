@@ -391,7 +391,7 @@ public class LoadoutGenerator
     {
         var kindData = ItemManager.ItemData.Get(kind);
         var hullName = ItemManager.GetData(entity.Hull).Name;
-        var designs = StationKinds.InstalledDesigns(ItemManager.ItemData, kindData);
+        var designs = StationKinds.InstalledDesigns(ItemManager.ItemData, kindData, Faction);
         if (!designs.Any(StationKinds.IsCrewQuarters)) throw new InvalidLoadoutException("No crew quarters design in the catalog for station!");
         foreach (var design in designs)
         {
