@@ -84,23 +84,76 @@ public sealed class MenuDioramaRulesTests
         const float aspect = 16f / 9f;
         const float near = 1f;
         const float far = 1024f;
-        const float sunRadius = 35f;
-        const float shipRadius = 18f;
+        const float sunRadius = 12f;
+        const float shipRadius = 8.5f;
+        float tanHalfY = tan(radians(fov * 0.5f));
+        float tanHalfX = tanHalfY * aspect;
 
         for (int i = 0; i < 36; i++)
         {
             float angle = i * (2f * PI / 36f);
             var pose = MenuDioramaRules.ComputeTerminusRig(angle, fov, aspect, near, far, sunRadius, shipRadius);
 
+            var velocityDir = float3(-sin(angle), 0f, cos(angle));
+            float forwardDot = dot(normalize(pose.ShipForward), velocityDir);
+            Assert.True(forwardDot > 0.999f, $"angle={angle}: dot={forwardDot}");
+
             MenuDioramaRules.ProjectViewport(pose.ShipPosition, in pose, fov, aspect, out float shipVx, out float shipVy, out float shipZ);
-            Assert.True(shipVx > 0.60f && shipVx < 0.98f, $"angle={angle}: shipVx={shipVx}");
-            Assert.True(shipVy > 0.02f && shipVy < 0.40f, $"angle={angle}: shipVy={shipVy}");
+            Assert.True(shipVx > 0.66f && shipVx < 0.78f, $"angle={angle}: shipVx={shipVx}");
+            Assert.True(shipVy > 0.22f && shipVy < 0.34f, $"angle={angle}: shipVy={shipVy}");
             Assert.True(shipZ > near + shipRadius && shipZ < far - shipRadius, $"angle={angle}: shipZ={shipZ}");
 
+            foreach (var offset in new[]
+            {
+                pose.CameraRight * shipRadius,
+                -pose.CameraRight * shipRadius,
+                pose.ShipForward * shipRadius,
+                -pose.ShipForward * shipRadius
+            })
+            {
+                MenuDioramaRules.ProjectViewport(pose.ShipPosition + offset, in pose, fov, aspect, out float ex, out _, out _);
+                Assert.True(ex >= 0.52f && ex <= 0.92f, $"angle={angle}: ship bound vx={ex}");
+            }
+
             MenuDioramaRules.ProjectViewport(pose.SunPosition, in pose, fov, aspect, out float sunVx, out float sunVy, out float sunZ);
-            Assert.True(sunVx > 0.02f && sunVx < 0.40f, $"angle={angle}: sunVx={sunVx}");
-            Assert.True(sunVy >= 0.35f && sunVy <= 0.70f, $"angle={angle}: sunVy={sunVy}");
+            Assert.True(sunVx >= 0.38f && sunVx <= 0.46f, $"angle={angle}: sunVx={sunVx}");
+            Assert.True(sunVy >= 0.45f && sunVy <= 0.54f, $"angle={angle}: sunVy={sunVy}");
             Assert.True(sunZ > near + sunRadius && sunZ < far - sunRadius, $"angle={angle}: sunZ={sunZ}");
+
+            float sunLeftEdge = sunVx - sunRadius / (2f * sunZ * tanHalfX);
+            float sunDiam = (2f * sunRadius) / (2f * sunZ * tanHalfY);
+            Assert.True(sunLeftEdge > 0.3625f, $"angle={angle}: sunLeftEdge={sunLeftEdge}");
+            Assert.True(sunDiam < 0.08f, $"angle={angle}: sunDiam={sunDiam}");
         }
+    }
+
+    [Fact]
+    public void ComputeProfitsRisingCamera_HorizonOnScreenAndFadeClearsHorizon()
+    {
+        const float fov = 38f;
+        const float aspect = 16f / 9f;
+        const float pitch = 14f;
+
+        foreach (float radius in new[] { 600f, 1100f, 1800f, 3000f })
+        {
+            var pose = MenuDioramaRules.ComputeProfitsRisingCamera(radius, 120f, 3.5f, fov, aspect, pitch);
+            Assert.True(pose.HorizonViewportY > 0.72f && pose.HorizonViewportY < 0.92f, $"horizon={pose.HorizonViewportY}");
+            Assert.True(pose.FadeEnd > pose.FadeStart);
+
+            var fwdXZ = normalize(float3(pose.CameraForward.x, 0f, pose.CameraForward.z));
+            var farFadePoint = float3(pose.FadeCenter.x, 0f, pose.FadeCenter.y) + fwdXZ * pose.FadeEnd;
+            MenuDioramaRules.ProjectViewport(farFadePoint, in pose, fov, aspect, out _, out float farVy, out float farZ);
+            Assert.True(farZ > 0f);
+            Assert.True(farVy < pose.HorizonViewportY - 0.12f, $"farVy={farVy}, horizon={pose.HorizonViewportY}");
+        }
+    }
+
+    [Fact]
+    public void ScoreShowcaseZone_AndMissingCatalog_BehaveCleanly()
+    {
+        int rich = MenuDioramaRules.ScoreShowcaseZone(1, 4, 2, 2, 5);
+        int sparse = MenuDioramaRules.ScoreShowcaseZone(1, 1, 0, 0, 0);
+        Assert.True(rich > sparse);
+        Assert.Null(MenuDioramaZoneBuilder.OpenInMemoryCatalog("nonexistent/missing/Aetheria.cc"));
     }
 }
