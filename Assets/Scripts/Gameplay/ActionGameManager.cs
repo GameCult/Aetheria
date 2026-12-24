@@ -1983,7 +1983,7 @@ public class ActionGameManager : MonoBehaviour
         var deathTime = Time.time;
         SfxHooks.EmitAlert(SfxCue.RunDefeat);
         EndRun(enterShowcase: false);
-        if (DeathPostTransitionTime <= 0f)
+        if (DeathPostTransitionTime <= 0f || !Application.isPlaying)
         {
             ZeroPostProcessWeights();
             EnterShowcase();

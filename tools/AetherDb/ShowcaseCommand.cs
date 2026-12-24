@@ -50,7 +50,7 @@ public static class ShowcaseCommand
             {
             var probeLedger = new ProvenanceLedger();
             var probeItems = new ItemManager(1u, probeCache, probeLedger, gameplaySettings, _ => { });
-            for (uint seed = 1; seed <= 4; seed++)
+            for (uint seed = 1; seed <= 12; seed++)
             {
                 var stage = new GalaxyStage(sectorSettings, sectorBackground, castBackground, probeCache, _ => { }, null, () => seed);
                 var galaxy = RunStart.Generate(new MainGalaxy(), stage);
@@ -119,16 +119,6 @@ public static class ShowcaseCommand
                 var heroShip = scenarioStage.Player(fit, heroPos, heroDir);
                 if (heroShip == null)
                     throw new InvalidOperationException($"Failed to stage DemoTerminus.Starter hero ship: {string.Join("; ", scenarioStage.Failures)}");
-
-                if (!zone.Entities.OfType<Ship>().Any())
-                {
-                    var fallbackFaction = targetZone.Owner ?? galaxy.Factions.First();
-                    scenarioStage.Place(
-                        scenarioStage.Generated(startingHull, fallbackFaction),
-                        sunPos + new float2(-orbitRadius * 0.85f, orbitRadius * 0.65f),
-                        new float2(1f, 0f),
-                        piloted: true);
-                }
 
                 var force = zone.GetForce(heroPos);
                 var radial = normalize(heroPos - sunPos);

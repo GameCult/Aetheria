@@ -46,42 +46,32 @@ public sealed class MenuOrbitPilot
         var force = zone.GetForce(ship.Position.xz);
         var inwardPull = max(0f, -dot(force, radial));
         var circularSpeed = sqrt(inwardPull * max(dist, 1f));
-        var targetSpeed = _cruiseSpeed > 0f ? _cruiseSpeed : clamp(max(circularSpeed, 28f), 20f, 50f);
-
         var radialSpeed = dot(ship.Velocity, radial);
-        var radialError = _targetRadius - dist;
-        var desiredRadialSpeed = clamp(
-            radialError * 0.35f - radialSpeed * 0.45f,
-            -targetSpeed * 0.5f,
-            targetSpeed * 0.5f);
-        var desiredVelocity = tangent * targetSpeed + radial * desiredRadialSpeed;
+        var tangentSpeed = dot(ship.Velocity, tangent);
 
-        var dv = desiredVelocity - ship.Velocity;
-        var dvMag = length(dv);
+        // Gentle Keplerian speed-matching: let gravity curve the orbit naturally while matching
+        // circular orbital speed along the tangent so the nose never crabs sideways.
+        var radiusBias = clamp((_targetRadius - dist) * 0.08f - radialSpeed * 0.25f, -2.5f, 2.5f);
+        var targetSpeed = _cruiseSpeed > 0f ? _cruiseSpeed : clamp(circularSpeed + radiusBias, 12f, 40f);
+
         var forward = lengthsq(ship.Direction) > 1e-8f ? normalize(ship.Direction) : tangent;
         var right = forward.Rotate(ItemRotation.Clockwise);
 
-        if (dvMag > 1.5f)
-        {
-            var dvDir = dv / dvMag;
-            // Align nose toward delta-v so main drives supply centripetal + orbital cruise thrust cleanly.
-            ship.Command.Turn = TurnCommand.Toward(dvDir);
-            var align = max(0f, dot(forward, dvDir));
-            var throttle = clamp(dvMag / 12f, 0.10f, 0.85f);
-            ship.Command.Movement = new float2(0f, throttle * align * align);
-        }
-        else if (dvMag > 0.2f)
-        {
-            var dvDir = dv / dvMag;
-            ship.Command.Turn = TurnCommand.Toward(tangent);
-            var throttle = clamp(dvMag / 8f, 0.08f, 0.35f);
-            ship.Command.Movement = new float2(dot(right, dvDir), dot(forward, dvDir)) * throttle;
-        }
-        else
-        {
-            ship.Command.Turn = TurnCommand.Toward(tangent);
-            var align = max(0f, dot(forward, tangent));
-            ship.Command.Movement = new float2(0f, 0.10f * align);
-        }
+        var velSq = lengthsq(ship.Velocity);
+        var desiredFacing = velSq > 4f
+            ? normalize(tangent * 0.85f + (ship.Velocity / sqrt(velSq)) * 0.15f)
+            : tangent;
+
+        var headingErr = dot(desiredFacing, right);
+        var omega = (_clockwise * tangentSpeed) / max(dist, 1f);
+        var yawDemand = -omega + headingErr * 4f;
+        var maxYawRate = yawDemand >= 0f ? max(ship.Envelope.Clockwise, 1f) : max(ship.Envelope.CounterClockwise, 1f);
+        ship.Command.Turn = TurnCommand.OfRate(clamp(yawDemand / maxYawRate, -1f, 1f));
+
+        var speedError = targetSpeed - tangentSpeed;
+        var forwardCmd = speedError > 0f
+            ? (tangentSpeed < 1f ? 1f : clamp(speedError / 4f, 0.02f, 1f))
+            : 0f;
+        ship.Command.Movement = new float2(0f, forwardCmd);
     }
 }

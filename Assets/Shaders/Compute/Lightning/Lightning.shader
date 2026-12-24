@@ -10,8 +10,8 @@ Properties {
 }
    
 SubShader {
+    Tags { "RenderType"="Transparent" "IgnoreProjector"="True" }
 Pass{
-    Tags { "RenderType"="Opaque" }
 
 	CGPROGRAM
 	#pragma target 5.0

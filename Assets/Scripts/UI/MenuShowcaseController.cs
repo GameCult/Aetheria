@@ -43,6 +43,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
     public RawImage WipeOverlay;
     public IsolineView PerspectiveIsolines;
     public Shader HologramShader;
+    public Shader IsolineBlitShader;
 
     [Header("Hologram Look")]
     [ColorUsage(true, true)]
@@ -66,6 +67,10 @@ public sealed class MenuShowcaseController : MonoBehaviour
     private float _strategicTime;
 
     private RenderTexture _wipeSnapshot;
+    private CommandBuffer _isolineCompositeCmd;
+    private Material _isolineBlitMaterial;
+    private bool _isolineCmdAttached;
+    private IsolineView _subscribedIsolines;
     private bool _wiping;
     private float _wipeLerp;
     private float _wipeDuration = 0.5f;
@@ -139,8 +144,12 @@ public sealed class MenuShowcaseController : MonoBehaviour
     public void ExitShowcase()
     {
         EndWipe();
+        DetachIsolineComposite();
         if (PerspectiveIsolines != null)
+        {
+            PerspectiveIsolines.Release();
             PerspectiveIsolines.gameObject.SetActive(false);
+        }
 
         if (StrategicCamera != null)
         {
@@ -201,8 +210,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
         if (_wipeSnapshot != null)
         {
             _wipeSnapshot.Release();
-            if (Application.isPlaying) Destroy(_wipeSnapshot);
-            else DestroyImmediate(_wipeSnapshot);
+            Discard(_wipeSnapshot);
             _wipeSnapshot = null;
         }
     }
@@ -236,8 +244,18 @@ public sealed class MenuShowcaseController : MonoBehaviour
         StepShowcase(Time.deltaTime);
     }
 
+    private void OnDisable()
+    {
+        DetachIsolineComposite();
+    }
+
     private void OnDestroy()
     {
+        DetachIsolineComposite();
+        _isolineCompositeCmd?.Release();
+        _isolineCompositeCmd = null;
+        Discard(_isolineBlitMaterial);
+        _isolineBlitMaterial = null;
         EndWipe();
         DisposeShowcaseStore();
     }
@@ -260,9 +278,11 @@ public sealed class MenuShowcaseController : MonoBehaviour
                 PerspectiveIsolines.View = IsolineView.Kind.Perspective;
                 PerspectiveIsolines.gameObject.SetActive(true);
             }
+            AttachIsolineComposite();
         }
         else
         {
+            DetachIsolineComposite();
             if (StrategicCamera != null)
             {
                 StrategicCamera.ResetReplacementShader();
@@ -270,7 +290,11 @@ public sealed class MenuShowcaseController : MonoBehaviour
             }
             if (MainCamera != null) MainCamera.enabled = true;
             if (ZoneRenderer != null) ZoneRenderer.ActiveCamera = MainCamera;
-            if (PerspectiveIsolines != null) PerspectiveIsolines.gameObject.SetActive(false);
+            if (PerspectiveIsolines != null)
+            {
+                PerspectiveIsolines.Release();
+                PerspectiveIsolines.gameObject.SetActive(false);
+            }
         }
     }
 
@@ -366,10 +390,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
             PerspectiveIsolines.FocusXZ = new Vector2(sunPos2.x, sunPos2.y);
             PerspectiveIsolines.HalfSpan = viewRadius;
             PerspectiveIsolines.FadeParams = fadeParams;
-            float heightExag = _showcaseZone.Settings != null && _showcaseZone.Settings.HeightExaggeration > 0.01f
-                ? _showcaseZone.Settings.HeightExaggeration
-                : 1f;
-            PerspectiveIsolines.DepthScale = 1f / heightExag;
+            PerspectiveIsolines.DepthScale = 1f;
         }
     }
 
@@ -384,7 +405,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
         if (_wipeSnapshot != null && (_wipeSnapshot.width != w || _wipeSnapshot.height != h))
         {
             _wipeSnapshot.Release();
-            DestroyImmediate(_wipeSnapshot);
+            Discard(_wipeSnapshot);
             _wipeSnapshot = null;
         }
         if (_wipeSnapshot == null)
@@ -398,8 +419,75 @@ public sealed class MenuShowcaseController : MonoBehaviour
 
         var prevTarget = cam.targetTexture;
         cam.targetTexture = _wipeSnapshot;
-        cam.Render();
-        cam.targetTexture = prevTarget;
+        try
+        {
+            ZoneRenderer?.SyncPresentation(ActionGameManager.Clock.Lead, cam);
+            if (_activeMode == MenuDioramaMode.ProfitsRising && PerspectiveIsolines != null)
+                PerspectiveIsolines.RenderNow();
+            cam.Render();
+        }
+        finally
+        {
+            cam.targetTexture = prevTarget;
+        }
+    }
+
+    private void AttachIsolineComposite()
+    {
+        if (PerspectiveIsolines != null && _subscribedIsolines != PerspectiveIsolines)
+        {
+            if (_subscribedIsolines != null)
+                _subscribedIsolines.TargetChanged -= OnIsolineTargetChanged;
+            _subscribedIsolines = PerspectiveIsolines;
+            _subscribedIsolines.TargetChanged += OnIsolineTargetChanged;
+        }
+
+        _isolineCompositeCmd ??= new CommandBuffer { name = "ShowcaseIsolineComposite" };
+        if (StrategicCamera != null && !_isolineCmdAttached)
+        {
+            StrategicCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _isolineCompositeCmd);
+            _isolineCmdAttached = true;
+        }
+        OnIsolineTargetChanged(PerspectiveIsolines != null ? PerspectiveIsolines.Target : null);
+    }
+
+    private void DetachIsolineComposite()
+    {
+        if (_subscribedIsolines != null)
+        {
+            _subscribedIsolines.TargetChanged -= OnIsolineTargetChanged;
+            _subscribedIsolines = null;
+        }
+        if (_isolineCmdAttached && StrategicCamera != null && _isolineCompositeCmd != null)
+            StrategicCamera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _isolineCompositeCmd);
+        _isolineCmdAttached = false;
+        _isolineCompositeCmd?.Clear();
+    }
+
+    private void OnIsolineTargetChanged(RenderTexture target)
+    {
+        if (_isolineCompositeCmd == null) return;
+        _isolineCompositeCmd.Clear();
+        if (target == null) return;
+        var mat = EnsureIsolineBlitMaterial();
+        if (mat == null) return;
+        _isolineCompositeCmd.Blit(target, BuiltinRenderTextureType.CameraTarget, mat);
+    }
+
+    private Material EnsureIsolineBlitMaterial()
+    {
+        if (_isolineBlitMaterial != null) return _isolineBlitMaterial;
+        var shader = IsolineBlitShader != null ? IsolineBlitShader : Shader.Find("Hidden/MenuIsolineBlit");
+        if (shader == null) return null;
+        _isolineBlitMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+        return _isolineBlitMaterial;
+    }
+
+    private static void Discard(UnityEngine.Object doomed)
+    {
+        if (doomed == null) return;
+        if (Application.isPlaying) Destroy(doomed);
+        else DestroyImmediate(doomed);
     }
 
     private void ApplyWipeSlice(float lerp)

@@ -26,7 +26,7 @@ Shader "Aetheria/Shield"
     }
     SubShader
     {
-        Tags { "RenderType"="Opaque" }
+        Tags { "RenderType"="Transparent" "IgnoreProjector"="True" }
         LOD 200
         Cull Off
 

@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
@@ -12,7 +13,6 @@ using UnityEngine.UI;
 /// frame's. The pose camera is axis-aligned (orthographic, looking straight down, never rotated: CopyTransform.CopyRotation is off).
 /// </summary>
 [DefaultExecutionOrder(100)]
-[RequireComponent(typeof(Graphic))]
 public sealed class IsolineView : MonoBehaviour
 {
     public enum Kind { Map, Minimap, Perspective }
@@ -94,13 +94,18 @@ public sealed class IsolineView : MonoBehaviour
 
     GameSettings.IsolineViewSettings Settings => View == Kind.Minimap ? ZoneRenderer.Settings.MinimapIsolines : ZoneRenderer.Settings.MapIsolines;
 
+    public RenderTexture Target => _target;
+    public event Action<RenderTexture> TargetChanged;
+
     void Awake() => _graphic = GetComponent<Graphic>();
 
     void OnDisable() => Release();
 
     void OnDestroy() => Release();
 
-    void LateUpdate()
+    void LateUpdate() => RenderNow();
+
+    public void RenderNow()
     {
         if (ZoneRenderer == null || ZoneRenderer.Zone == null || PoseCamera == null || !PoseCamera.isActiveAndEnabled) return;
         var terms = ZoneRenderer.Terms;
@@ -132,13 +137,28 @@ public sealed class IsolineView : MonoBehaviour
         }
     }
 
-    // The map and perspective views are screen-sized; the minimap is the square its square pose camera renders.
+    // The map and perspective views are screen-sized (or match PoseCamera.targetTexture); the minimap is the square its square pose camera renders.
     Vector2Int TargetSize()
     {
-        if (View == Kind.Map || View == Kind.Perspective) return new Vector2Int(Mathf.Max(Screen.width, 16), Mathf.Max(Screen.height, 16));
+        if (View == Kind.Perspective)
+        {
+            if (PoseCamera != null && PoseCamera.targetTexture != null)
+                return new Vector2Int(Mathf.Max(PoseCamera.targetTexture.width, 16), Mathf.Max(PoseCamera.targetTexture.height, 16));
+            int w = PoseCamera != null ? Mathf.Max(PoseCamera.pixelWidth, Screen.width) : Screen.width;
+            int h = PoseCamera != null ? Mathf.Max(PoseCamera.pixelHeight, Screen.height) : Screen.height;
+            return new Vector2Int(Mathf.Max(w, 16), Mathf.Max(h, 16));
+        }
+        if (View == Kind.Map || _graphic == null) return new Vector2Int(Mathf.Max(Screen.width, 16), Mathf.Max(Screen.height, 16));
         var rect = RectTransformUtility.PixelAdjustRect(_graphic.rectTransform, _graphic.canvas);
         var side = Mathf.Max(16, Mathf.CeilToInt(Mathf.Max(rect.width, rect.height)));
         return new Vector2Int(side, side);
+    }
+
+    static void Discard(UnityEngine.Object doomed)
+    {
+        if (doomed == null) return;
+        if (Application.isPlaying) Destroy(doomed);
+        else DestroyImmediate(doomed);
     }
 
     void Ensure(GameSettings.IsolineViewSettings settings, Vector2Int size)
@@ -152,10 +172,10 @@ public sealed class IsolineView : MonoBehaviour
             _capacities = capacities;
         }
         if (_target != null && _target.width == size.x && _target.height == size.y) return;
-        if (_target != null) { _target.Release(); Destroy(_target); }
+        if (_target != null) { _target.Release(); Discard(_target); }
         _target = new RenderTexture(size.x, size.y, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { enableRandomWrite = true, name = "Isolines " + View };
         _target.Create();
-        if (View == Kind.Map)
+        if (View == Kind.Map && _graphic != null)
         {
             if (_instance == null)
             {
@@ -166,7 +186,8 @@ public sealed class IsolineView : MonoBehaviour
             _instance.SetTexture(DetailTex, _target);
             _graphic.SetMaterialDirty();
         }
-        else ((RawImage)_graphic).texture = _target;
+        else if (_graphic is RawImage raw) raw.texture = _target;
+        TargetChanged?.Invoke(_target);
     }
 
     void ReadStats(AsyncGPUReadbackRequest request, GameSettings.IsolineViewSettings settings)
@@ -180,20 +201,21 @@ public sealed class IsolineView : MonoBehaviour
         Debug.LogWarning($"{View} {message}", this);
     }
 
-    void Release()
+    public void Release()
     {
+        TargetChanged?.Invoke(null);
         if (_graphic != null)
         {
             if (_instance != null) _graphic.material = _template;
             if (_graphic is RawImage raw) raw.texture = null;
         }
-        if (_instance != null) Destroy(_instance);
+        Discard(_instance);
         _instance = null;
         _renderer?.Release();
         _renderer = null;
         _command?.Release();
         _command = null;
-        if (_target != null) { _target.Release(); Destroy(_target); }
+        if (_target != null) { _target.Release(); Discard(_target); }
         _target = null;
     }
 }

@@ -47,7 +47,7 @@ Shader "Particles/Standard Unlit RGBA"
     {
         SubShader
         {
-            Tags { "RenderType"="Opaque" "IgnoreProjector"="True" "PreviewType"="Plane" "PerformanceChecks"="False" }
+            Tags { "RenderType"="Transparent" "IgnoreProjector"="True" "PreviewType"="Plane" "PerformanceChecks"="False" }
 
             BlendOp [_BlendOp]
             Blend [_SrcBlend] [_DstBlend]

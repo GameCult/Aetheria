@@ -669,6 +669,51 @@ public class ZoneRenderer : MonoBehaviour
         }
     }
 
+    public void SyncPresentation(float lead, Camera camera = null)
+    {
+        if (!HasZone) return;
+        Terms = GravityLowering.Lower(Zone, lead, ref _gravityWells);
+        Map?.Draw(Zone, lead);
+        var activeCamera = camera != null ? camera : (ActiveCamera != null ? ActiveCamera : MainCamera);
+        DrawBelts(lead, activeCamera);
+        UpdatePlanetTransforms(lead, applySpin: false);
+        foreach (var instance in EntityInstances.Values)
+        {
+            if (instance == null || instance.Entity == null) continue;
+            var pos = DrawAhead.Position(instance.Entity, lead).ToUnity();
+            if (instance.Entity is Ship ship)
+                instance.transform.SetPositionAndRotation(pos, DrawAhead.Rotation(ship, lead).ToUnity());
+            else
+                instance.transform.position = pos;
+            if (instance.LocalSpace != null)
+                instance.LocalSpace.localPosition = pos;
+        }
+    }
+
+    private void UpdatePlanetTransforms(float lead, bool applySpin)
+    {
+        foreach (var planet in Planets)
+        {
+            var planetInstance = Zone.PlanetInstances[planet.Key];
+            var p = DrawAhead.Orbit(Zone, planetInstance.BodyData.Orbit.Key, lead);
+            var height = DrawAhead.Height(Zone, p, lead);
+            planet.Value.transform.position = new Vector3(p.x, 0, p.y);
+            planet.Value.Body.transform.localPosition = new Vector3(0, height + planetInstance.BodyRadius * 2, 0);
+            if (planet.Value is GasGiantObject gasGiantObject)
+            {
+                if (!(planet.Value is SunObject))
+                {
+                    var toParent = normalize(DrawAhead.Orbit(Zone, Zone.Orbits[planetInstance.BodyData.Orbit.Key].Data.Parent.Key, lead) - p);
+                    gasGiantObject.SunMaterial.LightingDirection = new Vector3(toParent.x, 0, toParent.y);
+                }
+            }
+            else if (applySpin)
+            {
+                planet.Value.Body.transform.rotation *= Quaternion.AngleAxis(Settings.PlanetRotationSpeed, Vector3.up);
+            }
+        }
+    }
+
     void Update()
     {
         if (!HasZone) return;
@@ -695,23 +740,7 @@ public class ZoneRenderer : MonoBehaviour
         DrawBelts(lead, activeCamera);
         _leviathans?.Present(Zone, DrawAhead.Time(Zone, lead), activeCamera != null ? activeCamera : Camera.main);
 
-        foreach (var planet in Planets)
-        {
-            var planetInstance = Zone.PlanetInstances[planet.Key];
-            var p = DrawAhead.Orbit(Zone, planetInstance.BodyData.Orbit.Key, lead);
-            var height = DrawAhead.Height(Zone, p, lead);
-            planet.Value.transform.position = new Vector3(p.x, 0, p.y);
-            planet.Value.Body.transform.localPosition = new Vector3(0, height + planetInstance.BodyRadius * 2, 0);
-            if (planet.Value is GasGiantObject gasGiantObject)
-            {
-                if (!(planet.Value is SunObject))
-                {
-                    var toParent = normalize(DrawAhead.Orbit(Zone, Zone.Orbits[planetInstance.BodyData.Orbit.Key].Data.Parent.Key, lead) - p);
-                    gasGiantObject.SunMaterial.LightingDirection = new Vector3(toParent.x, 0, toParent.y);
-                }
-            }
-            else planet.Value.Body.transform.rotation *= Quaternion.AngleAxis(Settings.PlanetRotationSpeed, Vector3.up);
-        }
+        UpdatePlanetTransforms(lead, applySpin: true);
 
         foreach (var entityInstance in EntityInstances.Values)
         {
