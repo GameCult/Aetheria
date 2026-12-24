@@ -56,8 +56,49 @@ namespace Aetheria.Aetherlight
         private const string AffordanceRespondToFavorKind = "respond_to_favor";
         private const string AffordanceDialogueActKind = "dialogue_act";
         private const string AffordanceAcceptContractKind = "accept_contract";
+        private const string OfficeInstitutionSchema = "aetheria.office_institution";
+        private const int MaxPatchDeclarations = 64;
         private const int MaxCustodyPilotKeyBytes = 192;
         private const int MaxReputationEventRefBytes = 159;
+        private const int MaxScandalShortRefBytes = 149;
+
+        private static readonly string[] TacticalEconomyRecordPrefixes =
+        {
+            "scan:",
+            "cargo:",
+            "death:",
+            "dock:",
+            "undock:",
+            "scandal:",
+        };
+
+        private readonly struct PendingContractCapOutcome
+        {
+            public SubjectId Actor { get; }
+            public ulong ActionRevision { get; }
+            public string AffordanceKind { get; }
+
+            public PendingContractCapOutcome(SubjectId actor, ulong actionRevision, string affordanceKind)
+            {
+                Actor = actor;
+                ActionRevision = actionRevision;
+                AffordanceKind = affordanceKind;
+            }
+        }
+
+        private readonly struct PendingExposedIntel
+        {
+            public SubjectId Reporter { get; }
+            public EntityId FactId { get; }
+            public SubjectId Employer { get; }
+
+            public PendingExposedIntel(SubjectId reporter, EntityId factId, SubjectId employer)
+            {
+                Reporter = reporter;
+                FactId = factId;
+                Employer = employer;
+            }
+        }
 
         private readonly CultCache _cache;
         private readonly AetherlightSystemBridge _bridge;
@@ -77,8 +118,11 @@ namespace Aetheria.Aetherlight
 
         private readonly Dictionary<Entity, SubjectId> _entityToSubject = new Dictionary<Entity, SubjectId>();
         private readonly Dictionary<Zone, ZoneAttachment> _attachedZones = new Dictionary<Zone, ZoneAttachment>();
+        private readonly List<PendingContractCapOutcome> _pendingContractCapOutcomes = new List<PendingContractCapOutcome>();
+        private readonly List<PendingExposedIntel> _pendingExposedIntel = new List<PendingExposedIntel>();
 
         private ulong _indexedRevision;
+        private bool _externalClockOwned;
         private bool _disposed;
 
         private sealed class EntityWatchState
@@ -86,6 +130,8 @@ namespace Aetheria.Aetherlight
             public IDisposable DeathSub;
             public IDisposable DockedSub;
             public IDisposable UndockedSub;
+            public IDisposable IncomingHitSub;
+            public Entity LastAttacker;
 
             public void DisposeDockWatches()
             {
@@ -93,12 +139,15 @@ namespace Aetheria.Aetherlight
                 DockedSub = null;
                 UndockedSub?.Dispose();
                 UndockedSub = null;
+                LastAttacker = null;
             }
 
             public void DisposeAll()
             {
                 DeathSub?.Dispose();
                 DeathSub = null;
+                IncomingHitSub?.Dispose();
+                IncomingHitSub = null;
                 DisposeDockWatches();
             }
         }
@@ -131,6 +180,60 @@ namespace Aetheria.Aetherlight
             ReindexAllFromZero();
         }
 
+        public static bool IsTacticalEconomyRecordKey(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < TacticalEconomyRecordPrefixes.Length; i++)
+            {
+                if (key.StartsWith(TacticalEconomyRecordPrefixes[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public bool HasExternalClock
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _externalClockOwned;
+            }
+        }
+
+        internal bool IsClockExternallyOwned
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _externalClockOwned;
+            }
+        }
+
+        public IReadOnlyDictionary<PatternId, uint> PatternCounts
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _sifter.PatternCounts;
+            }
+        }
+
+        public SifterDiagnostics SifterDiagnostics
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _sifter.Diagnostics;
+            }
+        }
+
         public AetherlightObserverView Observer
         {
             get
@@ -158,7 +261,8 @@ namespace Aetheria.Aetherlight
             string title = null,
             IReadOnlyDictionary<ImportKey, FactionVoiceTag> defaultImportKeyVoices = null,
             IReadOnlyList<ISiftPattern> patterns = null,
-            StoryletCatalog storylets = null)
+            StoryletCatalog storylets = null,
+            IReadOnlyList<GenesisDeclaration> extraAffordances = null)
         {
             if (cache == null) throw new ArgumentNullException(nameof(cache));
             if (galaxy == null) throw new ArgumentNullException(nameof(galaxy));
@@ -183,6 +287,14 @@ namespace Aetheria.Aetherlight
 
             var singleBand = new[] { new OutcomeBand(1u) };
             var colocatedBroadcast = new[] { Precondition.CanBroadcast(AudienceSpec.Colocated) };
+
+            var reservedAffordanceKinds = new HashSet<string>(StringComparer.Ordinal)
+            {
+                AffordanceSpeakKind,
+                AffordanceRespondToFavorKind,
+                AffordanceDialogueActKind,
+                AffordanceAcceptContractKind,
+            };
 
             declarations.Add(GenesisDeclaration.Affordance(
                 respondFavorDraft,
@@ -214,11 +326,66 @@ namespace Aetheria.Aetherlight
                 carriesSpeech: false,
                 carriesOrder: true));
 
+            if (extraAffordances != null)
+            {
+                for (int i = 0; i < extraAffordances.Count; i++)
+                {
+                    if (!(extraAffordances[i] is GenesisDeclaration.AffordanceDeclaration affDecl))
+                    {
+                        throw new ArgumentException($"extraAffordances[{i}] must be an AffordanceDeclaration.", nameof(extraAffordances));
+                    }
+
+                    if (!reservedAffordanceKinds.Add(affDecl.Kind.Value))
+                    {
+                        throw new ArgumentException($"Duplicate affordance kind '{affDecl.Kind.Value}' in extraAffordances.", nameof(extraAffordances));
+                    }
+
+                    declarations.Add(affDecl);
+                }
+            }
+
+            if (resources != null)
+            {
+                var seenResources = new HashSet<string>(StringComparer.Ordinal);
+                int resIndex = 0;
+                for (int i = 0; i < resources.Count; i++)
+                {
+                    string raw = resources[i];
+                    if (string.IsNullOrWhiteSpace(raw))
+                    {
+                        throw new ArgumentException("Resource label cannot be null or whitespace.", nameof(resources));
+                    }
+
+                    string trimmed = raw.Trim();
+                    if (!seenResources.Add(trimmed))
+                    {
+                        continue;
+                    }
+
+                    declarations.Add(GenesisDeclaration.Resource(
+                        new DraftHandle($"res:{resIndex++}"),
+                        trimmed));
+                }
+            }
+
+            if (declarations.Count > MaxPatchDeclarations)
+            {
+                throw new InvalidOperationException(
+                    $"Genesis declarations ({declarations.Count}) exceed MAX_PATCH_DECLARATIONS={MaxPatchDeclarations} for affordances plus unique resources.");
+            }
+
+            int remainingBudget = MaxPatchDeclarations - declarations.Count;
+
             var pilotAffordances = new[] { speakRef, respondFavorRef, dialogueActRef, acceptContractRef };
             var institutionAffordances = new[] { speakRef, dialogueActRef };
 
             var zoneHandles = new DraftHandle[galaxy.Zones.Length];
+            var zoneInGenesis = new bool[galaxy.Zones.Length];
+            var overflowZones = new List<(int ZoneIndex, string Label)>();
+            var overflowChannels = new List<(int ZoneIndex, string Label)>();
+            var overflowStations = new List<(int ZoneIndex, string OrbitKey, string Label)>();
             var seenStations = new HashSet<string>(StringComparer.Ordinal);
+
             for (int i = 0; i < galaxy.Zones.Length; i++)
             {
                 GalaxyZone gz = galaxy.Zones[i];
@@ -226,16 +393,33 @@ namespace Aetheria.Aetherlight
                 zoneHandles[i] = zoneHandle;
                 string zoneLabel = !string.IsNullOrWhiteSpace(gz?.Name) ? gz.Name.Trim() : $"Zone {i}";
 
-                declarations.Add(GenesisDeclaration.Place(
-                    zoneHandle,
-                    zoneLabel,
-                    container: null,
-                    key: PlaceKey.Installation($"zone:{i}")));
+                if (remainingBudget >= 1)
+                {
+                    remainingBudget--;
+                    zoneInGenesis[i] = true;
+                    declarations.Add(GenesisDeclaration.Place(
+                        zoneHandle,
+                        zoneLabel,
+                        container: null,
+                        key: PlaceKey.Installation($"zone:{i}")));
+                }
+                else
+                {
+                    overflowZones.Add((i, zoneLabel));
+                }
 
-                declarations.Add(GenesisDeclaration.Channel(
-                    new DraftHandle($"chan:zone:{i}"),
-                    $"{zoneLabel} Radio",
-                    GenesisReach.Place(Ref<EntityId>.Draft(zoneHandle))));
+                if (zoneInGenesis[i] && remainingBudget >= 1)
+                {
+                    remainingBudget--;
+                    declarations.Add(GenesisDeclaration.Channel(
+                        new DraftHandle($"chan:zone:{i}"),
+                        $"{zoneLabel} Radio",
+                        GenesisReach.Place(Ref<EntityId>.Draft(zoneHandle))));
+                }
+                else
+                {
+                    overflowChannels.Add((i, zoneLabel));
+                }
 
                 List<(string OrbitKey, string Label)> stations = CollectZoneStations(gz);
                 for (int s = 0; s < stations.Count; s++)
@@ -246,16 +430,27 @@ namespace Aetheria.Aetherlight
                         continue;
                     }
 
-                    declarations.Add(GenesisDeclaration.Place(
-                        new DraftHandle($"station:{orbitKey}"),
-                        stationLabel,
-                        container: Ref<EntityId>.Draft(zoneHandle),
-                        key: PlaceKey.Installation($"station:{orbitKey}")));
+                    if (zoneInGenesis[i] && remainingBudget >= 1)
+                    {
+                        remainingBudget--;
+                        declarations.Add(GenesisDeclaration.Place(
+                            new DraftHandle($"station:{orbitKey}"),
+                            stationLabel,
+                            container: Ref<EntityId>.Draft(zoneHandle),
+                            key: PlaceKey.Installation($"station:{orbitKey}")));
+                    }
+                    else
+                    {
+                        overflowStations.Add((i, orbitKey, stationLabel));
+                    }
                 }
             }
 
             var factionEntries = new List<(Faction Faction, string Key, DraftHandle Handle)>();
             var factionHandles = new Dictionary<Faction, DraftHandle>();
+            var factionInGenesis = new HashSet<Faction>();
+            var overflowFactions = new List<(Faction Faction, string Key, string Label, int HomeIndex)>();
+
             if (galaxy.Factions != null)
             {
                 for (int i = 0; i < galaxy.Factions.Length; i++)
@@ -287,40 +482,26 @@ namespace Aetheria.Aetherlight
                     }
 
                     string factionLabel = !string.IsNullOrWhiteSpace(faction.Name) ? faction.Name.Trim() : factionKey;
-                    declarations.Add(GenesisDeclaration.Subject(
-                        handle,
-                        factionLabel,
-                        SubjectKind.Institution,
-                        affordances: institutionAffordances,
-                        position: Ref<EntityId>.Draft(zoneHandles[homeIndex]),
-                        importKey: new ImportKey("aetheria.faction", factionKey)));
+                    if (zoneInGenesis[homeIndex] && remainingBudget >= 1)
+                    {
+                        remainingBudget--;
+                        factionInGenesis.Add(faction);
+                        declarations.Add(GenesisDeclaration.Subject(
+                            handle,
+                            factionLabel,
+                            SubjectKind.Institution,
+                            affordances: institutionAffordances,
+                            position: Ref<EntityId>.Draft(zoneHandles[homeIndex]),
+                            importKey: new ImportKey("aetheria.faction", factionKey)));
+                    }
+                    else
+                    {
+                        overflowFactions.Add((faction, factionKey, factionLabel, homeIndex));
+                    }
                 }
             }
 
-            if (resources != null)
-            {
-                var seenResources = new HashSet<string>(StringComparer.Ordinal);
-                int resIndex = 0;
-                for (int i = 0; i < resources.Count; i++)
-                {
-                    string raw = resources[i];
-                    if (string.IsNullOrWhiteSpace(raw))
-                    {
-                        throw new ArgumentException("Resource label cannot be null or whitespace.", nameof(resources));
-                    }
-
-                    string trimmed = raw.Trim();
-                    if (!seenResources.Add(trimmed))
-                    {
-                        continue;
-                    }
-
-                    declarations.Add(GenesisDeclaration.Resource(
-                        new DraftHandle($"res:{resIndex++}"),
-                        trimmed));
-                }
-            }
-
+            var overflowPilots = new List<RunPilotSeed>();
             if (pilots != null)
             {
                 var seenPilots = new HashSet<string>(StringComparer.Ordinal);
@@ -343,18 +524,9 @@ namespace Aetheria.Aetherlight
                             $"Pilot '{seed.PilotKey}' ZoneIndex {seed.ZoneIndex} is outside 0..{galaxy.Zones.Length - 1}.");
                     }
 
-                    var pilotHandle = new DraftHandle($"pilot:{seed.PilotKey}");
-                    declarations.Add(GenesisDeclaration.Subject(
-                        pilotHandle,
-                        seed.Label,
-                        SubjectKind.Person,
-                        affordances: pilotAffordances,
-                        position: Ref<EntityId>.Draft(zoneHandles[seed.ZoneIndex]),
-                        importKey: new ImportKey("aetheria.pilot", seed.PilotKey)));
-
                     if (seed.Office.HasValue)
                     {
-                        if (!factionHandles.TryGetValue(seed.Faction, out DraftHandle factionHandle))
+                        if (!factionHandles.TryGetValue(seed.Faction, out _))
                         {
                             throw new ArgumentException(
                                 $"Pilot '{seed.PilotKey}' references faction '{seed.Faction.Name}' which is not present in galaxy.Factions.",
@@ -368,13 +540,38 @@ namespace Aetheria.Aetherlight
                                 $"Multiple genesis pilots claim office '{seed.Office.Value}' at faction '{seed.Faction.Name}'.",
                                 nameof(pilots));
                         }
+                    }
 
-                        var factionRef = Ref<SubjectId>.Draft(factionHandle);
-                        IReadOnlyList<AuthorityKindName> delegated = seed.DelegatedAuthority.Count > 0
-                            ? seed.DelegatedAuthority
-                            : new[] { new AuthorityKindName(seed.Office.Value.Value) };
-                        operations.Add(GenesisOp.OpenOffice(factionRef, seed.Office.Value, delegated));
-                        operations.Add(GenesisOp.InstallIncumbent(factionRef, seed.Office.Value, Ref<SubjectId>.Draft(pilotHandle)));
+                    bool canPlaceInGenesis = remainingBudget >= 1
+                        && zoneInGenesis[seed.ZoneIndex]
+                        && (!seed.Office.HasValue || factionInGenesis.Contains(seed.Faction));
+
+                    if (canPlaceInGenesis)
+                    {
+                        remainingBudget--;
+                        var pilotHandle = new DraftHandle($"pilot:{seed.PilotKey}");
+                        declarations.Add(GenesisDeclaration.Subject(
+                            pilotHandle,
+                            seed.Label,
+                            SubjectKind.Person,
+                            affordances: pilotAffordances,
+                            position: Ref<EntityId>.Draft(zoneHandles[seed.ZoneIndex]),
+                            importKey: new ImportKey("aetheria.pilot", seed.PilotKey)));
+
+                        if (seed.Office.HasValue)
+                        {
+                            DraftHandle factionHandle = factionHandles[seed.Faction];
+                            var factionRef = Ref<SubjectId>.Draft(factionHandle);
+                            IReadOnlyList<AuthorityKindName> delegated = seed.DelegatedAuthority.Count > 0
+                                ? seed.DelegatedAuthority
+                                : new[] { new AuthorityKindName(seed.Office.Value.Value) };
+                            operations.Add(GenesisOp.OpenOffice(factionRef, seed.Office.Value, delegated));
+                            operations.Add(GenesisOp.InstallIncumbent(factionRef, seed.Office.Value, Ref<SubjectId>.Draft(pilotHandle)));
+                        }
+                    }
+                    else
+                    {
+                        overflowPilots.Add(seed);
                     }
                 }
             }
@@ -391,20 +588,88 @@ namespace Aetheria.Aetherlight
             var seenLedger = new SeenBeatLedger();
 
             AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _);
+            AetherlightRunHost host = null;
             try
             {
                 sifter.Drain(bridge);
-                return new AetherlightRunHost(
+                host = new AetherlightRunHost(
                     cache,
                     bridge,
                     sifter,
                     effectiveStorylets,
                     seenLedger,
                     defaultImportKeyVoices);
+
+                for (int i = 0; i < overflowZones.Count; i++)
+                {
+                    (int zIdx, string zoneLabel) = overflowZones[i];
+                    host.SubmitPlay(NarrativeCommand.RegisterPlace(
+                        new DraftHandle($"zone:{zIdx}"),
+                        zoneLabel,
+                        container: null,
+                        key: PlaceKey.Installation($"zone:{zIdx}")));
+                }
+
+                for (int i = 0; i < overflowChannels.Count; i++)
+                {
+                    (int zIdx, string zoneLabel) = overflowChannels[i];
+                    EntityId zonePlace = host.LookupZonePlace(zIdx);
+                    host.SubmitPlay(NarrativeCommand.DeclareChannel(
+                        new DraftHandle($"chan:zone:{zIdx}"),
+                        $"{zoneLabel} Radio",
+                        ChannelReach.Place(zonePlace)));
+                }
+
+                for (int i = 0; i < overflowStations.Count; i++)
+                {
+                    (int zIdx, string orbitKey, string stationLabel) = overflowStations[i];
+                    EntityId zonePlace = host.LookupZonePlace(zIdx);
+                    host.SubmitPlay(NarrativeCommand.RegisterPlace(
+                        new DraftHandle($"station:{orbitKey}"),
+                        stationLabel,
+                        container: zonePlace,
+                        key: PlaceKey.Installation($"station:{orbitKey}")));
+                }
+
+                if (overflowFactions.Count > 0)
+                {
+                    var instAffs = new[]
+                    {
+                        host.RequireAffordance(AffordanceSpeakKind),
+                        host.RequireAffordance(AffordanceDialogueActKind),
+                    };
+
+                    for (int i = 0; i < overflowFactions.Count; i++)
+                    {
+                        (_, string factionKey, string factionLabel, int homeIndex) = overflowFactions[i];
+                        EntityId homePlace = host.LookupZonePlace(homeIndex);
+                        host.SubmitPlay(NarrativeCommand.RegisterSubject(
+                            new DraftHandle($"faction:{factionKey}"),
+                            factionLabel,
+                            SubjectKind.Institution,
+                            affordances: instAffs,
+                            position: homePlace,
+                            importKey: new ImportKey("aetheria.faction", factionKey)));
+                    }
+                }
+
+                for (int i = 0; i < overflowPilots.Count; i++)
+                {
+                    host.RegisterPilot(overflowPilots[i]);
+                }
+
+                return host;
             }
             catch
             {
-                bridge.Dispose();
+                if (host != null)
+                {
+                    host.Dispose();
+                }
+                else
+                {
+                    bridge.Dispose();
+                }
                 throw;
             }
         }
@@ -463,6 +728,12 @@ namespace Aetheria.Aetherlight
         public AetherlightRunState CaptureRunState()
         {
             ThrowIfDisposed();
+            if (_pendingContractCapOutcomes.Count > 0 || _pendingExposedIntel.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "Cannot capture run state while pending narrative outcomes remain; call FlushPendingNarrativeOutcomes() first.");
+            }
+
             HeadSnapshot head = _bridge.Observer.GetHead();
             byte[] journalBytes = _bridge.Export();
             IReadOnlyList<SeenBeatRecord> seen = _seenLedger.CaptureRecords();
@@ -645,6 +916,11 @@ namespace Aetheria.Aetherlight
         {
             ThrowIfDisposed();
             if (command == null) throw new ArgumentNullException(nameof(command));
+            if (_externalClockOwned && command is NarrativeCommand.AdvanceTimeCommand)
+            {
+                throw new InvalidOperationException(
+                    "Cannot advance time directly while an external strategic clock owns the run clock.");
+            }
 
             ulong rev = expectedRevision ?? HeadRevision;
             SubmitReceipt receipt = _bridge.Submit(rev, command);
@@ -656,6 +932,92 @@ namespace Aetheria.Aetherlight
         public SubmitReceipt AdvanceTime(uint minutes, ulong? expectedRevision = null)
         {
             return SubmitPlay(NarrativeCommand.AdvanceTime(minutes), expectedRevision);
+        }
+
+        internal SubmitReceipt AdvanceExternalClock(uint minutes, ulong? expectedRevision = null)
+        {
+            ThrowIfDisposed();
+            if (!_externalClockOwned)
+            {
+                throw new InvalidOperationException("AdvanceExternalClock requires an attached external strategic clock.");
+            }
+
+            ulong rev = expectedRevision ?? HeadRevision;
+            SubmitReceipt receipt = _bridge.Submit(rev, NarrativeCommand.AdvanceTime(minutes));
+            _sifter.Drain(_bridge);
+            IndexNewDeltas();
+            return receipt;
+        }
+
+        internal void BindExternalClock()
+        {
+            ThrowIfDisposed();
+            if (_externalClockOwned)
+            {
+                throw new InvalidOperationException("External strategic clock is already bound.");
+            }
+
+            _externalClockOwned = true;
+        }
+
+        internal void ReleaseExternalClock()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _externalClockOwned = false;
+        }
+
+        internal DeltaBatch PullDeltas(ulong fromRevision, uint maxCommits)
+        {
+            ThrowIfDisposed();
+            return _bridge.PullDeltas(fromRevision, maxCommits);
+        }
+
+        internal LookupImportKeyResult LookupImportKey(ImportKey key)
+        {
+            ThrowIfDisposed();
+            return _bridge.LookupImportKey(key);
+        }
+
+        internal byte[] ExportJournal()
+        {
+            ThrowIfDisposed();
+            return _bridge.Export();
+        }
+
+        internal void SetDefaultVoice(ImportKey key, FactionVoiceTag voice)
+        {
+            ThrowIfDisposed();
+            _defaultImportKeyVoices[key] = voice;
+        }
+
+        internal SifterSnapshot CaptureSifterSnapshot()
+        {
+            ThrowIfDisposed();
+            return _sifter.CaptureSnapshot();
+        }
+
+        internal uint GetPressure(SubjectId target, PressureSourceKey source)
+        {
+            ThrowIfDisposed();
+            return _sifter.Projection.GetPressure(target, source);
+        }
+
+        internal bool HasDependency(SubjectId subject, DependencyTargetKey target)
+        {
+            ThrowIfDisposed();
+            return _sifter.Projection.HasDependency(subject, target);
+        }
+
+        public void MarkBeatDelivered(WovenBeat beat)
+        {
+            ThrowIfDisposed();
+            if (beat == null) throw new ArgumentNullException(nameof(beat));
+            HeadSnapshot head = _bridge.Observer.GetHead();
+            _seenLedger.MarkDelivered(beat, head.Now, head.Revision);
         }
 
         public SubjectId RegisterPilot(RunPilotSeed seed)
@@ -808,6 +1170,59 @@ namespace Aetheria.Aetherlight
             return LookupFactByImportKey(importKey);
         }
 
+        public EntityId DeclareScandalFact(
+            SubjectId author,
+            SubjectId implicated,
+            string eventRef,
+            string label,
+            Statement statement,
+            IReadOnlyList<SubjectId> deliverTo = null,
+            Confidence confidence = Confidence.Believed)
+        {
+            ThrowIfDisposed();
+            if (author.IsEmpty) throw new ArgumentException("Author SubjectId cannot be empty.", nameof(author));
+            if (implicated.IsEmpty) throw new ArgumentException("Implicated SubjectId cannot be empty.", nameof(implicated));
+            if (author == implicated)
+            {
+                throw new ArgumentException("Author cannot equal implicated subject on a scandal fact.", nameof(implicated));
+            }
+
+            if (string.IsNullOrWhiteSpace(eventRef))
+            {
+                throw new ArgumentException("EventRef cannot be empty or whitespace.", nameof(eventRef));
+            }
+
+            string trimmedRef = eventRef.Trim();
+            int refBytes = Encoding.UTF8.GetByteCount(trimmedRef);
+            if (refBytes < 1 || refBytes > MaxScandalShortRefBytes)
+            {
+                throw new ArgumentException(
+                    $"Scandal eventRef UTF-8 byte length must be 1..{MaxScandalShortRefBytes}, got {refBytes}.",
+                    nameof(eventRef));
+            }
+
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                throw new ArgumentException("Label cannot be empty or whitespace.", nameof(label));
+            }
+
+            IReadOnlyList<SubjectId> effectiveDeliverTo = deliverTo ?? new[] { author };
+            string scandalKey = $"scandal:{trimmedRef}:about:{implicated.Value:D}";
+
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    label.Trim(),
+                    statement,
+                    FactBatchStanding.Claimed(author),
+                    confidence,
+                    key: FactKey.EconomyRecord(scandalKey),
+                    deliverTo: effectiveDeliverTo),
+            }));
+
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision);
+        }
+
         public EntityId LowerScanObservation(SubjectId observer, in ObservedShipIntel intel)
         {
             ThrowIfDisposed();
@@ -941,7 +1356,218 @@ namespace Aetheria.Aetherlight
             if (action == null) throw new ArgumentNullException(nameof(action));
 
             NarrativeCommand cmd = action.ToCommand(actor, orderPayload);
-            return SubmitPlay(cmd, expectedRevision);
+            SubmitReceipt receipt = SubmitPlay(cmd, expectedRevision);
+
+            if (string.Equals(action.AffordanceKind.Value, AffordanceAcceptContractKind, StringComparison.Ordinal)
+                || string.Equals(action.AffordanceKind.Value, AffordanceRespondToFavorKind, StringComparison.Ordinal))
+            {
+                _pendingContractCapOutcomes.Add(new PendingContractCapOutcome(
+                    actor,
+                    receipt.ResultingRevision,
+                    action.AffordanceKind.Value));
+            }
+
+            return receipt;
+        }
+
+        public void ReportExposedIntel(
+            SubjectId reporter,
+            EntityId factId,
+            SubjectId employer,
+            EntityId? channelId = null)
+        {
+            ThrowIfDisposed();
+            if (reporter.IsEmpty) throw new ArgumentException("Reporter SubjectId cannot be empty.", nameof(reporter));
+            if (factId.IsEmpty) throw new ArgumentException("FactId cannot be empty.", nameof(factId));
+            if (employer.IsEmpty) throw new ArgumentException("Employer SubjectId cannot be empty.", nameof(employer));
+            if (reporter == employer)
+            {
+                throw new ArgumentException("Reporter cannot equal employer.", nameof(employer));
+            }
+
+            ObserverSnapshot reporterSnap = _bridge.Observer.GetKnowledge(reporter);
+            if (reporterSnap.Retired)
+            {
+                throw new InvalidOperationException($"Reporter {reporter} is retired.");
+            }
+
+            if (!_sifter.Projection.HasKnowledge(reporter, factId))
+            {
+                throw new InvalidOperationException($"Reporter {reporter} does not hold fact {factId}.");
+            }
+
+            ObserverSnapshot employerSnap = _bridge.Observer.GetKnowledge(employer);
+            if (employerSnap.Retired || employerSnap.Kind != SubjectKind.Institution)
+            {
+                throw new InvalidOperationException($"Employer {employer} must be a live Institution.");
+            }
+
+            Audience audience;
+            if (!channelId.HasValue)
+            {
+                if (!reporterSnap.Position.HasValue
+                    || !employerSnap.Position.HasValue
+                    || reporterSnap.Position.Value != employerSnap.Position.Value)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot expose intel colocated: reporter {reporter} and employer {employer} are not in the same place.");
+                }
+
+                audience = Audience.Colocated;
+            }
+            else
+            {
+                if (!_sifter.Projection.Channels.TryGetValue(channelId.Value, out ChannelEntry channel))
+                {
+                    throw new InvalidOperationException($"Channel {channelId.Value} is not registered.");
+                }
+
+                audience = Audience.Channel(channelId.Value);
+                List<SubjectId> reachable = _sifter.Projection.ResolveAudience(reporter, audience);
+                bool reporterCanSpeak = reachable.Contains(reporter) || channel.Controller == reporter;
+                if (!reporterCanSpeak || !reachable.Contains(employer))
+                {
+                    throw new InvalidOperationException(
+                        $"Channel {channelId.Value} cannot carry exposed intel from {reporter} to {employer}.");
+                }
+            }
+
+            bool employerAlreadyHeld = _sifter.Projection.HasKnowledge(employer, factId);
+            SubmitPlay(NarrativeCommand.CommunicateFact(reporter, factId, audience));
+
+            if (!employerAlreadyHeld)
+            {
+                _pendingExposedIntel.Add(new PendingExposedIntel(reporter, factId, employer));
+            }
+        }
+
+        public void FlushPendingNarrativeOutcomes()
+        {
+            ThrowIfDisposed();
+
+            if (_pendingContractCapOutcomes.Count > 0)
+            {
+                var outcomes = new List<PendingContractCapOutcome>(_pendingContractCapOutcomes);
+                _pendingContractCapOutcomes.Clear();
+                for (int i = 0; i < outcomes.Count; i++)
+                {
+                    PendingContractCapOutcome outcome = outcomes[i];
+                    if (_sifter.Projection.IsRetired(outcome.Actor))
+                    {
+                        continue;
+                    }
+
+                    DeclareClaimedReputation(
+                        outcome.Actor,
+                        ReputationAspect.Capability,
+                        $"act-{outcome.AffordanceKind}-{outcome.ActionRevision}",
+                        "Action Capability",
+                        new Statement($"Completed {outcome.AffordanceKind}."),
+                        deliverTo: new[] { outcome.Actor });
+                }
+            }
+
+            if (_pendingExposedIntel.Count > 0)
+            {
+                var exposed = new List<PendingExposedIntel>(_pendingExposedIntel);
+                _pendingExposedIntel.Clear();
+                for (int i = 0; i < exposed.Count; i++)
+                {
+                    PendingExposedIntel item = exposed[i];
+                    SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(item.FactId, item.Reporter);
+                    if (!implicated.HasValue || implicated.Value == item.Reporter || _sifter.Projection.IsRetired(implicated.Value))
+                    {
+                        continue;
+                    }
+
+                    SubjectId victim = implicated.Value;
+                    ObserverSnapshot victimSnap = _bridge.Observer.GetKnowledge(victim);
+                    if (victimSnap.Retired)
+                    {
+                        continue;
+                    }
+
+                    for (int d = 0; d < victimSnap.Dependencies.Count; d++)
+                    {
+                        if (victimSnap.Dependencies[d] is DependencyTarget.ResourceTarget resTarget)
+                        {
+                            SubmitPlay(NarrativeCommand.ReleaseDependency(victim, resTarget));
+                            break;
+                        }
+                    }
+
+                    for (int o = 0; o < victimSnap.OfficesHeld.Count; o++)
+                    {
+                        OfficeView ov = victimSnap.OfficesHeld[o];
+                        if (ov.Institution != item.Employer)
+                        {
+                            continue;
+                        }
+
+                        ObserverSnapshot instSnap = _bridge.Observer.GetKnowledge(ov.Institution);
+                        if (instSnap.ImportKey.HasValue
+                            && string.Equals(instSnap.ImportKey.Value.Schema, OfficeInstitutionSchema, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        SubmitPlay(NarrativeCommand.VacateOffice(ov.Institution, ov.Office));
+                    }
+
+                    uint curPressure = _sifter.Projection.GetPressure(victim, PressureSourceKey.FromWire(PressureSource.Subject(item.Reporter)));
+                    if (curPressure < 4u)
+                    {
+                        uint delta = Math.Min(2u, 4u - curPressure);
+                        SubmitPlay(NarrativeCommand.AdvancePressure(
+                            PressureSource.Subject(item.Reporter),
+                            victim,
+                            delta));
+                    }
+                }
+            }
+        }
+
+        private SubjectId? ResolveImplicatedSubjectForExposedIntel(EntityId factId, SubjectId reporter)
+        {
+            if (_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry))
+            {
+                if (entry.Key is ParsedFactKey.EconomyRecordKey econ
+                    && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
+                {
+                    return aboutSubject;
+                }
+
+                if (entry.Key is ParsedFactKey.ReputationKey rep)
+                {
+                    return rep.Subject;
+                }
+
+                if (entry.Standing is FactStandingView.ClaimedStanding claimed && claimed.By != reporter)
+                {
+                    return claimed.By;
+                }
+            }
+
+            if (_sifter.Projection.TryGetLinkedSubjects(factId, out IReadOnlyCollection<SubjectId> linked))
+            {
+                SubjectId? best = null;
+                foreach (SubjectId candidate in linked)
+                {
+                    if (candidate == reporter)
+                    {
+                        continue;
+                    }
+
+                    if (!best.HasValue || candidate.CompareTo(best.Value) < 0)
+                    {
+                        best = candidate;
+                    }
+                }
+
+                return best;
+            }
+
+            return null;
         }
 
         public IReadOnlyList<WovenBeat> DeliverInterceptHails(
@@ -1218,6 +1844,17 @@ namespace Aetheria.Aetherlight
                 attachment.EntityWatches[entity] = watch;
             }
 
+            if (watch.IncomingHitSub == null)
+            {
+                watch.IncomingHitSub = entity.IncomingHit.Subscribe(src =>
+                {
+                    if (src != null && !ReferenceEquals(src, entity))
+                    {
+                        watch.LastAttacker = src;
+                    }
+                });
+            }
+
             if (watch.DeathSub == null)
             {
                 watch.DeathSub = entity.Death.Subscribe(cause =>
@@ -1292,12 +1929,14 @@ namespace Aetheria.Aetherlight
                 return;
             }
 
+            bool lowered = false;
             if (target is OrbitalEntity station)
             {
                 ObservedStationIntel? stationIntel = intel.GetStationIntel(station);
                 if (stationIntel.HasValue)
                 {
                     LowerScanObservation(observerSubject, stationIntel.Value);
+                    lowered = true;
                 }
             }
             else
@@ -1306,6 +1945,25 @@ namespace Aetheria.Aetherlight
                 if (shipIntel.HasValue)
                 {
                     LowerScanObservation(observerSubject, shipIntel.Value);
+                    lowered = true;
+                }
+            }
+
+            if (lowered
+                && _entityToSubject.TryGetValue(target, out SubjectId targetSubject)
+                && targetSubject != observerSubject
+                && !TryGetLastAttacker(observer, out _))
+            {
+                ObserverSnapshot obsSnap = _bridge.Observer.GetKnowledge(observerSubject);
+                if (!obsSnap.Retired)
+                {
+                    DeclareClaimedReputation(
+                        observerSubject,
+                        ReputationAspect.Discretion,
+                        $"recon-{HeadRevision}",
+                        "Clean Recon",
+                        new Statement("Completed clean reconnaissance."),
+                        deliverTo: new[] { observerSubject });
                 }
             }
         }
@@ -1346,6 +2004,7 @@ namespace Aetheria.Aetherlight
             string designKey = gain.Design.IsSet() ? gain.Design.Key.Value : "cargo";
             string entryKey = $"cargo:gain:{takerSubject.Value:N}:{HeadRevision}";
             string evidenceTag = $"sim:cargo_gain:{takerSubject.Value:N}:{HeadRevision}";
+            IReadOnlyList<SubjectId> deliverTo = FilterOutsideWitnessSubtree(new[] { takerSubject }, snap.Position);
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
@@ -1356,7 +2015,7 @@ namespace Aetheria.Aetherlight
                     key: FactKey.EconomyRecord(entryKey),
                     evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
-                    deliverTo: new[] { takerSubject }),
+                    deliverTo: deliverTo),
             }));
         }
 
@@ -1378,11 +2037,13 @@ namespace Aetheria.Aetherlight
 
             var recipients = new List<SubjectId>(2);
             EntityId? witnessAt = null;
+            bool giverActive = false;
             if (hasGiver)
             {
                 ObserverSnapshot giverSnap = _bridge.Observer.GetKnowledge(giverSubject);
                 if (!giverSnap.Retired)
                 {
+                    giverActive = true;
                     recipients.Add(giverSubject);
                     witnessAt ??= giverSnap.Position;
                 }
@@ -1407,6 +2068,7 @@ namespace Aetheria.Aetherlight
             string endText = endReason.HasValue ? $" ({endReason.Value})" : string.Empty;
             string entryKey = $"cargo:tx:{HeadRevision}";
             string evidenceTag = $"sim:cargo_tx:{HeadRevision}";
+            IReadOnlyList<SubjectId> deliverTo = FilterOutsideWitnessSubtree(recipients, witnessAt);
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
@@ -1418,8 +2080,19 @@ namespace Aetheria.Aetherlight
                     key: FactKey.EconomyRecord(entryKey),
                     evidence: new[] { evidenceTag },
                     witnessAt: witnessAt,
-                    deliverTo: recipients),
+                    deliverTo: deliverTo),
             }));
+
+            if (endReason == GiveEnd.Done && moved > 0 && giverActive)
+            {
+                DeclareClaimedReputation(
+                    giverSubject,
+                    ReputationAspect.Capability,
+                    $"cargo-tx-{HeadRevision}",
+                    "Supply Delivery",
+                    new Statement($"Delivered {moved} {itemLabel}."),
+                    deliverTo: new[] { giverSubject });
+            }
         }
 
         private void OnEntityDeath(Entity entity, CauseOfDeath cause)
@@ -1445,6 +2118,7 @@ namespace Aetheria.Aetherlight
                 : victimSubject.Value.ToString("N");
             string entryKey = $"death:{victimSubject.Value:N}:{HeadRevision}";
             string evidenceTag = $"sim:entity_death:{victimSubject.Value:N}:{HeadRevision}";
+            IReadOnlyList<SubjectId> deliverTo = FilterOutsideWitnessSubtree(new[] { victimSubject }, snap.Position);
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
@@ -1456,8 +2130,25 @@ namespace Aetheria.Aetherlight
                     key: FactKey.EconomyRecord(entryKey),
                     evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
-                    deliverTo: new[] { victimSubject }),
+                    deliverTo: deliverTo),
             }));
+
+            if (TryGetLastAttacker(entity, out Entity attacker)
+                && _entityToSubject.TryGetValue(attacker, out SubjectId attackerSubject)
+                && attackerSubject != victimSubject)
+            {
+                ObserverSnapshot attackerSnap = _bridge.Observer.GetKnowledge(attackerSubject);
+                if (!attackerSnap.Retired)
+                {
+                    DeclareClaimedReputation(
+                        attackerSubject,
+                        ReputationAspect.Capability,
+                        $"kill-{HeadRevision}",
+                        "Combat Kill",
+                        new Statement($"Destroyed {label} ({cause})."),
+                        deliverTo: new[] { attackerSubject });
+                }
+            }
         }
 
         private void OnShipDocked(Ship ship, Entity station)
@@ -1466,6 +2157,8 @@ namespace Aetheria.Aetherlight
             {
                 return;
             }
+
+            ClearLastAttacker(ship);
 
             if (!_entityToSubject.TryGetValue(ship, out SubjectId pilotSubject))
             {
@@ -1481,6 +2174,7 @@ namespace Aetheria.Aetherlight
             string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
             string entryKey = $"dock:{pilotSubject.Value:N}:{HeadRevision}";
             string evidenceTag = $"sim:dock:{pilotSubject.Value:N}:{HeadRevision}";
+            IReadOnlyList<SubjectId> deliverTo = FilterOutsideWitnessSubtree(new[] { pilotSubject }, snap.Position);
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
@@ -1492,7 +2186,7 @@ namespace Aetheria.Aetherlight
                     key: FactKey.EconomyRecord(entryKey),
                     evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
-                    deliverTo: new[] { pilotSubject }),
+                    deliverTo: deliverTo),
             }));
         }
 
@@ -1517,6 +2211,7 @@ namespace Aetheria.Aetherlight
             string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
             string entryKey = $"undock:{pilotSubject.Value:N}:{HeadRevision}";
             string evidenceTag = $"sim:undock:{pilotSubject.Value:N}:{HeadRevision}";
+            IReadOnlyList<SubjectId> deliverTo = FilterOutsideWitnessSubtree(new[] { pilotSubject }, snap.Position);
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
@@ -1528,8 +2223,90 @@ namespace Aetheria.Aetherlight
                     key: FactKey.EconomyRecord(entryKey),
                     evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
-                    deliverTo: new[] { pilotSubject }),
+                    deliverTo: deliverTo),
             }));
+        }
+
+        private IReadOnlyList<SubjectId> FilterOutsideWitnessSubtree(IReadOnlyList<SubjectId> recipients, EntityId? witnessAt)
+        {
+            if (recipients == null || recipients.Count == 0)
+            {
+                return Array.Empty<SubjectId>();
+            }
+
+            var filtered = new List<SubjectId>(recipients.Count);
+            var seen = new HashSet<SubjectId>();
+            for (int i = 0; i < recipients.Count; i++)
+            {
+                SubjectId candidate = recipients[i];
+                if (!seen.Add(candidate))
+                {
+                    continue;
+                }
+
+                if (witnessAt.HasValue
+                    && _sifter.Projection.SubjectPositions.TryGetValue(candidate, out EntityId pos)
+                    && _sifter.Projection.CoversPlace(witnessAt.Value, pos))
+                {
+                    continue;
+                }
+
+                filtered.Add(candidate);
+            }
+
+            return filtered;
+        }
+
+        private bool TryGetLastAttacker(Entity entity, out Entity attacker)
+        {
+            if (entity != null)
+            {
+                if (entity.Zone != null
+                    && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment)
+                    && attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch)
+                    && watch.LastAttacker != null)
+                {
+                    attacker = watch.LastAttacker;
+                    return true;
+                }
+
+                foreach (ZoneAttachment attached in _attachedZones.Values)
+                {
+                    if (attached.EntityWatches.TryGetValue(entity, out EntityWatchState fallbackWatch)
+                        && fallbackWatch.LastAttacker != null)
+                    {
+                        attacker = fallbackWatch.LastAttacker;
+                        return true;
+                    }
+                }
+            }
+
+            attacker = null;
+            return false;
+        }
+
+        private void ClearLastAttacker(Entity entity)
+        {
+            if (entity == null)
+            {
+                return;
+            }
+
+            if (entity.Zone != null
+                && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment)
+                && attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch))
+            {
+                watch.LastAttacker = null;
+                return;
+            }
+
+            foreach (ZoneAttachment attached in _attachedZones.Values)
+            {
+                if (attached.EntityWatches.TryGetValue(entity, out EntityWatchState fallbackWatch))
+                {
+                    fallbackWatch.LastAttacker = null;
+                }
+            }
         }
 
         private EntityId EnsureCustodyPlace(string pilotKey, CustodySlot slot)
