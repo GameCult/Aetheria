@@ -3,7 +3,7 @@ using System.IO;
 using System.Linq;
 using Xunit;
 
-// A player directory's GameData is exactly the catalog, Narrative/** and (when the repo has them) Mods/**.
+// A player directory's GameData is exactly the catalog, Narrative/**, Showcase/** and (when the repo has them) Mods/**.
 public sealed class PlayerStagingTests : IDisposable
 {
     private readonly TempDirectory _temp = new TempDirectory("aetheria-staging-");
@@ -18,6 +18,7 @@ public sealed class PlayerStagingTests : IDisposable
         Write(Source("Aetheria.cc"), "catalog-bytes");
         Write(Source("Narrative/Main.ink"), "main");
         Write(Source("Narrative/Quests/Deep/First.ink"), "first");
+        Write(Source("Showcase/showcase.cc"), "showcase-bytes");
         Write(Source("Stray.json"), "{}");
         Write(Source("run.cc"), "a developer's run");
         Write(Source("player.cc"), "a developer's settings");
@@ -34,6 +35,7 @@ public sealed class PlayerStagingTests : IDisposable
         Assert.Equal("catalog-bytes", File.ReadAllText(Staged("Aetheria.cc")));
         Assert.Equal("main", File.ReadAllText(Staged("Narrative/Main.ink")));
         Assert.Equal("first", File.ReadAllText(Staged("Narrative/Quests/Deep/First.ink")));
+        Assert.Equal("showcase-bytes", File.ReadAllText(Staged("Showcase/showcase.cc")));
     }
 
     [Fact]
@@ -47,7 +49,7 @@ public sealed class PlayerStagingTests : IDisposable
         PlayerStaging.Stage(Repo, Player);
 
         var staged = Directory.GetFileSystemEntries(Path.Combine(Player, "GameData")).Select(Path.GetFileName).OrderBy(name => name).ToArray();
-        Assert.Equal(new[] { "Aetheria.cc", "Mods", "Narrative" }, staged);
+        Assert.Equal(new[] { "Aetheria.cc", "Mods", "Narrative", "Showcase" }, staged);
         Assert.Equal("ship", File.ReadAllText(Staged("Mods/ship-a/ship.cc")));
         Assert.Equal("hull", File.ReadAllText(Staged("Mods/ship-a/mesh/hull.glb")));
 
@@ -75,6 +77,12 @@ public sealed class PlayerStagingTests : IDisposable
         var narrativeError = Assert.Throws<InvalidOperationException>(() => PlayerStaging.Validate(Repo));
         Assert.Contains("GameData/Narrative", narrativeError.Message);
         Assert.False(Directory.Exists(Path.Combine(Player, "GameData")));
+
+        Write(Source("Narrative/Main.ink"), "main");
+        File.Delete(Source("Showcase/showcase.cc"));
+        var showcaseError = Assert.Throws<InvalidOperationException>(() => PlayerStaging.Validate(Repo));
+        Assert.Contains("GameData/Showcase/showcase.cc", showcaseError.Message);
+        Assert.False(Directory.Exists(Path.Combine(Player, "GameData")));
     }
 
     [Fact]
@@ -83,7 +91,7 @@ public sealed class PlayerStagingTests : IDisposable
         PlayerStaging.Stage(Repo, Player);
 
         var staged = Directory.GetFileSystemEntries(Path.Combine(Player, "GameData")).Select(Path.GetFileName).OrderBy(name => name).ToArray();
-        Assert.Equal(new[] { "Aetheria.cc", "Narrative" }, staged);
+        Assert.Equal(new[] { "Aetheria.cc", "Narrative", "Showcase" }, staged);
     }
 
     [Fact]

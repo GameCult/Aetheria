@@ -2,6 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using CultMath;
 using Xunit;
 using static CultMath.math;
 
@@ -66,5 +71,68 @@ public sealed class MenuDioramaRulesTests
         Assert.Equal(MenuDioramaMode.Terminus, MenuDioramaRules.ModeForScenarioId(null));
         Assert.Equal(MenuDioramaMode.Terminus, MenuDioramaRules.ModeForScenarioId(string.Empty));
         Assert.Equal(MenuDioramaMode.Terminus, MenuDioramaRules.ModeForScenarioId("unknown-scenario"));
+    }
+
+    [Fact]
+    public void MenuOrbitPilot_Survives300SecondsWithThrusters()
+    {
+        var root = AetherDb.FindRoot();
+        var catalogPath = Path.Combine(root, "GameData", "Aetheria.cc");
+        var showcasePath = Path.Combine(root, "GameData", "Showcase", "showcase.cc");
+        Assert.True(File.Exists(showcasePath), $"Missing {showcasePath}");
+
+        var showcaseHashBefore = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(showcasePath)));
+        var authored = AuthoredSettings.Load(root);
+        var gameplaySettings = authored.Read<GameplaySettings>("GameplaySettings");
+        var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
+
+        using var cache = AetheriaStores.Open(catalogPath, runPath: showcasePath, runReadOnly: true);
+        var saved = cache.GetGlobal<SavedGame>();
+        Assert.NotNull(saved);
+        Assert.InRange(saved.CurrentZone, 0, saved.Zones.Length - 1);
+
+        var galaxy = new Galaxy(cache, saved, _ => { });
+        var items = new ItemManager(RunStart.ItemSeed(galaxy, RunStart.ContinueStep), cache, RunSave.Lots(cache), gameplaySettings, _ => { });
+        var gz = galaxy.Zones[saved.CurrentZone];
+        var zone = new Zone(items, planetSettings, gz.PackedContents, gz, galaxy);
+        gz.PackedContents = null;
+
+        Assert.True(zone.Suns().Count >= 1);
+        Assert.True(zone.PlanetInstances.Values.Count(p => !(p is Sun)) >= 1);
+        Assert.True(zone.AsteroidBelts.Count >= 1);
+        Assert.True(zone.Entities.OfType<OrbitalEntity>().Count() >= 1);
+        Assert.True(zone.Entities.OfType<Ship>().Count() >= 2);
+        Assert.InRange(saved.CurrentZoneEntity, 0, zone.Entities.Count - 1);
+
+        var heroShip = Assert.IsType<Ship>(zone.Entities[saved.CurrentZoneEntity]);
+        var sunPos = MenuOrbitPilot.SunPosition(zone);
+        float initialRadius = length(heroShip.Position.xz - sunPos);
+        var pilot = new MenuOrbitPilot(initialRadius);
+
+        int steps = (int)Math.Ceiling(300f / SimClock.GameStep);
+        int thrusterActiveSteps = 0;
+        float minRadius = float.PositiveInfinity;
+        float maxRadius = 0f;
+
+        for (int i = 0; i < steps; i++)
+        {
+            pilot.Step(heroShip, zone);
+            zone.Update(SimClock.GameStep);
+
+            Assert.Contains(heroShip, zone.Entities);
+            float r = length(heroShip.Position.xz - MenuOrbitPilot.SunPosition(zone));
+            minRadius = min(minRadius, r);
+            maxRadius = max(maxRadius, r);
+            if (heroShip.GetBehaviors<Thruster>().Any(t => t.Axis > 0f))
+                thrusterActiveSteps++;
+        }
+
+        Assert.True(thrusterActiveSteps > steps / 2, $"Expected active thrusters across 300s orbit, got {thrusterActiveSteps}/{steps}");
+        Assert.True(minRadius > initialRadius * 0.7f, $"Hero orbit decayed too far inward: min={minRadius}, init={initialRadius}");
+        Assert.True(maxRadius < initialRadius * 1.3f, $"Hero orbit drifted too far outward: max={maxRadius}, init={initialRadius}");
+
+        cache.FlushAsync().GetAwaiter().GetResult();
+        var showcaseHashAfter = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(showcasePath)));
+        Assert.Equal(showcaseHashBefore, showcaseHashAfter);
     }
 }

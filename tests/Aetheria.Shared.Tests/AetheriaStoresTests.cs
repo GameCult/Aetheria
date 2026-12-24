@@ -324,6 +324,31 @@ public sealed class AetheriaStoresTests : IDisposable
             Assert.Empty(seeded.GetAll<Faction>());
     }
 
+    [Fact]
+    public void ReadOnlyRunStoreRefusesMissingFileAndRefusesWrites()
+    {
+        var missingRun = Path.Combine(_root, "absent-run.cc");
+        var error = Assert.Throws<FileNotFoundException>(() => AetheriaStores.Open(Catalog, runPath: missingRun, runReadOnly: true));
+        Assert.Contains(missingRun, error.Message);
+        Assert.False(File.Exists(missingRun));
+
+        using (var writer = AetheriaStores.Open(Catalog, Run))
+        {
+            var zone = writer.Upsert(new SavedZone { Name = "Showcase", Position = new float2(0, 0), Contents = new ZonePack() });
+            writer.Upsert(new SavedGame { Zones = new[] { zone }, Factions = new[] { writer.RefOf(writer.GetAll<Faction>().Single()) } });
+            writer.FlushAsync().Wait();
+        }
+
+        var before = Hash(Run);
+        using (var readOnly = AetheriaStores.Open(Catalog, runPath: Run, runReadOnly: true))
+        {
+            Assert.NotNull(readOnly.GetGlobal<SavedGame>());
+            Assert.Throws<InvalidOperationException>(() => readOnly.Upsert(new SavedZone { Name = "Mutate", Contents = new ZonePack() }));
+            readOnly.FlushAsync().Wait();
+        }
+        Assert.Equal(before, Hash(Run));
+    }
+
     private static string Hash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
 
     private static string[] SchemaNames(string path)

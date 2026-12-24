@@ -19,16 +19,18 @@ public static class AetheriaStores
     // The registry is the process-wide one unless the caller scopes it (the test host does, so its own document types never
     // become catalog globals); the global check above is judged against whichever registry opened the cache.
     public static CultCache Open(string catalogPath, string runPath = null, string playerPath = null, bool catalogWritable = false,
-        CultDocumentRegistry registry = null, Action<string> kindlessStation = null)
+        CultDocumentRegistry registry = null, Action<string> kindlessStation = null, bool runReadOnly = false)
     {
         // A read-only open of an absent catalog would hydrate an empty game; a shipped player missing its catalog stops here.
         if (!catalogWritable && !File.Exists(catalogPath))
             throw new FileNotFoundException($"Catalog {catalogPath} does not exist; a read-only open never invents one.", catalogPath);
+        if (runReadOnly && runPath != null && !File.Exists(runPath))
+            throw new FileNotFoundException($"Run store {runPath} does not exist; a read-only open never invents one.", runPath);
         var cache = new CultCache(registry);
         try
         {
             cache.AddBackingStore(new SingleFileMessagePackBackingStore(catalogPath, !catalogWritable), CatalogTypes);
-            if (runPath != null) cache.AddBackingStore(new SingleFileMessagePackBackingStore(runPath), RunTypes);
+            if (runPath != null) cache.AddBackingStore(new SingleFileMessagePackBackingStore(runPath, runReadOnly), RunTypes);
             if (playerPath != null) cache.AddBackingStore(new SingleFileMessagePackBackingStore(playerPath), PlayerTypes);
             var seeding = catalogWritable && !cache.AllStoredDocuments.Any(stored =>
                 CatalogTypes.Any(home => home.IsAssignableFrom(stored.Descriptor.DocumentType)));
