@@ -468,6 +468,20 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return _sideActors[sideId];
     }
 
+    /// <summary>
+    /// Returns the catalog <see cref="Faction"/> for <paramref name="sideId"/>.
+    /// Read-by-convention only: callers must not mutate the returned object.
+    /// </summary>
+    public Faction GetSideFaction(int sideId)
+    {
+        if ((uint)sideId >= (uint)_sideCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sideId));
+        }
+
+        return _actorToFaction[_sideActors[sideId]];
+    }
+
     public PlaceKey? GetSideCapital(int sideId)
     {
         if ((uint)sideId >= (uint)_sideCount)
@@ -1618,20 +1632,67 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private void ExecutePostObligationOrder(string commitPrefix, StrategicOrder order, PostObligationOrder post)
     {
-        if (!IsStationLive(post.IssuingPlace))
+        if (!_stationOwners.TryGetValue(post.IssuingPlace, out ActorKey issuingOwner) || issuingOwner != order.Actor)
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                post.IssuingPlace,
+                StationCommandRefusal.InvalidOrder,
+                "Issuing place is unknown or not owned by the order actor."));
             return;
         }
 
-        if (post.EscrowReward > 0L && post.EscrowCell.HasValue)
+        if (!IsStationLive(post.IssuingPlace))
         {
-            long balance = _ledger.GetBalance(post.EscrowCell.Value, order.Actor, SolCurrency);
-            if (balance >= post.EscrowReward)
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                post.IssuingPlace,
+                StationCommandRefusal.UnsupportedTarget,
+                "Issuing station is not live."));
+            return;
+        }
+
+        CellKey placeCell = _placeCells[post.IssuingPlace];
+        if (post.EscrowReward > 0L)
+        {
+            if (!post.EscrowCell.HasValue || post.EscrowCell.Value != placeCell)
             {
-                _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
-                {
-                    new LockEscrowOp(order.Commitment, post.EscrowCell.Value, order.Actor, SolCurrency, post.EscrowReward, "lock-escrow")
-                }));
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    post.IssuingPlace,
+                    StationCommandRefusal.InvalidOrder,
+                    $"EscrowCell '{post.EscrowCell}' does not match issuing place cell '{placeCell}'."));
+                return;
+            }
+
+            long balance = _ledger.GetBalance(post.EscrowCell.Value, order.Actor, SolCurrency);
+            if (balance < post.EscrowReward)
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    post.IssuingPlace,
+                    StationCommandRefusal.InsufficientMaterials,
+                    $"Insufficient Sol balance {balance} for escrow reward {post.EscrowReward}."));
+                return;
+            }
+
+            LedgerCommitResult lockCommit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
+            {
+                new LockEscrowOp(order.Commitment, post.EscrowCell.Value, order.Actor, SolCurrency, post.EscrowReward, "lock-escrow")
+            }));
+            if (!lockCommit.Succeeded)
+            {
+                _lastTickRejections.Add(new OrderExecutionRejection(
+                    order.Id,
+                    order.Payload.Kind,
+                    post.IssuingPlace,
+                    StationCommandRefusal.InvalidOrder,
+                    $"Failed to lock escrow: {lockCommit.FailureReason} ({lockCommit.Detail})."));
+                return;
             }
         }
 
@@ -1655,6 +1716,20 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         if (!_ledger.TryGetEscrow(order.Commitment, out EscrowHold escrow) || escrow == null)
         {
+            bool expectsEscrow = _gate != null
+                ? _gate.TryGetCommitment(order.Commitment, out CommitmentRecord rec) && rec != null && rec.EscrowAmount > 0L
+                : settle.PaidAmount > 0L;
+            if (expectsEscrow || settle.PaidAmount > 0L)
+            {
+                factsOut.Add(CreateOriginRecord(
+                    settle.Place,
+                    now,
+                    order.Actor,
+                    placeCell,
+                    new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "missing-escrow")));
+                return;
+            }
+
             factsOut.Add(CreateOriginRecord(
                 settle.Place,
                 now,

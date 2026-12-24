@@ -264,54 +264,130 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
             throw new ArgumentException($"Expected {sideCount} side brains, got {sideBrains.Count}.", nameof(sideBrains));
         }
 
-        ResetCurrentWorld();
-
-        _fixtureCounter++;
-        _currentRunDir = Directory.CreateDirectory(Path.Combine(_hostScratchDir, $"run-{_fixtureCounter}")).FullName;
-        string runCcPath = Path.Combine(_currentRunDir, "run.cc");
-
-        ulong rootSeed = DeriveRootSeed(fixture);
-        var matchRules = new NjordrMatchRules(_config.MaxTicks, 0.75);
-
-        _world = new AetheriaNjordrWorld(
-            _root,
-            _composedCatalogPath,
-            runCcPath,
+        InitializeForFixtureCore(
             fixture,
-            rootSeed,
-            _authored,
-            _startingHull,
-            matchRules,
-            _gateConfig);
+            (sideId, _, _, _) => sideBrains[sideId] ?? throw new ArgumentException($"Side brain at index {sideId} is null.", nameof(sideBrains)));
+    }
 
-        _gate = _world.CreateInitialGate();
-        _driver = new NjordrTickDriver(_world, _gate, rootSeed, TickMinutes.OneMinute, matchRules);
+    public void InitializeForFixture(
+        MatchFixture fixture,
+        Func<int, Faction, IReadOnlyList<ActorKey>, IReadOnlySet<PlaceKey>, IStrategicBrain> sideBrainFactory)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AetheriaStrategicHost));
+        if (fixture == null) throw new ArgumentNullException(nameof(fixture));
+        if (sideBrainFactory == null) throw new ArgumentNullException(nameof(sideBrainFactory));
 
-        _activeBrains = new IStrategicBrain[sideCount];
-        _forfeited = new bool[sideCount];
-        _actorToSide.Clear();
-        _allOffices.Clear();
-        _officeToSide.Clear();
-        _recordedCommands.Clear();
-        _systemEvents.Clear();
-
-        for (int s = 0; s < sideCount; s++)
+        int sideCount = _config.Roster.SideCount;
+        if (fixture.Sides.Length != sideCount)
         {
-            _activeBrains[s] = sideBrains[s] ?? throw new ArgumentException($"Side brain at index {s} is null.", nameof(sideBrains));
-            ActorKey actor = _world.GetSideActor(s);
-            _actorToSide[actor] = s;
-
-            for (int c = 0; c < _world.ContestedCells.Count; c++)
-            {
-                OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(actor, _world.ContestedCells[c]);
-                _allOffices.Add(office);
-                _officeToSide[office] = s;
-            }
+            throw new ArgumentException($"Fixture side count {fixture.Sides.Length} does not match Roster.SideCount {sideCount}.", nameof(fixture));
         }
 
-        _dominator = null;
-        _simTime = 0.0;
-        _tickCount = 0L;
+        InitializeForFixtureCore(fixture, sideBrainFactory);
+    }
+
+    private void InitializeForFixtureCore(
+        MatchFixture fixture,
+        Func<int, Faction, IReadOnlyList<ActorKey>, IReadOnlySet<PlaceKey>, IStrategicBrain> sideBrainFactory)
+    {
+        int sideCount = _config.Roster.SideCount;
+        ResetCurrentWorld();
+
+        try
+        {
+            _fixtureCounter++;
+            _currentRunDir = Directory.CreateDirectory(Path.Combine(_hostScratchDir, $"run-{_fixtureCounter}")).FullName;
+            string runCcPath = Path.Combine(_currentRunDir, "run.cc");
+
+            ulong rootSeed = DeriveRootSeed(fixture);
+            var matchRules = new NjordrMatchRules(_config.MaxTicks, 0.75);
+
+            _world = new AetheriaNjordrWorld(
+                _root,
+                _composedCatalogPath,
+                runCcPath,
+                fixture,
+                rootSeed,
+                _authored,
+                _startingHull,
+                matchRules,
+                _gateConfig);
+
+            _gate = _world.CreateInitialGate();
+            _driver = new NjordrTickDriver(_world, _gate, rootSeed, TickMinutes.OneMinute, matchRules);
+
+            _activeBrains = new IStrategicBrain[sideCount];
+            _forfeited = new bool[sideCount];
+            _actorToSide.Clear();
+            _allOffices.Clear();
+            _officeToSide.Clear();
+            _recordedCommands.Clear();
+            _systemEvents.Clear();
+
+            var sideActors = new ActorKey[sideCount];
+            for (int s = 0; s < sideCount; s++)
+            {
+                sideActors[s] = _world.GetSideActor(s);
+            }
+
+            for (int s = 0; s < sideCount; s++)
+            {
+                ActorKey actor = sideActors[s];
+                Faction faction = _world.GetSideFaction(s);
+
+                var peerActors = new List<ActorKey>(Math.Max(0, sideCount - 1));
+                for (int other = 0; other < sideCount; other++)
+                {
+                    if (other != s)
+                    {
+                        peerActors.Add(sideActors[other]);
+                    }
+                }
+                peerActors.Sort();
+
+                var protectedSet = new HashSet<PlaceKey>();
+                PlaceKey? capital = _world.GetSideCapital(s);
+                if (capital.HasValue)
+                {
+                    protectedSet.Add(capital.Value);
+                }
+
+                IStrategicBrain brain = sideBrainFactory(
+                    s,
+                    faction,
+                    Array.AsReadOnly(peerActors.ToArray()),
+                    new ReadOnlySet<PlaceKey>(protectedSet));
+                _activeBrains[s] = brain ?? throw new ArgumentException($"Side brain factory returned null at index {s}.", nameof(sideBrainFactory));
+
+                _actorToSide[actor] = s;
+
+                for (int c = 0; c < _world.ContestedCells.Count; c++)
+                {
+                    OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(actor, _world.ContestedCells[c]);
+                    _allOffices.Add(office);
+                    _officeToSide[office] = s;
+                }
+            }
+
+            _dominator = null;
+            _simTime = 0.0;
+            _tickCount = 0L;
+        }
+        catch
+        {
+            ResetCurrentWorld();
+            _activeBrains = Array.Empty<IStrategicBrain>();
+            _forfeited = Array.Empty<bool>();
+            _actorToSide.Clear();
+            _allOffices.Clear();
+            _officeToSide.Clear();
+            _recordedCommands.Clear();
+            _systemEvents.Clear();
+            _dominator = null;
+            _simTime = 0.0;
+            _tickCount = 0L;
+            throw;
+        }
     }
 
     public void Step(double fixedDt, SlotDecisionMeter decisionMeter = null)
