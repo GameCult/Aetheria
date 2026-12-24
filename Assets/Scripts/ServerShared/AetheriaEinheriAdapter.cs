@@ -103,6 +103,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly Func<EinheriZonePressure> _zonePressureProvider;
     private readonly int? _matchSeedOverride;
     private readonly bool _livingZone;
+    private readonly AetheriaNarrativeBinding _narrative;
     private readonly IDisposable _grabSub;
 
     private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
@@ -127,7 +128,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         uint teamId = 0,
         Func<EinheriZonePressure> zonePressureProvider = null,
         int? matchSeedOverride = null,
-        bool livingZone = false)
+        bool livingZone = false,
+        AetheriaNarrativeBinding narrativeBinding = null)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
@@ -135,6 +137,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _zonePressureProvider = zonePressureProvider;
         _matchSeedOverride = matchSeedOverride;
         _livingZone = livingZone;
+        _narrative = narrativeBinding;
 
         if (actorId != 0)
         {
@@ -161,6 +164,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public Ship Ship => _ship;
     public PilotView View => _view;
     public EinheriExecutionFeedback LastFeedback => _lastFeedback;
+    public AetheriaNarrativeBinding Narrative => _narrative;
 
     public EinheriCapabilities Capabilities =>
         EinheriCapabilities.StandardGround |
