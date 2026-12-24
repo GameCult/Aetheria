@@ -75,8 +75,11 @@ public class EntityInstance : MonoBehaviour
         get => _fade > 0.01f;
     }
 
-    private void Awake()
+    private void Awake() => EnsureInitialized();
+
+    private void EnsureInitialized()
     {
+        if (LocalSpace != null) return;
         LocalSpace = new GameObject().transform;
         var meshes = gameObject.GetComponentsInChildren<MeshRenderer>();
         var materials = new List<(Material material, List<(MeshRenderer renderer, int index)> submeshes)>();
@@ -175,6 +178,7 @@ public class EntityInstance : MonoBehaviour
 
     public virtual void SetEntity(ZoneRenderer zoneRenderer, Entity entity)
     {
+        EnsureInitialized();
         gameObject.name = entity.Name;
         LocalSpace.gameObject.name = $"{entity.Name} Sim Space";
         LocalSpace.SetParent(transform.parent);
@@ -466,8 +470,16 @@ public class EntityInstance : MonoBehaviour
     {
         if(_sensor!=null)
             _sensor.OnPingEnd -= OnSensorPingEnd;
-        if (_influenceInstance) Destroy(_influenceInstance.gameObject);
-        Destroy(LocalSpace.gameObject);
+        if (_influenceInstance)
+        {
+            if (Application.isPlaying) Destroy(_influenceInstance.gameObject);
+            else DestroyImmediate(_influenceInstance.gameObject);
+        }
+        if (LocalSpace != null)
+        {
+            if (Application.isPlaying) Destroy(LocalSpace.gameObject);
+            else DestroyImmediate(LocalSpace.gameObject);
+        }
         foreach(var x in _subscriptions)
             x.Dispose();
     }

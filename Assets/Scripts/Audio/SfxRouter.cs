@@ -40,7 +40,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
         }
 
         var go = new GameObject("SfxRouter");
-        DontDestroyOnLoad(go);
+        if (Application.isPlaying) DontDestroyOnLoad(go);
         var router = go.AddComponent<SfxRouter>();
         if (settings != null)
         {

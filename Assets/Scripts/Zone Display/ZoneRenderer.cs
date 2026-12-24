@@ -203,6 +203,7 @@ public class ZoneRenderer : MonoBehaviour
     {
         set
         {
+            EnsureMap();
             _minimapDistance = value;
             foreach (var camera in MinimapCameras)
                 camera.orthographicSize = value;
@@ -210,12 +211,30 @@ public class ZoneRenderer : MonoBehaviour
         }
     }
 
+    private void EnsureMap() =>
+        Map ??= new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
+            AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
+
+    private static Material MutableMaterial(Renderer renderer)
+    {
+        if (Application.isPlaying) return renderer.material;
+        var instance = new Material(renderer.sharedMaterial);
+        renderer.sharedMaterial = instance;
+        return instance;
+    }
+
+    private static void DestroyObj(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying) Destroy(obj);
+        else DestroyImmediate(obj);
+    }
+
     void Awake()
     {
         if (LODHandler != null)
             LODHandler.enabled = false;
-        Map = new MapPresenter(MapAsteroidMaterial, AsteroidSpritesheetWidth,
-            AsteroidSpritesheetHeight, Settings.MinimapAsteroidSize);
+        EnsureMap();
     }
 
     void Start()
@@ -254,6 +273,7 @@ public class ZoneRenderer : MonoBehaviour
 
     public void LoadZone(Zone zone)
     {
+        EnsureMap();
         ClearZone();
         Zone = zone;
         SectorBrushes.localScale = zone.Pack.Radius * 2 * Vector3.one;
@@ -402,7 +422,7 @@ public class ZoneRenderer : MonoBehaviour
             _chunkImpacts.Zone = null;
             _chunkImpacts.ZoneRenderer = null;
         }
-        if (_chunkImpactRoot != null) Destroy(_chunkImpactRoot);
+        if (_chunkImpactRoot != null) DestroyObj(_chunkImpactRoot);
         _chunkBinder = null;
         _chunkImpacts = null;
         _chunkImpactRoot = null;
@@ -437,7 +457,7 @@ public class ZoneRenderer : MonoBehaviour
         _gravityWells = null;
         foreach (var wormhole in WormholeInstances.Values)
         {
-            Destroy(wormhole.gravity);
+            DestroyObj(wormhole.gravity);
             wormhole.icon.GetComponent<Prototype>().ReturnToPool();
         }
         WormholeInstances.Clear();
@@ -447,15 +467,15 @@ public class ZoneRenderer : MonoBehaviour
         _zoneSubscriptions.Clear();
         
         foreach (var instance in _mines.Values)
-            if (instance) Destroy(instance.gameObject);
+            if (instance) DestroyObj(instance.gameObject);
         _mines.Clear();
 
         foreach (var instance in _clouds.Values)
-            if (instance) Destroy(instance.gameObject);
+            if (instance) DestroyObj(instance.gameObject);
         _clouds.Clear();
 
         foreach (var pickup in _floatingItems.Values)
-            if (pickup) Destroy(pickup.gameObject);
+            if (pickup) DestroyObj(pickup.gameObject);
         _floatingItems.Clear();
 
         foreach (var entity in Zone.Entities)
@@ -479,7 +499,7 @@ public class ZoneRenderer : MonoBehaviour
             _beltTransforms.Clear();
             _tourPlanets.Clear();
         }
-        Map.Clear();
+        Map?.Clear();
         Zone = null;
     }
 
@@ -532,9 +552,12 @@ public class ZoneRenderer : MonoBehaviour
             }
         }
 
-        Map.Unregister(entity);
-        Destroy(EntityInstances[entity].gameObject);
-        EntityInstances.Remove(entity);
+        Map?.Unregister(entity);
+        if (EntityInstances.TryGetValue(entity, out var instance))
+        {
+            if (instance != null) DestroyObj(instance.gameObject);
+            EntityInstances.Remove(entity);
+        }
     }
 
     void LoadPlanet(CultRecordKey key, BodyData planetData)
@@ -561,12 +584,12 @@ public class ZoneRenderer : MonoBehaviour
                     sunObject.Light.color = sunData.LightColor.ToColor();
                     sunObject.Light.range = sun.LightRadius;
                     sunObject.FogTint.transform.localScale = sun.LightRadius * Vector3.one;
-                    sunObject.FogTint.material.SetColor("_Color", sunData.FogTintColor.ToColor());
+                    MutableMaterial(sunObject.FogTint).SetColor("_Color", sunData.FogTintColor.ToColor());
                 }
                 else planet = Instantiate(GasGiant, ZoneRoot);
 
                 var gas = (GasGiantObject) planet;
-                gas.Body.material.SetTexture("_ColorRamp", gasGiantData.Colors.ToGradient(!(planetData is SunData)).ToTexture());
+                MutableMaterial(gas.Body).SetTexture("_ColorRamp", gasGiantData.Colors.ToGradient(!(planetData is SunData)).ToTexture());
                 // gasGiantData.AlbedoRotationSpeed.Subscribe(f => gas.SunMaterial.AlbedoRotationSpeed = f);
                 // gasGiantData.FirstOffsetRotationSpeed.Subscribe(f => gas.SunMaterial.FirstOffsetRotationSpeed = f);
                 // gasGiantData.SecondOffsetRotationSpeed.Subscribe(f => gas.SunMaterial.SecondOffsetRotationSpeed = f);

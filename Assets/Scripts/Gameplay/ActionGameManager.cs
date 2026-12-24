@@ -151,6 +151,7 @@ public class ActionGameManager : MonoBehaviour
     public ActionBarSlot ActionBarSlot;
     public Transform EffectManagerParent;
     public ZoneRenderer ZoneRenderer;
+    public MenuShowcaseController Showcase;
     public CinemachineVirtualCamera DockCamera;
     public CinemachineVirtualCamera FollowCamera;
     //public SectorRenderer SectorRenderer;
@@ -247,6 +248,9 @@ public class ActionGameManager : MonoBehaviour
     private float _hitMarkerTime;
     private TacticalCommanderInput _commanderInput;
     private Zone _commanderZone;
+    private bool _gameplayInitialized;
+    private IDisposable _deathFadeSubscription;
+    public bool GameplayInitialized => _gameplayInitialized;
     
     public AetheriaInput Input { get; private set; }
     public EquippedDockingBay DockingBay { get; private set; }
@@ -311,7 +315,7 @@ public class ActionGameManager : MonoBehaviour
 
     // Detaches a live simulation whose run-store records were already discarded, leaving Main Menu cleanly in control
     // if the launch that replaced it later aborts.
-    public void DetachDiscardedSimulation()
+    public void DetachDiscardedSimulation(bool enterShowcase = false)
     {
         _paused = true;
         ClearAprMatchState();
@@ -326,7 +330,7 @@ public class ActionGameManager : MonoBehaviour
             UnbindEntity();
             CurrentEntity = null;
         }
-        else
+        else if (Input != null)
         {
             DisablePlayerInput();
         }
@@ -334,8 +338,14 @@ public class ActionGameManager : MonoBehaviour
         Zone = null;
         CurrentGalaxy = null;
         if (Menu != null) Menu.gameObject.SetActive(false);
+        if (SectorMap != null)
+        {
+            SectorMap.ClearMap();
+            SectorMap.gameObject.SetActive(false);
+        }
         if (UiRoot != null) UiRoot.SetActive(false);
         if (MainMenu != null) MainMenu.gameObject.SetActive(true);
+        if (enterShowcase) EnterShowcase();
     }
 
     private void DiscardSimulation() => DiscardLiveSimulation();
@@ -370,18 +380,67 @@ public class ActionGameManager : MonoBehaviour
 
     private void OnDestroy()
     {
+        _deathFadeSubscription?.Dispose();
+        _deathFadeSubscription = null;
         _aprMatch?.Dispose();
         _aprMatch = null;
     }
 
     private void OnDisable()
     {
+        _deathFadeSubscription?.Dispose();
+        _deathFadeSubscription = null;
         _zoneSfxObserver?.Dispose();
         _zoneSfxObserver = null;
         SfxHooks.UpdateFlight(default);
-        Input.Dispose();
+        Input?.Dispose();
         ConsoleController.ClearCommands();
         EntityInstance.ClearWeaponManagers();
+    }
+
+    private MenuShowcaseController ResolveShowcase() =>
+        Showcase != null ? Showcase : (Showcase = FindFirstObjectByType<MenuShowcaseController>(FindObjectsInactive.Include));
+
+    public void EnterShowcase()
+    {
+        if (RunLive) return;
+        _paused = false;
+        if (UiRoot != null) UiRoot.SetActive(false);
+        if (MainMenu != null) MainMenu.gameObject.SetActive(true);
+        ResolveShowcase()?.EnterShowcase();
+    }
+
+    public void StartPreparedGame(PreparedRun prepared)
+    {
+        if (prepared == null) return;
+        ResolveShowcase()?.ExitShowcase();
+        _deathFadeSubscription?.Dispose();
+        _deathFadeSubscription = null;
+
+        _paused = false;
+        Clock.Rate = 1f;
+        Clock.Reset();
+        ZeroPostProcessWeights();
+        if (Dialog != null) Dialog.LockDialog = false;
+        MainMenu?.ClearLaunching();
+        if (MainMenu != null) MainMenu.gameObject.SetActive(false);
+        if (UiRoot != null) UiRoot.SetActive(true);
+
+        CurrentGalaxy = prepared.Galaxy;
+        ItemManager = prepared.ItemManager;
+        EnsureGameplayInitialized();
+        if (ZoneRenderer != null) ZoneRenderer.ItemManager = ItemManager;
+        if (SectorMap != null) SectorMap.EnsureInitialized(CurrentGalaxy);
+        StartGame(prepared);
+    }
+
+    private void ZeroPostProcessWeights()
+    {
+        if (DeathPost != null) DeathPost.weight = 0f;
+        if (HeatstrokePost != null) HeatstrokePost.weight = 0f;
+        if (HypothermiaPost != null) HypothermiaPost.weight = 0f;
+        if (SevereHeatstrokePost != null) SevereHeatstrokePost.weight = 0f;
+        if (SevereHypothermiaPost != null) SevereHypothermiaPost.weight = 0f;
     }
 
     void Start()
@@ -390,32 +449,191 @@ public class ActionGameManager : MonoBehaviour
         SfxRouter.EnsureInitialized(PlayerSettings.AudioSettings);
         EntityInstance.EffectManagerParent = EffectManagerParent;
         ConsoleController.MessageReceiver = this;
-        
-        // Adopt the pre-built ItemManager from MainMenu's prepared handoff; keep the NoRunSeed fallback when ARPG.unity
-        // opens directly in Editor with no prepared galaxy.
+
+        Input = new AetheriaInput();
+        foreach (var action in PlayerSettings.InputSettings.InputActionMap)
+            foreach (var binding in action.Value)
+                Input.asset[action.Key].ApplyBindingOverride(binding.Key, binding.Value);
+
+        if (InputDisplayLayout != null) InputDisplayLayout.Input = Input.asset;
+        Input.Global.Enable();
+
+        Bind(Input.Global.ZoneMap, context =>
+        {
+            if (!RunLive || CurrentEntity == null) return;
+            ToggleMenuTab(MenuTab.Map);
+            MenuMap.Position = DrawAhead.Position(CurrentEntity, Clock.Lead).xz;
+        });
+
+        Bind(Input.Global.Inventory, context =>
+        {
+            if (!RunLive) return;
+            ToggleMenuTab(MenuTab.Inventory);
+        });
+
+        Bind(Input.Global.GalaxyMap, context =>
+        {
+            if (!RunLive) return;
+            ToggleMenuTab(MenuTab.Galaxy);
+        });
+
+        Bind(Input.Global.Interact, context =>
+        {
+            if (!RunLive) return;
+            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null && EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null) return;
+            if (MainMenu != null && MainMenu.gameObject.activeSelf) return;
+            if (CurrentEntity == null)
+            {
+                SfxHooks.EmitUi(SfxCue.JumpGateInteractFail);
+                Dialog.Clear();
+                Dialog.Title.text = "Can't undock. You dont have a ship!";
+                Dialog.Show();
+                Dialog.MoveToCursor();
+            }
+            else if (CurrentEntity.Parent == null)
+            {
+                foreach (var wormhole in ZoneRenderer.WormholeInstances.Keys)
+                {
+                    if (!(length(wormhole.Position - CurrentEntity.Position.xz) < Settings.GameplaySettings.WormholeExitRadius)) continue;
+                    if (Simulation != null)
+                    {
+                        Dialog.Clear();
+                        Dialog.Title.text = "Leave the simulation and start a run?";
+                        Dialog.Show(onConfirm: LeaveSimulation, onCancel: () => { }, confirmText: "Leave", cancelText: "Stay");
+                        Dialog.MoveToCursor();
+                        return;
+                    }
+                    if (wormhole.Exit)
+                    {
+                        if (!TryWin())
+                        {
+                            SfxHooks.EmitUi(SfxCue.JumpGateLocked);
+                            Dialog.Clear();
+                            Dialog.Title.text = $"The exit gate is sealed. {RunGoal.Boss(Zone)?.Name ?? "Its guardian"} holds it shut.";
+                            Dialog.Show();
+                            Dialog.MoveToCursor();
+                        }
+                        return;
+                    }
+                    EnterWormhole(wormhole);
+                    return;
+                }
+                Dock();
+            }
+            else Undock();
+        });
+
+        Bind(Input.Global.MainMenu, context =>
+        {
+            if (!RunLive) return;
+            if (Menu.gameObject.activeSelf)
+                ToggleMenuTab(Menu.CurrentTab);
+            else
+                ToggleFullscreenMenu(MainMenu.gameObject);
+        });
+
+        Bind(Input.Global.InputScreen, context =>
+        {
+            if (!RunLive) return;
+            ToggleFullscreenMenu(HelpScreen);
+        });
+
+        if (Application.isEditor)
+        {
+            ConsoleController.AddCommand("captureshowcase", args =>
+            {
+                var console = ConsoleController.Instance;
+                var name = args.Length == 1 ? args[0] : "";
+                if (string.IsNullOrWhiteSpace(name) ||
+                    name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    name.Contains("..") || name.Contains("/") || name.Contains("\\"))
+                {
+                    console.AppendLogLine("usage: captureshowcase <name>");
+                    return;
+                }
+                if (!RunLive || CurrentGalaxy == null || Zone == null || (DockedEntity ?? CurrentEntity) == null)
+                {
+                    console.AppendLogLine("captureshowcase: enter a live run first");
+                    return;
+                }
+                var showcaseDir = Path.Combine(GameDataDirectory.FullName, "Showcase");
+                Directory.CreateDirectory(showcaseDir);
+                var targetPath = Path.Combine(showcaseDir, $"{name}.cc");
+                var tempPath = Path.Combine(Path.GetTempPath(), $"aetheria-captureshowcase-{Guid.NewGuid():N}.cc");
+                try
+                {
+                    using (var cache = AetheriaStores.Open(CatalogPath, runPath: tempPath))
+                    {
+                        var (game, zones) = RunSave.Capture(
+                            CultCache, CurrentGalaxy, Zone, DockedEntity ?? CurrentEntity,
+                            _actionBarSlots.Select(s => s.Save()).ToArray(), Credits);
+                        cache.Commit(batch =>
+                        {
+                            foreach (var z in zones)
+                            {
+                                if (z.Contents == null) continue;
+                                foreach (var orbitRef in z.Contents.Orbits)
+                                    if (CultCache.Get(orbitRef) is { } orbitDoc) batch.Upsert(typeof(OrbitData), orbitDoc, orbitRef.Key);
+                                foreach (var bodyRef in z.Contents.Planets)
+                                    if (CultCache.Get(bodyRef) is { } bodyDoc) batch.Upsert(typeof(BodyData), bodyDoc, bodyRef.Key);
+                            }
+                        });
+                        RunSave.Commit(cache, game, zones, ItemManager.Lots);
+                        cache.FlushAsync().GetAwaiter().GetResult();
+                    }
+                    if (File.Exists(targetPath)) File.Delete(targetPath);
+                    File.Move(tempPath, targetPath);
+                    console.AppendLogLine($"Showcase '{name}' written to {targetPath}.");
+                }
+                catch (Exception e)
+                {
+                    console.AppendLogLine($"captureshowcase failed: {e.Message}");
+                }
+                finally
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            });
+        }
+
         var prepared = PendingRun;
         PendingRun = null;
         if (prepared != null)
-        {
-            CurrentGalaxy = prepared.Galaxy;
-            ItemManager = prepared.ItemManager;
-        }
+            StartPreparedGame(prepared);
         else
+            EnterShowcase();
+    }
+
+    public void EnsureGameplayInitialized()
+    {
+        if (_gameplayInitialized) return;
+        _gameplayInitialized = true;
+
+        if (HudSchematics != null) HudSchematics.gameObject.SetActive(true);
+        if (ActionBar != null) ActionBar.gameObject.SetActive(true);
+        if (FollowCamera != null) FollowCamera.gameObject.SetActive(true);
+        if (DockCamera != null) DockCamera.gameObject.SetActive(true);
+        if (ZoneRenderer != null && ZoneRenderer.MinimapCameras != null)
+            foreach (var cam in ZoneRenderer.MinimapCameras)
+                if (cam != null && cam.transform.parent != null)
+                    cam.transform.parent.gameObject.SetActive(true);
+        if (MenuMap != null && MenuMap.MapOverlayCamera != null && MenuMap.MapOverlayCamera.transform.parent != null)
+            MenuMap.MapOverlayCamera.transform.parent.gameObject.SetActive(true);
+        if (SectorMap != null && SectorMap.InfluenceCamera != null)
+            SectorMap.InfluenceCamera.gameObject.SetActive(true);
+        var impactFeedback = FindFirstObjectByType<ImpactFeedback>(FindObjectsInactive.Include);
+        if (impactFeedback != null) impactFeedback.gameObject.SetActive(true);
+
+        if (ItemManager == null)
         {
             ItemManager = new ItemManager(
                 RunStart.NoRunSeed,
                 CultCache, RunSave.Lots(CultCache),
                 Settings.GameplaySettings, Debug.Log, modsRoot: ModsPath);
         }
-        ZoneRenderer.ItemManager = ItemManager;
+        if (ZoneRenderer != null) ZoneRenderer.ItemManager = ItemManager;
 
         #region Input Handling
-
-        Input = new AetheriaInput();
-        foreach (var action in PlayerSettings.InputSettings.InputActionMap) foreach (var binding in action.Value) Input.asset[action.Key].ApplyBindingOverride(binding.Key, binding.Value);
-
-        InputDisplayLayout.Input = Input.asset;
-        Input.Global.Enable();
 
         // The latch is the game's own, so it can disagree with the keyboard's Caps Lock light: show it.
         Bind(Input.Player.ToggleFaceAim, context => _helm.Toggle());
@@ -498,73 +716,6 @@ public class ActionGameManager : MonoBehaviour
             () => (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) ||
                   (HudSchematics?.Host?.WantsPointer ?? false));
 
-        Bind(Input.Global.ZoneMap, context =>
-        {
-            ToggleMenuTab(MenuTab.Map);
-                MenuMap.Position = DrawAhead.Position(CurrentEntity, Clock.Lead).xz;
-        });
-
-        Bind(Input.Global.Inventory, context => ToggleMenuTab(MenuTab.Inventory));
-
-        Bind(Input.Global.GalaxyMap, context => ToggleMenuTab(MenuTab.Galaxy));
-
-        Bind(Input.Global.Interact, context =>
-        {
-            if (EventSystem.current.currentSelectedGameObject != null && EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null) return;
-            if (MainMenu.gameObject.activeSelf) return;
-            if (CurrentEntity == null)
-            {
-                SfxHooks.EmitUi(SfxCue.JumpGateInteractFail);
-                Dialog.Clear();
-                Dialog.Title.text = "Can't undock. You dont have a ship!";
-                Dialog.Show();
-                Dialog.MoveToCursor();
-            }
-            else if (CurrentEntity.Parent == null)
-            {
-                foreach (var wormhole in ZoneRenderer.WormholeInstances.Keys)
-                {
-                    if (!(length(wormhole.Position - CurrentEntity.Position.xz) < Settings.GameplaySettings.WormholeExitRadius)) continue;
-                    if (Simulation != null)
-                    {
-                        // The simulation's wormhole is its exit (ruling ifl-wormhole-exit-standin).
-                        Dialog.Clear();
-                        Dialog.Title.text = "Leave the simulation and start a run?";
-                        Dialog.Show(onConfirm: LeaveSimulation, onCancel: () => { }, confirmText: "Leave", cancelText: "Stay");
-                        Dialog.MoveToCursor();
-                        return;
-                    }
-                    if (wormhole.Exit)
-                    {
-                        // The exit gate leads nowhere: TryWin consults RunGoal and ends the run when the gate is open.
-                        if (!TryWin())
-                        {
-                            SfxHooks.EmitUi(SfxCue.JumpGateLocked);
-                            Dialog.Clear();
-                            Dialog.Title.text = $"The exit gate is sealed. {RunGoal.Boss(Zone)?.Name ?? "Its guardian"} holds it shut.";
-                            Dialog.Show();
-                            Dialog.MoveToCursor();
-                        }
-                        return;
-                    }
-                    EnterWormhole(wormhole);
-                    return;
-                }
-                Dock();
-            }
-            else Undock();
-        });
-
-        Bind(Input.Global.MainMenu, context =>
-        {
-            if(Menu.gameObject.activeSelf)
-                ToggleMenuTab(Menu.CurrentTab);
-            else
-                ToggleFullscreenMenu(MainMenu.gameObject);
-        });
-        
-        Bind(Input.Global.InputScreen, context => ToggleFullscreenMenu(HelpScreen));
-
         Bind(Input.Player.HideUI, context =>
         {
             _uiHidden = !_uiHidden;
@@ -635,10 +786,8 @@ public class ActionGameManager : MonoBehaviour
 
             slot.PointerEnterTrigger.OnPointerEnterAsObservable().Subscribe(_ =>
             {
-                //Debug.Log($"Pointer entered action bar slot {controlPath}");
                 RegisterDragTarget(dragAction =>
                 {
-                    //Debug.Log("Registering binding!");
                     switch (dragAction)
                     {
                         case EquippedItemDragObject equippedItemDragAction:
@@ -660,7 +809,6 @@ public class ActionGameManager : MonoBehaviour
             });
             slot.PointerExitTrigger.OnPointerExitAsObservable().Subscribe(_ =>
             {
-                //Debug.Log($"Pointer exited action bar slot {controlPath}");
                 UnregisterDragTarget();
             });
             return slot;
@@ -672,8 +820,6 @@ public class ActionGameManager : MonoBehaviour
         #endregion
 
         #endregion
-        
-        StartGame(prepared);
         
         ConsoleController.AddCommand("revealzones",
             _ =>
@@ -1782,9 +1928,14 @@ public class ActionGameManager : MonoBehaviour
     }
 
     // The one way a run ends, won or lost: the run is cleared and the main menu returns.
-    private void EndRun()
+    public void EndRun() => EndRun(enterShowcase: true);
+
+    private void EndRun(bool enterShowcase)
     {
         if (IsLaunching) return;
+        _paused = false;
+        Clock.Rate = 1f;
+        Clock.Reset();
         ClearAprMatchState();
         _commanderInput?.Clear();
         _commanderZone = null;
@@ -1793,12 +1944,22 @@ public class ActionGameManager : MonoBehaviour
         SfxHooks.UpdateFlight(default);
         UnbindEntity();
         CurrentEntity = null;
-        Menu.gameObject.SetActive(false);
+        DockedEntity = null;
+        if (Menu != null) Menu.gameObject.SetActive(false);
+        if (SectorMap != null)
+        {
+            SectorMap.ClearMap();
+            SectorMap.gameObject.SetActive(false);
+        }
+        if (UiRoot != null) UiRoot.SetActive(false);
+        ZeroPostProcessWeights();
+        Zone = null;
+        ZoneRenderer?.ClearZone();
         CurrentGalaxy = null;
         if (Simulation != null) DiscardSimulation();
         else RunSave.Clear(CultCache);
-        MainMenu.gameObject.SetActive(true);
         SavePlayerSettings();
+        if (enterShowcase) EnterShowcase();
     }
 
     // The one way a run is won: RunGoal decides whether the exit is open (read before EndRun clears the galaxy), the
@@ -1815,38 +1976,42 @@ public class ActionGameManager : MonoBehaviour
         return true;
     }
 
-    private void Die(CauseOfDeath cause)
+    public void Die(CauseOfDeath cause)
     {
+        _deathFadeSubscription?.Dispose();
+        _deathFadeSubscription = null;
         var deathTime = Time.time;
         SfxHooks.EmitAlert(SfxCue.RunDefeat);
-        EndRun();
-        Observable.EveryUpdate()
+        EndRun(enterShowcase: false);
+        if (DeathPostTransitionTime <= 0f)
+        {
+            ZeroPostProcessWeights();
+            EnterShowcase();
+            return;
+        }
+        _deathFadeSubscription = Observable.EveryUpdate()
             .TakeWhile(_ => Time.time - deathTime < DeathPostTransitionTime)
             .Subscribe(_ =>
                 {
                     var t = (Time.time - deathTime) / DeathPostTransitionTime;
-                    if(cause==CauseOfDeath.Heatstroke)
+                    if (cause == CauseOfDeath.Heatstroke)
                     {
-                        HeatstrokePost.weight = 1 - t;
-                        SevereHeatstrokePost.weight = 1 - t;
+                        if (HeatstrokePost != null) HeatstrokePost.weight = 1 - t;
+                        if (SevereHeatstrokePost != null) SevereHeatstrokePost.weight = 1 - t;
                     }
                     else if (cause == CauseOfDeath.Hypothermia)
                     {
-                        HypothermiaPost.weight = 1 - t;
-                        SevereHypothermiaPost.weight = 1 - t;
+                        if (HypothermiaPost != null) HypothermiaPost.weight = 1 - t;
+                        if (SevereHypothermiaPost != null) SevereHypothermiaPost.weight = 1 - t;
                     }
-                    DeathPost.weight = t;
+                    if (DeathPost != null) DeathPost.weight = t;
                 },
                 () =>
                 {
-                    HeatstrokePost.weight = 0;
-                    SevereHeatstrokePost.weight = 0;
-                    HypothermiaPost.weight = 0;
-                    SevereHypothermiaPost.weight = 0;
-                    DeathPost.weight = 1;
-                    // EndRun() already cleared the run and surfaced MainMenu; death returns to MainMenu rather than launching IFL (ruling cut-t5-demo-terminus-in-modes).
-                })
-            .AddTo(this);
+                    _deathFadeSubscription = null;
+                    ZeroPostProcessWeights();
+                    EnterShowcase();
+                });
     }
 
     // public void ToggleEditMode()
@@ -1915,6 +2080,7 @@ public class ActionGameManager : MonoBehaviour
 
     void Update()
     {
+        if (!_gameplayInitialized || !RunLive) return;
         if (Flying)
         {
             _tactical.Tick(Time.unscaledDeltaTime);
@@ -1938,7 +2104,6 @@ public class ActionGameManager : MonoBehaviour
         }
         var blend = TacticalBlend();
         ShowTactical(blend);
-        if (!RunLive) return;
         var paused = _paused || IsLaunching;
         if (paused) _commanderInput.CancelDrag();
         if (!paused)
@@ -2114,6 +2279,7 @@ public class ActionGameManager : MonoBehaviour
 
     private void LateUpdate()
     {
+        if (!_gameplayInitialized || !RunLive) return;
         // The schematic camera is the game camera's pose and lens, seeing only the map's layer.
         var output = ZoneRenderer.MainCamera;
         _schematicCamera.fieldOfView = output.fieldOfView;

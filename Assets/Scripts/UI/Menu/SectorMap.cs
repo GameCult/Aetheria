@@ -52,6 +52,9 @@ public class SectorMap : MonoBehaviour
 
     private Dictionary<GalaxyZone, SectorZoneUI> _zoneInstances = new Dictionary<GalaxyZone, SectorZoneUI>();
     private Queue<IEnumerable<GalaxyZone>> _queuedZoneReveals = new Queue<IEnumerable<GalaxyZone>>();
+    private readonly List<GameObject> _spawnedLinks = new List<GameObject>();
+    private readonly List<GameObject> _spawnedLegends = new List<GameObject>();
+    private Galaxy _initializedGalaxy;
 
     public void MarkPlayerLocation(GalaxyZone zone)
     {
@@ -128,6 +131,8 @@ public class SectorMap : MonoBehaviour
                           _revealedLinks.Contains((adjacentZone, zone))))
                     {
                         var link = LinkPrototype.Instantiate<Transform>();
+                        _spawnedLinks.Add(link.gameObject);
+                        _revealedLinks.Add((zone, adjacentZone));
                         var critical = isOnCriticalPath && (ActionGameManager.CurrentGalaxy.ExitPath?.Contains(adjacentZone) ?? false);
                         linksToReveal.Add((zone.Position, adjacentZone.Position, link, critical));
                         if (zone.Owner != null && zone.Owner == adjacentZone.Owner)
@@ -266,22 +271,50 @@ public class SectorMap : MonoBehaviour
         StartReveal(linkDuration, iconDuration);
     }
 
-    public void Start()
+    public void Start() => EnsureInitialized(ActionGameManager.CurrentGalaxy);
+
+    private static Material MutableMaterial(Renderer renderer)
     {
-        if (ActionGameManager.CurrentGalaxy == null)
+        if (Application.isPlaying) return renderer.material;
+        var instance = new Material(renderer.sharedMaterial);
+        renderer.sharedMaterial = instance;
+        return instance;
+    }
+
+    private static void DestroyObj(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying) Destroy(obj);
+        else DestroyImmediate(obj);
+    }
+
+    public void EnsureInitialized(Galaxy galaxy)
+    {
+        if (galaxy == null)
         {
             gameObject.SetActive(false);
             return;
         }
-        foreach (var mega in ActionGameManager.CurrentGalaxy.Factions)
+        if (ReferenceEquals(_initializedGalaxy, galaxy))
+        {
+            gameObject.SetActive(true);
+            return;
+        }
+        ClearMap();
+        _initializedGalaxy = galaxy;
+        gameObject.SetActive(true);
+        if (InfluenceCamera != null) InfluenceCamera.gameObject.SetActive(true);
+
+        foreach (var mega in galaxy.Factions)
         {
             var influenceTexture = new RenderTexture(1024, 1024, 0, RenderTextureFormat.RHalf);
             var influenceRenderer = InfluenceRendererPrototype.Instantiate<MeshRenderer>();
-            
-            influenceRenderer.material.mainTexture = influenceTexture;
-            influenceRenderer.material.SetColor("_Color1", mega.PrimaryColor.ToColor());
-            influenceRenderer.material.SetColor("_Color2", mega.SecondaryColor.ToColor());
-            influenceRenderer.material.SetFloat("_FillTilt", Random.value * PI);
+
+            var influenceMaterial = MutableMaterial(influenceRenderer);
+            influenceMaterial.mainTexture = influenceTexture;
+            influenceMaterial.SetColor("_Color1", mega.PrimaryColor.ToColor());
+            influenceMaterial.SetColor("_Color2", mega.SecondaryColor.ToColor());
+            influenceMaterial.SetFloat("_FillTilt", Random.value * PI);
             
             var primary = Instantiate(ZonePrimaryMaterial);
             primary.SetColor("_Color", (mega.PrimaryColor * MegaPrimaryBoost).ToColor());
@@ -298,16 +331,52 @@ public class SectorMap : MonoBehaviour
             legendElement.Primary.color = mega.PrimaryColor.ToColor();
             legendElement.Secondary.color = mega.SecondaryColor.ToColor();
             legendElement.Label.text = mega.ShortName;
+            _spawnedLegends.Add(legendElement.gameObject);
         }
 
-        SectorRenderer.material.SetFloat("CloudAmplitude", ActionGameManager.CurrentGalaxy.Background.CloudAmplitude);
-        SectorRenderer.material.SetFloat("CloudExponent", ActionGameManager.CurrentGalaxy.Background.CloudExponent);
-        SectorRenderer.material.SetFloat("NoisePosition", ActionGameManager.CurrentGalaxy.Background.NoisePosition);
-        SectorRenderer.material.SetFloat("NoiseAmplitude", ActionGameManager.CurrentGalaxy.Background.NoiseAmplitude);
-        SectorRenderer.material.SetFloat("NoiseOffset", ActionGameManager.CurrentGalaxy.Background.NoiseOffset);
-        SectorRenderer.material.SetFloat("NoiseGain", ActionGameManager.CurrentGalaxy.Background.NoiseGain);
-        SectorRenderer.material.SetFloat("NoiseLacunarity", ActionGameManager.CurrentGalaxy.Background.NoiseLacunarity);
-        SectorRenderer.material.SetFloat("NoiseFrequency", ActionGameManager.CurrentGalaxy.Background.NoiseFrequency);
+        var sectorMat = MutableMaterial(SectorRenderer);
+        sectorMat.SetFloat("CloudAmplitude", galaxy.Background.CloudAmplitude);
+        sectorMat.SetFloat("CloudExponent", galaxy.Background.CloudExponent);
+        sectorMat.SetFloat("NoisePosition", galaxy.Background.NoisePosition);
+        sectorMat.SetFloat("NoiseAmplitude", galaxy.Background.NoiseAmplitude);
+        sectorMat.SetFloat("NoiseOffset", galaxy.Background.NoiseOffset);
+        sectorMat.SetFloat("NoiseGain", galaxy.Background.NoiseGain);
+        sectorMat.SetFloat("NoiseLacunarity", galaxy.Background.NoiseLacunarity);
+        sectorMat.SetFloat("NoiseFrequency", galaxy.Background.NoiseFrequency);
+    }
+
+    private void OnDestroy() => ClearMap();
+
+    public void ClearMap()
+    {
+        StopAllCoroutines();
+        _queuedZoneReveals.Clear();
+        _revealedZones.Clear();
+        _revealedLinks.Clear();
+        _currentPlayerLocation = null;
+
+        foreach (var zoneUi in _zoneInstances.Values)
+            if (zoneUi != null) DestroyObj(zoneUi.gameObject);
+        _zoneInstances.Clear();
+
+        foreach (var linkGo in _spawnedLinks)
+            if (linkGo != null) DestroyObj(linkGo);
+        _spawnedLinks.Clear();
+
+        foreach (var legendGo in _spawnedLegends)
+            if (legendGo != null) DestroyObj(legendGo);
+        _spawnedLegends.Clear();
+
+        foreach (var entry in _factionMaterials.Values)
+        {
+            if (entry.influenceRenderer != null) DestroyObj(entry.influenceRenderer.gameObject);
+            if (entry.influence != null) { entry.influence.Release(); DestroyObj(entry.influence); }
+            if (entry.primaryMaterial != null) DestroyObj(entry.primaryMaterial);
+            if (entry.secondaryMaterial != null) DestroyObj(entry.secondaryMaterial);
+            if (entry.linkMaterial != null) DestroyObj(entry.linkMaterial);
+        }
+        _factionMaterials.Clear();
+        _initializedGalaxy = null;
     }
 
     private void RenderInfluence()
@@ -332,7 +401,7 @@ public class SectorMap : MonoBehaviour
                         else influence = -10;
                     }
 
-                    instance.Influence.material.SetFloat("_Depth", influence);
+                    MutableMaterial(instance.Influence).SetFloat("_Depth", influence);
                 }
             }
 

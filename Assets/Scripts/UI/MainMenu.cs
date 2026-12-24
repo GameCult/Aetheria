@@ -17,6 +17,7 @@ using static CultMath.math;
 public class MainMenu : MonoBehaviour
 {
     public VolumeCloudRenderer CloudRenderer;
+    public MenuShowcaseController ShowcaseController;
     public GameSettings Settings;
     public ConfirmationDialog Dialog;
     public Prototype PanelPrototype;
@@ -40,6 +41,13 @@ public class MainMenu : MonoBehaviour
 
     private void Awake() => EnsureInitialized();
 
+    private MenuShowcaseController ResolveShowcase() =>
+        ShowcaseController != null
+            ? ShowcaseController
+            : ActionGameManager.Instance != null ? ActionGameManager.Instance.Showcase : null;
+
+    public void ClearLaunching() => Launching = false;
+
     void OnEnable()
     {
         if (_started && !Launching)
@@ -48,6 +56,8 @@ public class MainMenu : MonoBehaviour
 
     private void OnDisable()
     {
+        if (!ActionGameManager.RunLive)
+            ResolveShowcase()?.EndWipe();
     }
 
     private void EnsureInitialized()
@@ -114,6 +124,8 @@ public class MainMenu : MonoBehaviour
     public void Fade(bool fromRight, MenuDioramaMode? targetMode = null)
     {
         EnsureInitialized();
+        if (targetMode.HasValue && !ActionGameManager.RunLive)
+            ResolveShowcase()?.RequestMode(targetMode.Value, fromRight, FadeTime, FadePositionExponent);
         _currentMenu.group.interactable = false;
         _nextMenu.group.interactable = true;
         _nextMenu.panel.gameObject.SetActive(true);
@@ -126,6 +138,10 @@ public class MainMenu : MonoBehaviour
 
     public void SetDioramaMode(MenuDioramaMode mode, bool fromRight)
     {
+        if (ActionGameManager.RunLive) return;
+        var showcase = ResolveShowcase();
+        if (showcase != null && showcase.ActiveMode != mode)
+            showcase.RequestMode(mode, fromRight, FadeTime, FadePositionExponent);
     }
 
     public void ShowHome(bool fromRight)
@@ -414,6 +430,8 @@ public class MainMenu : MonoBehaviour
     {
         Launching = false;
         if (Dialog != null) Dialog.LockDialog = false;
+        if (ActionGameManager.Instance != null && !ActionGameManager.RunLive)
+            ActionGameManager.Instance.EnterShowcase();
         ShowHome(false);
         showRefusal?.Invoke();
     }
@@ -511,8 +529,7 @@ public class MainMenu : MonoBehaviour
             }
 
             setState("Done!");
-            ActionGameManager.CurrentGalaxy = galaxy;
-            ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
+            var preparedRun = new ActionGameManager.PreparedRun
             {
                 Galaxy = galaxy,
                 ItemManager = itemManager,
@@ -520,7 +537,16 @@ public class MainMenu : MonoBehaviour
                 Simulation = simulation,
                 Scenario = scenario
             };
-            SceneManager.LoadScene("ARPG");
+            if (ActionGameManager.Instance != null)
+            {
+                ActionGameManager.Instance.StartPreparedGame(preparedRun);
+            }
+            else
+            {
+                ActionGameManager.CurrentGalaxy = galaxy;
+                ActionGameManager.PendingRun = preparedRun;
+                SceneManager.LoadScene("ARPG");
+            }
             handedOff = true;
         }
         finally
@@ -591,14 +617,22 @@ public class MainMenu : MonoBehaviour
             }
 
             setState("Done!");
-            ActionGameManager.CurrentGalaxy = galaxy;
-            ActionGameManager.PendingRun = new ActionGameManager.PreparedRun
+            var preparedRun = new ActionGameManager.PreparedRun
             {
                 Galaxy = galaxy,
                 ItemManager = itemManager,
                 Saved = saved
             };
-            SceneManager.LoadScene("ARPG");
+            if (ActionGameManager.Instance != null)
+            {
+                ActionGameManager.Instance.StartPreparedGame(preparedRun);
+            }
+            else
+            {
+                ActionGameManager.CurrentGalaxy = galaxy;
+                ActionGameManager.PendingRun = preparedRun;
+                SceneManager.LoadScene("ARPG");
+            }
             handedOff = true;
         }
         finally
@@ -757,7 +791,8 @@ public class MainMenu : MonoBehaviour
             i =>
             {
                 ActionGameManager.PlayerSettings.GraphicsSettings.NebulaQuality = (Quality)i;
-                CloudRenderer.quality = ActionGameManager.PlayerSettings.GraphicsSettings.NebulaQuality;
+                if (CloudRenderer != null)
+                    CloudRenderer.quality = ActionGameManager.PlayerSettings.GraphicsSettings.NebulaQuality;
             },
             Enum.GetNames(typeof(Quality)));
         _nextMenu.panel.AddField("Screen Shake",
