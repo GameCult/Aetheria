@@ -27,6 +27,20 @@ public class FacilityRun
 // goods its recipes make.
 public enum Stall { None, Inputs, Room, Unrunnable, Barren }
 
+public readonly struct ProductionOrigin
+{
+    public CultRecordRef<Faction> Faction { get; }
+    public int StationLot { get; }
+    public int FacilityLot { get; }
+
+    public ProductionOrigin(CultRecordRef<Faction> faction, int stationLot, int facilityLot)
+    {
+        Faction = faction;
+        StationLot = stationLot;
+        FacilityLot = facilityLot;
+    }
+}
+
 // Where a facility's goods are: its host's bays on screen or off (EntityHold), or a ledger in a test. Each write is whole or nothing.
 public interface IProductionHold
 {
@@ -39,15 +53,30 @@ public interface IProductionHold
     float Deposit(CultRecordKey design);
 }
 
+// A production hold capable of minting and storing lot-tracked outputs (compounds, equippables, consumables) and returning
+// consumed input lots by slot. Simple-only test doubles implement IProductionHold only.
+public interface IGradedProductionHold : IProductionHold
+{
+    ItemManager ItemManager { get; }
+    ProductionOrigin OriginOf(int facilityLot);
+    bool CanPutOutput(CultRecordKey design, int count);
+    bool TryTakeGraded(IReadOnlyList<(string role, CultRecordKey design, int units)> slots,
+        out List<(string role, CultRecordKey design, int lot, int units)> consumed);
+    bool TryPutLot(CultRecordKey design, int count, int lot);
+}
+
 // The one rule for a facility cycle: which recipe starts, which units it takes, how far it has run, what it stores. On screen its
 // caller is Facility, with one zone step (an ore rig works the rocks instead, ruling auto-mining-is-off-screen-only); off screen
 // the strategic tick calls it with a longer span. It reads no random, no clock and no crew.
 public static class Production
 {
-    // A recipe a facility can run: it makes a simple commodity, raw or processed. A raw recipe takes from the ground (IProductionHold.Deposit);
-    // a graded output needs a lot, which no cycle mints.
-    public static bool Runs(CultCache catalog, RecipeData recipe) =>
-        catalog.Get(recipe.Output) is SimpleCommodityData;
+    // A recipe a facility can run: simple commodities (raw or processed) and crafted items other than Station and Turret hulls.
+    public static bool Runs(CultCache catalog, RecipeData recipe)
+    {
+        var output = catalog.Get(recipe.Output);
+        return output is SimpleCommodityData ||
+               (output is CraftedItemData && !(output is HullData hull && (hull.HullType == HullType.Station || hull.HullType == HullType.Turret)));
+    }
 
     // The recipe a run names as the catalog holds it now, or null when the catalog no longer has it or no longer runs it here.
     public static RecipeData Live(CultCache catalog, CultRecordRef<RecipeData> recipe)
@@ -73,18 +102,32 @@ public static class Production
     // greedily across Recipes.Fillers order. Null when the hold is short of any.
     public static IReadOnlyList<(CultRecordKey design, int units)> Take(CultCache catalog, RecipeData recipe, IProductionHold hold)
     {
+        var slots = TakeSlots(catalog, recipe, hold);
+        if (slots == null) return null;
         var need = new List<(CultRecordKey design, int units)>();
-        void Add(CultRecordKey design, int units)
+        foreach (var (_, design, units) in slots)
         {
             var at = need.FindIndex(entry => entry.design.Equals(design));
             if (at < 0) need.Add((design, units));
             else need[at] = (design, need[at].units + units);
         }
-        int Needed(CultRecordKey design) => need.Where(entry => entry.design.Equals(design)).Sum(entry => entry.units);
+        return need;
+    }
 
-        foreach (var input in recipe.Inputs) Add(input.Commodity.Key, input.Count);
-        foreach (var upkeep in recipe.Upkeep) Add(upkeep.Commodity.Key, upkeep.Count);
-        if (need.Any(entry => hold.Held(entry.design) < entry.units)) return null;
+    private static List<(string role, CultRecordKey design, int units)> TakeSlots(CultCache catalog, RecipeData recipe, IProductionHold hold)
+    {
+        var slots = new List<(string role, CultRecordKey design, int units)>();
+        void Add(string role, CultRecordKey design, int units)
+        {
+            var at = slots.FindIndex(entry => entry.role == role && entry.design.Equals(design));
+            if (at < 0) slots.Add((role, design, units));
+            else slots[at] = (role, design, slots[at].units + units);
+        }
+        int Needed(CultRecordKey design) => slots.Where(entry => entry.design.Equals(design)).Sum(entry => entry.units);
+
+        foreach (var input in recipe.Inputs) Add(null, input.Commodity.Key, input.Count);
+        foreach (var upkeep in recipe.Upkeep) Add(null, upkeep.Commodity.Key, upkeep.Count);
+        if (slots.Any(entry => hold.Held(entry.design) < entry.units)) return null;
 
         foreach (var role in Recipes.RoleInputsOf(catalog, recipe))
         {
@@ -93,13 +136,13 @@ public static class Production
             {
                 var units = Math.Min(left, hold.Held(filler) - Needed(filler));
                 if (units < 1) continue;
-                Add(filler, units);
+                Add(role.Name, filler, units);
                 left -= units;
                 if (left == 0) break;
             }
             if (left > 0) return null;
         }
-        return need;
+        return slots;
     }
 
     // Which raw recipe a facility works next, the one owner of that choice on screen and off: an index into runList by a stable pick
@@ -118,7 +161,7 @@ public static class Production
     // A raw recipe takes from the ground: it starts only where the hold's Deposit of its good is positive. A list of raw recipes starts
     // at Pick, and a list whose ground holds none reads Barren and writes nothing.
     public static (FacilityRun run, Stall stall) Advance(CultCache catalog, IReadOnlyList<RecipeData> runList, FacilityRun run,
-        double seconds, IProductionHold hold)
+        double seconds, IProductionHold hold, int facilityLot = 0)
     {
         // A run whose recipe the catalog no longer has, or no longer runs here (a save outliving a catalog edit), is dropped: its
         // progress is gone and the inputs it took stay consumed, as they are taken whole at cycle start and the recipe that named
@@ -143,23 +186,85 @@ public static class Production
                 }
                 RecipeData start = null;
                 var skippedForRoom = false;
+                var sawUnrunnable = false;
+                int[] startedInputLots = null;
+                List<RoleFill> startedRoleFills = null;
+                float startedAssemblyQuality = 0f;
                 for (var step = 1; step <= runList.Count && start == null; step++)
                 {
                     // The list may be older than the catalog: a candidate starts only as the catalog now holds it and runs it, so a
                     // started run is always one the next pass of this loop resolves, and a pass over the whole list ends the loop.
                     var candidate = Live(catalog, new CultRecordRef<RecipeData>(RecipeData.KeyOf(runList[(cursor + step + runList.Count) % runList.Count].Output.Key)));
                     if (candidate == null) continue;
+                    var isGraded = catalog.Get(candidate.Output) is CraftedItemData;
+                    if (isGraded && (!(hold is IGradedProductionHold) || facilityLot <= 0)) { sawUnrunnable = true; continue; }
                     if (Recipes.IsRaw(catalog, candidate) && !(hold.Deposit(candidate.Output.Key) > 0f)) continue;
-                    var units = Take(catalog, candidate, hold);
-                    if (units == null) continue;
-                    if (hold.Room(candidate.Output.Key) < candidate.OutputCount) { skippedForRoom = true; continue; }
-                    if (hold.TryTake(units)) start = candidate;
+                    var slots = TakeSlots(catalog, candidate, hold);
+                    if (slots == null) continue;
+                    var output = candidate.Output.Key;
+                    var count = candidate.OutputCount;
+                    var hasRoom = hold is IGradedProductionHold gradedCheck ? gradedCheck.CanPutOutput(output, count) : hold.Room(output) >= count;
+                    if (!hasRoom) { skippedForRoom = true; continue; }
+                    if (isGraded)
+                    {
+                        var gradedHold = (IGradedProductionHold) hold;
+                        if (!gradedHold.TryTakeGraded(slots, out var consumed)) continue;
+                        var facilityQuality = gradedHold.ItemManager.Lots[facilityLot].EffectiveQuality();
+                        var assemblyQuality = facilityQuality;
+                        foreach (var (role, _, lot, _) in consumed)
+                            if (role == null && lot > 0)
+                                assemblyQuality = Math.Min(assemblyQuality, gradedHold.ItemManager.Lots[lot].EffectiveQuality());
+                        startedInputLots = consumed.Where(entry => entry.lot > 0).Select(entry => entry.lot).Distinct().ToArray();
+                        startedRoleFills = new List<RoleFill>();
+                        foreach (var roleInput in Recipes.RoleInputsOf(catalog, candidate))
+                        {
+                            var minQuality = float.MaxValue;
+                            var minLot = 0;
+                            foreach (var (role, _, lot, _) in consumed)
+                            {
+                                if (role != roleInput.Name || lot <= 0) continue;
+                                var q = gradedHold.ItemManager.Lots[lot].EffectiveQuality();
+                                if (q < minQuality) { minQuality = q; minLot = lot; }
+                            }
+                            startedRoleFills.Add(new RoleFill
+                            {
+                                Role = roleInput.Name,
+                                Quality = minLot > 0 ? minQuality : facilityQuality,
+                                InputLot = minLot
+                            });
+                        }
+                        startedAssemblyQuality = assemblyQuality;
+                        start = candidate;
+                    }
+                    else
+                    {
+                        var units = new List<(CultRecordKey design, int units)>();
+                        foreach (var (_, design, countUnits) in slots)
+                        {
+                            var at = units.FindIndex(entry => entry.design.Equals(design));
+                            if (at < 0) units.Add((design, countUnits));
+                            else units[at] = (design, units[at].units + countUnits);
+                        }
+                        if (hold.TryTake(units)) start = candidate;
+                    }
                 }
-                if (start == null) return (run, skippedForRoom ? Stall.Room : Stall.Inputs);
-                run = new FacilityRun { Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)), Progress = 0, Cycles = ++cycles };
+                if (start == null) return (run, skippedForRoom ? Stall.Room : sawUnrunnable ? Stall.Unrunnable : Stall.Inputs);
+                run = new FacilityRun
+                {
+                    Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)),
+                    Progress = 0,
+                    Cycles = ++cycles,
+                    InputLots = startedInputLots,
+                    RoleFills = startedRoleFills,
+                    AssemblyQuality = startedAssemblyQuality
+                };
             }
 
             var recipe = Live(catalog, run.Recipe);
+            var isGradedRun = catalog.Get(recipe.Output) is CraftedItemData;
+            if (isGradedRun && (!(hold is IGradedProductionHold) || facilityLot <= 0))
+                return (run, Stall.Unrunnable);
+
             var progress = run.Progress;
             if (progress < recipe.Cycle)
             {
@@ -167,9 +272,54 @@ public static class Production
                 progress += spent;
                 seconds -= spent;
             }
-            if (progress < recipe.Cycle) return (new FacilityRun { Recipe = run.Recipe, Progress = progress, Cycles = cycles }, Stall.None);
-            if (!hold.TryPut(recipe.Output.Key, recipe.OutputCount))
+            if (progress < recipe.Cycle)
+                return (new FacilityRun
+                {
+                    Recipe = run.Recipe,
+                    Progress = progress,
+                    Cycles = cycles,
+                    InputLots = run.InputLots,
+                    RoleFills = run.RoleFills,
+                    AssemblyQuality = run.AssemblyQuality
+                }, Stall.None);
+
+            if (isGradedRun)
+            {
+                var gradedHold = (IGradedProductionHold) hold;
+                var origin = gradedHold.OriginOf(facilityLot);
+                var mark = gradedHold.ItemManager.Mark();
+                var lot = new Lot
+                {
+                    Design = recipe.Output,
+                    Origin = new Produced
+                    {
+                        Faction = origin.Faction,
+                        Station = origin.StationLot,
+                        Facility = origin.FacilityLot,
+                        Inputs = run.InputLots ?? Array.Empty<int>()
+                    },
+                    Quality = run.AssemblyQuality > 0f ? run.AssemblyQuality : gradedHold.ItemManager.Lots[facilityLot].EffectiveQuality(),
+                    Roles = run.RoleFills?.Select(f => new RoleFill { Role = f.Role, Quality = f.Quality, InputLot = f.InputLot }).ToList() ?? new List<RoleFill>()
+                };
+                var mintedLot = gradedHold.ItemManager.Lots.Add(lot);
+                if (!gradedHold.TryPutLot(recipe.Output.Key, recipe.OutputCount, mintedLot))
+                {
+                    gradedHold.ItemManager.Rewind(mark);
+                    return (new FacilityRun
+                    {
+                        Recipe = run.Recipe,
+                        Progress = recipe.Cycle,
+                        Cycles = cycles,
+                        InputLots = run.InputLots,
+                        RoleFills = run.RoleFills,
+                        AssemblyQuality = run.AssemblyQuality
+                    }, Stall.Room);
+                }
+            }
+            else if (!hold.TryPut(recipe.Output.Key, recipe.OutputCount))
+            {
                 return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room);
+            }
             run = new FacilityRun { Recipe = run.Recipe, Progress = 0, Cycles = cycles };
             if (seconds <= 0) return (run, Stall.None);
         }
@@ -185,11 +335,16 @@ public static class Production
 
 // An entity's bays as a production hold. Takes go bay by bay in cell order, so a take never depends on how the stacks came to
 // lie; a take or a put that cannot finish puts everything back.
-public sealed class EntityHold : IProductionHold
+public sealed class EntityHold : IGradedProductionHold
 {
     private readonly Entity _entity;
 
     public EntityHold(Entity entity) => _entity = entity;
+
+    public ItemManager ItemManager => _entity.ItemManager;
+
+    public ProductionOrigin OriginOf(int facilityLot) =>
+        new ProductionOrigin(_entity.Faction != null ? _entity.ItemManager.ItemData.RefOf(_entity.Faction) : default, _entity.Hull?.Lot ?? 0, facilityLot);
 
     // The entity's cargo revision: moves on every change to the bays' contents and on every bay seated or removed, never repeats.
     public long Revision => _entity.CargoRevision;
@@ -224,6 +379,85 @@ public sealed class EntityHold : IProductionHold
             return false;
         }
         return true;
+    }
+
+    public bool TryTakeGraded(IReadOnlyList<(string role, CultRecordKey design, int units)> slots,
+        out List<(string role, CultRecordKey design, int lot, int units)> consumed)
+    {
+        consumed = new List<(string role, CultRecordKey design, int lot, int units)>();
+        var taken = new List<(EquippedCargoBay bay, ItemInstance part, int2 origin)>();
+        foreach (var (role, design, count) in slots)
+        {
+            var left = count;
+            foreach (var bay in _entity.CargoBays)
+            {
+                var stacks = new List<ItemInstance>();
+                foreach (var cell in bay.Data.InteriorShape.Coordinates)
+                {
+                    var held = bay.Occupancy[cell.x, cell.y];
+                    if (held is ICommodityStack && held.Data.Key.Equals(design) && !stacks.Contains(held)) stacks.Add(held);
+                }
+                foreach (var stack in stacks)
+                {
+                    if (left == 0) break;
+                    var origin = bay.Cargo[stack];
+                    var part = bay.Remove(stack, Math.Min(left, ((ICommodityStack) stack).Quantity));
+                    taken.Add((bay, part, origin));
+                    var lot = part is CompoundCommodity compound ? compound.Lot : 0;
+                    var qty = ((ICommodityStack) part).Quantity;
+                    consumed.Add((role, design, lot, qty));
+                    left -= qty;
+                }
+            }
+            if (left == 0) continue;
+            for (var at = taken.Count - 1; at >= 0; at--) taken[at].bay.TryStore(taken[at].part, taken[at].origin);
+            consumed = null;
+            return false;
+        }
+        return true;
+    }
+
+    public bool CanPutOutput(CultRecordKey design, int count)
+    {
+        if (count <= 0) return true;
+        if (Room(design) < count) return false;
+        var catalog = _entity.ItemManager.ItemData;
+        if (StationWants.IsCommodityOutput(catalog, design)) return true;
+        var itemData = catalog.Get<ItemData>(design);
+        if (itemData?.Shape == null) return false;
+        var remaining = count;
+        foreach (var bay in StationWants.OutputBays(_entity, design))
+        {
+            var interior = bay.Data.InteriorShape;
+            var occupied = new bool[interior.Width, interior.Height];
+            foreach (var coord in interior.Coordinates)
+                occupied[coord.x, coord.y] = bay.Occupancy[coord.x, coord.y] != null;
+            while (remaining > 0)
+            {
+                var placed = false;
+                foreach (var cargoCoord in interior.Coordinates)
+                {
+                    var fits = true;
+                    foreach (var p in itemData.Shape.Coordinates)
+                    {
+                        var c = cargoCoord + p;
+                        if (!interior[c] || occupied[c.x, c.y]) { fits = false; break; }
+                    }
+                    if (!fits) continue;
+                    foreach (var p in itemData.Shape.Coordinates)
+                    {
+                        var c = cargoCoord + p;
+                        occupied[c.x, c.y] = true;
+                    }
+                    remaining--;
+                    placed = true;
+                    break;
+                }
+                if (!placed) break;
+            }
+            if (remaining == 0) return true;
+        }
+        return false;
     }
 
     // The units the output bays may still take of the design (StationWants.Room, the one decision of room).
@@ -261,6 +495,79 @@ public sealed class EntityHold : IProductionHold
             }
             stored += chunk;
             left -= chunk;
+        }
+        return true;
+    }
+
+    public bool TryPutLot(CultRecordKey design, int count, int lot)
+    {
+        if (count <= 0) return true;
+        var catalog = _entity.ItemManager.ItemData;
+        var bays = StationWants.OutputBays(_entity, design).ToArray();
+        if (StationWants.IsCommodityOutput(catalog, design))
+        {
+            var data = catalog.Get<CompoundCommodityData>(design);
+            if (data == null) return false;
+            var maxStack = Math.Max(1, data.MaxStack);
+            var added = new List<(EquippedCargoBay bay, CompoundCommodity stack, int qty)>();
+            var left = count;
+            foreach (var bay in bays)
+            {
+                if (left == 0) break;
+                foreach (var held in bay.Cargo.Keys.OfType<CompoundCommodity>().Where(c => c.Data.Key.Equals(design) && c.Lot == lot).ToArray())
+                {
+                    if (left == 0) break;
+                    var free = maxStack - held.Quantity;
+                    if (free <= 0) continue;
+                    var chunk = Math.Min(left, free);
+                    var part = new CompoundCommodity { Data = new CultRecordRef<ItemData>(design), Lot = lot, Quantity = chunk };
+                    if (bay.TryStore(part, bay.Cargo[held]))
+                    {
+                        added.Add((bay, held, chunk));
+                        left -= chunk;
+                    }
+                }
+            }
+            while (left > 0)
+            {
+                var chunk = Math.Min(left, maxStack);
+                var part = new CompoundCommodity { Data = new CultRecordRef<ItemData>(design), Lot = lot, Quantity = chunk };
+                var stored = false;
+                foreach (var bay in bays)
+                {
+                    foreach (var coord in bay.Data.InteriorShape.Coordinates)
+                    {
+                        if (!bay.ItemFits(part, coord)) continue;
+                        if (bay.TryStore(part, coord))
+                        {
+                            added.Add((bay, part, chunk));
+                            left -= chunk;
+                            stored = true;
+                            break;
+                        }
+                    }
+                    if (stored) break;
+                }
+                if (!stored)
+                {
+                    for (var i = added.Count - 1; i >= 0; i--) added[i].bay.Remove(added[i].stack, added[i].qty);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        var placed = new List<(EquippedCargoBay bay, CraftedItemInstance instance)>();
+        for (var i = 0; i < count; i++)
+        {
+            var instance = _entity.ItemManager.CreateInstance(lot);
+            var storedBay = bays.FirstOrDefault(bay => bay.TryStore(instance));
+            if (storedBay == null)
+            {
+                for (var r = placed.Count - 1; r >= 0; r--) placed[r].bay.Remove(placed[r].instance);
+                return false;
+            }
+            placed.Add((storedBay, instance));
         }
         return true;
     }

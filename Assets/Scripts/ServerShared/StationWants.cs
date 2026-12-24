@@ -58,34 +58,56 @@ public static class StationWants
         if (ordered.Contains(good)) yield return (RoleBays(station, BayRole.Products).ToArray(), Room(station, good));
     }
 
+    public static bool IsCommodityOutput(CultCache catalog, CultRecordKey good)
+    {
+        var item = catalog.Get<ItemData>(good);
+        return item is SimpleCommodityData || item is CompoundCommodityData;
+    }
+
+    private static ItemInstance ProbeStack(CultCache catalog, CultRecordKey good) =>
+        catalog.Get<ItemData>(good) is CompoundCommodityData
+            ? new CompoundCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 }
+            : new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 };
+
     // Of the goods, those the station would take a unit of now: it wants the good (Landing), has room for it and a bay with a place for a
     // unit. What a station wants is derived from its gear on every read, so this asks once for all the goods: a hauler asks on every call.
     public static HashSet<CultRecordKey> Takable(Entity station, IEnumerable<CultRecordKey> goods)
     {
+        var catalog = station.ItemManager.ItemData;
         var drawn = Drawn(station);
         var shares = Shares(station);
         var ordered = Ordered(station).ToHashSet();
         return goods.Where(good => LandingOf(station, drawn, shares, ordered, good).Any(landing => landing.Room > 0
-            && landing.Bays.Any(bay => bay.TryFindSpace(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 })))).ToHashSet();
+            && landing.Bays.Any(bay => bay.TryFindSpace(ProbeStack(catalog, good))))).ToHashSet();
     }
 
     public static IEnumerable<EquippedCargoBay> Bays(Entity station, CultRecordKey good) => Landing(station, good).SelectMany(landing => landing.Bays);
 
-    // The bays a facility's output may land in: the product bays, none else. The one owner of where a facility output lands.
-    public static IEnumerable<EquippedCargoBay> OutputBays(Entity station, CultRecordKey good) => RoleBays(station, BayRole.Products);
+    // The bays a facility's output may land in: Products for commodities, Stock for non-commodity crafted items. The one owner of where a facility output lands.
+    public static IEnumerable<EquippedCargoBay> OutputBays(Entity station, CultRecordKey good) =>
+        RoleBays(station, IsCommodityOutput(station.ItemManager.ItemData, good) ? BayRole.Products : BayRole.Stock);
 
-    // The units of a good the station may hold in its product bays: their cells divided evenly among the distinct goods that land there,
-    // the outputs of its recipe facilities and the goods of its haul orders, each share worth that many full stacks of the good. Null (no
-    // bound) when no recipe facility makes anything (a depot holds what its orders name); 0 when it makes goods and has no product bay.
+    // The units of a good the station may hold in its output bays: Products cells partitioned evenly across commodity Makes + Ordered
+    // (each share worth that many stacks); Stock cells partitioned evenly across non-commodity crafted Makes divided by footprint.
+    // Null (no bound) when no recipe facility makes a good in that partition; 0 when it makes goods there and has no matching bay.
     // Derived on every call, stored nowhere.
     public static int? Allocation(Entity station, CultRecordKey good)
     {
+        var catalog = station.ItemManager.ItemData;
         var outputs = Makes(station);
-        if (outputs.Count == 0) return null;
-        var slots = outputs.Concat(Ordered(station)).Distinct().Count();
-        var cells = RoleBays(station, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
-        var stack = station.ItemManager.ItemData.Get<SimpleCommodityData>(good)?.MaxStack ?? 0;
-        return cells / slots * stack;
+        if (IsCommodityOutput(catalog, good))
+        {
+            var commodityOutputs = outputs.Where(output => IsCommodityOutput(catalog, output)).ToArray();
+            if (commodityOutputs.Length == 0) return null;
+            var slots = commodityOutputs.Concat(Ordered(station)).Distinct().Count();
+            var cells = RoleBays(station, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+            return cells / slots * Stack(catalog, good);
+        }
+        var stockOutputs = outputs.Where(output => !IsCommodityOutput(catalog, output)).ToArray();
+        if (stockOutputs.Length == 0) return null;
+        var stockCells = RoleBays(station, BayRole.Stock).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
+        var footprint = Math.Max(1, catalog.Get<ItemData>(good)?.Shape?.Coordinates.Length ?? 1);
+        return stockCells / stockOutputs.Length / footprint;
     }
 
     // The units of a good that may still be stored in the product bays: its share less what they hold, int.MaxValue with no bound.
@@ -183,7 +205,8 @@ public static class StationWants
         var made = new Dictionary<CultRecordKey, double>();
         foreach (var run in FacilityRuns(station))
             foreach (var recipe in run)
-                made[recipe.Output.Key] = (made.TryGetValue(recipe.Output.Key, out var count) ? count : 0) + recipe.OutputCount;
+                if (IsCommodityOutput(catalog, recipe.Output.Key))
+                    made[recipe.Output.Key] = (made.TryGetValue(recipe.Output.Key, out var count) ? count : 0) + recipe.OutputCount;
         return made.Sum(good => Math.Max(1, (int) Math.Ceiling(ProductCycles * good.Value / Stack(catalog, good.Key) - 1e-9)));
     }
 

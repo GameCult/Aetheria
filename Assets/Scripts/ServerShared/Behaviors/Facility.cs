@@ -174,7 +174,7 @@ public class Facility : Behavior
         // stale, so it is rebuilt from the catalog before that step.
         if (!idle && Production.Live(ItemManager.ItemData, Item.EquippableItem.Run.Recipe) == null)
             SetRunList();
-        var (run, stall) = Production.Advance(ItemManager.ItemData, list, Item.EquippableItem.Run, seconds, _hold);
+        var (run, stall) = Production.Advance(ItemManager.ItemData, list, Item.EquippableItem.Run, seconds, _hold, Item.EquippableItem.Lot);
         Item.EquippableItem.Run = run;
         Stall = stall;
         if (idle && stall == Stall.Inputs) _failedAt = _hold.Revision;
