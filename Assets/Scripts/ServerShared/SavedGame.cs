@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Aetheria.Aetherlight;
 using GameCult.Caching;
 using MessagePack;
 using CultMath;
@@ -278,11 +279,16 @@ public static class RunSave
     // The stored ledger, or a fresh empty one when the run has minted nothing yet.
     public static ProvenanceLedger Lots(CultCache cache) => cache.GetGlobal<ProvenanceLedger>() ?? new ProvenanceLedger();
 
+    // The stored narrative run state, or null when no narrative state has been committed yet.
+    public static AetherlightRunState Narrative(CultCache cache) => cache.GetGlobal<AetherlightRunState>();
+
     // The only writer of SavedGame and SavedZone: one Commit to the run store. Zone i lands at savedzone-{i}, stable
     // because a run's zone array is fixed at generation, and every stored SavedZone outside that set is removed. The
     // run store's single-file commit writes its whole view, so orbits and bodies staged by zone generation land too.
     // The ledger lands too, pruned to what the committed zones' entities still reach; the live ledger is untouched.
-    public static void Commit(CultCache cache, SavedGame game, IReadOnlyList<SavedZone> zones, ProvenanceLedger lots)
+    // When narrative is null, any existing stored AetherlightRunState is preserved untouched (full game save wiring lands in AL7c).
+    public static void Commit(CultCache cache, SavedGame game, IReadOnlyList<SavedZone> zones, ProvenanceLedger lots,
+        AetherlightRunState narrative = null)
     {
         var keys = zones.Select((_, i) => new CultRecordKey($"savedzone-{i}")).ToArray();
         var kept = new HashSet<CultRecordKey>(keys);
@@ -312,6 +318,7 @@ public static class RunSave
             for (var i = 0; i < keys.Length; i++) batch.Upsert(typeof(SavedZone), zones[i], keys[i]);
             batch.Upsert(game);
             batch.Upsert(lots.Reachable(roots));
+            if (narrative != null) batch.Upsert(narrative);
             foreach (var key in stale) batch.Remove(key);
         });
     }
