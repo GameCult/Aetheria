@@ -846,7 +846,7 @@ public static class LivingZoneSandboxBuilder
         if (!cargoBay.TryStore(sleeperScattergun))
             throw new InvalidOperationException("Failed to store sleeper Charged Scattergun in neutral hauler CargoBay.");
 
-        // Lightly armor hauler so a single LMG destroys it within a reasonable Hamr combat window before reaching station dock.
+        // Lightly armor hauler for Hamr combat pacing (2.3s vs 71.8s single-side starter-LMG TTK on Djinni).
         ScaleShipArmor(hauler, factor: 0.05f, hullDurabilityCap: 20f);
 
         var orderId = "sandbox-freight-route";
@@ -973,8 +973,6 @@ public static class LivingZoneSandboxBuilder
             var empty = ship.UnoccupiedSpace;
             if (!design.Shape.FitsWithin(empty, out var rot, out var pos)) continue;
             var item = (EquippableItem)itemManager.CreateInstance(itemManager.CreateLot(ProductOf(cache, design), quality));
-            // Tractor Beam in Aetheria.cc has Data.Durability == 0f, which leaves !IsDestroyed false on tick 1.
-            if (item.Durability < 0.01f) item.Durability = 1f;
             item.Rotation = rot;
             if (ship.TryEquip(item, pos))
                 return;

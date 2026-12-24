@@ -400,7 +400,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                         var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
                         var stationHandle = RecordStationContactHandle(station, contactId);
                         var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
-                        var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
+                        // Unscanned living-zone stations must not leak docking-bay presence or route-target metadata via valueScore.
+                        const float valueScore = 1.0f;
 
                         _targets[stationHandle] = TargetEntry.ForStation(station, contactId);
                         _contacts.Add(new EinheriContact(
@@ -913,27 +914,30 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.InteractObjective, intent.TargetHandle);
 
         var station = entry.Station;
-        var snap = SnapshotOfEntry(entry);
-        var worldEffects = snap.HasArchetype ? AetheriaSmartObjects.Ontology.GetWorldEffects(snap) : SmartObjectWorldEffects.None;
-
-        if (intent.Affordance.IsValid)
+        if (!_livingZone)
         {
-            var reason = EinheriFailureReason.InvalidTarget;
-            if (!snap.HasArchetype || !AetheriaSmartObjects.Ontology.CanExecute(snap, intent.Affordance, Capabilities, default, out reason))
+            var snap = SnapshotOfEntry(entry);
+            var worldEffects = snap.HasArchetype ? AetheriaSmartObjects.Ontology.GetWorldEffects(snap) : SmartObjectWorldEffects.None;
+
+            if (intent.Affordance.IsValid)
             {
-                if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
-                    return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+                var reason = EinheriFailureReason.InvalidTarget;
+                if (!snap.HasArchetype || !AetheriaSmartObjects.Ontology.CanExecute(snap, intent.Affordance, Capabilities, default, out reason))
+                {
+                    if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+                        return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
 
-                return EinheriExecutionFeedback.Blocked(
-                    TacticalIntentKind.InteractObjective,
-                    intent.TargetHandle,
-                    failureReason: reason,
-                    isTerminal: true);
+                    return EinheriExecutionFeedback.Blocked(
+                        TacticalIntentKind.InteractObjective,
+                        intent.TargetHandle,
+                        failureReason: reason,
+                        isTerminal: true);
+                }
             }
-        }
-        else if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
-        {
-            return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+            else if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+            {
+                return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+            }
         }
 
         ReleaseAllWeapons();

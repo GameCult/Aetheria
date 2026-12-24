@@ -72,7 +72,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     private long _tickCount;
     private EinheriExecutionFeedback? _terminalFeedback;
     private bool _actorDestroyedEmitted;
-    private bool _isPaused;
+    private bool _isPaused = true;
     private bool _stateDirty = true;
     private bool _windowRanTicks;
     private string _lastActionResult = "ready";
@@ -163,8 +163,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
         if (op.Reset)
         {
-            AddEvent("dev_op:reset");
             InitializeSandbox();
+            AddEvent("dev_op:reset");
             return;
         }
 
@@ -234,7 +234,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             destination.AddRange(_pendingEvents);
             _pendingEvents.Clear();
         }
-        if (_stateDirty)
+        if (_stateDirty && _isPaused)
         {
             _stateDirty = false;
             destination.Add("living_zone_state:" + BuildLivingZoneStateJson());
@@ -627,8 +627,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         for (int i = 0; i < _player.Equipment.Count; i++)
         {
             var eq = _player.Equipment[i];
-            if (eq?.EquippableItem != null)
-                GetOrAssignItemId(eq.EquippableItem);
+            if (eq == null || ReferenceEquals(eq, _player.EquippedHull) || eq.EquippableItem == null) continue;
+            GetOrAssignItemId(eq.EquippableItem);
         }
 
         for (int b = 0; b < _player.CargoBays.Count; b++)
@@ -698,7 +698,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             for (int i = 0; i < _player.Equipment.Count; i++)
             {
                 var eq = _player.Equipment[i];
-                if (eq?.EquippableItem != null && ReferenceEquals(eq.EquippableItem, obj))
+                if (eq != null && !ReferenceEquals(eq, _player.EquippedHull) && eq.EquippableItem != null && ReferenceEquals(eq.EquippableItem, obj))
                 {
                     equippedItem = eq;
                     return true;
@@ -734,7 +734,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             for (int i = 0; i < _player.Equipment.Count; i++)
             {
                 var eq = _player.Equipment[i];
-                if (eq?.EquippableItem == null) continue;
+                if (eq == null || ReferenceEquals(eq, _player.EquippedHull) || eq.EquippableItem == null) continue;
                 var eqItem = eq.EquippableItem;
                 var data = _itemManager.GetData(eqItem);
                 var lotTag = _view.OwnLotTag(_player, eqItem);
@@ -767,7 +767,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                     var data = _itemManager.GetData(item);
                     var crafted = item as CraftedItemInstance;
                     var lotTag = crafted != null ? _view.OwnLotTag(_player, crafted) : "";
-                    var qBand = crafted != null
+                    var qBand = crafted != null && crafted.Lot > 0
                         ? QualityBand.From(_itemManager, _itemManager.GetLot(crafted).EffectiveQuality())
                         : default;
                     var roleBands = crafted != null ? ReadOwnRoleBands(crafted) : Array.Empty<object>();

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -229,7 +230,7 @@ public sealed class HamrUltimateWeaponLoopTests : IClassFixture<ArenaAssetsFixtu
             {
                 using var holdDoc = RunSessionCommand(host, session, step++, IntentCmd("Hold", 1.0));
                 bool scanDone = HasEventPrefix(holdDoc, $"scan_completed:{handleId}");
-                lzState = ExtractSingleLivingZoneState(holdDoc, maxExpectedSnapshots: scanDone ? 2 : 1);
+                lzState = ExtractSingleLivingZoneState(holdDoc, maxExpectedSnapshots: 1);
                 if (scanDone)
                 {
                     completed = true;
@@ -529,26 +530,73 @@ public sealed class HamrUltimateWeaponLoopTests : IClassFixture<ArenaAssetsFixtu
 
         using var dir = new TempSessionDir();
         using var host = new AetheriaLivingZoneHamrHost(_assets, seed: 42);
-        var session = CreateHeadlessSession(host, dir.Path);
 
-        // 1. Verify unscanned stations emit zero Facility sub-contacts, SmartObjectSnapshot.Empty, and healthRatio == 1f (even with DockingBays.Count == 0).
-        var station = host.Zone.Entities.OfType<OrbitalEntity>().First(e => e.Kind.IsSet());
-        station.DockingBays.Clear();
+        // 1. Verify unscanned stations emit zero Facility sub-contacts, SmartObjectSnapshot.Empty, healthRatio == 1f,
+        // neutral value_score (1.0f), and identical InteractObjective behavior even when DockingBays.Count == 0.
+        var stations = host.Zone.Entities.OfType<OrbitalEntity>().Where(e => e.Kind.IsSet()).ToList();
+        Assert.True(stations.Count >= 2);
+        var baylessStation = stations[0];
+        var withBayStation = stations.First(s => !ReferenceEquals(s, baylessStation) && s.DockingBays.Count > 0);
+        baylessStation.DockingBays.Clear();
+
+        var session = CreateHeadlessSession(host, dir.Path);
+        using (var probeState0 = ReadPureAsciiJson(Path.Combine(dir.Path, "state_0000.json")))
+        {
+            var probeLz0 = ExtractSingleLivingZoneState(probeState0, maxExpectedSnapshots: 1);
+            foreach (var eq in probeLz0.GetProperty("equipped").EnumerateArray())
+                Assert.NotEqual("Hull", eq.GetProperty("hardpoint_type").GetString());
+
+            var obsSummaryContacts = probeState0.RootElement.GetProperty("observation_summary").GetProperty("contacts");
+            int objectiveCount = 0;
+            foreach (var c in obsSummaryContacts.EnumerateArray())
+            {
+                if (string.Equals(c.GetProperty("kind").GetString(), "objective", StringComparison.Ordinal))
+                {
+                    objectiveCount++;
+                    Assert.Equal(1f, c.GetProperty("value_score").GetSingle());
+                    Assert.Equal(1f, c.GetProperty("health_ratio").GetSingle());
+                }
+            }
+            Assert.True(objectiveCount >= 2);
+        }
+
         var probeAdapter = new AetheriaEinheriAdapter(host.Player, new PilotView(host.Player), livingZone: true);
         var probeObs = probeAdapter.Observe();
-        bool sawStationObjective = false;
+        bool sawBayless = false;
+        bool sawWithBay = false;
+        Assert.True(probeAdapter.TryGetHandle(baylessStation, out ulong baylessHandle));
+        Assert.True(probeAdapter.TryGetHandle(withBayStation, out ulong withBayHandle));
         for (int i = 0; i < probeObs.Contacts.Length; i++)
         {
             ref readonly var c = ref probeObs.Contacts[i];
             if (c.Kind == EinheriContactKind.Objective)
             {
-                sawStationObjective = true;
                 Assert.False(c.SmartObject.HasArchetype);
                 Assert.Equal(1f, c.HealthRatio);
+                Assert.Equal(1f, c.ValueScore);
                 Assert.Equal((ushort)0, c.SmartObject.ArchetypeId);
+                if (c.HandleId == baylessHandle) sawBayless = true;
+                if (c.HandleId == withBayHandle) sawWithBay = true;
             }
         }
-        Assert.True(sawStationObjective);
+        Assert.True(sawBayless);
+        Assert.True(sawWithBay);
+
+        var dockAffordance = AetheriaSmartObjects.DockStation.ToHandle();
+        var baylessInteractFb = probeAdapter.Execute(TacticalIntent.InteractObjective(
+            baylessHandle,
+            new Vector3(baylessStation.Position.x, baylessStation.LayerHeight, baylessStation.Position.z),
+            affordance: dockAffordance));
+        var withBayInteractFb = probeAdapter.Execute(TacticalIntent.InteractObjective(
+            withBayHandle,
+            new Vector3(withBayStation.Position.x, withBayStation.LayerHeight, withBayStation.Position.z),
+            affordance: dockAffordance));
+        Assert.Equal(EinheriIntentStatus.InProgress, baylessInteractFb.Status);
+        Assert.Equal(EinheriFailureReason.None, baylessInteractFb.FailureReason);
+        Assert.False(baylessInteractFb.IsTerminal);
+        Assert.Equal(withBayInteractFb.Status, baylessInteractFb.Status);
+        Assert.Equal(withBayInteractFb.FailureReason, baylessInteractFb.FailureReason);
+        Assert.Equal(withBayInteractFb.IsTerminal, baylessInteractFb.IsTerminal);
         probeAdapter.Dispose();
 
         // Re-create clean host for protocol checks.
@@ -693,6 +741,23 @@ public sealed class HamrUltimateWeaponLoopTests : IClassFixture<ArenaAssetsFixtu
             lzState = ExtractSingleLivingZoneState(sellGear);
             string res = lzState.GetProperty("last_action_result").GetString() ?? "";
             Assert.True(res == "sell_item:ok" || res == "sell_item:no_room", res);
+        }
+
+        // 6. CustomOp with duration_s > 0 emits exactly 1 snapshot; dev_op:reset emits its event and resets cleanly.
+        using (var timedCustomOpDoc = RunSessionCommand(cleanHost, cleanSession, step++, CustomOpCmd(new { op = "observe" }, durationS: 0.1)))
+        {
+            ExtractSingleLivingZoneState(timedCustomOpDoc, maxExpectedSnapshots: 1);
+        }
+
+        string resetCmd = JsonSerializer.Serialize(new
+        {
+            duration_s = 0.0,
+            dev_ops = new object[] { new { reset = true } }
+        });
+        using (var resetDoc = RunSessionCommand(cleanHost, cleanSession, step++, resetCmd))
+        {
+            Assert.True(HasEventPrefix(resetDoc, "dev_op:reset"));
+            ExtractSingleLivingZoneState(resetDoc, maxExpectedSnapshots: 1);
         }
 
         Assert.Equal(expectedOntologyDigest, AetheriaSmartObjects.Ontology.ComputeCanonicalDigest());
