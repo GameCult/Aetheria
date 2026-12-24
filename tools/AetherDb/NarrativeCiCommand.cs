@@ -13,7 +13,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
+using CultMath;
+using GameCult.Caching;
 using GameCult.Njordr;
 using GameCult.Valhalla;
 using Al = Aetheria.Aetherlight;
@@ -319,6 +322,293 @@ public sealed class NarrativeCiReport
     }
 }
 
+public sealed class NarrativeSoakOptions
+{
+    public static readonly int[] DefaultSeeds = { 1 };
+    public const int DefaultTicks = 48;
+    public const int DefaultReloadAt = 24;
+    public const string DefaultFormat = "text";
+
+    public IReadOnlyList<int> Seeds { get; }
+    public int Ticks { get; }
+    public string Format { get; }
+    public int ReloadAt { get; }
+
+    public NarrativeSoakOptions(
+        IReadOnlyList<int> seeds = null,
+        int ticks = DefaultTicks,
+        string format = DefaultFormat,
+        int reloadAt = DefaultReloadAt)
+    {
+        IReadOnlyList<int> srcSeeds = seeds ?? DefaultSeeds;
+        if (srcSeeds.Count == 0)
+        {
+            throw new ArgumentException("At least one seed is required.", nameof(seeds));
+        }
+
+        if (ticks < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ticks), ticks, "Ticks must be >= 1.");
+        }
+
+        if (reloadAt < 0 || reloadAt >= ticks)
+        {
+            throw new ArgumentOutOfRangeException(nameof(reloadAt), reloadAt, $"ReloadAt must be in 0..{ticks - 1}.");
+        }
+
+        if (!string.Equals(format, "text", StringComparison.Ordinal) &&
+            !string.Equals(format, "json", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Format must be 'text' or 'json'.", nameof(format));
+        }
+
+        var copy = new int[srcSeeds.Count];
+        for (int i = 0; i < srcSeeds.Count; i++)
+        {
+            copy[i] = srcSeeds[i];
+        }
+
+        Seeds = copy;
+        Ticks = ticks;
+        Format = format;
+        ReloadAt = reloadAt;
+    }
+}
+
+public sealed class NarrativeSoakSeedSummary
+{
+    [JsonPropertyName("seed")]
+    public int Seed { get; }
+
+    [JsonPropertyName("ticks")]
+    public int Ticks { get; }
+
+    [JsonPropertyName("reload_at")]
+    public int ReloadAt { get; }
+
+    [JsonPropertyName("journal_replay_parity_ok")]
+    public bool JournalReplayParityOk { get; }
+
+    [JsonPropertyName("processed_commits")]
+    public long ProcessedCommits { get; }
+
+    [JsonPropertyName("completed_threads")]
+    public int CompletedThreads { get; }
+
+    [JsonPropertyName("woven_beats")]
+    public int WovenBeats { get; }
+
+    [JsonPropertyName("epistemic_violations")]
+    public int EpistemicViolations { get; }
+
+    [JsonPropertyName("rebuild_drift_count")]
+    public int RebuildDriftCount { get; }
+
+    [JsonPropertyName("live_partials")]
+    public int LivePartials { get; }
+
+    [JsonPropertyName("evicted_partials")]
+    public long EvictedPartials { get; }
+
+    [JsonPropertyName("expired_partials")]
+    public long ExpiredPartials { get; }
+
+    [JsonPropertyName("evicted_threads")]
+    public long EvictedThreads { get; }
+
+    [JsonPropertyName("njordr_rejections")]
+    public int NjordrRejections { get; }
+
+    [JsonPropertyName("conservation_ok")]
+    public bool ConservationOk { get; }
+
+    [JsonPropertyName("nan_count")]
+    public int NanCount { get; }
+
+    [JsonPropertyName("max_per_source_pressure")]
+    public uint MaxPerSourcePressure { get; }
+
+    [JsonPropertyName("fallback_token_leaks")]
+    public int FallbackTokenLeaks { get; }
+
+    [JsonPropertyName("bystander_leaks")]
+    public int BystanderLeaks { get; }
+
+    [JsonPropertyName("peaceful_scan_leverage_count")]
+    public int PeacefulScanLeverageCount { get; }
+
+    [JsonPropertyName("pattern_counts")]
+    public IReadOnlyDictionary<string, uint> PatternCounts { get; }
+
+    [JsonPropertyName("pattern_sources")]
+    public IReadOnlyDictionary<string, string> PatternSources { get; }
+
+    public NarrativeSoakSeedSummary(
+        int seed,
+        int ticks,
+        int reloadAt,
+        bool journalReplayParityOk,
+        long processedCommits,
+        int completedThreads,
+        int wovenBeats,
+        int epistemicViolations,
+        int rebuildDriftCount,
+        int livePartials,
+        long evictedPartials,
+        long expiredPartials,
+        long evictedThreads,
+        int njordrRejections,
+        bool conservationOk,
+        int nanCount,
+        uint maxPerSourcePressure,
+        int fallbackTokenLeaks,
+        int bystanderLeaks,
+        int peacefulScanLeverageCount,
+        IReadOnlyDictionary<string, uint> patternCounts,
+        IReadOnlyDictionary<string, string> patternSources)
+    {
+        Seed = seed;
+        Ticks = ticks;
+        ReloadAt = reloadAt;
+        JournalReplayParityOk = journalReplayParityOk;
+        ProcessedCommits = processedCommits;
+        CompletedThreads = completedThreads;
+        WovenBeats = wovenBeats;
+        EpistemicViolations = epistemicViolations;
+        RebuildDriftCount = rebuildDriftCount;
+        LivePartials = livePartials;
+        EvictedPartials = evictedPartials;
+        ExpiredPartials = expiredPartials;
+        EvictedThreads = evictedThreads;
+        NjordrRejections = njordrRejections;
+        ConservationOk = conservationOk;
+        NanCount = nanCount;
+        MaxPerSourcePressure = maxPerSourcePressure;
+        FallbackTokenLeaks = fallbackTokenLeaks;
+        BystanderLeaks = bystanderLeaks;
+        PeacefulScanLeverageCount = peacefulScanLeverageCount;
+        PatternCounts = patternCounts;
+        PatternSources = patternSources;
+    }
+}
+
+public sealed class NarrativeSoakReport
+{
+    [JsonPropertyName("seeds")]
+    public IReadOnlyList<int> Seeds { get; }
+
+    [JsonPropertyName("ticks")]
+    public int Ticks { get; }
+
+    [JsonPropertyName("reload_at")]
+    public int ReloadAt { get; }
+
+    [JsonPropertyName("journal_replay_parity_ok")]
+    public bool JournalReplayParityOk { get; }
+
+    [JsonPropertyName("pattern_counts")]
+    public IReadOnlyDictionary<string, uint> PatternCounts { get; }
+
+    [JsonPropertyName("pattern_sources")]
+    public IReadOnlyDictionary<string, string> PatternSources { get; }
+
+    [JsonPropertyName("woven_beats")]
+    public int WovenBeats { get; }
+
+    [JsonPropertyName("epistemic_violations")]
+    public int EpistemicViolations { get; }
+
+    [JsonPropertyName("rebuild_drift_count")]
+    public int RebuildDriftCount { get; }
+
+    [JsonPropertyName("evicted_partials")]
+    public long EvictedPartials { get; }
+
+    [JsonPropertyName("evicted_threads")]
+    public long EvictedThreads { get; }
+
+    [JsonPropertyName("njordr_rejections")]
+    public int NjordrRejections { get; }
+
+    [JsonPropertyName("conservation_ok")]
+    public bool ConservationOk { get; }
+
+    [JsonPropertyName("nan_count")]
+    public int NanCount { get; }
+
+    [JsonPropertyName("max_per_source_pressure")]
+    public uint MaxPerSourcePressure { get; }
+
+    [JsonPropertyName("fallback_token_leaks")]
+    public int FallbackTokenLeaks { get; }
+
+    [JsonPropertyName("bystander_leaks")]
+    public int BystanderLeaks { get; }
+
+    [JsonPropertyName("peaceful_scan_leverage_count")]
+    public int PeacefulScanLeverageCount { get; }
+
+    [JsonPropertyName("passed")]
+    public bool Passed { get; }
+
+    [JsonPropertyName("failure_reasons")]
+    public IReadOnlyList<string> FailureReasons { get; }
+
+    [JsonPropertyName("runs")]
+    public IReadOnlyList<NarrativeSoakSeedSummary> Runs { get; }
+
+    [JsonPropertyName("determinism_digest")]
+    public string DeterminismDigest { get; }
+
+    public NarrativeSoakReport(
+        IReadOnlyList<int> seeds,
+        int ticks,
+        int reloadAt,
+        bool journalReplayParityOk,
+        IReadOnlyDictionary<string, uint> patternCounts,
+        IReadOnlyDictionary<string, string> patternSources,
+        int wovenBeats,
+        int epistemicViolations,
+        int rebuildDriftCount,
+        long evictedPartials,
+        long evictedThreads,
+        int njordrRejections,
+        bool conservationOk,
+        int nanCount,
+        uint maxPerSourcePressure,
+        int fallbackTokenLeaks,
+        int bystanderLeaks,
+        int peacefulScanLeverageCount,
+        bool passed,
+        IReadOnlyList<string> failureReasons,
+        IReadOnlyList<NarrativeSoakSeedSummary> runs,
+        string determinismDigest)
+    {
+        Seeds = seeds;
+        Ticks = ticks;
+        ReloadAt = reloadAt;
+        JournalReplayParityOk = journalReplayParityOk;
+        PatternCounts = patternCounts;
+        PatternSources = patternSources;
+        WovenBeats = wovenBeats;
+        EpistemicViolations = epistemicViolations;
+        RebuildDriftCount = rebuildDriftCount;
+        EvictedPartials = evictedPartials;
+        EvictedThreads = evictedThreads;
+        NjordrRejections = njordrRejections;
+        ConservationOk = conservationOk;
+        NanCount = nanCount;
+        MaxPerSourcePressure = maxPerSourcePressure;
+        FallbackTokenLeaks = fallbackTokenLeaks;
+        BystanderLeaks = bystanderLeaks;
+        PeacefulScanLeverageCount = peacefulScanLeverageCount;
+        Passed = passed;
+        FailureReasons = failureReasons;
+        Runs = runs;
+        DeterminismDigest = determinismDigest;
+    }
+}
+
 public static class NarrativeCiCommand
 {
     private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -354,6 +644,19 @@ public static class NarrativeCiCommand
         Als.StarterPatternIds.DiscretionOrCapabilityStreak,
     };
 
+    private static readonly Regex FallbackTokenLeakRegex = new Regex(
+        @"subj:|ent:|fact:|edge:|office:|commit:|aetheria\.faction:|aetheria\.npc:|aetheria\.installation:",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Dictionary<string, string> SoakPatternSources = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        { Als.StarterPatternIds.PredatorySqueezeEscalation.Value, "sim-driven" },
+        { Als.StarterPatternIds.FavorCalledOrEvaporating.Value, "sim-driven" },
+        { Als.StarterPatternIds.DiscretionOrCapabilityStreak.Value, "sim-driven" },
+        { Als.StarterPatternIds.DangerousKnowledgeLeverage.Value, "explicit-pilot-action" },
+        { Als.StarterPatternIds.BlownCoverCareerRuin.Value, "explicit-pilot-action" },
+    };
+
     private static int _resolverRegistered;
     private static int _scratchSeq;
     private static string _resolvedNativePath;
@@ -368,10 +671,11 @@ public static class NarrativeCiCommand
         stdout ??= Console.Out;
         stderr ??= Console.Error;
 
-        if (!TryParseArgs(args, out NarrativeCiOptions options, out string parseError))
+        if (!TryParseCommand(args, out NarrativeCiOptions ciOptions, out NarrativeSoakOptions soakOptions, out string parseError))
         {
             stderr.WriteLine(parseError);
             stderr.WriteLine("usage: aetherdb narrative ci [--seeds <csv>] [--ticks <n>] [--format text|json] [--strict-storylets]");
+            stderr.WriteLine("       aetherdb narrative soak [--seeds <csv>] [--ticks <n>] [--format text|json] [--reload-at <t>]");
             return 2;
         }
 
@@ -392,28 +696,61 @@ public static class NarrativeCiCommand
             return 2;
         }
 
-        NarrativeCiReport report;
+        if (ciOptions != null)
+        {
+            NarrativeCiReport report;
+            try
+            {
+                report = RunSuite(ciOptions, root);
+            }
+            catch (Exception ex)
+            {
+                stderr.WriteLine($"Narrative CI execution failed: {ex.Message}");
+                return 1;
+            }
+
+            string rendered = string.Equals(ciOptions.Format, "json", StringComparison.Ordinal)
+                ? RenderJson(report)
+                : RenderText(report);
+
+            stdout.Write(rendered);
+            if (!rendered.EndsWith('\n'))
+            {
+                stdout.Write('\n');
+            }
+
+            return report.Passed ? 0 : 1;
+        }
+
+        NarrativeSoakReport soakReport;
         try
         {
-            report = RunSuite(options, root);
+            soakReport = RunSoakSuite(soakOptions, root);
         }
         catch (Exception ex)
         {
-            stderr.WriteLine($"Narrative CI execution failed: {ex.Message}");
+            stderr.WriteLine($"Narrative soak execution failed: {ex.Message}");
+            if (ex is Al.AetherlightException alEx)
+            {
+                foreach (Al.PatchMismatch m in alEx.PatchMismatches)
+                {
+                    stderr.WriteLine($"  Mismatch: kind={m.Kind}, handle={m.Handle}, detail={m.DetailJson}");
+                }
+            }
             return 1;
         }
 
-        string rendered = string.Equals(options.Format, "json", StringComparison.Ordinal)
-            ? RenderJson(report)
-            : RenderText(report);
+        string soakRendered = string.Equals(soakOptions.Format, "json", StringComparison.Ordinal)
+            ? RenderSoakJson(soakReport)
+            : RenderSoakText(soakReport);
 
-        stdout.Write(rendered);
-        if (!rendered.EndsWith('\n'))
+        stdout.Write(soakRendered);
+        if (!soakRendered.EndsWith('\n'))
         {
             stdout.Write('\n');
         }
 
-        return report.Passed ? 0 : 1;
+        return soakReport.Passed ? 0 : 1;
     }
 
     internal static NarrativeCiReport RunSuite(NarrativeCiOptions options, string repoRoot)
@@ -741,9 +1078,19 @@ public static class NarrativeCiCommand
         Als.AetherlightDeltaSifter sifter,
         Al.Confidence minConfidence)
     {
+        if (sifter == null) throw new ArgumentNullException(nameof(sifter));
+        return VerifyBeatEpistemically(beat, snap, sifter.GetRankedThreads(), minConfidence);
+    }
+
+    internal static IReadOnlyList<string> VerifyBeatEpistemically(
+        Alw.WovenBeat beat,
+        Al.ObserverSnapshot snap,
+        IReadOnlyList<Als.DetectedArc> ranked,
+        Al.Confidence minConfidence)
+    {
         if (beat == null) throw new ArgumentNullException(nameof(beat));
         if (snap == null) throw new ArgumentNullException(nameof(snap));
-        if (sifter == null) throw new ArgumentNullException(nameof(sifter));
+        if (ranked == null) throw new ArgumentNullException(nameof(ranked));
 
         var violations = new List<string>();
         Alw.CausalReceipt receipt = beat.CausalReceipt;
@@ -823,7 +1170,6 @@ public static class NarrativeCiCommand
         }
 
         Als.DetectedArc matchingArc = null;
-        IReadOnlyList<Als.DetectedArc> ranked = sifter.GetRankedThreads();
         for (int i = 0; i < ranked.Count; i++)
         {
             if (ranked[i].ThreadId == receipt.ThreadId)
@@ -1033,16 +1379,23 @@ public static class NarrativeCiCommand
             rules,
             AetheriaGateConfig.Closed);
 
-        using AetherlightTickBridge bridge = AetherlightTickBridge.Create(
+        var voicesByImportKey = BuildFactionVoicesByImportKey(world);
+        using var runHost = Al.AetherlightRunHost.CreateForRun(
+            world.Cache,
+            world.Galaxy,
+            owner: new Al.PrincipalId("owner@aetheria.test"),
+            title: $"DemoTerminus NarrativeCI Seed {seed}",
+            defaultImportKeyVoices: voicesByImportKey,
+            storylets: catalog,
+            extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+
+        using AetherlightTickBridge bridge = AetherlightTickBridge.AttachToRunHost(
+            runHost,
             world,
-            new Al.PrincipalId("owner@aetheria.test"),
-            $"DemoTerminus NarrativeCI Seed {seed}");
+            VoiceForFaction);
 
         var driver = new NjordrTickDriver(world, bridge, rootSeed, Nj.TickMinutes.OneMinute, rules);
         var brainsByOffice = new Dictionary<OfficeKey, IStrategicBrain>();
-        var importKeyVoices = new Dictionary<Al.ImportKey, Alw.FactionVoiceTag>();
-        var subjectNames = new Dictionary<Al.SubjectId, string>();
-        var entityNames = new Dictionary<Al.EntityId, string>();
         var observerIds = new List<Al.SubjectId>();
         var seenObservers = new HashSet<Al.SubjectId>();
 
@@ -1057,7 +1410,6 @@ public static class NarrativeCiCommand
             ActorKey actor = sideActors[s];
             Faction faction = world.GetSideFaction(s);
             FactionStrategicProfile profile = FactionStrategicProfile.FromFaction(faction);
-            Alw.FactionVoiceTag voice = MapDoctrineAxisToVoice(profile.DominantAxis);
 
             var peers = new List<ActorKey>();
             for (int other = 0; other < world.SideCount; other++)
@@ -1095,57 +1447,14 @@ public static class NarrativeCiCommand
                 if (bridge.TryGetOfficeIncumbent(office, out Al.SubjectId incId) && seenObservers.Add(incId))
                 {
                     observerIds.Add(incId);
-                    Al.ObserverSnapshot incSnap = bridge.Observer.GetKnowledge(incId);
-                    if (incSnap.ImportKey.HasValue)
-                    {
-                        importKeyVoices[incSnap.ImportKey.Value] = voice;
-                    }
-                    subjectNames[incId] = $"{faction.ShortName} Officer ({office.OfficeName})";
                 }
             }
 
             if (bridge.TryGetActorSubject(actor, out Al.SubjectId actorSubjId) && seenObservers.Add(actorSubjId))
             {
                 observerIds.Add(actorSubjId);
-                Al.ObserverSnapshot actorSnap = bridge.Observer.GetKnowledge(actorSubjId);
-                if (actorSnap.ImportKey.HasValue)
-                {
-                    importKeyVoices[actorSnap.ImportKey.Value] = voice;
-                }
-                subjectNames[actorSubjId] = faction.ShortName ?? faction.Name ?? actor.ToString();
             }
         }
-
-        for (int c = 0; c < world.AllCells.Count; c++)
-        {
-            CellKey cell = world.AllCells[c];
-            if (bridge.TryGetCellPlace(cell, out Al.EntityId cellEnt))
-            {
-                entityNames[cellEnt] = $"Zone {cell.Value}";
-            }
-        }
-
-        IReadOnlyList<PlaceKey> allPlaces = world.GetAllPlaces();
-        for (int p = 0; p < allPlaces.Count; p++)
-        {
-            PlaceKey place = allPlaces[p];
-            if (bridge.TryGetPlaceEntity(place, out Al.EntityId placeEnt))
-            {
-                entityNames[placeEnt] = $"Station {place}";
-            }
-        }
-
-        var weaverContext = new Alw.WeaverContext(
-            importKeyVoices: importKeyVoices,
-            subjectDisplayNames: subjectNames,
-            entityDisplayNames: entityNames);
-
-        var sifter = new Als.AetherlightDeltaSifter(Als.StarterPatterns.CreateAll());
-        var seenLedger = new Alw.SeenBeatLedger();
-        var weaver = new Alw.StoryletWeaver(sifter, catalog, seenLedger);
-
-        ulong nextRev = 0UL;
-        DrainFromTickBridge(bridge, sifter, ref nextRev);
 
         int wovenCount = 0;
         int epistemicViolations = 0;
@@ -1158,21 +1467,20 @@ public static class NarrativeCiCommand
             njordrRejections += world.LastTickRejections.Count;
             conservationOk &= world.Ledger.VerifyConservation();
 
-            DrainFromTickBridge(bridge, sifter, ref nextRev);
-
+            IReadOnlyList<Als.DetectedArc> ranked = runHost.CaptureSifterSnapshot().RankedThreads;
             for (int o = 0; o < observerIds.Count; o++)
             {
                 Al.SubjectId observerId = observerIds[o];
-                Al.ObserverSnapshot snap = bridge.Observer.GetKnowledge(observerId);
+                Al.ObserverSnapshot snap = runHost.Observer.GetKnowledge(observerId);
 
                 for (int sIdx = 0; sIdx < AllSurfaces.Length; sIdx++)
                 {
                     Alw.DeliverySurface surface = AllSurfaces[sIdx];
-                    IReadOnlyList<Alw.WovenBeat> beats = weaver.WeaveFor(snap, surface, weaverContext);
+                    IReadOnlyList<Alw.WovenBeat> beats = runHost.WeaveFor(observerId, surface);
                     for (int bIdx = 0; bIdx < beats.Count; bIdx++)
                     {
                         Alw.WovenBeat beat = beats[bIdx];
-                        IReadOnlyList<string> v = VerifyBeatEpistemically(beat, snap, sifter, weaverContext.MinConfidence);
+                        IReadOnlyList<string> v = VerifyBeatEpistemically(beat, snap, ranked, Al.Confidence.Believed);
                         if (v.Count > 0)
                         {
                             epistemicViolations += v.Count;
@@ -1182,7 +1490,7 @@ public static class NarrativeCiCommand
                             }
                         }
 
-                        seenLedger.MarkDelivered(beat, snap.Now, snap.Revision);
+                        runHost.MarkBeatDelivered(beat);
                         wovenCount++;
                         IncrementCount(globalStoryletCounts, beat.StoryletId.Value);
                         IncrementCount(globalSurfaceCounts, beat.Surface.ToString());
@@ -1198,11 +1506,11 @@ public static class NarrativeCiCommand
         DrainFromTickBridge(bridge, rebuiltSifter, ref rebuildCursor);
 
         string scenarioName = $"demo-terminus:seed-{seed}";
-        IReadOnlyList<string> drifts = CompareSifterSnapshots(scenarioName, sifter.CaptureSnapshot(), rebuiltSifter.CaptureSnapshot());
+        IReadOnlyList<string> drifts = CompareSifterSnapshots(scenarioName, runHost.CaptureSifterSnapshot(), rebuiltSifter.CaptureSnapshot());
         globalDriftDetails.AddRange(drifts);
 
-        var localPatterns = AccumulateScenarioPatterns(sifter, globalPatternCounts);
-        Als.SifterDiagnostics diag = sifter.Diagnostics;
+        var localPatterns = AccumulateScenarioPatterns(runHost.PatternCounts, globalPatternCounts);
+        Als.SifterDiagnostics diag = runHost.SifterDiagnostics;
 
         return new ScenarioCoverageSummary(
             scenarioName,
@@ -1221,6 +1529,780 @@ public static class NarrativeCiCommand
             njordrRejections,
             conservationOk,
             localPatterns);
+    }
+
+    internal static Alw.FactionVoiceTag VoiceForFaction(Faction faction)
+    {
+        return MapDoctrineAxisToVoice(FactionStrategicProfile.FromFaction(faction).DominantAxis);
+    }
+
+    private static Dictionary<Al.ImportKey, Alw.FactionVoiceTag> BuildFactionVoicesByImportKey(AetheriaNjordrWorld world)
+    {
+        var voices = new Dictionary<Al.ImportKey, Alw.FactionVoiceTag>();
+        for (int i = 0; i < world.Galaxy.Factions.Length; i++)
+        {
+            Faction f = world.Galaxy.Factions[i];
+            if (f == null) continue;
+            string key = world.Cache.RefOf(f).Key.Value;
+            voices[new Al.ImportKey("aetheria.faction", key)] = VoiceForFaction(f);
+        }
+
+        return voices;
+    }
+
+    internal static NarrativeSoakReport RunSoakSuite(NarrativeSoakOptions options, string repoRoot)
+    {
+        if (options == null) throw new ArgumentNullException(nameof(options));
+        if (string.IsNullOrWhiteSpace(repoRoot)) throw new ArgumentException("Repo root cannot be empty.", nameof(repoRoot));
+
+        var globalPatternCounts = new SortedDictionary<string, uint>(StringComparer.Ordinal);
+        for (int i = 0; i < AllStarterPatterns.Length; i++)
+        {
+            globalPatternCounts[AllStarterPatterns[i].Value] = 0u;
+        }
+
+        var runs = new List<NarrativeSoakSeedSummary>(options.Seeds.Count);
+        bool allParityOk = true;
+        int totalWovenBeats = 0;
+        int totalEpistemicViolations = 0;
+        int totalRebuildDrift = 0;
+        long totalEvictedPartials = 0L;
+        long totalEvictedThreads = 0L;
+        int totalNjordrRejections = 0;
+        bool allConservationOk = true;
+        int totalNanCount = 0;
+        uint maxPressure = 0u;
+        int totalFallbackLeaks = 0;
+        int totalBystanderLeaks = 0;
+        int totalPeacefulScanLeverage = 0;
+        var failureReasons = new List<string>();
+
+        int seq = Interlocked.Increment(ref _scratchSeq);
+        string scratchDir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"aetheria-narrative-soak-{Environment.ProcessId}-{seq}")).FullName;
+
+        try
+        {
+            string composedCatalogPath = AetherDb.ComposeBooted(repoRoot, scratchDir);
+            AuthoredSettings authored = AuthoredSettings.Load(repoRoot);
+            string startingHull = AetheriaNjordrWorld.ReadStartingHullName(repoRoot);
+            IReadOnlyDictionary<CommodityKey, PriceBand> baseBands =
+                AetheriaStrategicHost.CreateCatalogQuartermasterConfig(repoRoot).BaseBands;
+
+            for (int i = 0; i < options.Seeds.Count; i++)
+            {
+                NarrativeSoakSeedSummary seedSummary = RunUnifiedFullStackSoakSeed(
+                    repoRoot,
+                    composedCatalogPath,
+                    scratchDir,
+                    authored,
+                    startingHull,
+                    baseBands,
+                    options.Seeds[i],
+                    options.Ticks,
+                    options.ReloadAt,
+                    globalPatternCounts,
+                    failureReasons);
+
+                runs.Add(seedSummary);
+                allParityOk &= seedSummary.JournalReplayParityOk;
+                totalWovenBeats += seedSummary.WovenBeats;
+                totalEpistemicViolations += seedSummary.EpistemicViolations;
+                totalRebuildDrift += seedSummary.RebuildDriftCount;
+                totalEvictedPartials += seedSummary.EvictedPartials;
+                totalEvictedThreads += seedSummary.EvictedThreads;
+                totalNjordrRejections += seedSummary.NjordrRejections;
+                allConservationOk &= seedSummary.ConservationOk;
+                totalNanCount += seedSummary.NanCount;
+                if (seedSummary.MaxPerSourcePressure > maxPressure)
+                {
+                    maxPressure = seedSummary.MaxPerSourcePressure;
+                }
+                totalFallbackLeaks += seedSummary.FallbackTokenLeaks;
+                totalBystanderLeaks += seedSummary.BystanderLeaks;
+                totalPeacefulScanLeverage += seedSummary.PeacefulScanLeverageCount;
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(scratchDir))
+                {
+                    Directory.Delete(scratchDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        if (!allParityOk) failureReasons.Add("Journal replay parity failed.");
+        foreach (KeyValuePair<string, uint> kvp in globalPatternCounts)
+        {
+            if (kvp.Value == 0u) failureReasons.Add($"Pattern '{kvp.Key}' fired 0 times.");
+        }
+        if (totalWovenBeats <= 0) failureReasons.Add("Zero woven beats emitted.");
+        if (totalEpistemicViolations > 0) failureReasons.Add($"Epistemic violations: {totalEpistemicViolations}.");
+        if (totalRebuildDrift > 0) failureReasons.Add($"Rebuild drift: {totalRebuildDrift}.");
+        if (totalEvictedPartials > 0L) failureReasons.Add($"Evicted partials: {totalEvictedPartials}.");
+        if (totalEvictedThreads > 0L) failureReasons.Add($"Evicted threads: {totalEvictedThreads}.");
+        if (totalNjordrRejections > 0) failureReasons.Add($"Njordr rejections: {totalNjordrRejections}.");
+        if (!allConservationOk) failureReasons.Add("Ledger conservation failed.");
+        if (totalNanCount > 0) failureReasons.Add($"NaN values detected: {totalNanCount}.");
+        if (maxPressure > AetherlightTickBridge.MaxStrategicSqueezePressure)
+        {
+            failureReasons.Add($"Max per-source pressure {maxPressure} exceeded {AetherlightTickBridge.MaxStrategicSqueezePressure}.");
+        }
+        if (totalFallbackLeaks > 0) failureReasons.Add($"Fallback token leaks: {totalFallbackLeaks}.");
+        if (totalBystanderLeaks > 0) failureReasons.Add($"Bystander leaks: {totalBystanderLeaks}.");
+        if (totalPeacefulScanLeverage > 0) failureReasons.Add($"False leverage on peaceful scans: {totalPeacefulScanLeverage}.");
+
+        bool passed = failureReasons.Count == 0;
+        var preDigest = new NarrativeSoakReport(
+            options.Seeds.ToArray(),
+            options.Ticks,
+            options.ReloadAt,
+            allParityOk,
+            globalPatternCounts,
+            SoakPatternSources,
+            totalWovenBeats,
+            totalEpistemicViolations,
+            totalRebuildDrift,
+            totalEvictedPartials,
+            totalEvictedThreads,
+            totalNjordrRejections,
+            allConservationOk,
+            totalNanCount,
+            maxPressure,
+            totalFallbackLeaks,
+            totalBystanderLeaks,
+            totalPeacefulScanLeverage,
+            passed,
+            failureReasons,
+            runs,
+            string.Empty);
+
+        string digest = ComputeSha256Prefixed(Utf8NoBom.GetBytes(RenderSoakJson(preDigest)));
+        return new NarrativeSoakReport(
+            preDigest.Seeds,
+            preDigest.Ticks,
+            preDigest.ReloadAt,
+            preDigest.JournalReplayParityOk,
+            preDigest.PatternCounts,
+            preDigest.PatternSources,
+            preDigest.WovenBeats,
+            preDigest.EpistemicViolations,
+            preDigest.RebuildDriftCount,
+            preDigest.EvictedPartials,
+            preDigest.EvictedThreads,
+            preDigest.NjordrRejections,
+            preDigest.ConservationOk,
+            preDigest.NanCount,
+            preDigest.MaxPerSourcePressure,
+            preDigest.FallbackTokenLeaks,
+            preDigest.BystanderLeaks,
+            preDigest.PeacefulScanLeverageCount,
+            preDigest.Passed,
+            preDigest.FailureReasons,
+            preDigest.Runs,
+            digest);
+    }
+
+    internal static NarrativeSoakSeedSummary RunUnifiedFullStackSoakSeed(
+        string repoRoot,
+        string composedCatalogPath,
+        string scratchDir,
+        AuthoredSettings authored,
+        string startingHull,
+        IReadOnlyDictionary<CommodityKey, PriceBand> baseBands,
+        int seed,
+        int ticks,
+        int reloadAt,
+        SortedDictionary<string, uint> globalPatternCounts,
+        List<string> failureDetails)
+    {
+        string runCcPath = Path.Combine(scratchDir, $"soak-run-seed-{seed}.cc");
+        string reloadCcPath = Path.Combine(scratchDir, $"soak-reload-seed-{seed}.cc");
+        if (File.Exists(runCcPath)) File.Delete(runCcPath);
+        if (File.Exists(reloadCcPath)) File.Delete(reloadCcPath);
+
+        var sides = new[]
+        {
+            new SideSpec("contender", 1),
+            new SideSpec("contender", 1),
+        };
+        var bots = new[] { "scheme-0", "scheme-1" };
+        var fixture = new MatchFixture(0, "demo-terminus", seed, string.Empty, sides, bots);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(fixture);
+        var rules = new NjordrMatchRules(120L, 0.75);
+
+        using var world = new AetheriaNjordrWorld(
+            repoRoot,
+            composedCatalogPath,
+            runCcPath,
+            fixture,
+            rootSeed,
+            authored,
+            startingHull,
+            rules,
+            AetheriaGateConfig.Closed,
+            activeZoneIndex: 0);
+
+        Zone activeZone = world.Galaxy.Zones[0].Contents
+            ?? throw new InvalidOperationException("Zone 0 has no live contents.");
+
+        Faction side0Faction = world.GetSideFaction(0);
+        Faction side1Faction = world.GetSideFaction(1);
+        Faction employerFaction = world.Galaxy.Factions.FirstOrDefault(f =>
+            world.Galaxy.HomeZones != null &&
+            world.Galaxy.HomeZones.TryGetValue(f, out GalaxyZone hz) &&
+            ReferenceEquals(hz, world.Galaxy.Zones[0])) ?? side1Faction;
+        int employerZoneIndex = world.Galaxy.HomeZones != null &&
+            world.Galaxy.HomeZones.TryGetValue(employerFaction, out GalaxyZone empHz)
+            ? Math.Max(0, Array.IndexOf(world.Galaxy.Zones, empHz))
+            : 0;
+        int bystanderZone = world.Galaxy.Zones.Length > 1 ? 1 : 0;
+
+        var pilotSeeds = new[]
+        {
+            new Al.RunPilotSeed("player", "Kael Vance", side0Faction, zoneIndex: employerZoneIndex),
+            new Al.RunPilotSeed("rival", "Vex Daris", employerFaction, zoneIndex: employerZoneIndex, office: new Al.OfficeName("berth_factor")),
+            new Al.RunPilotSeed("target", "Corin Vale", side1Faction, zoneIndex: 0),
+            new Al.RunPilotSeed("bystander", "Mira Sol", side0Faction, zoneIndex: bystanderZone),
+        };
+
+        var voicesByImportKey = BuildFactionVoicesByImportKey(world);
+        voicesByImportKey[new Al.ImportKey("aetheria.pilot", "player")] = VoiceForFaction(side0Faction);
+        voicesByImportKey[new Al.ImportKey("aetheria.pilot", "rival")] = VoiceForFaction(employerFaction);
+        voicesByImportKey[new Al.ImportKey("aetheria.pilot", "target")] = VoiceForFaction(side1Faction);
+        voicesByImportKey[new Al.ImportKey("aetheria.pilot", "bystander")] = VoiceForFaction(side0Faction);
+
+        Al.AetherlightRunHost initialHost = Al.AetherlightRunHost.CreateForRun(
+            world.Cache,
+            world.Galaxy,
+            pilots: pilotSeeds,
+            resources: new[] { "Harbor Berth 4B" },
+            owner: new Al.PrincipalId("owner@aetheria.test"),
+            title: $"DemoTerminus Unified Soak Seed {seed}",
+            defaultImportKeyVoices: voicesByImportKey,
+            extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+
+        CultCache reopenedCache = null;
+        Al.AetherlightRunHost activeHost = initialHost;
+        AetherlightTickBridge bridge = null;
+
+        try
+        {
+            bridge = AetherlightTickBridge.AttachToRunHost(activeHost, world, VoiceForFaction);
+            var driver = new NjordrTickDriver(world, bridge, rootSeed, Nj.TickMinutes.OneMinute, rules);
+
+            Al.SubjectId playerId = activeHost.LookupPilot("player");
+            Al.SubjectId rivalId = activeHost.LookupPilot("rival");
+            Al.SubjectId targetId = activeHost.LookupPilot("target");
+            Al.SubjectId bystanderId = activeHost.LookupPilot("bystander");
+            Al.SubjectId rivalFactionId = activeHost.LookupFaction(world.Cache, employerFaction);
+            Al.EntityId berthResourceId = activeHost.LookupResource("Harbor Berth 4B");
+
+            HullData hullData = world.Cache.GetByName<HullData>(startingHull) ?? world.Cache.GetAll<HullData>().First();
+            CargoBayData bayData = world.Cache.GetAll<CargoBayData>().OrderBy(b => b.Name, StringComparer.Ordinal).First();
+            SimpleCommodityData oreData = world.Cache.GetAll<SimpleCommodityData>().OrderBy(c => c.Name, StringComparer.Ordinal).First();
+
+            Ship SpawnSoakShip(Faction ownerFaction, string shipName, CultMath.float3 pos)
+            {
+                int hullLot = world.Items.CreateLot(hullData, world.Cache.RefOf(ownerFaction), 0.5f);
+                var hullItem = (EquippableItem)world.Items.CreateInstance(hullLot);
+                var ship = new Ship(world.Items, activeZone, hullItem, new EntitySettings())
+                {
+                    Name = shipName,
+                    Faction = ownerFaction,
+                    Position = pos,
+                };
+                int bayLot = world.Items.CreateLot(bayData, world.Cache.RefOf(ownerFaction), 0.5f);
+                var bayItem = (EquippableItem)world.Items.CreateInstance(bayLot);
+                ship.CargoBays.Add(new EquippedCargoBay(world.Items, bayItem, new int2(1, 1), ship, "hold"));
+                activeZone.Admit(ship, piloted: false);
+                return ship;
+            }
+
+            Ship playerShip = SpawnSoakShip(side0Faction, "Vance Skiff", new CultMath.float3(100f, 0f, 0f));
+            Ship rivalShip = SpawnSoakShip(side1Faction, "Daris Freighter", new CultMath.float3(105f, 0f, 0f));
+
+            activeHost.Attach(activeZone);
+            activeHost.BindEntity(playerShip, playerId);
+            activeHost.BindEntity(rivalShip, rivalId);
+
+            var brainsByOffice = new Dictionary<OfficeKey, IStrategicBrain>();
+            var observerIds = new List<Al.SubjectId>();
+            var seenObservers = new HashSet<Al.SubjectId>();
+            var sideActors = new ActorKey[world.SideCount];
+            for (int s = 0; s < world.SideCount; s++)
+            {
+                sideActors[s] = world.GetSideActor(s);
+            }
+
+            // Identify a contested cell where a side holds >= 3 places (>= 2 non-capital), preferring IndustrialMilitant
+            // so tick-1 peer entry allows organic distressed concession (ReclamationRetaliation) -> PredatorySqueezeEscalation.
+            OfficeKey? seedPeerOffice = null;
+            CellKey seedPeerCell = default;
+            PlaceKey seedPeerPlace = default;
+            ActorKey seedPeerRecipient = default;
+            for (int pass = 0; pass < 2 && !seedPeerOffice.HasValue; pass++)
+            {
+                for (int c = 0; c < world.ContestedCells.Count && !seedPeerOffice.HasValue; c++)
+                {
+                    CellKey cell = world.ContestedCells[c];
+                    IReadOnlyList<PlaceKey> places = world.GetPlacesInCell(cell);
+                    for (int s = 0; s < world.SideCount; s++)
+                    {
+                        if (pass == 0 &&
+                            FactionStrategicProfile.FromFaction(world.GetSideFaction(s)).DominantAxis != StrategicDoctrineAxis.IndustrialMilitant)
+                        {
+                            continue;
+                        }
+
+                        ActorKey act = sideActors[s];
+                        PlaceKey? cap = world.GetSideCapital(s);
+                        var actPlaces = places.Where(p => world.GetStationOwner(p) == act).ToList();
+                        var nonCap = actPlaces.Where(p => !cap.HasValue || p != cap.Value).ToList();
+                        if (actPlaces.Count >= 3 && nonCap.Count >= 2 && world.SideCount > 1)
+                        {
+                            bool peerPresent = places.Any(p =>
+                            {
+                                ActorKey ow = world.GetStationOwner(p);
+                                return ow != act && world.IsSideActor(ow);
+                            });
+                            if (!peerPresent)
+                            {
+                                seedPeerOffice = AetheriaNjordrWorld.OfficeKeyFor(act, cell);
+                                seedPeerCell = cell;
+                                seedPeerPlace = nonCap[0];
+                                seedPeerRecipient = sideActors[(s + 1) % world.SideCount];
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (int s = 0; s < world.SideCount; s++)
+            {
+                ActorKey actor = sideActors[s];
+                Faction faction = world.GetSideFaction(s);
+                FactionStrategicProfile profile = FactionStrategicProfile.FromFaction(faction);
+
+                var peers = new List<ActorKey>();
+                for (int other = 0; other < world.SideCount; other++)
+                {
+                    if (other != s) peers.Add(sideActors[other]);
+                }
+                peers.Sort();
+
+                var protectedPlaces = new HashSet<PlaceKey>();
+                PlaceKey? capital = world.GetSideCapital(s);
+                if (capital.HasValue) protectedPlaces.Add(capital.Value);
+
+                var cfg = new SchemeBrainConfig(
+                    baseBands: baseBands,
+                    minEscrowReward: 50L,
+                    maxEscrowReward: 150L,
+                    phaseTimeoutTicks: 8,
+                    allowAssetConcession: true,
+                    eligibleConcessionRecipients: peers,
+                    protectedPlaces: protectedPlaces,
+                    obligationHorizonMinutes: 1);
+
+                var brain = new StrategicSchemeBrain(profile, cfg);
+                var zeroEscrowCfg = new SchemeBrainConfig(
+                    baseBands: baseBands,
+                    minEscrowReward: 0L,
+                    maxEscrowReward: 0L,
+                    phaseTimeoutTicks: 8,
+                    allowAssetConcession: true,
+                    eligibleConcessionRecipients: peers,
+                    protectedPlaces: protectedPlaces,
+                    obligationHorizonMinutes: 1);
+                var zeroEscrowBrain = new StrategicSchemeBrain(profile, zeroEscrowCfg);
+                for (int c = 0; c < world.ContestedCells.Count; c++)
+                {
+                    CellKey cell = world.ContestedCells[c];
+                    OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(actor, cell);
+                    IStrategicBrain officeBrain = (seedPeerOffice.HasValue && cell == seedPeerCell && actor == seedPeerRecipient)
+                        ? zeroEscrowBrain
+                        : brain;
+                    if (seedPeerOffice.HasValue && office == seedPeerOffice.Value)
+                    {
+                        officeBrain = new TickOnePeerSeedBrain(brain, seedPeerPlace, seedPeerRecipient);
+                    }
+                    brainsByOffice[office] = officeBrain;
+                    if (bridge.TryGetOfficeIncumbent(office, out Al.SubjectId incId) && seenObservers.Add(incId))
+                    {
+                        observerIds.Add(incId);
+                    }
+                }
+
+                if (bridge.TryGetActorSubject(actor, out Al.SubjectId actorSubjId) && seenObservers.Add(actorSubjId))
+                {
+                    observerIds.Add(actorSubjId);
+                }
+            }
+
+            if (seenObservers.Add(playerId)) observerIds.Add(playerId);
+            if (seenObservers.Add(rivalId)) observerIds.Add(rivalId);
+            if (seenObservers.Add(targetId)) observerIds.Add(targetId);
+
+            int wovenCount = 0;
+            int epistemicViolations = 0;
+            int njordrRejections = 0;
+            bool conservationOk = true;
+            int nanCount = 0;
+            uint maxPerSourcePressure = 0u;
+            int fallbackTokenLeaks = 0;
+            int bystanderLeaks = 0;
+            int peacefulScanLeverageCount = 0;
+            bool journalReplayParityOk = true;
+
+            // Load a small cargo unit onto playerShip for sim-driven CargoTransfer.
+            var cargoStack = new SimpleCommodity { Data = world.Cache.RefOf<ItemData>(oreData), Quantity = 3 };
+            playerShip.CargoBays[0].TryStore(cargoStack);
+            var loggedOver4 = new HashSet<string>(StringComparer.Ordinal);
+
+            for (int t = 1; t <= ticks; t++)
+            {
+                driver.Step(brainsByOffice);
+                if (world.LastTickRejections.Count > 0)
+                {
+                    njordrRejections += world.LastTickRejections.Count;
+                    for (int rIdx = 0; rIdx < world.LastTickRejections.Count; rIdx++)
+                    {
+                        OrderExecutionRejection rej = world.LastTickRejections[rIdx];
+                        failureDetails.Add($"seed-{seed} tick-{t} (seedPeer={seedPeerOffice}): njordr rejection {rej.OrderKind} {rej.PlaceKey} {rej.Refusal}: {rej.Detail}");
+                    }
+                }
+                conservationOk &= world.Ledger.VerifyConservation();
+
+                if (t == 5)
+                {
+                    // Peaceful recon scan: must emit 0 DangerousKnowledgeLeverage.
+                    playerShip.RecordInspection(rivalShip);
+                    uint levAfterScan = activeHost.PatternCounts.TryGetValue(Als.StarterPatternIds.DangerousKnowledgeLeverage, out uint lc) ? lc : 0u;
+                    if (levAfterScan > 0u)
+                    {
+                        peacefulScanLeverageCount += (int)levAfterScan;
+                        failureDetails.Add($"seed-{seed}: peaceful scan at tick {t} triggered DangerousKnowledgeLeverage ({levAfterScan}).");
+                    }
+                }
+
+                if (t == 6)
+                {
+                    // Sim-driven CargoTransfer (GiveEnd.Done -> Capability #1 for player).
+                    rivalShip.Position = playerShip.Position + new CultMath.float3(5f, 0f, 0f);
+                    var txItem = playerShip.CargoBays[0].Cargo.Keys.OfType<SimpleCommodity>().First();
+                    CargoTransfer.Begin(playerShip, new GiveOrder(rivalShip, txItem, 1));
+                    for (int f = 0; f < 5; f++) activeZone.Update(1.0f);
+                    world.SyncActiveZoneStock();
+                }
+
+                for (int f = 0; f < 60; f++)
+                {
+                    activeZone.Update(1.0f);
+                }
+                world.SyncActiveZoneStock();
+
+                if (t == 8)
+                {
+                    // Sim-driven unshielded hit + kill -> LastAttacker Capability #2 for player.
+                    Ship targetShip = SpawnSoakShip(side1Faction, "Vale Courier", playerShip.Position + new CultMath.float3(10f, 0f, 0f));
+                    activeHost.BindEntity(targetShip, targetId);
+                    targetShip.IncomingHit.OnNext(playerShip);
+                    targetShip.Hull.Durability = 1f;
+                    targetShip.DamageHull(5f);
+                }
+
+                if (t == 10)
+                {
+                    // Second sim-driven CargoTransfer (GiveEnd.Done -> Capability #3 for player) plus contract/favor action if present.
+                    rivalShip.Position = playerShip.Position + new CultMath.float3(5f, 0f, 0f);
+                    var txItem2 = playerShip.CargoBays[0].Cargo.Keys.OfType<SimpleCommodity>().FirstOrDefault();
+                    if (txItem2 != null)
+                    {
+                        CargoTransfer.Begin(playerShip, new GiveOrder(rivalShip, txItem2, 1));
+                        for (int f = 0; f < 5; f++) activeZone.Update(1.0f);
+                        world.SyncActiveZoneStock();
+                    }
+
+                    IReadOnlyList<Alw.WovenContractOffer> offers = activeHost.QueryContracts(playerId);
+                    if (offers.Count > 0 && offers[0].Action != null)
+                    {
+                        activeHost.ExecuteAction(playerId, offers[0].Action, activeHost.HeadRevision);
+                    }
+                }
+
+                if (t == 18)
+                {
+                    activeHost.SubmitPlay(Al.NarrativeCommand.BindDependency(rivalId, Al.DependencyTarget.Resource(berthResourceId)));
+                }
+
+                if (t == 20)
+                {
+                    // Explicit pilot/Einheri action: honest Claimed(playerId) scandal + co-located exposure.
+                    Al.EntityId scandal = activeHost.DeclareScandalFact(
+                        author: playerId,
+                        implicated: rivalId,
+                        eventRef: "manifest-tamper",
+                        label: "Manifest Tampering",
+                        statement: new Al.Statement("Altered customs seal on convoy berth."));
+                    activeHost.ReportExposedIntel(playerId, scandal, rivalFactionId, channelId: null);
+                }
+
+                activeHost.FlushPendingNarrativeOutcomes();
+
+                if (reloadAt > 0 && t == reloadAt)
+                {
+                    var (savedGame, savedZones) = RunSave.Capture(
+                        world.Cache,
+                        world.Galaxy,
+                        activeZone,
+                        playerShip,
+                        Array.Empty<SavedActionBarBinding>(),
+                        100);
+
+                    using (var saveCache = AetheriaStores.Open(composedCatalogPath, runPath: reloadCcPath))
+                    {
+                        RunSave.Commit(saveCache, savedGame, savedZones, world.Items.Lots, activeHost.CaptureRunState());
+                        saveCache.FlushAsync().GetAwaiter().GetResult();
+                    }
+
+                    Als.SifterSnapshot preReloadSnap = activeHost.CaptureSifterSnapshot();
+                    ulong preRev = activeHost.HeadRevision;
+                    string preDigest = activeHost.Observer.GetHead().StateDigest;
+
+                    activeHost.Detach(activeZone);
+
+                    reopenedCache = AetheriaStores.Open(composedCatalogPath, runPath: reloadCcPath, runReadOnly: true);
+                    Al.AetherlightRunHost reloaded = Al.AetherlightRunHost.Load(
+                        reopenedCache,
+                        world.Galaxy,
+                        defaultImportKeyVoices: voicesByImportKey);
+
+                    IReadOnlyList<string> reloadDrifts = CompareSifterSnapshots(
+                        $"soak-seed-{seed}-reload-t{t}",
+                        preReloadSnap,
+                        reloaded.CaptureSifterSnapshot());
+                    if (reloadDrifts.Count > 0 ||
+                        reloaded.HeadRevision != preRev ||
+                        !string.Equals(reloaded.Observer.GetHead().StateDigest, preDigest, StringComparison.Ordinal))
+                    {
+                        journalReplayParityOk = false;
+                        failureDetails.AddRange(reloadDrifts);
+                    }
+
+                    IReadOnlyDictionary<RecordId, StrategicRecord> carried = bridge.SnapshotRecords();
+                    bridge.ReattachRunHost(reloaded, world, carried, VoiceForFaction);
+                    if (activeHost.HasExternalClock || !reloaded.HasExternalClock)
+                    {
+                        journalReplayParityOk = false;
+                        failureDetails.Add($"seed-{seed}: atomic external-clock swap failed at tick {t}.");
+                    }
+
+                    reloaded.Attach(activeZone);
+                    reloaded.BindEntity(playerShip, playerId);
+                    reloaded.BindEntity(rivalShip, rivalId);
+
+                    activeHost.Dispose();
+                    activeHost = reloaded;
+                }
+
+                // Check NaNs in side metrics.
+                for (int s = 0; s < world.SideCount; s++)
+                {
+                    foreach (double val in world.GetSideMetrics(s).Values)
+                    {
+                        if (double.IsNaN(val) || double.IsInfinity(val))
+                        {
+                            nanCount++;
+                        }
+                    }
+                }
+
+                // Check max per-source squeeze pressure in Sifter observer (Dependency/Subject squeeze sources bounded <= 4u;
+                // kernel-clock overdue CommitmentSource ticks independently under Rust AdvanceTime).
+                for (int o = 0; o < observerIds.Count; o++)
+                {
+                    Al.ObserverSnapshot pSnap = activeHost.Observer.GetKnowledge(observerIds[o]);
+                    for (int p = 0; p < pSnap.Pressures.Count; p++)
+                    {
+                        if (pSnap.Pressures[p].Source is Al.PressureSource.CommitmentSource)
+                        {
+                            continue;
+                        }
+
+                        uint mag = pSnap.Pressures[p].Magnitude.Value;
+                        if (mag > 4u)
+                        {
+                            string pKey = $"{observerIds[o].Value:N}:{pSnap.Pressures[p].Source.GetType().Name}:{mag}";
+                            if (loggedOver4.Add(pKey))
+                            {
+                                failureDetails.Add($"seed-{seed} tick-{t}: pressure>4 obs={observerIds[o].Value:N} src={pSnap.Pressures[p].Source.GetType().Name} mag={mag}");
+                            }
+                        }
+                        if (mag > maxPerSourcePressure)
+                        {
+                            maxPerSourcePressure = mag;
+                        }
+                    }
+                }
+
+                IReadOnlyList<Als.DetectedArc> ranked = activeHost.CaptureSifterSnapshot().RankedThreads;
+                for (int o = 0; o < observerIds.Count; o++)
+                {
+                    Al.SubjectId obs = observerIds[o];
+                    Al.ObserverSnapshot snap = activeHost.Observer.GetKnowledge(obs);
+                    for (int sIdx = 0; sIdx < AllSurfaces.Length; sIdx++)
+                    {
+                        IReadOnlyList<Alw.WovenBeat> beats = activeHost.WeaveFor(obs, AllSurfaces[sIdx]);
+                        for (int bIdx = 0; bIdx < beats.Count; bIdx++)
+                        {
+                            Alw.WovenBeat beat = beats[bIdx];
+                            IReadOnlyList<string> v = VerifyBeatEpistemically(beat, snap, ranked, Al.Confidence.Believed);
+                            if (v.Count > 0)
+                            {
+                                epistemicViolations += v.Count;
+                                failureDetails.AddRange(v);
+                            }
+
+                            if (ContainsFallbackToken(beat))
+                            {
+                                fallbackTokenLeaks++;
+                                failureDetails.Add($"seed-{seed} tick-{t}: fallback token leaked in '{beat.StoryletId}': {beat.FormattedText}");
+                            }
+
+                            activeHost.MarkBeatDelivered(beat);
+                            wovenCount++;
+                        }
+                    }
+                }
+
+                // Verify out-of-zone bystander receives 0 tactical/scandal leaks.
+                Al.ObserverSnapshot bystanderSnap = activeHost.Observer.GetKnowledge(bystanderId);
+                for (int k = 0; k < bystanderSnap.Knowledge.Count; k++)
+                {
+                    Al.KnowledgeView kv = bystanderSnap.Knowledge[k];
+                    if (kv.ImportKey.HasValue &&
+                        string.Equals(kv.ImportKey.Value.Schema, "aetheria.record", StringComparison.Ordinal) &&
+                        Al.AetherlightRunHost.IsTacticalEconomyRecordKey(kv.ImportKey.Value.RecordKey))
+                    {
+                        bystanderLeaks++;
+                        failureDetails.Add($"seed-{seed} tick-{t}: bystander leaked tactical key '{kv.ImportKey.Value}'.");
+                    }
+                }
+
+                for (int sIdx = 0; sIdx < AllSurfaces.Length; sIdx++)
+                {
+                    IReadOnlyList<Alw.WovenBeat> bystanderBeats = activeHost.WeaveFor(bystanderId, AllSurfaces[sIdx]);
+                    for (int bIdx = 0; bIdx < bystanderBeats.Count; bIdx++)
+                    {
+                        Alw.WovenBeat bb = bystanderBeats[bIdx];
+                        if (bb.CausalReceipt.PatternId == Als.StarterPatternIds.DangerousKnowledgeLeverage ||
+                            bb.CausalReceipt.PatternId == Als.StarterPatternIds.BlownCoverCareerRuin)
+                        {
+                            bystanderLeaks++;
+                            failureDetails.Add($"seed-{seed} tick-{t}: bystander received '{bb.CausalReceipt.PatternId}'.");
+                        }
+                    }
+                }
+            }
+
+            // Final rebuild parity check across all ticks.
+            var rebuiltSifter = new Als.AetherlightDeltaSifter(Als.StarterPatterns.CreateAll());
+            ulong rebuildCursor = 0UL;
+            DrainFromTickBridge(bridge, rebuiltSifter, ref rebuildCursor);
+            IReadOnlyList<string> finalDrifts = CompareSifterSnapshots(
+                $"soak-seed-{seed}-final",
+                activeHost.CaptureSifterSnapshot(),
+                rebuiltSifter.CaptureSnapshot());
+            failureDetails.AddRange(finalDrifts);
+
+            var localPatterns = AccumulateScenarioPatterns(activeHost.PatternCounts, globalPatternCounts);
+            Als.SifterDiagnostics diag = activeHost.SifterDiagnostics;
+
+            return new NarrativeSoakSeedSummary(
+                seed,
+                ticks,
+                reloadAt,
+                journalReplayParityOk,
+                diag.ProcessedCommits,
+                diag.CompletedThreads,
+                wovenCount,
+                epistemicViolations,
+                finalDrifts.Count,
+                diag.LivePartials,
+                diag.EvictedPartials,
+                diag.ExpiredPartials,
+                diag.EvictedThreads,
+                njordrRejections,
+                conservationOk,
+                nanCount,
+                maxPerSourcePressure,
+                fallbackTokenLeaks,
+                bystanderLeaks,
+                peacefulScanLeverageCount,
+                localPatterns,
+                SoakPatternSources);
+        }
+        finally
+        {
+            bridge?.Dispose();
+            activeHost?.Dispose();
+            reopenedCache?.Dispose();
+        }
+    }
+
+    private sealed class TickOnePeerSeedBrain : IStrategicBrain
+    {
+        private readonly IStrategicBrain _inner;
+        private readonly PlaceKey _transferPlace;
+        private readonly ActorKey _recipient;
+
+        public TickOnePeerSeedBrain(IStrategicBrain inner, PlaceKey transferPlace, ActorKey recipient)
+        {
+            _inner = inner;
+            _transferPlace = transferPlace;
+            _recipient = recipient;
+        }
+
+        public string BrainKind => _inner.BrainKind;
+
+        public IReadOnlyList<StrategicOrderDraft> Decide(StrategicFactsView facts)
+        {
+            if (facts.Tick == 1)
+            {
+                return new[]
+                {
+                    new StrategicOrderDraft(
+                        new OrderId(facts.Office, "soak-peer-t1", 0),
+                        new Nj.CommitmentKey(facts.Actor, "soak-peer-c-t1", 0),
+                        new TransferOwnershipOrder(_transferPlace, _recipient))
+                };
+            }
+
+            return _inner.Decide(facts);
+        }
+    }
+
+    internal static bool ContainsFallbackToken(Alw.WovenBeat beat)
+    {
+        if (beat == null) return false;
+        if (!string.IsNullOrEmpty(beat.Title) && FallbackTokenLeakRegex.IsMatch(beat.Title)) return true;
+        if (!string.IsNullOrEmpty(beat.FormattedText) && FallbackTokenLeakRegex.IsMatch(beat.FormattedText)) return true;
+        for (int i = 0; i < beat.ProposedActions.Count; i++)
+        {
+            Alw.ProposedWeaverAction action = beat.ProposedActions[i];
+            if (!string.IsNullOrEmpty(action.Label) && FallbackTokenLeakRegex.IsMatch(action.Label)) return true;
+            if (action.Speech.HasValue && !string.IsNullOrEmpty(action.Speech.Value.Value) && FallbackTokenLeakRegex.IsMatch(action.Speech.Value.Value)) return true;
+        }
+
+        return false;
     }
 
     private static ScenarioCoverageSummary RunFixtureA_BlownCoverResourceEntity(
@@ -2186,11 +3268,18 @@ public static class NarrativeCiCommand
         Als.AetherlightDeltaSifter sifter,
         SortedDictionary<string, uint> globalPatternCounts)
     {
+        return AccumulateScenarioPatterns(sifter.PatternCounts, globalPatternCounts);
+    }
+
+    private static SortedDictionary<string, uint> AccumulateScenarioPatterns(
+        IReadOnlyDictionary<Als.PatternId, uint> counts,
+        SortedDictionary<string, uint> globalPatternCounts)
+    {
         var local = new SortedDictionary<string, uint>(StringComparer.Ordinal);
         for (int i = 0; i < AllStarterPatterns.Length; i++)
         {
             string key = AllStarterPatterns[i].Value;
-            uint count = sifter.PatternCounts.TryGetValue(AllStarterPatterns[i], out uint c) ? c : 0u;
+            uint count = counts.TryGetValue(AllStarterPatterns[i], out uint c) ? c : 0u;
             local[key] = count;
             globalPatternCounts[key] = globalPatternCounts.TryGetValue(key, out uint prev) ? prev + count : count;
         }
@@ -2266,6 +3355,46 @@ public static class NarrativeCiCommand
     internal static string RenderJson(NarrativeCiReport report)
     {
         return JsonSerializer.Serialize(report, JsonOptions);
+    }
+
+    internal static string RenderSoakJson(NarrativeSoakReport report)
+    {
+        return JsonSerializer.Serialize(report, JsonOptions);
+    }
+
+    internal static string RenderSoakText(NarrativeSoakReport report)
+    {
+        var sb = new StringBuilder(1024);
+        sb.Append("Aetherlight Narrative Soak Report\n");
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Status: {0}\n", report.Passed ? "PASS" : "FAIL");
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Seeds: {0}\n", string.Join(",", report.Seeds));
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Ticks: {0}, ReloadAt: {1}\n", report.Ticks, report.ReloadAt);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Journal replay parity: {0}\n", report.JournalReplayParityOk);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Woven beats: {0}\n", report.WovenBeats);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Epistemic violations: {0}\n", report.EpistemicViolations);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Rebuild drift count: {0}\n", report.RebuildDriftCount);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Evicted partials/threads: {0}/{1}\n", report.EvictedPartials, report.EvictedThreads);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Njordr rejections: {0}, ConservationOk: {1}, NaNs: {2}\n", report.NjordrRejections, report.ConservationOk, report.NanCount);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Max per-source pressure: {0}\n", report.MaxPerSourcePressure);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Fallback leaks: {0}, Bystander leaks: {1}, Peaceful scan leverage: {2}\n", report.FallbackTokenLeaks, report.BystanderLeaks, report.PeacefulScanLeverageCount);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Determinism digest: {0}\n", report.DeterminismDigest);
+        sb.Append("Patterns:\n");
+        foreach (KeyValuePair<string, uint> kvp in report.PatternCounts)
+        {
+            string src = report.PatternSources.TryGetValue(kvp.Key, out string s) ? s : "unknown";
+            sb.AppendFormat(CultureInfo.InvariantCulture, "  {0} ({1}): {2}\n", kvp.Key, src, kvp.Value);
+        }
+
+        if (report.FailureReasons.Count > 0)
+        {
+            sb.Append("Failures:\n");
+            for (int i = 0; i < report.FailureReasons.Count; i++)
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "  {0}\n", report.FailureReasons[i]);
+            }
+        }
+
+        return sb.ToString();
     }
 
     internal static string RenderText(NarrativeCiReport report)
@@ -2380,19 +3509,33 @@ public static class NarrativeCiCommand
         return sb.ToString();
     }
 
-    private static bool TryParseArgs(string[] args, out NarrativeCiOptions options, out string error)
+    private static bool TryParseCommand(
+        string[] args,
+        out NarrativeCiOptions ciOptions,
+        out NarrativeSoakOptions soakOptions,
+        out string error)
     {
-        options = null;
-        if (args == null || args.Length == 0 || !string.Equals(args[0], "ci", StringComparison.Ordinal))
+        ciOptions = null;
+        soakOptions = null;
+        if (args == null || args.Length == 0)
         {
-            error = "Missing or unknown subcommand; expected 'ci'.";
+            error = "Missing subcommand; expected 'ci' or 'soak'.";
             return false;
         }
 
-        IReadOnlyList<int> seeds = NarrativeCiOptions.DefaultSeeds;
-        int ticks = NarrativeCiOptions.DefaultTicks;
+        bool isCi = string.Equals(args[0], "ci", StringComparison.Ordinal);
+        bool isSoak = string.Equals(args[0], "soak", StringComparison.Ordinal);
+        if (!isCi && !isSoak)
+        {
+            error = $"Unknown subcommand '{args[0]}'; expected 'ci' or 'soak'.";
+            return false;
+        }
+
+        IReadOnlyList<int> seeds = isCi ? NarrativeCiOptions.DefaultSeeds : NarrativeSoakOptions.DefaultSeeds;
+        int ticks = isCi ? NarrativeCiOptions.DefaultTicks : NarrativeSoakOptions.DefaultTicks;
         string format = NarrativeCiOptions.DefaultFormat;
         bool strictStorylets = false;
+        int reloadAt = NarrativeSoakOptions.DefaultReloadAt;
 
         for (int i = 1; i < args.Length; i++)
         {
@@ -2467,9 +3610,26 @@ public static class NarrativeCiCommand
 
                 format = rawFormat;
             }
-            else if (string.Equals(arg, "--strict-storylets", StringComparison.Ordinal))
+            else if (isCi && string.Equals(arg, "--strict-storylets", StringComparison.Ordinal))
             {
                 strictStorylets = true;
+            }
+            else if (isSoak && string.Equals(arg, "--reload-at", StringComparison.Ordinal))
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "Missing value for --reload-at.";
+                    return false;
+                }
+
+                string rawReload = args[++i];
+                if (!int.TryParse(rawReload, NumberStyles.Integer, CultureInfo.InvariantCulture, out int r) || r < 0)
+                {
+                    error = $"Invalid --reload-at value '{rawReload}'; expected integer >= 0.";
+                    return false;
+                }
+
+                reloadAt = r;
             }
             else
             {
@@ -2478,7 +3638,21 @@ public static class NarrativeCiCommand
             }
         }
 
-        options = new NarrativeCiOptions(seeds, ticks, format, strictStorylets);
+        if (isSoak && reloadAt >= ticks)
+        {
+            error = $"--reload-at ({reloadAt}) must be less than --ticks ({ticks}).";
+            return false;
+        }
+
+        if (isCi)
+        {
+            ciOptions = new NarrativeCiOptions(seeds, ticks, format, strictStorylets);
+        }
+        else
+        {
+            soakOptions = new NarrativeSoakOptions(seeds, ticks, format, reloadAt);
+        }
+
         error = null;
         return true;
     }
