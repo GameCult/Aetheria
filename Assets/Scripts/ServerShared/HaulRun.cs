@@ -108,20 +108,68 @@ public static class HaulRun
     public static bool Call(Ship ship, CultRecordKey orbit) =>
         Station(ship.Zone, orbit) is OrbitalEntity station && Call(ship, station);
 
-    public static bool Call(Ship ship, Entity station)
+    public static bool Call(Ship ship, Entity station, bool offScreen = false)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
-        if (order == null || !(station is OrbitalEntity depot) || !Callable(ship, depot, order, out var taken) || depot.TryDock(ship) == null) return false;
-        var now = ship.Zone?.ExactTime ?? 0;
+        if (order == null || !(station is OrbitalEntity depot) || !Callable(ship, depot, order, out var taken)) return false;
+
+        // Capture ClaimedHull, Faction, and zone time before TryDock because TryDock calls Deactivate (clearing _itemClaims).
+        var shipHullRef = SupplyChainIntel.HullRefOf(ship);
+        var shipFactionRef = SupplyChainIntel.RefOfOrDefault(ship.ItemManager.ItemData, ship.Faction);
+        var now = depot.Zone?.ExactTime ?? ship.Zone?.ExactTime ?? 0;
+        if (depot.TryDock(ship) == null) return false;
+
+        var coalesced = new Dictionary<(StationShipmentDirection Direction, string GoodKey, string LotTag), ObservedShipmentEntry>();
+
+        void RecordMoved(StationShipmentDirection direction, ItemInstance part)
+        {
+            if (part == null) return;
+            var qty = part is ICommodityStack s ? s.Quantity : 1;
+            if (qty <= 0) return;
+
+            var lotTag = "";
+            QualityBand band = default;
+            if (part is CraftedItemInstance crafted && crafted.Lot > 0)
+            {
+                lotTag = SupplyChainIntel.FormatLotTag(crafted.Lot);
+                band = QualityBand.From(ship.ItemManager, ship.ItemManager.GetLot(crafted).EffectiveQuality());
+            }
+
+            var goodKey = part.Data.Key.Value ?? "";
+            var key = (direction, goodKey, lotTag);
+            if (coalesced.TryGetValue(key, out var existing))
+            {
+                existing.Quantity += qty;
+            }
+            else
+            {
+                coalesced[key] = new ObservedShipmentEntry
+                {
+                    At = now,
+                    Direction = direction,
+                    ShipHull = shipHullRef,
+                    ShipFaction = shipFactionRef,
+                    From = order.From,
+                    To = order.To,
+                    Good = part.Data,
+                    LotTag = lotTag,
+                    Band = band,
+                    Quantity = qty
+                };
+            }
+        }
+
         if (depot.OrbitData.Equals(order.From.Key))
         {
             Prune(ship, order);
             var refused = Refused(ship, order);
-            StationServices.Return(depot, Goods(order).Where(refused.Contains).ToArray(), ship);
+            StationServices.Return(depot, Goods(order).Where(refused.Contains).ToArray(), ship,
+                part => RecordMoved(StationShipmentDirection.Unloaded, part));
             // The sight's clock starts at the unload: a refusal governs the next load, not the trip home.
             foreach (var sight in ship.HaulSeen?.Sights.Where(sight => refused.Contains(sight.Good.Key)) ?? Enumerable.Empty<HaulSight>())
                 sight.At = now;
-            StationServices.Load(depot, Goods(order).Where(good => !refused.Contains(good)).ToArray(), ship);
+            StationServices.Load(depot, Goods(order).Where(good => !refused.Contains(good)).ToArray(), ship,
+                part => RecordMoved(StationShipmentDirection.Loaded, part));
         }
         else
         {
@@ -129,9 +177,18 @@ public static class HaulRun
             var takes = taken;
             foreach (var bay in ship.CargoBays.ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => takes.Contains(((ItemInstance) stack).Data.Key)).ToArray())
-                    StationServices.TryStorePart(bay, depot, stack);
+                    StationServices.TryStorePart(bay, depot, stack,
+                        part => RecordMoved(StationShipmentDirection.Unloaded, part));
             Saw(ship, now, carried, carried.Where(good => Held(ship, good) > 0));
         }
+
+        foreach (var entry in coalesced.Values)
+        {
+            depot.RecordShipment(entry, now);
+            if (!offScreen)
+                depot.Zone?.PostShipment(depot, entry);
+        }
+
         depot.TryUndock(ship, piloted: true);
         return true;
     }
@@ -226,7 +283,7 @@ public static class HaulRun
                 var station = Station(zone, orbit);
                 if (station == null) return seconds;
                 var before = Goods(order).Select(good => Held(ship, good)).ToArray();
-                if (!Call(ship, station)) return seconds;
+                if (!Call(ship, station, offScreen: true)) return seconds;
                 // A call that left the hold as it was (a learning visit) twice running is a loop: the hauler waits for the next pass.
                 if (!Goods(order).Select(good => Held(ship, good)).SequenceEqual(before)) idle = 0;
                 else if (++idle > 1) return seconds;

@@ -223,6 +223,15 @@ public class Zone
     private readonly List<Departure> _departures = new List<Departure>();
     internal IReadOnlyList<Departure> Departures => _departures;
 
+    private readonly List<StationShipmentPulse> _shipments = new List<StationShipmentPulse>();
+    internal IReadOnlyList<StationShipmentPulse> Shipments => _shipments;
+    internal void PostShipment(OrbitalEntity station, ObservedShipmentEntry entry)
+    {
+        if (station == null || entry == null || entry.Quantity <= 0) return;
+        _shipments.Add(new StationShipmentPulse(station, SupplyChainIntel.CloneShipment(entry)));
+    }
+    internal void ClearShipments() => _shipments.Clear();
+
     public float Time
     {
         get => (float) _time;
@@ -615,6 +624,7 @@ public class Zone
     // zone was left.
     public void AdvanceTo(double time)
     {
+        _shipments.Clear();
         var span = time - _time;
         if (!(span > 0)) return;
         foreach (var entity in Entities.ToArray()) RegionClock.AdvanceInstalled(entity, span);
@@ -726,6 +736,7 @@ public class Zone
         foreach (var entity in entities) entity.Update(deltaTime);
         foreach (var entity in entities) entity.Sense();
         _departures.Clear();
+        _shipments.Clear();
 
         CargoTransfer.Step(this, deltaTime);
         StepMines(deltaTime);
