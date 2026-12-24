@@ -156,7 +156,7 @@ namespace Aetheria.Aetherlight.Sifter
                                     new ObservableClause[]
                                     {
                                         ObservableClause.FactKnown(fact),
-                                        ObservableClause.DirectSubjectAny(new[] { victim, employer }),
+                                        ObservableClause.PressureOrProvenanceForVictimOrEmployer(victim, employer, leaker, fact),
                                     },
                                     partial.Specificity + 1,
                                     partial.BonusScore,
@@ -433,6 +433,11 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            if (commit.Revision == 1UL)
+            {
+                SeedGenesisCommitments(context);
+            }
+
             if (commit.Effect is CommitEffect.TimeAdvancedEffect timed)
             {
                 HandleTimeAdvanced(commit.Revision, timed, context);
@@ -536,8 +541,14 @@ namespace Aetheria.Aetherlight.Sifter
                     continue;
                 }
 
+                string partialKey = MakePartialKey(debtor, cs.Key);
+                if (!context.TryGetPartial(Id, partialKey, out PartialEntry partial))
+                {
+                    continue;
+                }
+
                 string dedupKey = $"favor_past_due|{debtor.Value:D}|{creditor.Value:D}|{cs.Key.Command.Value:D}:{cs.Key.Index}";
-                context.RemovePartial(Id, MakePartialKey(debtor, cs.Key));
+                context.RemovePartial(Id, partialKey);
                 if (context.HasEmitted(dedupKey))
                 {
                     continue;
@@ -548,7 +559,7 @@ namespace Aetheria.Aetherlight.Sifter
                     new ThreadBindingEntry(SiftRole.Creditor, RoleValue.Subject(creditor)),
                     new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(cs.Key)));
 
-                var revs = new SortedSet<ulong> { commitment.CreatedAtRevision, commitRevision };
+                var revs = new SortedSet<ulong>(partial.SupportingRevisions) { commitment.CreatedAtRevision, commitRevision };
                 context.CompleteThread(
                     Id,
                     Version,
@@ -561,6 +572,55 @@ namespace Aetheria.Aetherlight.Sifter
                     specificity: 2,
                     bonusScore: 0u,
                     dedupKey);
+            }
+        }
+
+        private void SeedGenesisCommitments(SiftPatternContext context)
+        {
+            var seeded = new List<CommitmentEntry>();
+            foreach (CommitmentEntry entry in context.Projection.Commitments.Values)
+            {
+                if (entry.CreatedAtRevision == 0UL
+                    && entry.Kind == CommitmentKind.Obligation
+                    && entry.Counterparty.HasValue
+                    && entry.Counterparty.Value != entry.Subject
+                    && !context.Projection.IsRetired(entry.Subject)
+                    && !context.Projection.IsRetired(entry.Counterparty.Value))
+                {
+                    seeded.Add(entry);
+                }
+            }
+
+            seeded.Sort(static (a, b) =>
+            {
+                int cmp = a.Subject.CompareTo(b.Subject);
+                return cmp != 0 ? cmp : a.Key.CompareTo(b.Key);
+            });
+
+            for (int i = 0; i < seeded.Count; i++)
+            {
+                CommitmentEntry cc = seeded[i];
+                string partialKey = MakePartialKey(cc.Subject, cc.Key);
+                if (context.TryGetPartial(Id, partialKey, out _))
+                {
+                    continue;
+                }
+
+                var bindings = ThreadBindings.Create(
+                    new ThreadBindingEntry(SiftRole.Debtor, RoleValue.Subject(cc.Subject)),
+                    new ThreadBindingEntry(SiftRole.Creditor, RoleValue.Subject(cc.Counterparty.Value)),
+                    new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(cc.Key)));
+
+                context.UpsertPartial(new PartialEntry(
+                    Id,
+                    partialKey,
+                    anchorRevision: 0UL,
+                    lastAdvancedRevision: 0UL,
+                    matchedStages: 1,
+                    specificity: 1,
+                    bonusScore: 0u,
+                    bindings,
+                    new[] { 0UL }));
             }
         }
 
@@ -608,8 +668,14 @@ namespace Aetheria.Aetherlight.Sifter
                     continue;
                 }
 
+                string partialKey = MakePartialKey(debtor, commitment.Key);
+                if (!context.TryGetPartial(Id, partialKey, out PartialEntry partial))
+                {
+                    continue;
+                }
+
                 string dedupKey = $"favor_distress|{debtor.Value:D}|{creditor.Value:D}|{commitment.Key.Command.Value:D}:{commitment.Key.Index}";
-                context.RemovePartial(Id, MakePartialKey(debtor, commitment.Key));
+                context.RemovePartial(Id, partialKey);
                 if (context.HasEmitted(dedupKey))
                 {
                     continue;
@@ -624,7 +690,7 @@ namespace Aetheria.Aetherlight.Sifter
                         new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(commitment.Key)),
                         new ThreadBindingEntry(SiftRole.Fact, RoleValue.Entity(corroborating.Id)));
 
-                    var revs = new SortedSet<ulong> { commitment.CreatedAtRevision, corroborating.DeclaredAtRevision, commitRevision };
+                    var revs = new SortedSet<ulong>(partial.SupportingRevisions) { commitment.CreatedAtRevision, corroborating.DeclaredAtRevision, commitRevision };
                     context.CompleteThread(
                         Id,
                         Version,
@@ -649,7 +715,7 @@ namespace Aetheria.Aetherlight.Sifter
                         new ThreadBindingEntry(SiftRole.Creditor, RoleValue.Subject(creditor)),
                         new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(commitment.Key)));
 
-                    var revs = new SortedSet<ulong> { commitment.CreatedAtRevision, commitRevision };
+                    var revs = new SortedSet<ulong>(partial.SupportingRevisions) { commitment.CreatedAtRevision, commitRevision };
                     context.CompleteThread(
                         Id,
                         Version,
@@ -930,6 +996,11 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            if (commit.Revision == 1UL)
+            {
+                SeedGenesisArmedPartials(context);
+            }
+
             // Track partial lifecycle when pressure crosses threshold or gets resolved.
             IReadOnlyList<ResolvedOp> ops = StarterPatterns.GetOperations(commit);
 
@@ -1016,6 +1087,18 @@ namespace Aetheria.Aetherlight.Sifter
             }
         }
 
+        private void SeedGenesisArmedPartials(SiftPatternContext context)
+        {
+            var targets = new SortedSet<SubjectId>(context.Projection.SubjectPositions.Keys);
+            foreach (SubjectId target in targets)
+            {
+                if (context.Projection.GetTotalPressure(target) >= context.Options.SqueezePressureThreshold)
+                {
+                    TryUpsertArmedPartial(0UL, target, context);
+                }
+            }
+        }
+
         private void TryUpsertArmedPartial(ulong commitRevision, SubjectId target, SiftPatternContext context)
         {
             if (context.Projection.IsRetired(target))
@@ -1040,8 +1123,23 @@ namespace Aetheria.Aetherlight.Sifter
             }
 
             string partialKey = target.Value.ToString("D");
-            if (context.TryGetPartial(Id, partialKey, out _))
+            if (context.TryGetPartial(Id, partialKey, out PartialEntry existing))
             {
+                if (commitRevision > existing.LastAdvancedRevision)
+                {
+                    var updatedRevs = new SortedSet<ulong>(existing.SupportingRevisions) { commitRevision };
+                    context.UpsertPartial(new PartialEntry(
+                        Id,
+                        partialKey,
+                        existing.AnchorRevision,
+                        commitRevision,
+                        existing.MatchedStages,
+                        existing.Specificity,
+                        existing.BonusScore,
+                        existing.Bindings,
+                        updatedRevs,
+                        existing.OptionalSeen));
+                }
                 return;
             }
 
@@ -1142,7 +1240,14 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            string partialKey = target.Value.ToString("D");
+            if (!context.TryGetPartial(Id, partialKey, out PartialEntry partial))
+            {
+                return;
+            }
+
             string dedupKey = $"squeeze|{target.Value:D}|{installation.Value:D}|{recordFact.Id.Value:D}";
+            context.RemovePartial(Id, partial.PartialKey);
             if (context.HasEmitted(dedupKey))
             {
                 return;
@@ -1176,15 +1281,7 @@ namespace Aetheria.Aetherlight.Sifter
                 observable.Add(ObservableClause.CommitmentHeld(obligationKey.Value, requirePastDue: false));
             }
 
-            var revs = new SortedSet<ulong> { recordFact.DeclaredAtRevision, commitRevision };
-            if (context.TryGetPartial(Id, target.Value.ToString("D"), out PartialEntry partial))
-            {
-                for (int i = 0; i < partial.SupportingRevisions.Count; i++)
-                {
-                    revs.Add(partial.SupportingRevisions[i]);
-                }
-                context.RemovePartial(Id, partial.PartialKey);
-            }
+            var revs = new SortedSet<ulong>(partial.SupportingRevisions) { recordFact.DeclaredAtRevision, commitRevision };
 
             int specificity = 3 + (aggressor.HasValue ? 1 : 0);
             context.CompleteThread(
@@ -1339,6 +1436,7 @@ namespace Aetheria.Aetherlight.Sifter
                     continue;
                 }
 
+                int boundCount = Math.Min(threshold, 3);
                 ulong anchorRevision = events[0].DeclaredAtRevision;
                 var revs = new SortedSet<ulong> { commit.Revision };
                 var bindingEntries = new List<ThreadBindingEntry>
@@ -1346,9 +1444,9 @@ namespace Aetheria.Aetherlight.Sifter
                     new ThreadBindingEntry(SiftRole.Subject, RoleValue.Subject(rep.Subject)),
                     new ThreadBindingEntry(SiftRole.Aspect, RoleValue.Aspect(rep.Aspect)),
                 };
-                var observable = new List<ObservableClause>(threshold);
+                var observable = new List<ObservableClause>(boundCount);
 
-                for (int k = 0; k < threshold; k++)
+                for (int k = 0; k < boundCount; k++)
                 {
                     ReputationEventEntry ev = events[k];
                     revs.Add(ev.DeclaredAtRevision);
@@ -1367,7 +1465,7 @@ namespace Aetheria.Aetherlight.Sifter
                     revs,
                     new ThreadBindings(bindingEntries),
                     observable,
-                    specificity: threshold,
+                    specificity: boundCount,
                     bonusScore: 0u,
                     dedupKey);
             }
