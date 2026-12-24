@@ -1736,7 +1736,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             bool expectsEscrow = _gate != null
                 ? _gate.TryGetCommitment(order.Commitment, out CommitmentRecord rec) && rec != null && rec.EscrowAmount > 0L
-                : (_commitmentEscrowLookup?.Invoke(order.Commitment) ?? 0L) > 0L || settle.PaidAmount > 0L;
+                : (_commitmentEscrowLookup?.Invoke(order.Commitment) ?? 0L) > 0L;
             if (expectsEscrow || settle.PaidAmount > 0L)
             {
                 factsOut.Add(CreateOriginRecord(
@@ -1830,11 +1830,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         if (transfer.ReceivingOffice.HasValue)
         {
-            if (_gate == null ||
-                !_gate.TryGetOffice(transfer.ReceivingOffice.Value, out OfficeRegistration reg) ||
-                reg == null ||
-                reg.Cell != placeCell ||
-                reg.Office.Institution != transfer.NewOwner)
+            if (_gate != null &&
+                (!_gate.TryGetOffice(transfer.ReceivingOffice.Value, out OfficeRegistration reg) ||
+                 reg == null ||
+                 reg.Cell != placeCell ||
+                 reg.Office.Institution != transfer.NewOwner))
             {
                 return;
             }

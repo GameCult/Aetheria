@@ -101,10 +101,22 @@ public static class AetherlightOrderCodec
     {
         if (orderId.IsEmpty) throw new ArgumentException("OrderId cannot be empty.", nameof(orderId));
         if (commitment.IsEmpty) throw new ArgumentException("Commitment cannot be empty.", nameof(commitment));
+        if (commitment.Promisor != orderId.Office.Institution)
+        {
+            throw new ArgumentException("Commitment.Promisor must equal OrderId.Office.Institution.", nameof(commitment));
+        }
+
         if (payload == null) throw new ArgumentNullException(nameof(payload));
         if (!IsWiredOrderKind(payload.Kind))
         {
             throw new ArgumentException($"OrderKind '{payload.Kind}' is not wired for Aetherlight admission.", nameof(payload));
+        }
+
+        if (payload is Nj.PostObligationOrder postCheck &&
+            postCheck.Counterparty.HasValue &&
+            postCheck.Counterparty.Value == commitment.Promisor)
+        {
+            throw new ArgumentException("PostObligation Counterparty cannot equal Commitment.Promisor.", nameof(payload));
         }
 
         var buffer = new List<byte>(256);
@@ -1184,22 +1196,56 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         if (journalBytes == null) throw new ArgumentNullException(nameof(journalBytes));
         if (carriedRecords == null) throw new ArgumentNullException(nameof(carriedRecords));
 
-        Al.AetherlightSystemBridge newSystem = Al.AetherlightSystemBridge.Open(journalBytes, meta, out Al.HeadSnapshot head);
-        if ((ulong)_logicalTick != head.Now.Value)
+        AetherlightTickBridge staged = Open(journalBytes, meta, _logicalTick, carriedRecords, out Al.HeadSnapshot head);
+        try
         {
-            newSystem.Dispose();
-            throw new ArgumentException(
-                $"Journal head.Now ({head.Now.Value}) does not match bridge LogicalTick ({_logicalTick}).",
-                nameof(journalBytes));
+            Al.AetherlightSystemBridge oldSystem = _system;
+            _system = staged.DetachSystem();
+            oldSystem.Dispose();
+            AdoptStateFrom(staged);
+            return head;
         }
+        finally
+        {
+            staged.Dispose();
+        }
+    }
 
-        Al.AetherlightSystemBridge oldSystem = _system;
-        _system = newSystem;
-        oldSystem.Dispose();
+    private Al.AetherlightSystemBridge DetachSystem()
+    {
+        Al.AetherlightSystemBridge sys = _system;
+        _system = null;
+        return sys;
+    }
 
+    private void AdoptStateFrom(AetherlightTickBridge source)
+    {
         ClearAllCaches();
-        RebuildFromKernel(carriedRecords);
-        return head;
+        foreach (var kvp in source._actorSubjects) _actorSubjects.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._officeInstitutions) _officeInstitutions.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._officeIncumbents) _officeIncumbents.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._officeInstToOfficeKey) _officeInstToOfficeKey.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._officeCivicNames) _officeCivicNames.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._officeCells) _officeCells.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._placeEntities) _placeEntities.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._entityToPlace) _entityToPlace.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._placeCells) _placeCells.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._cellPlaces) _cellPlaces.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._entityToCell) _entityToCell.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._cellIncumbentCounts) _cellIncumbentCounts.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._stationAuthorityHolders) _stationAuthorityHolders.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._placeOwners) _placeOwners.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._affordancesByKind) _affordancesByKind.Add(kvp.Key, kvp.Value);
+        foreach (var item in source._seenOrderIds) _seenOrderIds.Add(item);
+        foreach (var item in source._seenCommitmentKeys) _seenCommitmentKeys.Add(item);
+        foreach (var kvp in source._commitments) _commitments.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._commitmentsByAlKey) _commitmentsByAlKey.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._pendingTransfers) _pendingTransfers.Add(kvp.Key, kvp.Value);
+        foreach (var kvp in source._pendingSettlements) _pendingSettlements.Add(kvp.Key, kvp.Value);
+        foreach (var item in source._pendingSettlementCommitments) _pendingSettlementCommitments.Add(item);
+        foreach (var item in source._seenRecordIds) _seenRecordIds.Add(item);
+        foreach (var kvp in source._recordsByFactImportKey) _recordsByFactImportKey.Add(kvp.Key, kvp.Value);
+        _admittedProofs.AddRange(source._admittedProofs);
     }
 
     public long? TryGetCommitmentEscrow(Nj.CommitmentKey commitment)
@@ -1698,7 +1744,10 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         Nj.OfficeKey? explicitOffice)
     {
         Nj.OfficeKey targetOffice = explicitOffice ?? AetheriaNjordrWorld.OfficeKeyFor(newOwner, cell);
-        if (!_officeInstitutions.TryGetValue(targetOffice, out Al.SubjectId newOfficeInst))
+        if (targetOffice.Institution != newOwner ||
+            !_officeCells.TryGetValue(targetOffice, out Nj.CellKey officeCell) ||
+            officeCell != cell ||
+            !_officeInstitutions.TryGetValue(targetOffice, out Al.SubjectId newOfficeInst))
         {
             return null;
         }
@@ -1998,15 +2047,43 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     continue;
                 }
 
-                if (transfer.ReceivingOffice.HasValue && !_officeInstitutions.ContainsKey(transfer.ReceivingOffice.Value))
+                if (transfer.ReceivingOffice.HasValue)
                 {
-                    deniedOrders.Add(MakeDenial(
-                        nextTick,
-                        invokingOffice,
-                        draft,
-                        Nj.OrderDenialReason.UnknownOffice,
-                        $"TransferOwnership ReceivingOffice '{transfer.ReceivingOffice.Value}' is not registered."));
-                    continue;
+                    Nj.OfficeKey recvOffice = transfer.ReceivingOffice.Value;
+                    if (!_officeInstitutions.ContainsKey(recvOffice))
+                    {
+                        deniedOrders.Add(MakeDenial(
+                            nextTick,
+                            invokingOffice,
+                            draft,
+                            Nj.OrderDenialReason.UnknownOffice,
+                            $"TransferOwnership ReceivingOffice '{recvOffice}' is not registered."));
+                        continue;
+                    }
+
+                    if (recvOffice.Institution != transfer.NewOwner)
+                    {
+                        deniedOrders.Add(MakeDenial(
+                            nextTick,
+                            invokingOffice,
+                            draft,
+                            Nj.OrderDenialReason.InvalidOrder,
+                            $"TransferOwnership ReceivingOffice '{recvOffice}' institution does not match NewOwner '{transfer.NewOwner}'."));
+                        continue;
+                    }
+
+                    if (!_officeCells.TryGetValue(recvOffice, out Nj.CellKey recvCell) ||
+                        !_placeCells.TryGetValue(transfer.Place, out Nj.CellKey transferPlaceCell) ||
+                        recvCell != transferPlaceCell)
+                    {
+                        deniedOrders.Add(MakeDenial(
+                            nextTick,
+                            invokingOffice,
+                            draft,
+                            Nj.OrderDenialReason.OutsideJurisdiction,
+                            $"TransferOwnership ReceivingOffice '{recvOffice}' cell does not match place '{transfer.Place}' cell."));
+                        continue;
+                    }
                 }
 
                 if (!_placeOwners.TryGetValue(transfer.Place, out Nj.ActorKey currentOwner) ||
@@ -2175,7 +2252,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             carriedByImportKey[new Al.ImportKey(RecordFactSchema, kvp.Key.ToString())] = kvp.Value;
         }
 
-        var pendingObligationsByStmt = new Dictionary<string, (Nj.OrderId OrderId, Nj.PostObligationOrder Post)>(StringComparer.Ordinal);
+        var pendingObligationsByStmt = new Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)>(StringComparer.Ordinal);
         var lastSettlementStatus = new Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus>();
         long replayTick = 0L;
 
@@ -2240,7 +2317,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
 
                             if (decoded.Payload is Nj.PostObligationOrder post)
                             {
-                                pendingObligationsByStmt[FormatCommitmentStatement(decoded.Commitment)] = (decoded.OrderId, post);
+                                pendingObligationsByStmt[FormatCommitmentStatement(decoded.Commitment)] = (decoded.OrderId, decoded.Commitment, post);
                             }
                             else if (decoded.Payload is Nj.TransferOwnershipOrder transfer)
                             {
@@ -2311,7 +2388,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     private void ReplayResolvedPatch(
         Al.ResolvedPatch resolved,
         Dictionary<Al.ImportKey, Nj.StrategicRecord> carriedByImportKey,
-        Dictionary<string, (Nj.OrderId OrderId, Nj.PostObligationOrder Post)> pendingObligationsByStmt,
+        Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)> pendingObligationsByStmt,
         Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus> lastSettlementStatus)
     {
         for (int i = 0; i < resolved.Affordances.Count; i++)
@@ -2469,7 +2546,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     if (pendingObligationsByStmt.TryGetValue(ccOp.Statement.Value, out var ob))
                     {
                         pendingObligationsByStmt.Remove(ccOp.Statement.Value);
-                        Nj.CommitmentKey njCk = ParseCommitmentKeyFromStatement(ccOp.Statement.Value);
+                        Nj.CommitmentKey njCk = ob.Commitment;
                         var rec = new Nj.CommitmentRecord(
                             njCk,
                             ob.Post.CommitmentKind,
@@ -2688,32 +2765,6 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     }
 
     private static string FormatCommitmentStatement(Nj.CommitmentKey ck) => $"{ObligationStatementPrefix}{ck}";
-
-    private static Nj.CommitmentKey ParseCommitmentKeyFromStatement(string statement)
-    {
-        if (!statement.StartsWith(ObligationStatementPrefix, StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException($"Unexpected commitment statement '{statement}'.");
-        }
-
-        string rest = statement.Substring(ObligationStatementPrefix.Length);
-        int lastColon = rest.LastIndexOf(':');
-        if (lastColon <= 0 || lastColon + 1 >= rest.Length)
-        {
-            throw new InvalidOperationException($"Invalid commitment statement '{statement}'.");
-        }
-
-        uint index = uint.Parse(rest.Substring(lastColon + 1));
-        int prevColon = rest.LastIndexOf(':', lastColon - 1);
-        if (prevColon <= 0 || prevColon + 1 >= lastColon)
-        {
-            throw new InvalidOperationException($"Invalid commitment statement '{statement}'.");
-        }
-
-        string commandId = rest.Substring(prevColon + 1, lastColon - prevColon - 1);
-        string promisorText = rest.Substring(0, prevColon);
-        return new Nj.CommitmentKey(ParseActorKeyFromString(promisorText), commandId, index);
-    }
 
     private static string NormalizeCivicOfficeName(string rawOfficeName)
     {
