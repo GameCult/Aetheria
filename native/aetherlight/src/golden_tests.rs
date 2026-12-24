@@ -67,6 +67,7 @@ pub(super) fn golden_session() -> (WorldKernel, String) {
                 proposed: Vec::new(),
                 speech: None,
                 display: Some(Statement::new("The Human raises one finger.").unwrap()),
+                order_payload: None,
             },
         },
     );
@@ -91,6 +92,7 @@ pub(super) fn golden_session() -> (WorldKernel, String) {
                         OutcomeBand { weight: 1, effects: Vec::new() },
                     ],
                     carries_speech: true,
+                    carries_order: false,
                 })],
                 operations: vec![ComponentOp::GrantAffordance {
                     subject: Ref::Existing(human),
@@ -114,6 +116,7 @@ pub(super) fn golden_session() -> (WorldKernel, String) {
                     proposed: Vec::new(),
                     speech: Some(Statement::new("Heads or tails.").unwrap()),
                     display: None,
+                    order_payload: None,
                 },
             },
         );
@@ -298,6 +301,7 @@ fn clockwork_world(persons: usize) -> (WorldKernel, Vec<crate::SubjectId>, crate
             label: format!("Place {place}"),
             kind: EntityKind::Place,
             container: None,
+            import_key: None,
         }));
         if place + 1 < places {
             declarations.push(Declaration::Route(RouteDeclaration {
@@ -320,12 +324,14 @@ fn clockwork_world(persons: usize) -> (WorldKernel, Vec<crate::SubjectId>, crate
             label: format!("Grain {place}"),
             kind: EntityKind::Resource,
             container: None,
+            import_key: None,
         }));
         declarations.push(Declaration::Fact(FactDeclaration {
             handle: DraftHandle::new(format!("fact-{place}")),
             label: format!("Fact {place}"),
             statement: Statement::new("The place keeps its hour.").unwrap(),
             standing: FactStandingRef::Canonical { evidence: EvidenceRef::new(TITHE_RECEIPT) },
+            import_key: None,
         }));
         let institution = DraftHandle::new(format!("institution-{place}"));
         declarations.push(Declaration::Subject(SubjectDeclaration {
@@ -1170,6 +1176,7 @@ fn patch_read_work_is_equal_at_100_and_1600() {
                         label: "The Omen".into(),
                         statement: Statement::new("The lamp gutters.").unwrap(),
                         standing: FactStandingRef::Ruled,
+                        import_key: None,
                     })],
                     vec![ComponentOp::Witness {
                         fact: Ref::Draft(DraftHandle::new("omen")),
@@ -1604,6 +1611,11 @@ fn reference_scan_disagreement(state: &crate::WorldState) -> Option<String> {
         {
             return Some(format!("channels controlled by {subject:?}"));
         }
+        if crate::favors_owed_to(state, *subject)
+            != crate::favors_owed_to_by_scan(state, *subject)
+        {
+            return Some(format!("favors owed to {subject:?}"));
+        }
         let authority = crate::subject_authority(state, *subject);
         for place in &places {
             if crate::action::reachable(state, *subject, &authority, *place, Cost(3))
@@ -1627,6 +1639,12 @@ fn reference_scan_disagreement(state: &crate::WorldState) -> Option<String> {
         .subjects
         .values()
         .filter_map(|subject| subject.import_key.as_ref())
+        .chain(
+            state
+                .entities
+                .values()
+                .filter_map(|entity| entity.import_key.as_ref()),
+        )
         .chain(std::iter::once(&strange))
     {
         if state.import_key_held(key) != crate::import_key_held_by_scan(state, key) {
@@ -1772,6 +1790,7 @@ fn a_corrupted_index_is_detected() {
         "aetherlight.channel.v1",
         "aetherlight.selection.v1",
         "aetherlight.dependencies.v1",
+        "aetherlight.commitments.v1",
         "aetherlight.pressures.v1",
     ]
     .into();

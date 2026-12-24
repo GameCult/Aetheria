@@ -104,6 +104,24 @@ impl WorldJournal {
         ))
     }
 
+    pub(super) fn commit_count_u64(&self) -> u64 {
+        self.commits.len() as u64
+    }
+
+    pub(super) fn commits_since(&self, from_revision: u64, max_commits: usize) -> (&[WorldCommit], bool) {
+        let start = usize::try_from(from_revision)
+            .unwrap_or(self.commits.len())
+            .min(self.commits.len());
+        let remaining = &self.commits[start..];
+        let take = max_commits.min(remaining.len());
+        let has_more = remaining.len() > take;
+        (&remaining[..take], has_more)
+    }
+
+    pub(super) fn last_commit(&self) -> Option<&WorldCommit> {
+        self.commits.last()
+    }
+
     #[cfg(test)]
     pub(super) fn commit_count(&self) -> usize {
         self.commits.len()
@@ -529,6 +547,20 @@ pub(super) fn verify_state_shape(state: &WorldState) -> Result<(), JournalError>
             ));
         }
     }
+    for entity in state.entities.values() {
+        if let Some(key) = &entity.import_key {
+            if !matches!(entity.kind, super::EntityKind::Place | super::EntityKind::Fact) {
+                return Err(JournalError::Corrupt(
+                    "entity of non-place/non-fact kind carries an import key".into(),
+                ));
+            }
+            if super::patch::import_key_fault(key, |_| false, &mut declared_keys).is_some() {
+                return Err(JournalError::Corrupt(
+                    "entity import key is malformed or held by two records".into(),
+                ));
+            }
+        }
+    }
     for subject in state.subjects.values() {
         if !super::patch::is_canonical_text(&subject.label) {
             return Err(JournalError::Corrupt(
@@ -771,6 +803,7 @@ mod tests {
                                     label: "The Rhythm Road".into(),
                                     kind: EntityKind::Place,
                                     container: None,
+                                    import_key: None,
                                 }),
                                 Declaration::Subject(SubjectDeclaration {
                                     handle: DraftHandle::new("rhythm-authority"),
@@ -828,6 +861,7 @@ mod tests {
                             label: "The Annex".into(),
                             kind: crate::patch::EntityKind::Place,
                             container: None,
+                            import_key: None,
                         },
                     )],
                     operations: Vec::new(),
@@ -1340,6 +1374,7 @@ mod tests {
                                 }],
                                 speech: None,
                                 display: None,
+                                order_payload: None,
                             },
                         },
                     ),
@@ -1535,6 +1570,7 @@ mod tests {
                     }],
                     speech: None,
                     display: None,
+                    order_payload: None,
                 },
             },
         );
@@ -1838,6 +1874,7 @@ mod custody_tests {
                     }],
                     speech: None,
                     display: None,
+                    order_payload: None,
                 },
             },
         );

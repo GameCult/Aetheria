@@ -65,6 +65,7 @@ fn declare(handle: &str, kind: &str, roles: &[(&str, RefKind)]) -> Declaration {
             effects: Vec::new(),
         }],
         carries_speech: true,
+        carries_order: false,
     })
 }
 
@@ -505,6 +506,7 @@ fn advanced_grammar_world() -> (WorldKernel, crate::EntityId) {
                 label: "The Unwalked Road".into(),
                 kind: EntityKind::Place,
                 container: None,
+                import_key: None,
             }),
             Declaration::Route(crate::patch::RouteDeclaration {
                 handle: DraftHandle::new("gate"),

@@ -15,7 +15,7 @@ use super::clock::{FictionalMinutes, TickMinutes};
 use super::docs::Docs;
 use super::grammar::GrammarRefusal;
 use super::{
-    AffordanceId, ByEndpoint, ChildOf, CommandId, EdgeId, EntityId, SubjectId, SubjectKind,
+    AffordanceId, ByEndpoint, CommandId, EdgeId, EntityId, EntityIndex, SubjectId, SubjectKind,
     SubjectState, WorldId,
 };
 use serde::{Deserialize, Serialize};
@@ -855,6 +855,11 @@ pub struct Affordance {
     /// kernel's only behaviour is to record it in the event; any world may
     /// declare a speaking affordance, so this is not a Speak special case.
     pub(crate) carries_speech: bool,
+    /// Whether invocations of this entry carry a binary `order_payload` (for
+    /// example Njordr strategic orders). Order-only affordances (no slots and no
+    /// speech) are valid when this is true.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub(crate) carries_order: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -867,6 +872,8 @@ pub(crate) struct AffordanceDeclaration {
     pub(crate) effect_slots: Vec<EffectSlot>,
     pub(crate) outcome_bands: Vec<OutcomeBand>,
     pub(crate) carries_speech: bool,
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub(crate) carries_order: bool,
 }
 
 /// Where a failed check appeared. One way to say it, for declarations and
@@ -1010,6 +1017,8 @@ pub(crate) struct EntityDeclaration {
     pub(crate) kind: EntityKind,
     /// Legal only for `EntityKind::Place`, and only ever names a place.
     pub(crate) container: Option<Ref<EntityId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) import_key: Option<ImportKey>,
 }
 
 /// A declared route is open. A route that should start closed is `declare` plus
@@ -1036,6 +1045,8 @@ pub(crate) struct FactDeclaration {
     pub(crate) label: String,
     pub(crate) statement: Statement,
     pub(crate) standing: FactStandingRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) import_key: Option<ImportKey>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1268,12 +1279,8 @@ pub struct WorldPatch {
     pub(crate) evidence: Vec<EvidenceRef>,
 }
 
-/// The one byte bound on a `WorldPatch` frame from any external source, and
-/// the three item bounds on a `WorldPatch` as a value. One owner, two
-/// consumers: the consumer ingress decodes against them through
-/// `decode_patch`, and `check_patch_caps` applies the same three item caps to
-/// an assembled value before submission.
-pub(crate) const MAX_PATCH_BYTES: usize = 256 * 1024;
+/// The item bounds on a `WorldPatch` as a value. `check_patch_caps` enforces
+/// them on assembled patches before resolution.
 pub(crate) const MAX_PATCH_DECLARATIONS: usize = 64;
 pub(crate) const MAX_PATCH_OPERATIONS: usize = 128;
 pub(crate) const MAX_PATCH_EVIDENCE: usize = 64;
@@ -1282,36 +1289,12 @@ pub(crate) const MAX_PATCH_EVIDENCE: usize = 64;
 /// structural vocabulary: nothing here reads world state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PatchDecodeError {
-    TooLarge { bytes: usize },
-    NotCanonical,
-    Malformed,
     TooManyDeclarations { count: usize },
     TooManyOperations { count: usize },
     TooManyEvidence { count: usize },
 }
 
-/// The one decode owner for a `WorldPatch` from a byte source. The byte cap is
-/// applied to the frame before `rmp_serde` sees it, so no item is deserialized
-/// out of a frame the world would not accept; the item caps are checked on the
-/// decoded value before `resolve_patch`, which is the first thing that costs
-/// `state ∪ patch`.
-pub(crate) fn decode_patch(bytes: &[u8]) -> Result<WorldPatch, PatchDecodeError> {
-    if bytes.len() > MAX_PATCH_BYTES {
-        return Err(PatchDecodeError::TooLarge { bytes: bytes.len() });
-    }
-    let patch: WorldPatch =
-        rmp_serde::from_slice(bytes).map_err(|_| PatchDecodeError::Malformed)?;
-    // The canonical round-trip the journal and the presence route already
-    // require, so one frame has one encoding.
-    if rmp_serde::to_vec_named(&patch).map_err(|_| PatchDecodeError::Malformed)? != bytes {
-        return Err(PatchDecodeError::NotCanonical);
-    }
-    check_patch_caps(&patch)?;
-    Ok(patch)
-}
-
-/// The same three item caps against an in-memory draft, for the lane that
-/// builds rather than decodes.
+/// Enforces the three item caps against an assembled patch before resolution.
 pub(crate) fn check_patch_caps(patch: &WorldPatch) -> Result<(), PatchDecodeError> {
     if patch.declarations.len() > MAX_PATCH_DECLARATIONS {
         return Err(PatchDecodeError::TooManyDeclarations {
@@ -1371,8 +1354,12 @@ pub enum Mismatch {
     DuplicateImportKey {
         handle: DraftHandle,
     },
-    /// A subject already in the world, retired or not, holds this import key.
+    /// A record already in the world holds this import key.
     ImportKeyHeld {
+        handle: DraftHandle,
+    },
+    /// An entity declaration of a non-Place kind carried an import key.
+    ImportKeyOnWrongKind {
         handle: DraftHandle,
     },
     UnresolvedDraft {
@@ -1643,6 +1630,8 @@ pub(super) struct EntityRecord {
     pub(super) kind: EntityKind,
     /// `Some` only for `EntityKind::Place`, and only ever a place.
     pub(super) container: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) import_key: Option<ImportKey>,
 }
 
 /// One variant per edge kind that has a shape, so no record carries fields that
@@ -2297,6 +2286,7 @@ pub(super) fn kernel_speak_entry() -> Affordance {
             effects: Vec::new(),
         }],
         carries_speech: true,
+        carries_order: false,
     }
 }
 
@@ -2313,6 +2303,7 @@ pub(super) fn entry_is_admissible(entry: &Affordance) -> bool {
         &entry.effect_slots,
         &entry.outcome_bands,
         entry.carries_speech,
+        entry.carries_order,
         &mut mismatches,
     );
     mismatches.is_empty()
@@ -2373,6 +2364,7 @@ fn validate_affordance(
     effect_slots: &[EffectSlot],
     outcome_bands: &[OutcomeBand],
     carries_speech: bool,
+    carries_order: bool,
     mismatches: &mut Vec<Mismatch>,
 ) {
     let site = || Site::Declaration(handle.clone());
@@ -2575,7 +2567,7 @@ fn validate_affordance(
             });
         }
     }
-    if effect_slots.is_empty() && !carries_speech {
+    if effect_slots.is_empty() && !carries_speech && !carries_order {
         mismatches.push(Mismatch::InertAffordance {
             handle: handle.clone(),
         });
@@ -2589,7 +2581,7 @@ fn resolve_entity(
     expected_kind: EntityKind,
     reference: &Ref<EntityId>,
     index: &BTreeMap<DraftHandle, RefKind>,
-    entities: &Docs<EntityId, EntityRecord, ChildOf>,
+    entities: &Docs<EntityId, EntityRecord, EntityIndex>,
     mismatches: &mut Vec<Mismatch>,
 ) -> Option<Key<EntityId>> {
     let expected = RefKind::Entity(expected_kind);
@@ -3008,10 +3000,27 @@ pub(super) fn resolve_patch(
                 }),
             }
         }
-        if let Declaration::Subject(subject) = declaration
-            && let Some(key) = &subject.import_key
-        {
-            let handle = subject.handle.clone();
+        let import_key_to_check = match declaration {
+            Declaration::Subject(subject) => subject.import_key.as_ref().map(|k| (&subject.handle, k)),
+            Declaration::Entity(entity) => {
+                if let Some(key) = &entity.import_key {
+                    if entity.kind != EntityKind::Place {
+                        mismatches.push(Mismatch::ImportKeyOnWrongKind {
+                            handle: entity.handle.clone(),
+                        });
+                        None
+                    } else {
+                        Some((&entity.handle, key))
+                    }
+                } else {
+                    None
+                }
+            }
+            Declaration::Fact(fact) => fact.import_key.as_ref().map(|k| (&fact.handle, k)),
+            _ => None,
+        };
+        if let Some((key_handle, key)) = import_key_to_check {
+            let handle = key_handle.clone();
             match import_key_fault(key, |key| graph.import_key_held(key), &mut declared_keys) {
                 Some(ImportKeyFault::Malformed) => {
                     mismatches.push(Mismatch::MalformedImportKey { handle });
@@ -3032,6 +3041,7 @@ pub(super) fn resolve_patch(
                 &affordance.effect_slots,
                 &affordance.outcome_bands,
                 affordance.carries_speech,
+                affordance.carries_order,
                 &mut mismatches,
             );
             check_against_grammar(
@@ -4477,6 +4487,7 @@ pub(super) fn resolve_patch(
                 label: entity.label.clone(),
                 kind: entity.kind,
                 container: None,
+                import_key: entity.import_key.clone(),
             },
         });
     }
@@ -4611,6 +4622,7 @@ pub(super) fn resolve_patch(
                 effect_slots: input.effect_slots.clone(),
                 outcome_bands: input.outcome_bands.clone(),
                 carries_speech: input.carries_speech,
+                carries_order: input.carries_order,
             },
             &mut affordances,
             &mut allocated_affordances,
@@ -4738,6 +4750,7 @@ pub(super) fn resolve_patch(
                     label: fact.label.clone(),
                     kind: EntityKind::Fact,
                     container: None,
+                    import_key: fact.import_key.clone(),
                 },
                 fact: FactRecord {
                     statement: fact.statement.clone(),
@@ -4759,6 +4772,7 @@ pub(super) fn resolve_patch(
                     label: channel.label.clone(),
                     kind: EntityKind::Channel,
                     container: None,
+                    import_key: None,
                 },
                 channel: ChannelRecord {
                     reach: reach_of(&channel.reach),
@@ -5169,9 +5183,9 @@ fn resolve_pressure_source(
 /// so the bound is belt-and-braces rather than a repair loop. The question it
 /// answers is "is this target inside my ground". Enumerating who stands under a
 /// place is the other direction and has its own owner: `under_place` walks the
-/// subtree by the entities partition's `ChildOf` index.
+/// subtree by the entities partition's `EntityIndex`.
 pub(super) fn covers_place(
-    entities: &Docs<EntityId, EntityRecord, ChildOf>,
+    entities: &Docs<EntityId, EntityRecord, EntityIndex>,
     root: EntityId,
     place: EntityId,
 ) -> bool {
@@ -5189,7 +5203,7 @@ pub(super) fn covers_place(
 /// The canonical twin of the candidate graph's `Candidate::targets_overlap`: whether two
 /// jurisdictions of one kind cover common ground.
 pub(super) fn targets_overlap(
-    entities: &Docs<EntityId, EntityRecord, ChildOf>,
+    entities: &Docs<EntityId, EntityRecord, EntityIndex>,
     left: AuthorityTarget,
     right: AuthorityTarget,
 ) -> bool {
@@ -5228,7 +5242,7 @@ pub(super) fn route_admits(
 /// chain that never terminates dies before the partition keeps it.
 pub(super) fn containment_terminates(
     start: EntityId,
-    entities: &Docs<EntityId, EntityRecord, ChildOf>,
+    entities: &Docs<EntityId, EntityRecord, EntityIndex>,
 ) -> bool {
     let mut current = entities.get(&start).and_then(|record| record.container);
     for _ in 0..=entities.len() {
@@ -5258,6 +5272,7 @@ mod tests {
             label: label.into(),
             kind,
             container: None,
+            import_key: None,
         })
     }
 
@@ -5267,6 +5282,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: Some(Ref::Draft(DraftHandle::new(container))),
+            import_key: None,
         })
     }
 
@@ -5348,6 +5364,7 @@ mod tests {
             effect_slots,
             outcome_bands,
             carries_speech: false,
+            carries_order: false,
         })
     }
 

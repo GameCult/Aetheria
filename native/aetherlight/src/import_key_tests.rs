@@ -165,6 +165,7 @@ fn advanced_keyed_world() -> (WorldKernel, EntityId) {
                 label: "The Unwalked Road".into(),
                 kind: EntityKind::Place,
                 container: None,
+                import_key: None,
             }),
             Declaration::Route(RouteDeclaration {
                 handle: DraftHandle::new("gate"),

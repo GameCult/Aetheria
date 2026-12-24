@@ -342,6 +342,78 @@ pub struct ProposedEffect {
     pub(crate) magnitude: Magnitude,
 }
 
+pub(crate) mod opt_bin_bytes {
+    use serde::de::{Error as _, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_bytes(bytes),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    struct BinVisitor;
+
+    impl<'de> Visitor<'de> for BinVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("MessagePack bin bytes")
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+    }
+
+    struct OptBinVisitor;
+
+    impl<'de> Visitor<'de> for OptBinVisitor {
+        type Value = Option<Vec<u8>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("optional MessagePack bin bytes")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_byte_buf(BinVisitor).map(Some)
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(Some(v.to_vec()))
+        }
+
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        deserializer.deserialize_option(OptBinVisitor).map_err(|err| {
+            D::Error::custom(err)
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionInvocation {
@@ -356,6 +428,9 @@ pub struct DecisionInvocation {
     /// the kernel. It accompanies any invocation: a body is visible whatever
     /// it is doing. Its audience is the actor's place, never the entry's.
     pub display: Option<Statement>,
+    /// Optional binary order payload when the affordance sets `carries_order`.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bin_bytes")]
+    pub order_payload: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -432,6 +507,9 @@ pub(crate) struct DecisionEvent {
     pub(crate) speech: Option<EntityId>,
     /// The claim this act displayed, if it carried a visible act. Same rule.
     pub(crate) display: Option<EntityId>,
+    /// SHA-256 digest of `order_payload` (`sha256:<hex>`), re-derived on replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) order_payload_digest: Option<String>,
     /// Index into the entry's `outcome_bands`. Re-derived and compared at apply
     /// and at replay, never trusted.
     pub(crate) band: usize,
@@ -519,14 +597,40 @@ macro_rules! world_state {
 /// its partition's `Docs` and read only through `Docs::indexed`; none is state
 /// of its own, so none is digested or encoded.
 ///
-/// `ChildOf`: the places directly inside a place.
-#[derive(Clone, Debug)]
-struct ChildOf;
+/// `EntityIndex`: the places directly inside a place (`ChildOf`), and the
+/// canonical import key on a Place or Fact (`ImportKey`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EntityPoint {
+    ChildOf(EntityId),
+    ImportKey(ImportKey),
+}
 
-impl docs::Projection<EntityRecord> for ChildOf {
-    type Point = EntityId;
-    fn points(value: &EntityRecord, out: &mut Vec<EntityId>) {
-        out.extend(value.container);
+#[derive(Clone, Debug)]
+pub(crate) struct EntityIndex;
+
+impl docs::Projection<EntityRecord> for EntityIndex {
+    type Point = EntityPoint;
+    fn points(value: &EntityRecord, out: &mut Vec<EntityPoint>) {
+        if let Some(container) = value.container {
+            out.push(EntityPoint::ChildOf(container));
+        }
+        if let Some(key) = &value.import_key {
+            out.push(EntityPoint::ImportKey(key.clone()));
+        }
+    }
+}
+
+/// `ByCounterparty`: the subjects who owe a commitment to a given counterparty.
+#[derive(Clone, Debug)]
+pub(crate) struct ByCounterparty;
+
+impl docs::Projection<BTreeMap<CommitmentKey, Commitment>> for ByCounterparty {
+    type Point = SubjectId;
+    fn points(value: &BTreeMap<CommitmentKey, Commitment>, out: &mut Vec<SubjectId>) {
+        let first = out.len();
+        out.extend(value.values().filter_map(|commitment| commitment.counterparty));
+        out[first..].sort();
+        out.dedup();
     }
 }
 
@@ -634,7 +738,7 @@ impl docs::Projection<Affordance> for ByKind {
 
 world_state! {
     subjects: Docs<SubjectId, SubjectState, ByImportKey> = "aetherlight.subject.v1";
-    entities: Docs<EntityId, EntityRecord, ChildOf> = "aetherlight.entity.v1";
+    entities: Docs<EntityId, EntityRecord, EntityIndex> = "aetherlight.entity.v1";
     edges: Docs<EdgeId, EdgeRecord, ByEndpoint> = "aetherlight.edge.v1";
     positions: Docs<SubjectId, Position, StandsAt> = "aetherlight.position.v1";
     /// What each subject holds. Absence is zero at both levels: no stored
@@ -668,7 +772,7 @@ world_state! {
     /// is admission-only state.
     redress: Docs<GrievanceKindName, Forum> = "aetherlight.redress.v1";
     /// What each subject has promised. Never empty for a present key.
-    commitments: Docs<SubjectId, BTreeMap<CommitmentKey, Commitment>> = "aetherlight.commitments.v1";
+    commitments: Docs<SubjectId, BTreeMap<CommitmentKey, Commitment>, ByCounterparty> = "aetherlight.commitments.v1";
     /// Pressure *on* each subject, keyed target-major then source. Never empty
     /// for a present key; no stored zero magnitude. Lived meaning: read by
     /// projection and by nothing that decides.
@@ -820,6 +924,17 @@ pub(crate) struct CommitmentSnapshot {
     pub(crate) past_due: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FavorSnapshot {
+    pub(crate) promisor: SubjectId,
+    pub(crate) key: CommitmentKey,
+    pub(crate) kind: CommitmentKind,
+    pub(crate) due: FictionalMinutes,
+    pub(crate) period: Option<TickMinutes>,
+    pub(crate) statement: Statement,
+    pub(crate) past_due: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PressureSnapshot {
     pub(crate) source: PressureSource,
@@ -833,6 +948,7 @@ pub(crate) struct PressureSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KnowledgeSnapshot {
     pub(crate) fact: EntityId,
+    pub(crate) import_key: Option<ImportKey>,
     pub(crate) statement: Statement,
     pub(crate) standing: FactStandingView,
     pub(crate) confidence: Confidence,
@@ -904,6 +1020,7 @@ pub struct PlaceSnapshot {
     pub id: EntityId,
     pub label: String,
     pub(crate) container: Option<EntityId>,
+    pub(crate) import_key: Option<ImportKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -940,6 +1057,7 @@ pub(crate) struct ChannelSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FactSnapshot {
     pub(crate) id: EntityId,
+    pub(crate) import_key: Option<ImportKey>,
     pub(crate) statement: Statement,
     pub(crate) standing: FactStandingView,
     pub(crate) known_by: Vec<SubjectId>,
@@ -1484,6 +1602,59 @@ fn admit_resolved(
             "admitted patch carries no canonical change".into(),
         ));
     }
+    // Single pre-insert injectivity & kind check across places, facts, channels,
+    // and subjects before any row is written into any partition.
+    {
+        let mut declared = BTreeSet::new();
+        for entity in &resolved.entities {
+            if let Some(key) = &entity.entity.import_key {
+                if entity.entity.kind != EntityKind::Place {
+                    return Err(KernelError::Invariant(
+                        "admitted non-place entity carries an import key".into(),
+                    ));
+                }
+                if patch::import_key_fault(key, |key| state.import_key_held(key), &mut declared)
+                    .is_some()
+                {
+                    return Err(KernelError::Invariant(
+                        "admitted place import key is malformed, held or repeated".into(),
+                    ));
+                }
+            }
+        }
+        for fact in &resolved.facts {
+            if fact.entity.kind != EntityKind::Fact {
+                return Err(KernelError::Invariant(
+                    "admitted fact entity has wrong kind".into(),
+                ));
+            }
+            if let Some(key) = &fact.entity.import_key
+                && patch::import_key_fault(key, |key| state.import_key_held(key), &mut declared)
+                    .is_some()
+            {
+                return Err(KernelError::Invariant(
+                    "admitted fact import key is malformed, held or repeated".into(),
+                ));
+            }
+        }
+        for channel in &resolved.channels {
+            if channel.entity.import_key.is_some() {
+                return Err(KernelError::Invariant(
+                    "admitted channel carries an import key".into(),
+                ));
+            }
+        }
+        for subject in &resolved.subjects {
+            if let Some(key) = &subject.subject.import_key
+                && patch::import_key_fault(key, |key| state.import_key_held(key), &mut declared)
+                    .is_some()
+            {
+                return Err(KernelError::Invariant(
+                    "admitted subject's import key is malformed, held or repeated".into(),
+                ));
+            }
+        }
+    }
     for entity in &resolved.entities {
         if !patch::is_canonical_text(&entity.entity.label) {
             return Err(KernelError::Invariant(
@@ -1563,21 +1734,6 @@ fn admit_resolved(
             return Err(KernelError::Invariant(
                 "admitted affordance ID collision".into(),
             ));
-        }
-    }
-    // The subjects map's only writer holds the same injectivity the resolver
-    // checks, decided by the same function.
-    {
-        let mut declared = BTreeSet::new();
-        for subject in &resolved.subjects {
-            if let Some(key) = &subject.subject.import_key
-                && patch::import_key_fault(key, |key| state.import_key_held(key), &mut declared)
-                    .is_some()
-            {
-                return Err(KernelError::Invariant(
-                    "admitted subject's import key is malformed, held or repeated".into(),
-                ));
-            }
         }
     }
     for subject in &resolved.subjects {
@@ -2277,6 +2433,7 @@ fn apply_operation(
                         label: CLAIM_LABEL.into(),
                         kind: EntityKind::Fact,
                         container: None,
+                        import_key: None,
                     },
                 )
                 .is_some()
@@ -2754,11 +2911,46 @@ fn channel_referents_exist(state: &WorldState, record: &ChannelRecord) -> bool {
             .is_none_or(|subject_id| state.subjects.contains_key(&subject_id))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportKeyOwner {
+    Subject(SubjectId),
+    Place(EntityId),
+    Fact(EntityId),
+}
+
 impl WorldState {
-    /// Whether a subject, retired or not, holds this import key. One point read
-    /// of `ByImportKey`.
+    pub(crate) fn lookup_import_key(&self, key: &ImportKey) -> Option<ImportKeyOwner> {
+        if let Some((_, subject_id)) = self
+            .subjects
+            .indexed(key.clone()..=key.clone())
+            .into_iter()
+            .next()
+        {
+            return Some(ImportKeyOwner::Subject(subject_id));
+        }
+        let point = EntityPoint::ImportKey(key.clone());
+        if let Some((_, entity_id)) = self.entities.indexed(point.clone()..=point).into_iter().next()
+            && let Some(record) = self.entities.get(&entity_id)
+        {
+            return match record.kind {
+                EntityKind::Place => Some(ImportKeyOwner::Place(entity_id)),
+                EntityKind::Fact => Some(ImportKeyOwner::Fact(entity_id)),
+                EntityKind::Resource | EntityKind::Channel => None,
+            };
+        }
+        None
+    }
+
+    /// Whether a subject, place, or fact holds this import key. Point reads of
+    /// `ByImportKey` and `EntityIndex`.
     fn import_key_held(&self, key: &ImportKey) -> bool {
         !self.subjects.indexed(key.clone()..=key.clone()).is_empty()
+            || !self
+                .entities
+                .indexed(
+                    EntityPoint::ImportKey(key.clone())..=EntityPoint::ImportKey(key.clone()),
+                )
+                .is_empty()
     }
 
     /// Whether a catalog entry already names this affordance kind.
@@ -2768,10 +2960,17 @@ impl WorldState {
 }
 
 /// What `import_key_held` and `kind_taken` were before their indexes: every
-/// subject, every catalog entry. The index reads must equal them.
+/// subject, every entity, every catalog entry. The index reads must equal them.
 #[cfg(test)]
 fn import_key_held_by_scan(state: &WorldState, key: &ImportKey) -> bool {
-    state.subjects.values().any(|subject| subject.import_key.as_ref() == Some(key))
+    state
+        .subjects
+        .values()
+        .any(|subject| subject.import_key.as_ref() == Some(key))
+        || state
+            .entities
+            .values()
+            .any(|entity| entity.import_key.as_ref() == Some(key))
 }
 
 #[cfg(test)]
@@ -2815,7 +3014,7 @@ fn under_place(state: &WorldState, root: EntityId) -> BTreeSet<SubjectId> {
         frontier.extend(
             state
                 .entities
-                .indexed(place..=place)
+                .indexed(EntityPoint::ChildOf(place)..=EntityPoint::ChildOf(place))
                 .into_iter()
                 .map(|(_, child)| child),
         );
@@ -3285,6 +3484,199 @@ fn scope_components(state: &WorldState, subject_id: SubjectId) -> ScopeComponent
     }
 }
 
+pub(crate) fn favors_owed_to(state: &WorldState, subject_id: SubjectId) -> Vec<FavorSnapshot> {
+    let mut out = Vec::new();
+    for (_, promisor) in state.commitments.indexed(subject_id..=subject_id) {
+        if let Some(held) = state.commitments.get(&promisor) {
+            for (key, commitment) in held {
+                if commitment.counterparty == Some(subject_id) {
+                    out.push(FavorSnapshot {
+                        promisor,
+                        key: *key,
+                        kind: commitment.kind,
+                        due: commitment.due,
+                        period: commitment.period,
+                        statement: commitment.statement.clone(),
+                        past_due: commitment.due <= state.header.now,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn favors_owed_to_by_scan(
+    state: &WorldState,
+    subject_id: SubjectId,
+) -> Vec<FavorSnapshot> {
+    let mut out = Vec::new();
+    for (promisor, held) in state.commitments.iter() {
+        for (key, commitment) in held {
+            if commitment.counterparty == Some(subject_id) {
+                out.push(FavorSnapshot {
+                    promisor: *promisor,
+                    key: *key,
+                    kind: commitment.kind,
+                    due: commitment.due,
+                    period: commitment.period,
+                    statement: commitment.statement.clone(),
+                    past_due: commitment.due <= state.header.now,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn subject_snapshot_with_history(
+    state: &WorldState,
+    subject_id: SubjectId,
+    subject: &SubjectState,
+    minted_at: &BTreeMap<EntityId, u64>,
+    last_acted_at: Option<u64>,
+) -> Result<SubjectSnapshot, KernelError> {
+    let affordances = state
+        .affordance_grants
+        .get(&subject_id)
+        .cloned()
+        .unwrap_or_default();
+    let components = scope_components(state, subject_id);
+    let offices_held = components
+        .delegated
+        .iter()
+        .flat_map(|(institution, offices)| {
+            offices
+                .iter()
+                .map(move |(office, authority)| OfficeSnapshot {
+                    institution: *institution,
+                    office: office.clone(),
+                    incumbent: Some(subject_id),
+                    authority: authority.clone(),
+                })
+        })
+        .collect();
+    let offices_granted = state
+        .selection
+        .get(&subject_id)
+        .into_iter()
+        .flatten()
+        .map(|(office, seat)| OfficeSnapshot {
+            institution: subject_id,
+            office: office.clone(),
+            incumbent: seat.incumbent,
+            authority: state
+                .authority
+                .get(&subject_id)
+                .into_iter()
+                .flatten()
+                .filter(|grant| seat.delegated.contains(&grant.kind))
+                .cloned()
+                .collect(),
+        })
+        .collect();
+    let redress = state
+        .redress
+        .iter()
+        .filter(|(_, forum)| covers(state, forum.standing, Target::Subject(subject_id)))
+        .map(|(grievance, forum)| ForumSnapshot {
+            grievance: grievance.clone(),
+            forum: forum.forum,
+        })
+        .collect();
+    // The sole perception surface, derived here rather than in a
+    // controller: a controller that recomputed perception would be a
+    // second answer to who heard what.
+    let mut knowledge: Vec<KnowledgeSnapshot> = state
+        .knowledge_of(subject_id)
+        .map(|(fact, held)| {
+            let record = state.facts.get(fact).ok_or_else(|| {
+                KernelError::Invariant("knowledge names no canonical fact".into())
+            })?;
+            let import_key = state
+                .entities
+                .get(fact)
+                .and_then(|entity| entity.import_key.clone());
+            Ok(KnowledgeSnapshot {
+                fact: *fact,
+                import_key,
+                statement: record.statement.clone(),
+                standing: match &record.standing {
+                    FactStanding::Canonical { .. } => FactStandingView::Canonical,
+                    FactStanding::Claimed { by } => FactStandingView::Claimed { by: *by },
+                    FactStanding::Ruled => FactStandingView::Canonical,
+                },
+                confidence: held.confidence,
+                source: held.source,
+                minted_at: minted_at.get(fact).copied(),
+                acquired_at: held.acquired_at,
+            })
+        })
+        .collect::<Result<Vec<_>, KernelError>>()?;
+    knowledge.sort_by_key(|entry| (entry.minted_at, entry.fact));
+    Ok(SubjectSnapshot {
+        id: subject_id,
+        label: subject.label.clone(),
+        kind: subject.kind,
+        import_key: subject.import_key.clone(),
+        affordances,
+        position: components.position.map(|position| position.place),
+        retired: subject.retired,
+        offices_held,
+        offices_granted,
+        redress,
+        knowledge,
+        commitments: components
+            .commitments
+            .iter()
+            .map(|(key, commitment)| CommitmentSnapshot {
+                key: *key,
+                kind: commitment.kind,
+                counterparty: commitment.counterparty,
+                due: commitment.due,
+                period: commitment.period,
+                statement: commitment.statement.clone(),
+                past_due: commitment.due <= state.header.now,
+            })
+            .collect(),
+        dependencies: components.dependencies.iter().copied().collect(),
+        components,
+        pressures: state
+            .pressures
+            .get(&subject_id)
+            .into_iter()
+            .flatten()
+            .map(|(source, magnitude)| PressureSnapshot {
+                source: *source,
+                magnitude: *magnitude,
+            })
+            .collect(),
+        last_acted_at,
+    })
+}
+
+pub(crate) fn subject_snapshot(
+    state: &WorldState,
+    journal: &journal::WorldJournal,
+    subject_id: SubjectId,
+) -> Result<Option<SubjectSnapshot>, KernelError> {
+    let Some(subject) = state.subjects.get(&subject_id) else {
+        return Ok(None);
+    };
+    let mut minted_at = BTreeMap::new();
+    let mut last_acted_at: Option<u64> = None;
+    for event in journal.acted_events() {
+        for fact in event.speech.into_iter().chain(event.display) {
+            minted_at.insert(fact, event.revision);
+        }
+        if event.actor == subject_id {
+            last_acted_at = Some(last_acted_at.map_or(event.revision, |prev| prev.max(event.revision)));
+        }
+    }
+    subject_snapshot_with_history(state, subject_id, subject, &minted_at, last_acted_at).map(Some)
+}
+
 fn snapshot(
     state: &WorldState,
     journal: &journal::WorldJournal,
@@ -3318,118 +3710,13 @@ fn snapshot(
         .subjects
         .iter()
         .map(|(subject_id, subject)| {
-            let affordances = state
-                .affordance_grants
-                .get(subject_id)
-                .cloned()
-                .unwrap_or_default();
-            let components = scope_components(state, *subject_id);
-            let offices_held = components
-                .delegated
-                .iter()
-                .flat_map(|(institution, offices)| {
-                    offices
-                        .iter()
-                        .map(move |(office, authority)| OfficeSnapshot {
-                            institution: *institution,
-                            office: office.clone(),
-                            incumbent: Some(*subject_id),
-                            authority: authority.clone(),
-                        })
-                })
-                .collect();
-            let offices_granted = state
-                .selection
-                .get(subject_id)
-                .into_iter()
-                .flatten()
-                .map(|(office, seat)| OfficeSnapshot {
-                    institution: *subject_id,
-                    office: office.clone(),
-                    incumbent: seat.incumbent,
-                    authority: state
-                        .authority
-                        .get(subject_id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|grant| seat.delegated.contains(&grant.kind))
-                        .cloned()
-                        .collect(),
-                })
-                .collect();
-            let redress = state
-                .redress
-                .iter()
-                .filter(|(_, forum)| covers(state, forum.standing, Target::Subject(*subject_id)))
-                .map(|(grievance, forum)| ForumSnapshot {
-                    grievance: grievance.clone(),
-                    forum: forum.forum,
-                })
-                .collect();
-            // The sole perception surface, derived here rather than in a
-            // controller: a controller that recomputed perception would be a
-            // second answer to who heard what.
-            let mut knowledge: Vec<KnowledgeSnapshot> = state
-                .knowledge_of(*subject_id)
-                .map(|(fact, held)| {
-                    let record = state.facts.get(fact).ok_or_else(|| {
-                        KernelError::Invariant("knowledge names no canonical fact".into())
-                    })?;
-                    Ok(KnowledgeSnapshot {
-                        fact: *fact,
-                        statement: record.statement.clone(),
-                        standing: match &record.standing {
-                            FactStanding::Canonical { .. } => FactStandingView::Canonical,
-                            FactStanding::Claimed { by } => FactStandingView::Claimed { by: *by },
-                            FactStanding::Ruled => FactStandingView::Canonical,
-                        },
-                        confidence: held.confidence,
-                        source: held.source,
-                        minted_at: minted_at.get(fact).copied(),
-                        acquired_at: held.acquired_at,
-                    })
-                })
-                .collect::<Result<Vec<_>, KernelError>>()?;
-            knowledge.sort_by_key(|entry| (entry.minted_at, entry.fact));
-            Ok(SubjectSnapshot {
-                id: *subject_id,
-                label: subject.label.clone(),
-                kind: subject.kind,
-                import_key: subject.import_key.clone(),
-                affordances,
-                position: components.position.map(|position| position.place),
-                retired: subject.retired,
-                offices_held,
-                offices_granted,
-                redress,
-                knowledge,
-                commitments: components
-                    .commitments
-                    .iter()
-                    .map(|(key, commitment)| CommitmentSnapshot {
-                        key: *key,
-                        kind: commitment.kind,
-                        counterparty: commitment.counterparty,
-                        due: commitment.due,
-                        period: commitment.period,
-                        statement: commitment.statement.clone(),
-                        past_due: commitment.due <= state.header.now,
-                    })
-                    .collect(),
-                dependencies: components.dependencies.iter().copied().collect(),
-                components,
-                pressures: state
-                    .pressures
-                    .get(subject_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(source, magnitude)| PressureSnapshot {
-                        source: *source,
-                        magnitude: *magnitude,
-                    })
-                    .collect(),
-                last_acted_at: last_acted_at.get(subject_id).copied(),
-            })
+            subject_snapshot_with_history(
+                state,
+                *subject_id,
+                subject,
+                &minted_at,
+                last_acted_at.get(subject_id).copied(),
+            )
         })
         .collect::<Result<Vec<_>, KernelError>>()?;
     let places = state
@@ -3440,6 +3727,7 @@ fn snapshot(
             id: *entity_id,
             label: record.label.clone(),
             container: record.container,
+            import_key: record.import_key.clone(),
         })
         .collect();
     let resources = state
@@ -3485,6 +3773,10 @@ fn snapshot(
         .iter()
         .map(|(fact_id, record)| FactSnapshot {
             id: *fact_id,
+            import_key: state
+                .entities
+                .get(fact_id)
+                .and_then(|entity| entity.import_key.clone()),
             statement: record.statement.clone(),
             standing: match &record.standing {
                 FactStanding::Canonical { .. } => FactStandingView::Canonical,
@@ -3807,6 +4099,7 @@ mod tests {
                         label: "The Commons".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        import_key: None,
                     }),
                     // A second, world-declared entry granted to exactly one
                     // subject, so the fixture world has more than one verb and
@@ -3826,6 +4119,7 @@ mod tests {
                             effects: Vec::new(),
                         }],
                         carries_speech: true,
+                        carries_order: false,
                     }),
                     subject(
                         "human",
@@ -3915,6 +4209,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: None,
+            import_key: None,
         })
     }
 
@@ -4069,6 +4364,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Resource,
             container: None,
+            import_key: None,
         })
     }
 
@@ -4154,6 +4450,7 @@ mod tests {
                 },
             ],
             carries_speech: false,
+            carries_order: false,
         })
     }
 
@@ -4179,6 +4476,7 @@ mod tests {
             }],
             outcome_bands,
             carries_speech: false,
+            carries_order: false,
         })
     }
 
@@ -4427,6 +4725,7 @@ mod tests {
                 effect_slots,
                 outcome_bands,
                 carries_speech,
+                carries_order: false,
             })
         };
         let role = |name: &str, kind: RefKind| RoleSpec {
@@ -4616,12 +4915,14 @@ mod tests {
                     label: "The Tithe Hall".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    import_key: None,
                 }),
                 Declaration::Entity(EntityDeclaration {
                     handle: DraftHandle::new("chamber"),
                     label: "The Counting Chamber".into(),
                     kind: EntityKind::Place,
                     container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                    import_key: None,
                 }),
                 resource("grain", "The Winter Grain"),
                 Declaration::Route(RouteDeclaration {
@@ -4873,12 +5174,14 @@ mod tests {
                             label: "The Long Hall".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("yard"),
                             label: "The Cavity Yard".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                            import_key: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("stair"),
@@ -4895,6 +5198,7 @@ mod tests {
                             standing: FactStandingRef::Canonical {
                                 evidence: EvidenceRef::new(FLOOD_EVIDENCE),
                             },
+                            import_key: None,
                         }),
                         // Addressed speech: the audience is still the room.
                         Declaration::Affordance(AffordanceDeclaration {
@@ -4914,6 +5218,7 @@ mod tests {
                                 effects: Vec::new(),
                             }],
                             carries_speech: true,
+                            carries_order: false,
                         }),
                         Declaration::Affordance(AffordanceDeclaration {
                             handle: DraftHandle::new("proclaim"),
@@ -4931,6 +5236,7 @@ mod tests {
                                 effects: Vec::new(),
                             }],
                             carries_speech: true,
+                            carries_order: false,
                         }),
                         // `Knows` plus the one knowledge operation an affordance
                         // may propose: a subject may only unremember what it
@@ -4956,6 +5262,7 @@ mod tests {
                                 effects: vec![0],
                             }],
                             carries_speech: false,
+                            carries_order: false,
                         }),
                         person("speaker", "The Hall Speaker", Some("hall")),
                         person("listener", "The Hall Listener", Some("hall")),
@@ -5082,6 +5389,7 @@ mod tests {
             proposed: Vec::new(),
             speech: Some(Statement::new(text).unwrap()),
             display: None,
+            order_payload: None,
         }
     }
 
@@ -5209,6 +5517,7 @@ mod tests {
                 label: "A Cairn".into(),
                 kind: EntityKind::Place,
                 container: None,
+                import_key: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -5304,6 +5613,7 @@ mod tests {
                             label: "The Annex".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("annexway"),
@@ -5433,6 +5743,7 @@ mod tests {
                     proposed: Vec::new(),
                     speech: Some(Statement::new("The council convenes.").unwrap()),
                     display: None,
+                    order_payload: None,
                 },
             )
         };
@@ -5493,6 +5804,7 @@ mod tests {
                 proposed: Vec::new(),
                 speech: Some(Statement::new("Still here.").unwrap()),
                 display: None,
+                order_payload: None,
             },
         )
         .expect("a distant route closing does not stop this act");
@@ -5572,6 +5884,7 @@ mod tests {
                             }],
                             speech: None,
                             display: None,
+                            order_payload: None,
                         },
                     },
                 ),
@@ -5975,6 +6288,7 @@ mod tests {
                     label: "The Inner Keep".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    import_key: None,
                 }),
                 Declaration::Route(RouteDeclaration {
                     handle: DraftHandle::new("keepgate"),
@@ -6169,6 +6483,7 @@ mod custody_tests {
                             label: "The Rhythm Tithe".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Subject(SubjectDeclaration {
                             handle: DraftHandle::new("clerk"),
@@ -6758,6 +7073,7 @@ mod custody_tests {
                             label: "The Rhythm Tithe".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Subject(SubjectDeclaration {
                             handle: DraftHandle::new("clerk"),
@@ -6864,6 +7180,7 @@ mod knowledge_tests {
             proposed: Vec::new(),
             speech: Some(Statement::new(text).unwrap()),
             display: None,
+            order_payload: None,
         }
     }
 
@@ -6982,6 +7299,7 @@ mod knowledge_tests {
                         label: "a rumour".into(),
                         statement: Statement::new("The reeve took two tithes.").unwrap(),
                         standing,
+                        import_key: None,
                     })],
                     operations: Vec::new(),
                     evidence,
@@ -7228,6 +7546,7 @@ mod knowledge_tests {
             proposed: Vec::new(),
             speech: speech.map(|text| Statement::new(text).unwrap()),
             display: Some(Statement::new(display).unwrap()),
+            order_payload: None,
         }
     }
 
@@ -7340,6 +7659,7 @@ mod knowledge_tests {
             proposed: Vec::new(),
             speech: None,
             display: None,
+            order_payload: None,
         };
         assert_eq!(
             rejected(utter(&mut kernel, speech.speaker, mute)),
@@ -7487,6 +7807,7 @@ mod knowledge_tests {
             }],
             speech: None,
             display: None,
+            order_payload: None,
         };
         assert_eq!(
             rejected(utter(&mut kernel, speech.listener, recant())),
@@ -7846,6 +8167,7 @@ mod knowledge_tests {
                         effects: Vec::new(),
                     }],
                     carries_speech: true,
+                    carries_order: false,
                 })],
                 operations: Vec::new(),
                 evidence: Vec::new(),
@@ -7947,6 +8269,7 @@ mod soul_knowledge_tests {
             proposed: Vec::new(),
             speech: Some(Statement::new(text).unwrap()),
             display: None,
+            order_payload: None,
         }
     }
 
@@ -8099,6 +8422,7 @@ mod soul_knowledge_tests {
                     proposed: Vec::new(),
                     speech: None,
                     display: None,
+                    order_payload: None,
                 },
                 vec![
                     ActionMismatch::SlotNotProposed { slot: 0 },
@@ -8366,6 +8690,7 @@ mod soul_knowledge_tests {
                                 standing: FactStandingRef::Claimed {
                                     by: Ref::Existing(speech.speaker),
                                 },
+                                import_key: None,
                             })],
                             operations: Vec::new(),
                             evidence: Vec::new(),
@@ -8547,6 +8872,7 @@ mod witness_tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: container.map(|value| Ref::Draft(DraftHandle::new(value))),
+            import_key: None,
         })
     }
 
@@ -8569,6 +8895,7 @@ mod witness_tests {
             standing: FactStandingRef::Canonical {
                 evidence: EvidenceRef::new(evidence),
             },
+            import_key: None,
         })
     }
 
@@ -8644,6 +8971,7 @@ mod witness_tests {
                                 effects: vec![0],
                             }],
                             carries_speech: false,
+                            carries_order: false,
                         }),
                         stander("villager", "The Anchor Villager", "village", &speak),
                         stander("neighbour", "The Anchor Neighbour", "village", &speak),
@@ -9070,6 +9398,7 @@ mod witness_tests {
                             }],
                             speech: None,
                             display: None,
+                            order_payload: None,
                         },
                     },
                 ),
@@ -9159,6 +9488,7 @@ mod witness_tests {
             standing: FactStandingRef::Claimed {
                 by: Ref::Draft(DraftHandle::new("human")),
             },
+            import_key: None,
         }));
         creation.patch.operations.push(ComponentOp::AcquireKnowledge {
             subject: Ref::Draft(DraftHandle::new("human")),
@@ -9416,6 +9746,7 @@ mod witness_tests {
                                         label: format!("The Hollow Shed for {handle}"),
                                         kind: EntityKind::Place,
                                         container: Some(Ref::Existing(world.hollow)),
+                                        import_key: None,
                                     }),
                                     Declaration::Subject(SubjectDeclaration {
                                         handle: DraftHandle::new(handle),
@@ -9666,12 +9997,14 @@ mod clock_tests {
                             label: "The Long Hall".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("yard"),
                             label: "The Cavity Yard".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                            import_key: None,
                         }),
                         // Nothing inside it, nobody in it, and one route out:
                         // the world has not grown into it yet.
@@ -9680,12 +10013,14 @@ mod clock_tests {
                             label: "The Unwalked Road".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("grain"),
                             label: "Winter Grain".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            import_key: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("stair"),
@@ -9738,6 +10073,7 @@ mod clock_tests {
                                 effects: vec![0],
                             }],
                             carries_speech: false,
+                            carries_order: false,
                         }),
                         Declaration::Affordance(AffordanceDeclaration {
                             handle: DraftHandle::new("threaten"),
@@ -9759,6 +10095,7 @@ mod clock_tests {
                                 effects: vec![0],
                             }],
                             carries_speech: false,
+                            carries_order: false,
                         }),
                         person("reeve", "The Yard Reeve", SubjectKind::Person, "yard"),
                         person("farmer", "The Yard Farmer", SubjectKind::Person, "yard"),
@@ -9900,6 +10237,7 @@ mod clock_tests {
                 }],
                 speech: None,
                 display: None,
+                order_payload: None,
             },
         )
     }
@@ -10753,6 +11091,7 @@ mod clock_tests {
                     label: format!("The {handle}"),
                     statement: Statement::new("Stated by the table.").unwrap(),
                     standing: FactStandingRef::Ruled,
+                    import_key: None,
                 }));
         }
         input
@@ -10798,6 +11137,7 @@ mod clock_tests {
                 label: "The Ruling".into(),
                 statement: Statement::new("Stated by the table.").unwrap(),
                 standing: FactStandingRef::Ruled,
+                import_key: None,
             }));
         let Err(error) = WorldKernel::create(input, &auth_principal(owner())) else {
             panic!("a genesis patch carrying a Ruled fact was admitted");
@@ -10854,6 +11194,7 @@ mod clock_tests {
                 label: "The Ruling".into(),
                 statement: Statement::new("Stated by the table.").unwrap(),
                 standing: FactStandingRef::Ruled,
+                import_key: None,
             }));
         let title = normalize_title(&input.title).unwrap();
         let resolved = patch::resolve_patch(
@@ -11068,6 +11409,7 @@ mod clock_tests {
                 label: format!("The {handle}"),
                 kind: EntityKind::Place,
                 container: Some(Ref::Existing(container)),
+                import_key: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -11112,6 +11454,7 @@ mod clock_tests {
                 label: "The Ruling".into(),
                 statement: Statement::new("Stated by the table.").unwrap(),
                 standing: FactStandingRef::Ruled,
+                import_key: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -11526,6 +11869,7 @@ mod clock_tests {
                 effects: vec![0],
             }],
             carries_speech: false,
+            carries_order: false,
         })
     }
 
@@ -11811,6 +12155,7 @@ mod clock_tests {
             proposed: Vec::new(),
             speech: Some(Statement::new("Are you still there?").unwrap()),
             display: None,
+            order_payload: None,
         };
         let error = submit_as(
             &mut kernel,
@@ -12190,6 +12535,7 @@ mod clock_tests {
                 standing: FactStandingRef::Canonical {
                     evidence: EvidenceRef::new("vault:count"),
                 },
+                import_key: None,
             })],
             operations: vec![ComponentOp::AcquireKnowledge {
                 subject: Ref::Existing(clockwork.farmer),
@@ -12268,6 +12614,7 @@ mod clock_tests {
                                 effects: Vec::new(),
                             }],
                             carries_speech: true,
+                            carries_order: false,
                         }),
                     ],
                     operations: vec![ComponentOp::GrantAffordance {
@@ -12299,6 +12646,7 @@ mod clock_tests {
             proposed: Vec::new(),
             speech: Some(Statement::new("Hail!").unwrap()),
             display: None,
+            order_payload: None,
         };
         submit_as(
             &mut kernel,
@@ -12355,6 +12703,7 @@ mod agency_tests {
                 label: format!("The {handle}"),
                 kind: EntityKind::Place,
                 container: None,
+                import_key: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),

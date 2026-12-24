@@ -16,7 +16,10 @@ use super::{
     KernelError, Magnitude, SubjectId, Target, WorldId, WorldState, digest,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const MAX_ORDER_PAYLOAD_BYTES: usize = 4096;
 
 /// The complete failure set of one affordance invocation. Sorted and complete
 /// like `Mismatch`, and like it never serialized: it states the affordance
@@ -71,6 +74,10 @@ pub enum ActionMismatch {
     SpeechNotCarried,
     EmptySpeech,
     EmptyDisplay,
+    OrderNotCarried,
+    OrderRequired,
+    EmptyOrderPayload,
+    OrderPayloadTooLarge,
     /// The acting subject's effective authority covers no such target under
     /// this kind. A target that walked out of the jurisdiction while the
     /// proposal was in flight arrives here: what the actor is authorized over
@@ -241,6 +248,11 @@ pub(super) fn exercise(
         fact
     });
 
+    let order_payload_digest = invocation
+        .order_payload
+        .as_deref()
+        .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)));
+
     let revision = super::resolution_revision(state)?;
     Ok(DecisionEvent {
         id: EventId::for_command(command_id),
@@ -249,6 +261,7 @@ pub(super) fn exercise(
         affordance: granted.id,
         speech,
         display,
+        order_payload_digest,
         band,
         effects,
     })
@@ -807,6 +820,17 @@ fn check_proposals(
     {
         rejections.push(ActionMismatch::EmptyDisplay);
     }
+    match (&invocation.order_payload, entry.carries_order) {
+        (None, true) => rejections.push(ActionMismatch::OrderRequired),
+        (Some(_), false) => rejections.push(ActionMismatch::OrderNotCarried),
+        (Some(bytes), true) if bytes.is_empty() => {
+            rejections.push(ActionMismatch::EmptyOrderPayload);
+        }
+        (Some(bytes), true) if bytes.len() > MAX_ORDER_PAYLOAD_BYTES => {
+            rejections.push(ActionMismatch::OrderPayloadTooLarge);
+        }
+        _ => {}
+    }
 }
 
 /// The only entropy in the kernel: one digest, one modulo, one cumulative walk.
@@ -1173,6 +1197,7 @@ mod tests {
                 }],
                 speech: None,
                 display: None,
+                order_payload: None,
             }
         }
 
@@ -1469,6 +1494,7 @@ mod tests {
             proposed: Vec::new(),
             speech: None,
             display: None,
+            order_payload: None,
         };
         assert_eq!(
             bench.rejections(&silent_speak),
@@ -1597,6 +1623,7 @@ mod tests {
             ],
             speech: None,
             display: None,
+            order_payload: None,
         };
         let mut seen: BTreeSet<usize> = BTreeSet::new();
 
@@ -1779,6 +1806,7 @@ mod tests {
                 proposed: Vec::new(),
                 speech: Some(Statement::new("I open the door.").unwrap()),
                 display: None,
+                order_payload: None,
             },
         )
         .expect("the Speak entry commits");
@@ -1834,6 +1862,7 @@ mod tests {
                 proposed,
                 speech,
                 display: None,
+                order_payload: None,
             }
         }
 
@@ -2081,6 +2110,7 @@ mod tests {
                             effects: Vec::new(),
                         }],
                         carries_speech: true,
+                        carries_order: false,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -2632,6 +2662,7 @@ mod tests {
                 effects: vec![0],
             }],
             carries_speech: false,
+            carries_order: false,
         };
         let bindings = BTreeMap::from([
             (Role("subject".into()), Target::Subject(bench.clerk)),
@@ -2646,6 +2677,7 @@ mod tests {
             }],
             speech: None,
             display: None,
+            order_payload: None,
         };
         let lowered = lower(
             &entry,
@@ -2683,6 +2715,7 @@ mod tests {
                 effects: vec![0],
             }],
             carries_speech: false,
+            carries_order: false,
         };
         let places = BTreeMap::from([
             (Role("fact".into()), Target::Entity(bench.tithe)),
