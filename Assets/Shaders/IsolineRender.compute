@@ -298,7 +298,7 @@ void FamilyLight(uint f, float h, float u, uint index, float density, out float3
     float3 hue = lerp(baseColour.rgb, _Danger.rgb, danger);
     float fade = smoothstep(_Levels.x, _Levels.x + _Levels.y / 32.0, hit.depth);
     if (f == ISO_FAMILY_RAY)
-        fade *= (1.0 - smoothstep(_Levels.x, _Levels.x + _Levels.y, hit.depth)) * hit.slope / _Shared.z;
+        fade *= (1.0 - smoothstep(_Levels.x, _Levels.x + _Levels.y, hit.depth)) * hit.slope / max(_Shared.z, 1e-4);
     if (_FadeParams.w > _FadeParams.z)
         fade *= 1.0 - smoothstep(_FadeParams.z, _FadeParams.w, length(hit.worldXZ - _FadeParams.xy));
     coreLight = hue * fade * (coverage * pattern);
@@ -395,9 +395,10 @@ void Shade(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint3 id : SV_D
         coreLight += c1;
         haloLight += l1;
     }
+    float haloPeak = max(haloLight.r, max(haloLight.g, haloLight.b));
+    float3 haloToned = haloPeak > 0.0 ? haloLight * (0.5 * (1.0 - exp(-_Shared.w * haloPeak)) / haloPeak) : 0.0;
     float3 coreToned = 1.0 - exp(-_Shared.w * coreLight);
-    float3 haloToned = 0.5 * (1.0 - exp(-_Shared.w * haloLight));
-    float3 toned = max(coreToned, haloToned);
+    float3 toned = haloToned + coreToned * (1.0 - haloToned);
     float alpha = max(toned.r, max(toned.g, toned.b));
     _Target[id.xy] = alpha > 0.0 ? float4(toned / alpha, alpha) : 0.0;
 #endif

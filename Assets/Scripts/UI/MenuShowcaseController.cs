@@ -311,7 +311,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
         StrategicCamera.cullingMask = 1 << 0;
         StrategicCamera.fieldOfView = StrategicFovDegrees;
         StrategicCamera.nearClipPlane = 1f;
-        StrategicCamera.farClipPlane = 2.2f * StrategicViewRadius();
+        StrategicCamera.farClipPlane = 2.6f * StrategicViewRadius();
 
         var shader = HologramShader != null ? HologramShader : Shader.Find("UI/MenuHologram3D");
         if (shader != null)

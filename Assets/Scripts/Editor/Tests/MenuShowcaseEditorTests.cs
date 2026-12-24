@@ -170,14 +170,24 @@ public class MenuShowcaseEditorTests
             double sweptAngle = 0.0;
             var sunPos0 = MenuOrbitPilot.SunPosition(zoneRef);
             var prevRel = heroRef.Position.xz - sunPos0;
+            float minClear = float.MaxValue;
+            float minSunX = float.MaxValue, maxSunX = float.MinValue;
+            float minSunY = float.MaxValue, maxSunY = float.MinValue;
+            float minSunEdgeX = float.MaxValue, maxSunEdgeX = float.MinValue;
+            float minSunEdgeY = float.MaxValue, maxSunEdgeY = float.MinValue;
+            var sunObj = showcase.ZoneRenderer.Planets.Values.OfType<SunObject>().FirstOrDefault();
+            var sunRenderer = sunObj != null && sunObj.Body != null ? sunObj.Body.GetComponent<Renderer>() : null;
+            float sunWorldRadius = sunRenderer != null ? Mathf.Max(sunRenderer.bounds.extents.x, sunRenderer.bounds.extents.y, sunRenderer.bounds.extents.z) : primarySun.BodyRadius;
             for (int step = 0; step < 1000; step++)
             {
                 showcase.StepShowcase(0.1f);
                 float lead = ActionGameManager.Clock.Lead;
                 var camPos = mainCam.transform.position;
                 float wellAtCam = DrawAhead.Height(zoneRef, new CultMath.float2(camPos.x, camPos.z), lead);
-                Assert.GreaterOrEqual(camPos.y - wellAtCam, 15.9f,
-                    $"Terminus camera must clear local well height by >=15.9u at step {step} (camY={camPos.y:F2}, well={wellAtCam:F2})");
+                float clear = camPos.y - wellAtCam;
+                if (clear < minClear) minClear = clear;
+                Assert.GreaterOrEqual(clear, 16f - 1e-3f,
+                    $"Terminus camera must clear local well height by >=16u at step {step} (camY={camPos.y:F4}, well={wellAtCam:F4}, clear={clear:F4})");
 
                 var shipWorld = DrawAhead.Position(heroRef, lead).ToUnity();
                 var shipVp = mainCam.WorldToViewportPoint(shipWorld);
@@ -189,9 +199,27 @@ public class MenuShowcaseEditorTests
                 float sunHeight = DrawAhead.Height(zoneRef, sunXZ, lead);
                 var sunCenter = new Vector3(sunXZ.x, sunHeight + primarySun.BodyRadius * 2f, sunXZ.y);
                 var sunVp = mainCam.WorldToViewportPoint(sunCenter);
+                if (sunVp.x < minSunX) minSunX = sunVp.x;
+                if (sunVp.x > maxSunX) maxSunX = sunVp.x;
+                if (sunVp.y < minSunY) minSunY = sunVp.y;
+                if (sunVp.y > maxSunY) maxSunY = sunVp.y;
+
+                var sunLeftVp = mainCam.WorldToViewportPoint(sunCenter - mainCam.transform.right * sunWorldRadius);
+                var sunRightVp = mainCam.WorldToViewportPoint(sunCenter + mainCam.transform.right * sunWorldRadius);
+                var sunBotVp = mainCam.WorldToViewportPoint(sunCenter - mainCam.transform.up * sunWorldRadius);
+                var sunTopVp = mainCam.WorldToViewportPoint(sunCenter + mainCam.transform.up * sunWorldRadius);
+                if (sunLeftVp.x < minSunEdgeX) minSunEdgeX = sunLeftVp.x;
+                if (sunRightVp.x > maxSunEdgeX) maxSunEdgeX = sunRightVp.x;
+                if (sunBotVp.y < minSunEdgeY) minSunEdgeY = sunBotVp.y;
+                if (sunTopVp.y > maxSunEdgeY) maxSunEdgeY = sunTopVp.y;
+
                 Assert.Greater(sunVp.z, 0f, "Primary sun must remain in front of Terminus camera");
-                Assert.That(sunVp.x, Is.InRange(0.20f, 0.36f), $"Sun X framing drifted at step {step}: {sunVp}");
-                Assert.That(sunVp.y, Is.InRange(0.28f, 0.88f), $"Sun Y framing drifted at step {step}: {sunVp}");
+                Assert.That(sunVp.x, Is.InRange(0.22f, 0.34f), $"Sun X framing drifted at step {step}: {sunVp}");
+                Assert.That(sunVp.y, Is.InRange(0.30f, 0.88f), $"Sun Y framing drifted at step {step}: {sunVp}");
+                Assert.Greater(sunLeftVp.x, 0f, $"Sun disc left edge clipped at step {step}: {sunLeftVp}");
+                Assert.Less(sunRightVp.x, 1f, $"Sun disc right edge clipped at step {step}: {sunRightVp}");
+                Assert.Greater(sunBotVp.y, 0f, $"Sun disc bottom edge clipped at step {step}: {sunBotVp}");
+                Assert.Less(sunTopVp.y, 1f, $"Sun disc top edge clipped at step {step}: {sunTopVp}");
 
                 // Ray from camera to sun center must stay cleanly above the gravity funnel floor.
                 for (int s = 1; s <= 8; s++)
@@ -535,8 +563,8 @@ public class MenuShowcaseEditorTests
             // 4b) Strategic horizon-fade clip & farClipPlane tightening:
             // Opaque geometry outside _FadeParams.w (fadeEnd) and sub-1% faint edge (< 0.01 horizonFade) must emit 0 lit pixels
             // and write 0 depth in HoloDepthPrepass.
-            Assert.AreEqual(2.2f * viewRadius, cam.farClipPlane, 1e-2f,
-                "StrategicCamera.farClipPlane must match 2.2 * StrategicViewRadius()");
+            Assert.AreEqual(2.6f * viewRadius, cam.farClipPlane, 1e-2f,
+                "StrategicCamera.farClipPlane must match 2.6 * StrategicViewRadius()");
             SetAllVisible(false);
             var sunPos2 = MenuOrbitPilot.SunPosition(showcase.ShowcaseZone);
             var fadeParams = Shader.GetGlobalVector("_FadeParams");
@@ -552,32 +580,52 @@ public class MenuShowcaseEditorTests
             Shader.SetGlobalFloat("_ScanlineDepth", 0f);
 
             var camFwdXZ = new Vector3(cam.transform.forward.x, 0f, cam.transform.forward.z).normalized;
-            Vector3 PlaceAtFadeDist(float distFromSunXZ)
+            Vector3 PlaceAtExactFadeDist(float distFromSunXZ)
             {
                 var pXZ = new Vector3(sunPos2.x, 0f, sunPos2.y) + camFwdXZ * distFromSunXZ;
                 float t = Vector3.Dot(pXZ - cam.transform.position, cam.transform.forward);
-                return cam.transform.position + cam.transform.forward * t;
+                return new Vector3(pXZ.x, cam.transform.position.y + cam.transform.forward.y * t, pXZ.z);
             }
 
             var farSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
             farSphere.layer = 0;
-            farSphere.transform.position = PlaceAtFadeDist(fadeEnd + 80f);
-            farSphere.transform.localScale = Vector3.one * 80f; // radius 40 -> nearest XZ point is still > fadeEnd + 35
+            farSphere.transform.position = PlaceAtExactFadeDist(fadeEnd + 80f);
+            farSphere.transform.localScale = Vector3.one * 80f; // radius 40 -> nearest XZ point is fadeEnd + 40
             cam.Render();
             int farLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+            UnityEngine.Object.DestroyImmediate(farSphere);
             Assert.AreEqual(0, farLit, $"Opaque sphere beyond _FadeParams.w must emit 0 lit pixels, saw {farLit}");
 
-            // Faint edge below 0.01 horizonFade (smoothstep(0.965) = 0.9963 -> 1 - smoothstep = 0.0037 < 0.01) must also clip.
+            // Faint edge below 0.01 horizonFade (1 - smoothstep(0.980) = 0.00117 < 0.01) must also clip.
+            // Use HDR _HoloTint=(0,50000,0,1) so removing clip(horizonFade - 1e-2h) yields blended green > 0.05 >> 1e-5.
+            float faintRadius = Mathf.Clamp(0.015f * (fadeEnd - fadeStart), 5f, 16f);
             var faintSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
             faintSphere.layer = 0;
-            faintSphere.transform.position = PlaceAtFadeDist(Mathf.Lerp(fadeStart, fadeEnd, 0.975f));
-            faintSphere.transform.localScale = Vector3.one * 10f;
+            faintSphere.transform.position = PlaceAtExactFadeDist(Mathf.Lerp(fadeStart, fadeEnd, 0.980f));
+            faintSphere.transform.localScale = Vector3.one * (2f * faintRadius);
+            var faintVp = cam.WorldToViewportPoint(faintSphere.transform.position);
+            Assert.That(faintVp.x, Is.InRange(0.1f, 0.9f), $"faintSphere must project inside viewport: {faintVp}");
+            Assert.That(faintVp.y, Is.InRange(0.1f, 0.9f), $"faintSphere must project inside viewport: {faintVp}");
+            Assert.That(faintVp.z, Is.InRange(cam.nearClipPlane + 10f, cam.farClipPlane - 10f), $"faintSphere must stay inside clip planes: {faintVp}");
+            Shader.SetGlobalColor("_HoloTint", new Color(0f, 50000f, 0f, 1f));
             cam.Render();
-            int faintLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+            var faintPixels = ReadPixelsFromRt(rt);
+            int faintLit = CountLit(faintPixels, cam.backgroundColor);
+            Color faintBg = QualitySettings.activeColorSpace == ColorSpace.Linear ? cam.backgroundColor.linear : cam.backgroundColor;
+            float maxFaintDiff = 0f;
+            foreach (var px in faintPixels)
+            {
+                float d = Mathf.Abs(px.r - faintBg.r) + Mathf.Abs(px.g - faintBg.g) + Mathf.Abs(px.b - faintBg.b);
+                if (d > maxFaintDiff) maxFaintDiff = d;
+            }
+            Shader.SetGlobalColor("_HoloTint", new Color(0f, 1f, 0f, 1f));
             UnityEngine.Object.DestroyImmediate(faintSphere);
-            Assert.AreEqual(0, faintLit, $"Faint edge geometry below 0.01 horizonFade must clip, saw {faintLit}");
+            Assert.AreEqual(0, faintLit, $"Faint edge geometry below 0.01 horizonFade must clip, saw {faintLit} (maxDiff={maxFaintDiff:G4})");
+            Assert.Less(maxFaintDiff, 1e-5f, $"Faint edge geometry below 0.01 horizonFade must emit zero color, saw maxDiff={maxFaintDiff:G4}");
 
             // Zero depth writes: place green sphere at horizonFade == 1 directly behind farSphere; it must remain unoccluded.
+            farSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            farSphere.layer = 0;
             farSphere.transform.position = cam.transform.position + cam.transform.forward * focusDist;
             farSphere.transform.localScale = Vector3.one * 80f; // radius 40
             var behindSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
@@ -766,7 +814,7 @@ public class MenuShowcaseEditorTests
                     coreChecked++;
                     if (a > maxCoreAlpha) maxCoreAlpha = a;
                 }
-                if (hC >= 3.2f && hC < 1e8f && hR >= 3.2f)
+                if (hC >= 2.5f && hC < 1e8f && hR >= 2.5f)
                 {
                     haloChecked++;
                     if (a > 0.05f) haloLit++;
@@ -782,9 +830,110 @@ public class MenuShowcaseEditorTests
             Assert.Greater(haloLit, 20, "Expected visible halo pixels (>0.05 alpha) to verify 0..0.5 cap");
             Assert.LessOrEqual(maxHaloAlpha, 0.501f, $"Max halo alpha must stay <= 0.501, saw {maxHaloAlpha:F4}");
 
-            // Moving-well ray dash phase continuity across sample-grid cell boundaries (step = 0.5u across 9.375u cell).
+            // Calm crowded contour check: low-slope dense contours must still keep every core brighter than the crowded 0..0.5 halo.
+            cam.orthographicSize = 180f;
+            var calmViewProj = GL.GetGPUProjectionMatrix(cam.projectionMatrix, true) * cam.worldToCameraMatrix;
+            IsolineView.GridPerspective(Vector2.zero, 180f, 128, out var calmOrigin, out var calmPerTexel, out var calmGrid);
+            var calmWell = new GravityLowering.TermRecord
+            {
+                Position = Vector2.zero,
+                Strength = 10f,
+                Softening = 60f,
+                Inner = 0f,
+                Outer = float.PositiveInfinity,
+                Reference = 10f * 0.5f * Mathf.Log(1000f * 1000f + 3600f)
+            };
+            wellsBuffer.SetData(new[] { calmWell });
+            var calmLevels = new IsolineExtractor.IsolineLevels(15f, 12f, 1e-3f, contourCount: 61, rayCount: 12);
+            var calmCmd = new CommandBuffer { name = "IsolineCalmCrowdedTest" };
+            isoRenderer.Record(calmCmd, terms, calmOrigin, calmPerTexel, calmGrid, calmLevels, calmViewProj, colorRt, look, 0f);
+            isoRenderer.Draw(calmCmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, calmLevels, calmViewProj, rawContourRt, look, 0f, raw: true, rawFamily: 0);
+            isoRenderer.Draw(calmCmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, calmLevels, calmViewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+            Graphics.ExecuteCommandBuffer(calmCmd);
+            calmCmd.Release();
+
+            var calmColorPx = ReadRt(colorRt);
+            var calmRawC = ReadRt(rawContourRt);
+            var calmRawR = ReadRt(rawRayRt);
+            int calmCoreChecked = 0, calmHaloChecked = 0;
+            float minCalmCoreAlpha = float.MaxValue, maxCalmHaloAlpha = 0f;
+            float minCalmCoreBlue = float.MaxValue, maxCalmHaloBlue = 0f;
+            for (int i = 0; i < calmColorPx.Length; i++)
+            {
+                float dC = calmRawC[i].r;
+                float hC = calmRawC[i].g;
+                float hR = calmRawR[i].g;
+                float a = calmColorPx[i].a;
+                float bToned = calmColorPx[i].b * a;
+                if (dC >= 3.5f && hC <= 0.35f)
+                {
+                    calmCoreChecked++;
+                    if (a < minCalmCoreAlpha) minCalmCoreAlpha = a;
+                    if (bToned < minCalmCoreBlue) minCalmCoreBlue = bToned;
+                }
+                if (dC >= 1.0f && hC >= 2.5f && hC < 1e8f && hR >= 2.5f)
+                {
+                    calmHaloChecked++;
+                    if (a > maxCalmHaloAlpha) maxCalmHaloAlpha = a;
+                    if (bToned > maxCalmHaloBlue) maxCalmHaloBlue = bToned;
+                    Assert.LessOrEqual(a, 0.501f, $"Calm crowded halo pixel exceeded 0.5 cap (alpha={a:F4})");
+                }
+            }
+            Assert.Greater(calmCoreChecked, 50, "Expected calm crowded core pixels (dC >= 3.5, hC <= 0.35)");
+            Assert.Greater(calmHaloChecked, 20, "Expected calm crowded halo pixels (dC >= 1.0, hC >= 2.5)");
+            Assert.Greater(minCalmCoreAlpha, 0.501f,
+                $"Calm crowded core alpha ({minCalmCoreAlpha:F4}) must exceed 0.5 halo cap");
+            Assert.Greater(minCalmCoreAlpha, maxCalmHaloAlpha,
+                $"Calm crowded core alpha ({minCalmCoreAlpha:F4}) must strictly exceed crowded halo ({maxCalmHaloAlpha:F4})");
+            Assert.Greater(minCalmCoreBlue, maxCalmHaloBlue,
+                $"Calm crowded core blue ({minCalmCoreBlue:F4}) must strictly exceed crowded halo ({maxCalmHaloBlue:F4})");
+
+            // Restore single steep well and verify _Time > 0 downhill ray dash motion (dt = 0.25 / Speed).
+            cam.orthographicSize = 300f;
+            wellsBuffer.SetData(new[] { well });
+            float dashQuarterDt = 0.25f / look.Ray.Speed;
+            var timeCmd = new CommandBuffer { name = "IsolineDashTimeTest" };
+            isoRenderer.Record(timeCmd, terms, origin, perTexel, grid, levels, viewProj, colorRt, look, dashQuarterDt);
+            Graphics.ExecuteCommandBuffer(timeCmd);
+            timeCmd.Release();
+            var colorPxDt = ReadRt(colorRt);
+
             float period = look.Ray.Period;
             Assert.Greater(period, 0f);
+            int onToOffCount = 0, offToOnCount = 0;
+            double onToOffSum = 0.0, offToOnSum = 0.0;
+            for (int i = 0; i < colorPx.Length; i++)
+            {
+                float hC = rawContourPx[i].g;
+                float hR = rawRayPx[i].g;
+                float s = rawRayPx[i].b;
+                if (hR <= 0.45f && hC >= 2.5f && s < -10f && s > -360f)
+                {
+                    float phi0 = s / period;
+                    float frac0 = phi0 - Mathf.Floor(phi0);
+                    float dLum = colorPxDt[i].a - colorPx[i].a;
+                    if (frac0 >= 0.30f && frac0 <= 0.45f)
+                    {
+                        onToOffCount++;
+                        onToOffSum += dLum;
+                    }
+                    else if (frac0 >= 0.80f && frac0 <= 0.95f)
+                    {
+                        offToOnCount++;
+                        offToOnSum += dLum;
+                    }
+                }
+            }
+            Assert.Greater(onToOffCount, 20, "Expected ray core pixels in [0.30, 0.45] phase window");
+            Assert.Greater(offToOnCount, 20, "Expected ray core pixels in [0.80, 0.95] phase window");
+            float meanOnToOff = (float)(onToOffSum / onToOffCount);
+            float meanOffToOn = (float)(offToOnSum / offToOnCount);
+            Assert.Less(meanOnToOff, -0.15f,
+                $"Downhill dash advance (_Time={dashQuarterDt:F3}) must turn [0.30,0.45] ON dashes OFF (mean dAlpha={meanOnToOff:F4})");
+            Assert.Greater(meanOffToOn, 0.15f,
+                $"Downhill dash advance (_Time={dashQuarterDt:F3}) must turn [0.80,0.95] OFF gaps ON (mean dAlpha={meanOffToOn:F4})");
+
+            // Moving-well ray dash phase continuity across sample-grid cell boundaries (step = 0.5u across 9.375u cell).
             Color[] prevRawRay = rawRayPx;
             float maxDeltaPhase = 0f;
             int comparedPixels = 0;
@@ -820,6 +969,113 @@ public class MenuShowcaseEditorTests
 
             Assert.Greater(comparedPixels, 200, "Expected ray pixels tracked across moving well steps");
             Assert.Less(maxDeltaPhase, 0.05f, $"Max ray dash phase delta across 0.5u well shifts must be < 0.05 period (saw {maxDeltaPhase:F4})");
+
+            // Two-well moving saddle/pair shift: verify smooth ray phase continuity across shifting saddle topology.
+            using (var pairBuffer = new ComputeBuffer(2, System.Runtime.InteropServices.Marshal.SizeOf<GravityLowering.TermRecord>()))
+            {
+                float pairRef = 20f * 0.5f * Mathf.Log(1000f * 1000f + 900f);
+                var wellA = new GravityLowering.TermRecord
+                {
+                    Position = new Vector2(-70f, 0f),
+                    Strength = 20f,
+                    Softening = 30f,
+                    Inner = 0f,
+                    Outer = float.PositiveInfinity,
+                    Reference = pairRef
+                };
+                var wellB = new GravityLowering.TermRecord
+                {
+                    Position = new Vector2(70f, 0f),
+                    Strength = 20f,
+                    Softening = 30f,
+                    Inner = 0f,
+                    Outer = float.PositiveInfinity,
+                    Reference = pairRef
+                };
+                var pairTerms = new GravityLowering.GravityTerms(pairBuffer, 2, 1f);
+                pairBuffer.SetData(new[] { wellA, wellB });
+                var pairInitCmd = new CommandBuffer { name = "IsolinePairInit" };
+                isoRenderer.Extractor.Extract(pairInitCmd, pairTerms, origin, perTexel, grid, levels);
+                isoRenderer.Draw(pairInitCmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, viewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+                Graphics.ExecuteCommandBuffer(pairInitCmd);
+                pairInitCmd.Release();
+
+                var prevPairRaw = ReadRt(rawRayRt);
+                float maxPairDelta = 0f;
+                int pairCompared = 0;
+                for (int step = 1; step <= 20; step++)
+                {
+                    wellB.Position = new Vector2(70f + step * 0.5f, 0f);
+                    pairBuffer.SetData(new[] { wellA, wellB });
+                    var pairCmd = new CommandBuffer { name = "IsolinePairMove" };
+                    isoRenderer.Extractor.Extract(pairCmd, pairTerms, origin, perTexel, grid, levels);
+                    isoRenderer.Draw(pairCmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, viewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+                    Graphics.ExecuteCommandBuffer(pairCmd);
+                    pairCmd.Release();
+
+                    var curPairRaw = ReadRt(rawRayRt);
+                    for (int i = 0; i < curPairRaw.Length; i++)
+                    {
+                        if (prevPairRaw[i].g < 1.2f && curPairRaw[i].g < 1.2f)
+                        {
+                            Assert.AreEqual(-1f, curPairRaw[i].a, 1e-3f, "Two-well ray dir must be -1");
+                            float dPhase = (curPairRaw[i].b - prevPairRaw[i].b) / period;
+                            float wrapped = Mathf.Abs(dPhase - Mathf.Round(dPhase));
+                            if (wrapped > maxPairDelta) maxPairDelta = wrapped;
+                            pairCompared++;
+                            Assert.Less(wrapped, 0.05f,
+                                $"Two-well saddle shift jumped at step {step} pixel {i}: prevS={prevPairRaw[i].b:F2}, curS={curPairRaw[i].b:F2}, dPhase={wrapped:F4}");
+                        }
+                    }
+                    prevPairRaw = curPairRaw;
+                }
+                Assert.Greater(pairCompared, 200, "Expected two-well ray pixels tracked across saddle shift");
+                Assert.Less(maxPairDelta, 0.05f, $"Two-well max phase delta must be < 0.05 period (saw {maxPairDelta:F4})");
+            }
+
+            // Perspective camera check (wA != wB): verify perspective dsdp / dtauDu and downhill dash advance.
+            cam.orthographic = false;
+            cam.fieldOfView = 50f;
+            cam.transform.SetPositionAndRotation(new Vector3(0f, 220f, -240f), Quaternion.LookRotation(new Vector3(0f, -220f, 240f), Vector3.up));
+            var perspViewProj = GL.GetGPUProjectionMatrix(cam.projectionMatrix, true) * cam.worldToCameraMatrix;
+            well.Position = Vector2.zero;
+            wellsBuffer.SetData(new[] { well });
+            var perspCmd0 = new CommandBuffer { name = "IsolinePersp0" };
+            isoRenderer.Record(perspCmd0, terms, origin, perTexel, grid, levels, perspViewProj, colorRt, look, 0f);
+            isoRenderer.Draw(perspCmd0, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, perspViewProj, rawContourRt, look, 0f, raw: true, rawFamily: 0);
+            isoRenderer.Draw(perspCmd0, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, perspViewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+            Graphics.ExecuteCommandBuffer(perspCmd0);
+            perspCmd0.Release();
+            var perspColor0 = ReadRt(colorRt);
+            var perspRawC = ReadRt(rawContourRt);
+            var perspRawR0 = ReadRt(rawRayRt);
+
+            var perspCmdDt = new CommandBuffer { name = "IsolinePerspDt" };
+            isoRenderer.Draw(perspCmdDt, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, perspViewProj, colorRt, look, dashQuarterDt, raw: false);
+            Graphics.ExecuteCommandBuffer(perspCmdDt);
+            perspCmdDt.Release();
+            var perspColorDt = ReadRt(colorRt);
+
+            int perspOnToOff = 0, perspOffToOn = 0;
+            double perspOnToOffSum = 0.0, perspOffToOnSum = 0.0;
+            for (int i = 0; i < perspColor0.Length; i++)
+            {
+                float hC = perspRawC[i].g;
+                float hR = perspRawR0[i].g;
+                float s = perspRawR0[i].b;
+                if (hR <= 0.45f && hC >= 2.5f && s < -10f && s > -360f)
+                {
+                    float phi0 = s / period;
+                    float frac0 = phi0 - Mathf.Floor(phi0);
+                    float dLum = perspColorDt[i].a - perspColor0[i].a;
+                    if (frac0 >= 0.30f && frac0 <= 0.45f) { perspOnToOff++; perspOnToOffSum += dLum; }
+                    else if (frac0 >= 0.80f && frac0 <= 0.95f) { perspOffToOn++; perspOffToOnSum += dLum; }
+                }
+            }
+            Assert.Greater(perspOnToOff, 10, "Expected perspective ray pixels in [0.30, 0.45]");
+            Assert.Greater(perspOffToOn, 10, "Expected perspective ray pixels in [0.80, 0.95]");
+            Assert.Less((float)(perspOnToOffSum / perspOnToOff), -0.10f, "Perspective ray dashes must turn OFF downhill");
+            Assert.Greater((float)(perspOffToOnSum / perspOffToOn), 0.10f, "Perspective ray gaps must turn ON downhill");
         }
         finally
         {
