@@ -772,7 +772,6 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     private const string InstallationSchema = "aetheria.installation";
     private const string FactionActorSchema = "aetheria.faction";
     private const string NpcActorSchema = "aetheria.npc";
-    private const string ObligationStatementPrefix = "obligation:";
 
     private static readonly Al.Role PlaceRole = new Al.Role("place");
     private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -1281,6 +1280,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     new Al.DraftHandle($"office_inst_s{s}_c{c}"),
                     $"{factionName} {zoneLabel} Desk",
                     Al.SubjectKind.Institution,
+                    position: cellPlaceId,
                     importKey: officeInstIk));
                 Al.SubjectId officeInstId = ((Al.ImportKeyTarget.SubjectTarget)LookupImportKeyInternal(officeInstIk).Found).Id;
 
@@ -2633,6 +2633,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         }
 
         Dictionary<string, Nj.PlaceKey> worldStationsByOrbit = null;
+        Dictionary<string, int> galaxyStationZoneByOrbit = null;
         Dictionary<string, Nj.ActorKey> worldActorsByFactionKey = null;
         if (world != null)
         {
@@ -2642,6 +2643,35 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             {
                 Nj.PlaceKey pk = allPlaces[i];
                 worldStationsByOrbit[world.GetStationOrbitKey(pk)] = pk;
+            }
+
+            galaxyStationZoneByOrbit = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (world.Galaxy?.Zones != null)
+            {
+                for (int z = 0; z < world.Galaxy.Zones.Length; z++)
+                {
+                    GalaxyZone gz = world.Galaxy.Zones[z];
+                    if (gz?.Contents != null)
+                    {
+                        foreach (Entity e in gz.Contents.Entities)
+                        {
+                            if (e is OrbitalEntity st && st.OrbitData.IsSet() && !galaxyStationZoneByOrbit.ContainsKey(st.OrbitData.Value))
+                            {
+                                galaxyStationZoneByOrbit[st.OrbitData.Value] = z;
+                            }
+                        }
+                    }
+                    else if (gz?.PackedContents?.Entities != null)
+                    {
+                        for (int e = 0; e < gz.PackedContents.Entities.Count; e++)
+                        {
+                            if (gz.PackedContents.Entities[e] is OrbitalEntityPack stp && stp.Orbit.IsSet() && !galaxyStationZoneByOrbit.ContainsKey(stp.Orbit.Key.Value))
+                            {
+                                galaxyStationZoneByOrbit[stp.Orbit.Key.Value] = z;
+                            }
+                        }
+                    }
+                }
             }
 
             IReadOnlyList<Nj.ActorKey> allActors = world.GetAllActors();
@@ -2676,6 +2706,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                             lastSettlementStatus,
                             world,
                             worldStationsByOrbit,
+                            galaxyStationZoneByOrbit,
                             worldActorsByFactionKey);
                         break;
 
@@ -2687,6 +2718,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                             lastSettlementStatus,
                             world,
                             worldStationsByOrbit,
+                            galaxyStationZoneByOrbit,
                             worldActorsByFactionKey);
                         break;
 
@@ -2801,6 +2833,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus> lastSettlementStatus,
         AetheriaNjordrWorld world,
         Dictionary<string, Nj.PlaceKey> worldStationsByOrbit,
+        Dictionary<string, int> galaxyStationZoneByOrbit,
         Dictionary<string, Nj.ActorKey> worldActorsByFactionKey)
     {
         for (int i = 0; i < resolved.Affordances.Count; i++)
@@ -2855,32 +2888,45 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             }
             else if (ik.RecordKey.StartsWith("station:", StringComparison.Ordinal))
             {
-                Nj.PlaceKey place;
                 if (world != null)
                 {
                     string orbitKey = ik.RecordKey.Substring("station:".Length);
-                    if (!worldStationsByOrbit.TryGetValue(orbitKey, out place))
+                    if (worldStationsByOrbit.TryGetValue(orbitKey, out Nj.PlaceKey place))
+                    {
+                        if (!ent.Container.HasValue ||
+                            !_entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey containerCell) ||
+                            containerCell != world.GetPlaceCell(place))
+                        {
+                            throw new InvalidOperationException($"Journal station '{ik.RecordKey}' container cell disagrees with world.");
+                        }
+
+                        _placeEntities[place] = ent.EntityId;
+                        _entityToPlace[ent.EntityId] = place;
+                        _placeCells[place] = containerCell;
+                    }
+                    else if (galaxyStationZoneByOrbit != null && galaxyStationZoneByOrbit.TryGetValue(orbitKey, out int galaxyZoneIdx))
+                    {
+                        if (!ent.Container.HasValue ||
+                            !_entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey containerCell) ||
+                            containerCell != world.AllCells[galaxyZoneIdx])
+                        {
+                            throw new InvalidOperationException($"Journal galaxy orbital '{ik.RecordKey}' container cell disagrees with world.");
+                        }
+                    }
+                    else
                     {
                         throw new InvalidOperationException($"Journal station installation '{ik.RecordKey}' does not exist in world.");
-                    }
-
-                    if (!ent.Container.HasValue ||
-                        !_entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey containerCell) ||
-                        containerCell != world.GetPlaceCell(place))
-                    {
-                        throw new InvalidOperationException($"Journal station '{ik.RecordKey}' container cell disagrees with world.");
                     }
                 }
                 else
                 {
-                    place = ParseStationPlaceKey(ik.RecordKey);
-                }
-
-                _placeEntities[place] = ent.EntityId;
-                _entityToPlace[ent.EntityId] = place;
-                if (ent.Container.HasValue && _entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey cell))
-                {
-                    _placeCells[place] = cell;
+                    Nj.PlaceKey place = ParseStationPlaceKey(ik.RecordKey);
+                    _placeEntities[place] = ent.EntityId;
+                    _entityToPlace[ent.EntityId] = place;
+                    if (ent.Container.HasValue && _entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey cell))
+                    {
+                        _placeCells[place] = cell;
+                    }
                 }
             }
         }
@@ -3284,7 +3330,20 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         return new Nj.ActorKey(text);
     }
 
-    private static string FormatCommitmentStatement(Nj.CommitmentKey ck) => $"{ObligationStatementPrefix}{ck}";
+    private static string FormatCommitmentStatement(Nj.CommitmentKey ck)
+    {
+        byte[] utf8 = Utf8NoBom.GetBytes(ck.ToString());
+        Span<byte> hash = stackalloc byte[32];
+        using (SHA256 sha = SHA256.Create())
+        {
+            if (!sha.TryComputeHash(utf8, hash, out int written) || written != 32)
+            {
+                throw new InvalidOperationException("SHA256 computation failed.");
+            }
+        }
+
+        return $"strategic charter {Convert.ToHexString(hash.Slice(0, 6)).ToLowerInvariant()}-{ck.Index}";
+    }
 
     private static string NormalizeCivicOfficeName(string rawOfficeName)
     {

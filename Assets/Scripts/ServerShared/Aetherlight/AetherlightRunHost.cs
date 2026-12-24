@@ -381,6 +381,84 @@ namespace Aetheria.Aetherlight
 
             var zoneHandles = new DraftHandle[galaxy.Zones.Length];
             var zoneInGenesis = new bool[galaxy.Zones.Length];
+            var zoneLabels = new string[galaxy.Zones.Length];
+            for (int i = 0; i < galaxy.Zones.Length; i++)
+            {
+                GalaxyZone gz = galaxy.Zones[i];
+                zoneHandles[i] = new DraftHandle($"zone:{i}");
+                zoneLabels[i] = !string.IsNullOrWhiteSpace(gz?.Name) ? gz.Name.Trim() : $"Zone {i}";
+            }
+
+            // Prepare factions sorted deterministically by key so at least one Subject + its home zone
+            // always enter genesis before remaining zones/channels/stations consume MAX_PATCH_DECLARATIONS.
+            var factionEntries = new List<(Faction Faction, string Key, DraftHandle Handle, int HomeIndex)>();
+            var factionHandles = new Dictionary<Faction, DraftHandle>();
+            var factionInGenesis = new HashSet<Faction>();
+            var overflowFactions = new List<(Faction Faction, string Key, string Label, int HomeIndex)>();
+
+            if (galaxy.Factions != null)
+            {
+                for (int i = 0; i < galaxy.Factions.Length; i++)
+                {
+                    Faction faction = galaxy.Factions[i];
+                    if (faction == null || factionHandles.ContainsKey(faction))
+                    {
+                        continue;
+                    }
+
+                    string factionKey = ResolveFactionKey(cache, faction);
+                    var handle = new DraftHandle($"faction:{factionKey}");
+                    factionHandles.Add(faction, handle);
+                    int homeIndex = 0;
+                    if (galaxy.HomeZones != null && galaxy.HomeZones.TryGetValue(faction, out GalaxyZone homeZone))
+                    {
+                        int idx = Array.IndexOf(galaxy.Zones, homeZone);
+                        if (idx >= 0)
+                        {
+                            homeIndex = idx;
+                        }
+                    }
+
+                    factionEntries.Add((faction, factionKey, handle, homeIndex));
+                }
+
+                factionEntries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+            }
+
+            for (int i = 0; i < factionEntries.Count; i++)
+            {
+                (Faction faction, string factionKey, DraftHandle handle, int homeIndex) = factionEntries[i];
+                string factionLabel = !string.IsNullOrWhiteSpace(faction.Name) ? faction.Name.Trim() : factionKey;
+                int needed = (zoneInGenesis[homeIndex] ? 0 : 1) + 1;
+                if (remainingBudget >= needed)
+                {
+                    if (!zoneInGenesis[homeIndex])
+                    {
+                        remainingBudget--;
+                        zoneInGenesis[homeIndex] = true;
+                        declarations.Add(GenesisDeclaration.Place(
+                            zoneHandles[homeIndex],
+                            zoneLabels[homeIndex],
+                            container: null,
+                            key: PlaceKey.Installation($"zone:{homeIndex}")));
+                    }
+
+                    remainingBudget--;
+                    factionInGenesis.Add(faction);
+                    declarations.Add(GenesisDeclaration.Subject(
+                        handle,
+                        factionLabel,
+                        SubjectKind.Institution,
+                        affordances: institutionAffordances,
+                        position: Ref<EntityId>.Draft(zoneHandles[homeIndex]),
+                        importKey: new ImportKey("aetheria.faction", factionKey)));
+                }
+                else
+                {
+                    overflowFactions.Add((faction, factionKey, factionLabel, homeIndex));
+                }
+            }
+
             var overflowZones = new List<(int ZoneIndex, string Label)>();
             var overflowChannels = new List<(int ZoneIndex, string Label)>();
             var overflowStations = new List<(int ZoneIndex, string OrbitKey, string Label)>();
@@ -389,23 +467,25 @@ namespace Aetheria.Aetherlight
             for (int i = 0; i < galaxy.Zones.Length; i++)
             {
                 GalaxyZone gz = galaxy.Zones[i];
-                var zoneHandle = new DraftHandle($"zone:{i}");
-                zoneHandles[i] = zoneHandle;
-                string zoneLabel = !string.IsNullOrWhiteSpace(gz?.Name) ? gz.Name.Trim() : $"Zone {i}";
+                DraftHandle zoneHandle = zoneHandles[i];
+                string zoneLabel = zoneLabels[i];
 
-                if (remainingBudget >= 1)
+                if (!zoneInGenesis[i])
                 {
-                    remainingBudget--;
-                    zoneInGenesis[i] = true;
-                    declarations.Add(GenesisDeclaration.Place(
-                        zoneHandle,
-                        zoneLabel,
-                        container: null,
-                        key: PlaceKey.Installation($"zone:{i}")));
-                }
-                else
-                {
-                    overflowZones.Add((i, zoneLabel));
+                    if (remainingBudget >= 1)
+                    {
+                        remainingBudget--;
+                        zoneInGenesis[i] = true;
+                        declarations.Add(GenesisDeclaration.Place(
+                            zoneHandle,
+                            zoneLabel,
+                            container: null,
+                            key: PlaceKey.Installation($"zone:{i}")));
+                    }
+                    else
+                    {
+                        overflowZones.Add((i, zoneLabel));
+                    }
                 }
 
                 if (zoneInGenesis[i] && remainingBudget >= 1)
@@ -442,61 +522,6 @@ namespace Aetheria.Aetherlight
                     else
                     {
                         overflowStations.Add((i, orbitKey, stationLabel));
-                    }
-                }
-            }
-
-            var factionEntries = new List<(Faction Faction, string Key, DraftHandle Handle)>();
-            var factionHandles = new Dictionary<Faction, DraftHandle>();
-            var factionInGenesis = new HashSet<Faction>();
-            var overflowFactions = new List<(Faction Faction, string Key, string Label, int HomeIndex)>();
-
-            if (galaxy.Factions != null)
-            {
-                for (int i = 0; i < galaxy.Factions.Length; i++)
-                {
-                    Faction faction = galaxy.Factions[i];
-                    if (faction == null || factionHandles.ContainsKey(faction))
-                    {
-                        continue;
-                    }
-
-                    string factionKey = ResolveFactionKey(cache, faction);
-                    var handle = new DraftHandle($"faction:{factionKey}");
-                    factionHandles.Add(faction, handle);
-                    factionEntries.Add((faction, factionKey, handle));
-                }
-
-                factionEntries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
-                for (int i = 0; i < factionEntries.Count; i++)
-                {
-                    (Faction faction, string factionKey, DraftHandle handle) = factionEntries[i];
-                    int homeIndex = 0;
-                    if (galaxy.HomeZones != null && galaxy.HomeZones.TryGetValue(faction, out GalaxyZone homeZone))
-                    {
-                        int idx = Array.IndexOf(galaxy.Zones, homeZone);
-                        if (idx >= 0)
-                        {
-                            homeIndex = idx;
-                        }
-                    }
-
-                    string factionLabel = !string.IsNullOrWhiteSpace(faction.Name) ? faction.Name.Trim() : factionKey;
-                    if (zoneInGenesis[homeIndex] && remainingBudget >= 1)
-                    {
-                        remainingBudget--;
-                        factionInGenesis.Add(faction);
-                        declarations.Add(GenesisDeclaration.Subject(
-                            handle,
-                            factionLabel,
-                            SubjectKind.Institution,
-                            affordances: institutionAffordances,
-                            position: Ref<EntityId>.Draft(zoneHandles[homeIndex]),
-                            importKey: new ImportKey("aetheria.faction", factionKey)));
-                    }
-                    else
-                    {
-                        overflowFactions.Add((faction, factionKey, factionLabel, homeIndex));
                     }
                 }
             }
