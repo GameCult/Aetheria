@@ -66,10 +66,9 @@ public class StatResolver
     // ConsumableItemEffect.Update for ConsumableProgress -- not only when the source's value actually moved. So
     // the true invariant is not "recomputes only when a term's source changes": a Heat- or Durability-termed stat
     // recomputes at most once per tick per (item, stat), every tick, regardless of whether the value moved.
-    // Quality is the one source this scheme still defends against a real no-op tick (F6: nothing invalidates it
-    // today, since EquippedItem.Lot is set once in the constructor -- harmless until an upgrade needs a lot swap
-    // to invalidate it, which §0b designs for but this cut does not yet wire up). Invalidates every cached value
-    // of this owner's that declared a term reading this source -- and only those.
+    // Quality is invalidated by EquippedItem.RefreshLot when a lot swap occurs on an equipped item, and otherwise
+    // defends against a real no-op tick. Invalidates every cached value of this owner's that declared a term reading
+    // this source -- and only those.
     public void InvalidateSource(object owner, StatSource source)
     {
         if (!_generations.TryGetValue(owner, out var perSource))

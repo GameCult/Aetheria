@@ -2665,9 +2665,9 @@ public class EquippedItem : IStatContext
     public Dictionary<int, BehaviorGroup> BehaviorGroups { get; }
     public float Conductivity { get; }
     public float ThermalPerformance { get; private set; }
-    public float ThermalExponent { get; }
+    public float ThermalExponent { get; private set; }
     public float DurabilityPerformance { get; private set; }
-    public float DurabilityExponent { get; }
+    public float DurabilityExponent { get; private set; }
     public float Wear { get; private set; }
     public Shape InsetShape { get; }
     public Entity Entity { get; }
@@ -2714,7 +2714,7 @@ public class EquippedItem : IStatContext
     }
 
     public EquippableItemData Data { get; }
-    public Lot Lot { get; }
+    public Lot Lot { get; private set; }
 
     public ReactiveProperty<bool> ThermalOnline { get; } = new ReactiveProperty<bool>(false);
     public ReactiveProperty<bool> DurabilityOnline { get; } = new ReactiveProperty<bool>(false);
@@ -2743,18 +2743,9 @@ public class EquippedItem : IStatContext
         Hardpoint = hardpoint;
         PartIndex = partIndex;
         EquippableItem = item;
-        Lot = ItemManager.GetLot(item);
-        var quality = Lot.EffectiveQuality();
+        ApplyLot();
         Position = position;
         Conductivity = Data.Conductivity;
-        ThermalExponent = lerp(
-            ItemManager.GameplaySettings.ThermalQualityMin,
-            ItemManager.GameplaySettings.ThermalQualityMax,
-            pow(quality, ItemManager.GameplaySettings.ThermalQualityExponent));
-        DurabilityExponent = lerp(
-            ItemManager.GameplaySettings.DurabilityQualityMin,
-            ItemManager.GameplaySettings.DurabilityQualityMax,
-            pow(quality, ItemManager.GameplaySettings.DurabilityQualityExponent));
         var partShape = entity.Parts != null && partIndex >= 0 && partIndex < entity.Parts.Length
             ? entity.Parts[partIndex].Shape
             : itemManager.GetData(entity.Hull).Shape;
@@ -2803,6 +2794,33 @@ public class EquippedItem : IStatContext
         // ConditionRatio's NominalContext already did), so a modifier chain that reaches a power-tainted magnitude
         // stat still corrupts the nominal read too. That dynamic check is unchanged and still runs from
         // Initialize below via StatModifier -- it is the only surviving half of Cut 6's rule.
+    }
+
+    private void ApplyLot()
+    {
+        Lot = ItemManager.GetLot(EquippableItem);
+        var quality = Lot.EffectiveQuality();
+        ThermalExponent = lerp(
+            ItemManager.GameplaySettings.ThermalQualityMin,
+            ItemManager.GameplaySettings.ThermalQualityMax,
+            pow(quality, ItemManager.GameplaySettings.ThermalQualityExponent));
+        DurabilityExponent = lerp(
+            ItemManager.GameplaySettings.DurabilityQualityMin,
+            ItemManager.GameplaySettings.DurabilityQualityMax,
+            pow(quality, ItemManager.GameplaySettings.DurabilityQualityExponent));
+    }
+
+    // Updates Lot, ThermalExponent, and DurabilityExponent immediately when an item's lot is swapped (e.g. by WorkshopCommands
+    // on a docked ship) and invalidates StatSource.Quality, Heat, and Durability in the entity's StatResolver so Evaluate reads the
+    // new lot at once. Wear and cached behavior fields update on tick/UpdatePerformance, and TurretController (_shotSpeed,
+    // _predictShots) plus StatModifier scalars refresh on Initialize() at TryUndock -> Zone.Admit -> Activate() (docked ships
+    // are inactive per TryDock).
+    internal void RefreshLot()
+    {
+        ApplyLot();
+        Entity.Resolver.InvalidateSource(this, StatSource.Quality);
+        Entity.Resolver.InvalidateSource(this, StatSource.Heat);
+        Entity.Resolver.InvalidateSource(this, StatSource.Durability);
     }
 
     // Cut 2 (docs/stats-and-power-cut.md): the resolver owns the value; this is the caller's read of it, keyed by

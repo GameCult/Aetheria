@@ -843,14 +843,8 @@ public class PerformanceStat
             }
             factor *= term.Source switch
             {
-                // F6 (docs/stats-and-power-cut.md Cut 2 Soul pass): nothing ever calls Resolver.InvalidateSource
-                // for StatSource.Quality. Harmless today because EquippedItem.Lot is set once in the constructor
-                // and never reassigned, so the value this reads never actually moves under a live resolver entry.
-                // §0b designs an upgrade as a lot swap the resolver must see ("an upgrade mints a new lot and
-                // repoints the item, which the resolver sees as a quality-source change") -- that repoint does not
-                // exist yet. Whichever cut adds it must also call InvalidateSource(item, StatSource.Quality) at
-                // the point EquippedItem.Lot is reassigned, or every Quality-termed stat keeps the pre-upgrade
-                // value forever.
+                // Quality-termed stats read the lot's QualityForRole(term.Role); EquippedItem.RefreshLot invalidates
+                // StatSource.Quality, Heat, and Durability on lot swap so live equipped items reflect upgrades immediately.
                 StatSource.Quality => pow(context.Lot.QualityForRole(term.Role), term.Exponent),
                 StatSource.Heat => context.HeatFactor(term.Exponent),
                 StatSource.Durability => context.DurabilityFactor(term.Exponent),
