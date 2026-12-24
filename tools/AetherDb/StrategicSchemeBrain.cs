@@ -85,6 +85,8 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         public int CompletedSchemes { get; set; }
         public bool ConcessionEmitted { get; set; }
         public bool MonitorBandAdjusted { get; set; }
+        public HashSet<(PlaceKey Place, int SlotOrdinal, ImportKey RecipeKey)> AppliedToolingOptions { get; } =
+            new HashSet<(PlaceKey, int, ImportKey)>();
 
         public OfficeSchemeState(OfficeKey office, CellKey cell)
         {
@@ -801,6 +803,12 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
                 continue;
             }
 
+            var appliedKey = (opt.Place, opt.SlotOrdinal, opt.RecipeKey);
+            if (state.AppliedToolingOptions.Contains(appliedKey))
+            {
+                continue;
+            }
+
             var order = new FacilitySettingOrder(
                 new FacilitySlot(opt.Place, opt.SlotOrdinal),
                 opt.RecipeKey,
@@ -808,6 +816,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
                 opt.CertifyOutput);
             AddDraft(state, facts, drafts, order);
             state.ToolingAttempts++;
+            state.AppliedToolingOptions.Add(appliedKey);
             return;
         }
     }
