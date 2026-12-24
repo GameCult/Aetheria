@@ -62,7 +62,7 @@ public class ShieldManager : MonoBehaviour, IAbsorbPresenter
 
     public void ShowHit(Vector3 point, float duration)
     {
-        if (!Application.isPlaying || ShieldPrototype == null) return;
+        if (!Application.isPlaying) return;
         var shield = ShieldPrototype.Instantiate<ShieldAnimation>();
         // Cut 2 of docs/shield-panel-cut.md: this used to compute
         // normalize(shield.transform.InverseTransformPoint(point)) itself, duplicating

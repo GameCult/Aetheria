@@ -431,21 +431,40 @@ public static class ShowcaseCommand
         }
 
         var keptOrbits = new HashSet<CultRecordKey> { primaryOrbitKey };
+        // Keep every ancestor orbit of primarySun (e.g. rosette/binary barycenter) so WellTree.PullAround
+        // never hits a dangling parent key when primarySun itself is parented.
+        var ancestorCursor = primaryOrbitKey;
+        while (inspectZone.Orbits.TryGetValue(ancestorCursor, out var currentOrbit) &&
+               currentOrbit.Data.Parent.Key.IsSet())
+        {
+            var ancestorKey = currentOrbit.Data.Parent.Key;
+            if (!keptOrbits.Add(ancestorKey)) break;
+            ancestorCursor = ancestorKey;
+        }
+
+        var reachFromPrimary = new Dictionary<CultRecordKey, float> { [primaryOrbitKey] = 0f };
         var queue = new Queue<CultRecordKey>();
         queue.Enqueue(primaryOrbitKey);
         while (queue.Count > 0)
         {
             var parent = queue.Dequeue();
             if (!childrenByParent.TryGetValue(parent, out var children)) continue;
+            float parentReach = reachFromPrimary[parent];
             foreach (var childKey in children)
             {
                 if (secondarySunOrbits.Contains(childKey)) continue;
-                if (length(inspectZone.GetOrbitPosition(childKey) - primarySunPos) > maxDistance) continue;
+                if (!inspectZone.Orbits.TryGetValue(childKey, out var childOrbit)) continue;
+                float childReach = parentReach + childOrbit.Data.Distance;
+                if (childReach > maxDistance) continue;
                 if (keptOrbits.Add(childKey))
+                {
+                    reachFromPrimary[childKey] = childReach;
                     queue.Enqueue(childKey);
+                }
             }
         }
 
+        var removedOrbitKeys = new HashSet<CultRecordKey>();
         int orbitsRemoved = 0;
         for (int i = basePack.Orbits.Count - 1; i >= 0; i--)
         {
@@ -453,6 +472,7 @@ public static class ShowcaseCommand
             if (keptOrbits.Contains(key)) continue;
             basePack.Orbits.RemoveAt(i);
             cache.Remove(key);
+            removedOrbitKeys.Add(key);
             orbitsRemoved++;
         }
 
@@ -509,19 +529,36 @@ public static class ShowcaseCommand
             basePack.Entities.RemoveAt(i);
         }
 
-        foreach (var order in cache.GetAll<HaulOrderData>().ToArray())
+        if (removedOrbitKeys.Count > 0)
         {
-            if (!keptOrbits.Contains(order.From.Key) || !keptOrbits.Contains(order.To.Key))
+            var removedOrderKeys = new HashSet<CultRecordKey>();
+            foreach (var order in cache.GetAll<HaulOrderData>().ToArray())
             {
-                var orderKey = cache.RefOf(order).Key;
+                if (removedOrbitKeys.Contains(order.From.Key) || removedOrbitKeys.Contains(order.To.Key))
+                {
+                    var orderKey = cache.RefOf(order).Key;
+                    removedOrderKeys.Add(orderKey);
+                    cache.Remove(orderKey);
+                }
+            }
+            if (removedOrderKeys.Count > 0)
+            {
                 foreach (var entityPack in basePack.Entities)
-                    if (entityPack.Haul.Key.Equals(orderKey))
-                        entityPack.Haul = default;
-                cache.Remove(orderKey);
+                    ClearHaulRefs(entityPack, removedOrderKeys);
             }
         }
 
         return new PruneStats(orbitsRemoved, bodiesRemoved, orbitalEntitiesRemoved, shipsRemoved);
+    }
+
+    private static void ClearHaulRefs(EntityPack pack, HashSet<CultRecordKey> removedOrderKeys)
+    {
+        if (pack == null) return;
+        if (pack.Haul.Key.IsSet() && removedOrderKeys.Contains(pack.Haul.Key))
+            pack.Haul = default;
+        if (pack.Children == null) return;
+        foreach (var child in pack.Children)
+            ClearHaulRefs(child, removedOrderKeys);
     }
 
     private static (float maxBodyDist, float maxEntityDist) MaxRemainingDistances(Zone zone)
