@@ -931,6 +931,17 @@ public static class StatValidation
         }
     }
 
+    public static void ValidateWorkshop(string ownerName, IEnumerable<BehaviorData> behaviors)
+    {
+        foreach (var workshop in (behaviors ?? Enumerable.Empty<BehaviorData>()).OfType<WorkshopData>())
+        {
+            if (float.IsNaN(workshop.MaxQuality) || float.IsInfinity(workshop.MaxQuality) ||
+                workshop.MaxQuality < 0.01f || workshop.MaxQuality > 1f)
+                throw new InvalidOperationException(
+                    $"{ownerName}: WorkshopData.MaxQuality {workshop.MaxQuality} must be finite and within [0.01, 1]");
+        }
+    }
+
     // Weapon MinRange and Range must be non-negative and never invert (MinRange <= Range at both Min and Max).
     // Descending cost stats such as Guided Missile Launcher MinRange 500..50 <= Range 1650..3500 remain valid.
     public static void ValidateWeaponRanges(string ownerName, IEnumerable<BehaviorData> behaviors)

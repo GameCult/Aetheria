@@ -47,13 +47,35 @@ public class ProvenanceLedger
             var id = pending.Dequeue();
             if (reached.ContainsKey(id)) continue;
             var lot = this[id];
+            var roles = lot.Roles;
+            if (lot.Roles != null)
+            {
+                var anyRetired = false;
+                foreach (var fill in lot.Roles)
+                {
+                    if (fill == null || fill.InputLot == 0) continue;
+                    if (this[fill.InputLot].Origin is RetiredExtracted) anyRetired = true;
+                    else pending.Enqueue(fill.InputLot);
+                }
+                if (anyRetired)
+                {
+                    roles = lot.Roles.Select(fill => fill == null ? null : new RoleFill
+                    {
+                        Role = fill.Role,
+                        Quality = fill.Quality,
+                        Id = fill.Id,
+                        InputLot = fill.InputLot != 0 && this[fill.InputLot].Origin is RetiredExtracted ? 0 : fill.InputLot
+                    }).ToList();
+                }
+            }
             if (lot.Origin is Produced produced)
             {
                 var inputs = produced.Inputs?.Where(input => !(this[input].Origin is RetiredExtracted)).ToArray();
-                if (inputs != null && inputs.Length != produced.Inputs.Length)
+                var inputsChanged = inputs != null && inputs.Length != produced.Inputs.Length;
+                if (inputsChanged || !ReferenceEquals(roles, lot.Roles))
                     lot = new Lot
                     {
-                        Design = lot.Design, Quality = lot.Quality, Roles = lot.Roles, Product = lot.Product, Id = lot.Id,
+                        Design = lot.Design, Quality = lot.Quality, Roles = roles, Product = lot.Product, Id = lot.Id,
                         Origin = new Produced { Faction = produced.Faction, Station = produced.Station, Facility = produced.Facility, Inputs = inputs }
                     };
                 reached[id] = lot;
@@ -62,7 +84,16 @@ public class ProvenanceLedger
                     foreach (var input in inputs)
                         pending.Enqueue(input);
             }
-            else reached[id] = lot;
+            else
+            {
+                if (!ReferenceEquals(roles, lot.Roles))
+                    lot = new Lot
+                    {
+                        Design = lot.Design, Quality = lot.Quality, Roles = roles, Product = lot.Product, Id = lot.Id,
+                        Origin = lot.Origin
+                    };
+                reached[id] = lot;
+            }
         }
 
         return new ProvenanceLedger { NextLot = NextLot, Lots = reached };
@@ -118,6 +149,9 @@ public class RoleFill
 
     // Element identity: minted by the cache on write; "" means unset.
     [Key(2)] [CultElementId] public string Id = "";
+
+    // Lot ID of the consumed CompoundCommodity or source lot that filled this role; 0 for simple or unlinked inputs.
+    [Key(3)] public int InputLot;
 }
 
 // Who built a lot, where, and from what. Terminus mints Attributed placeholders; Produced is the forward shape for

@@ -114,6 +114,11 @@ public static class StationKinds
     public static bool IsCrewQuarters(ItemData item) =>
         item is GearData gear && gear.HardpointType == HardpointType.Facility && gear.Behaviors != null && gear.Behaviors.Any(behavior => behavior is HabitationData);
 
+    // Workshop: station plant that disassembles, retrofits, and reassembles docked ship items. Excluded from IsRecipeFacility so
+    // workshops never enter Tooling.Deal or RegionClock.
+    public static bool IsWorkshop(ItemData item) =>
+        item is GearData gear && gear.HardpointType == HardpointType.Facility && gear.Behaviors != null && gear.Behaviors.Any(behavior => behavior is WorkshopData);
+
     // What a station of the kind installs on its Facility rows, in the order rows are counted and seated: the kind's facilities, largest
     // shape first then by name, then the one Crew Quarters (the first by name). The one owner of that list, read by FacilityRoomFaults
     // and LoadoutGenerator.EquipFacilities. A null kind has only the quarters.

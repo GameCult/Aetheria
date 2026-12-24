@@ -192,6 +192,7 @@ public interface IPowerConsumer
  Union(52, typeof(LockWeaponData)),
  Union(53, typeof(FacilityData)),
  Union(54, typeof(HabitationData)),
+ Union(55, typeof(WorkshopData)),
  JsonObject(MemberSerialization.OptIn)]
 public abstract class BehaviorData
 {

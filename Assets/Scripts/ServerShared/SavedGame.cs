@@ -292,12 +292,21 @@ public static class RunSave
             .ToArray();
         game.Zones = keys.Select(key => new CultRecordRef<SavedZone>(key)).ToArray();
         // Every crafted item roots, Lot 0 included: a crafted item with no lot is corruption and Reachable throws on it.
+        // In-flight graded facility runs also root their nonzero consumed InputLots and RoleFill.InputLots so mid-cycle saves keep them.
         // A simple commodity has no lot.
-        var roots = zones
+        var craftedItems = zones
             .SelectMany(zone => (zone.Contents?.Entities ?? new List<EntityPack>()).Concat(zone.LastSeen?.Entities ?? new List<EntityPack>()))
             .SelectMany(EntitySerializer.Items)
             .OfType<CraftedItemInstance>()
-            .Select(item => item.Lot);
+            .ToArray();
+        var roots = craftedItems
+            .Select(item => item.Lot)
+            .Concat(craftedItems
+                .OfType<EquippableItem>()
+                .Where(item => item.Run != null)
+                .SelectMany(item =>
+                    (item.Run.InputLots ?? Array.Empty<int>()).Where(id => id > 0)
+                    .Concat((item.Run.RoleFills ?? new List<RoleFill>()).Where(fill => fill != null && fill.InputLot > 0).Select(fill => fill.InputLot))));
         cache.Commit(batch =>
         {
             for (var i = 0; i < keys.Length; i++) batch.Upsert(typeof(SavedZone), zones[i], keys[i]);

@@ -18,6 +18,9 @@ public class FacilityRun
     // The cycles this unit has started, written only by Advance: the pick of a raw recipe reads it, so a span and as many steps pick
     // alike. A run saved before this key reads 0.
     [JsonProperty("cycles"), Key(2)] public long Cycles;
+    [JsonProperty("inputLots"), Key(3)] public int[] InputLots;
+    [JsonProperty("roleFills"), Key(4)] public List<RoleFill> RoleFills;
+    [JsonProperty("assemblyQuality"), Key(5)] public float AssemblyQuality;
 }
 
 // Why a facility is not advancing, derived on each call and stored nowhere. Barren: idle, and the ground holds none of the raw
