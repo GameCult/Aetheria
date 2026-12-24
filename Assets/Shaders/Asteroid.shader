@@ -54,6 +54,7 @@ Shader "Aetheria/Asteroid"
     
     SubShader
     {
+        Tags { "RenderType"="Opaque" }
         Pass
         {
             Tags {"LightMode"="ForwardBase"}

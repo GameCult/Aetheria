@@ -15,7 +15,7 @@ using UnityEngine.UI;
 [RequireComponent(typeof(Graphic))]
 public sealed class IsolineView : MonoBehaviour
 {
-    public enum Kind { Map, Minimap }
+    public enum Kind { Map, Minimap, Perspective }
 
     public Kind View;
     public Camera PoseCamera;
@@ -23,11 +23,18 @@ public sealed class IsolineView : MonoBehaviour
     public ComputeShader Extract;
     public ComputeShader Render;
 
+    [Header("Perspective")]
+    public Vector2 FocusXZ;
+    public float HalfSpan = 1200f;
+    public int LatticeSamples = 256;
+    public float DepthScale;
+    public Vector4 FadeParams;
+
     const float SlopeEpsilon = 1e-3f;
     const int OverflowEvery = 120;
     static readonly int DetailTex = Shader.PropertyToID("_DetailTex");
     // One overflow warning per view per session.
-    static readonly bool[] Warned = new bool[2];
+    static readonly bool[] Warned = new bool[3];
 
     Graphic _graphic;
     Material _template, _instance;
@@ -75,7 +82,17 @@ public sealed class IsolineView : MonoBehaviour
         return $"isolines overflowed: segments requested {stats[5]}, written {stats[4]} of capacity {segmentCapacity}; tile entries requested {stats[0]}, written {stats[1]}, truncated {stats[2]} of pool {poolCapacity}. Raise the capacities in Settings.asset.";
     }
 
-    GameSettings.IsolineViewSettings Settings => View == Kind.Map ? ZoneRenderer.Settings.MapIsolines : ZoneRenderer.Settings.MinimapIsolines;
+    public static void GridPerspective(Vector2 focusXZ, float halfSpan, int latticeSamples, out Vector2 origin, out Vector2 perTexel, out Vector2Int size)
+    {
+        int samples = Mathf.Max(latticeSamples, 16);
+        float span = Mathf.Max(halfSpan, 100f) * 2f;
+        float step = span / samples;
+        perTexel = new Vector2(step, step);
+        origin = new Vector2(Snap(focusXZ.x - halfSpan, step), Snap(focusXZ.y - halfSpan, step));
+        size = new Vector2Int(samples + 2, samples + 2);
+    }
+
+    GameSettings.IsolineViewSettings Settings => View == Kind.Minimap ? ZoneRenderer.Settings.MinimapIsolines : ZoneRenderer.Settings.MapIsolines;
 
     void Awake() => _graphic = GetComponent<Graphic>();
 
@@ -85,18 +102,27 @@ public sealed class IsolineView : MonoBehaviour
 
     void LateUpdate()
     {
-        if (!ActionGameManager.RunLive || PoseCamera == null || !PoseCamera.isActiveAndEnabled) return;
+        if (ZoneRenderer == null || ZoneRenderer.Zone == null || PoseCamera == null || !PoseCamera.isActiveAndEnabled) return;
         var terms = ZoneRenderer.Terms;
         if (terms.Buffer == null) return;
         var settings = Settings;
         var size = TargetSize();
         Ensure(settings, size);
 
-        Grid(PoseCamera, size, Mathf.Max(settings.CellPixels, 1), out var origin, out var perTexel, out var grid);
-        var levels = new IsolineExtractor.IsolineLevels(0f, ZoneRenderer.Map.ContourRange, SlopeEpsilon);
+        Vector2 origin, perTexel;
+        Vector2Int grid;
+        if (View == Kind.Perspective)
+            GridPerspective(FocusXZ, HalfSpan, LatticeSamples, out origin, out perTexel, out grid);
+        else
+            Grid(PoseCamera, size, Mathf.Max(settings.CellPixels, 1), out origin, out perTexel, out grid);
+
+        float contourRange = ZoneRenderer.Map != null && ZoneRenderer.Map.ContourRange > 0f ? ZoneRenderer.Map.ContourRange : 1f;
+        var levels = new IsolineExtractor.IsolineLevels(0f, contourRange, SlopeEpsilon);
         var viewProjection = GL.GetGPUProjectionMatrix(PoseCamera.projectionMatrix, true) * PoseCamera.worldToCameraMatrix;
         _command.Clear();
-        _renderer.Record(_command, terms, origin, perTexel, grid, levels, viewProjection, _target, settings.Look, Time.unscaledTime);
+        _renderer.Record(_command, terms, origin, perTexel, grid, levels, viewProjection, _target, settings.Look, Time.unscaledTime,
+            depthScale: View == Kind.Perspective ? DepthScale : 0f,
+            fadeParams: View == Kind.Perspective ? FadeParams : default);
         Graphics.ExecuteCommandBuffer(_command);
 
         if (Debug.isDebugBuild && !Warned[(int)View] && !_readbackPending && Time.frameCount % OverflowEvery == 0)
@@ -106,10 +132,10 @@ public sealed class IsolineView : MonoBehaviour
         }
     }
 
-    // The map is screen-sized (the display samples it in screen space); the minimap is the square its square pose camera renders.
+    // The map and perspective views are screen-sized; the minimap is the square its square pose camera renders.
     Vector2Int TargetSize()
     {
-        if (View == Kind.Map) return new Vector2Int(Screen.width, Screen.height);
+        if (View == Kind.Map || View == Kind.Perspective) return new Vector2Int(Mathf.Max(Screen.width, 16), Mathf.Max(Screen.height, 16));
         var rect = RectTransformUtility.PixelAdjustRect(_graphic.rectTransform, _graphic.canvas);
         var side = Mathf.Max(16, Mathf.CeilToInt(Mathf.Max(rect.width, rect.height)));
         return new Vector2Int(side, side);

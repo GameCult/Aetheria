@@ -161,6 +161,18 @@ public class EntityInstance : MonoBehaviour
         _fadingIn = false;
     }
 
+    public void SetFadeImmediate(float fade)
+    {
+        _fading = false;
+        _fade = Mathf.Clamp01(fade);
+        _fadedElementsVisible = _fade > .01f;
+        foreach (var mesh in _meshes.Keys) mesh.enabled = _fadedElementsVisible;
+        if (_fade >= .99f) ShowUnfadedElements();
+        else HideUnfadedElements();
+        foreach (var material in _fadeMaterials) material.SetFloat("_Fade", _fade);
+        ZoneRenderer?.Map?.SetFade(Entity, _fade);
+    }
+
     public virtual void SetEntity(ZoneRenderer zoneRenderer, Entity entity)
     {
         gameObject.name = entity.Name;

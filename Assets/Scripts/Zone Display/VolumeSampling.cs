@@ -92,7 +92,8 @@ public class VolumeSampling : MonoBehaviour
         Shader.SetGlobalFloat("_NebulaNoiseSlopeExponent", environment.Noise.SlopeExponent);
         
         // The flow is the zone's: its settings and its time. Without a zone (menus) the same law runs on the presentation clock.
-        LowerFlow(ActionGameManager.Instance?.Zone?.Settings.Flow ?? Settings.PlanetSettings.Flow, clock);
+        var activeZone = ActionGameManager.Instance?.Zone ?? ActionGameManager.Instance?.ZoneRenderer?.Zone;
+        LowerFlow(activeZone?.Settings.Flow ?? Settings.PlanetSettings.Flow, clock);
         Shader.SetKeyword(_keywordNoiseSlope, environment.Noise.SlopeExponent != 0);
     }
 
@@ -109,7 +110,7 @@ public class VolumeSampling : MonoBehaviour
     /// The time the flow runs on: the zone's drawn time (DrawAhead.Time, so drift stops with the sim and follows sim
     /// speed), or on menus, where no zone exists, the presentation clock.
     /// </summary>
-    public static double FlowClock => ActionGameManager.Instance?.Zone is { } zone
+    public static double FlowClock => (ActionGameManager.Instance?.Zone ?? ActionGameManager.Instance?.ZoneRenderer?.Zone) is { } zone
         ? DrawAhead.Time(zone, ActionGameManager.Clock.Lead)
         : Time.timeSinceLevelLoad;
 

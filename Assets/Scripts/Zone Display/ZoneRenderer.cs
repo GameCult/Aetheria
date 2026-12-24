@@ -78,8 +78,10 @@ public class ZoneRenderer : MonoBehaviour
     // Cut 1 (docs/mining-cut.md): the renderer's own buffer, filled from Zone.EvaluateBelt each frame. No pose
     // is stored on AsteroidBelt any more.
     private Dictionary<CultRecordKey, float4[]> _beltTransforms = new Dictionary<CultRecordKey, float4[]>();
+    private static readonly Action<Mesh, Material, Matrix4x4[]> DefaultDrawInstanced =
+        (mesh, material, matrices) => Graphics.DrawMeshInstanced(mesh, 0, material, matrices);
     // The one place a belt's rocks reach the GPU; the end-to-end verify swaps it to read what is drawn.
-    public System.Action<Mesh, Material, Matrix4x4[]> DrawInstanced = (mesh, material, matrices) => Graphics.DrawMeshInstanced(mesh, 0, material, matrices);
+    public System.Action<Mesh, Material, Matrix4x4[]> DrawInstanced = DefaultDrawInstanced;
     private float _viewDistance;
     private GameObject _gravityField;
     private ComputeBuffer _gravityWells;
@@ -91,6 +93,7 @@ public class ZoneRenderer : MonoBehaviour
     private CinemachineTransposer _transposer;
     private PlanetObject _root;
     private bool _rootFound;
+    private bool _revealAll;
     private Entity _perspectiveEntity;
     private IDisposable[] _perspectiveSubscriptions = new IDisposable[2];
     private List<IDisposable> _zoneSubscriptions = new List<IDisposable>();
@@ -111,35 +114,61 @@ public class ZoneRenderer : MonoBehaviour
     // The gravity terms Update lowered at the drawn time; IsolineView extracts the map's and minimap's isolines from them.
     public GravityLowering.GravityTerms Terms { get; private set; }
     public Zone Zone { get; private set; }
+    public bool HasZone => Zone != null;
+    public Camera ActiveCamera { get; set; }
     public ItemManager ItemManager { get; set; }
 
     public Entity PerspectiveEntity
     {
         get => _perspectiveEntity;
-        set
+        set => SetVisibility(value, revealAll: false, immediate: false);
+    }
+
+    public void SetVisibility(Entity perspectiveEntity, bool revealAll, bool immediate)
+    {
+        _revealAll = revealAll;
+        _perspectiveEntity = perspectiveEntity;
+        _perspectiveSubscriptions[0]?.Dispose();
+        _perspectiveSubscriptions[0] = null;
+        _perspectiveSubscriptions[1]?.Dispose();
+        _perspectiveSubscriptions[1] = null;
+
+        void ApplyFade(EntityInstance inst, bool visible)
         {
-            //if (_perspectiveEntity == value) return;
-            _perspectiveEntity = value;
-            _perspectiveSubscriptions[0]?.Dispose();
-            _perspectiveSubscriptions[1]?.Dispose();
-            if (value == null)
-            {
-                foreach (var e in EntityInstances.Values)
-                    e.FadeOut(EntityFadeTime);
-            }
-            else
-            {
-                foreach (var entity in EntityInstances.Values)
-                    entity.FadeOut(EntityFadeTime);
-                foreach (var entity in value.VisibleEntities)
-                    EntityInstances[entity].FadeIn(EntityFadeTime);
-                EntityInstances[value].FadeIn(EntityFadeTime);
-                _perspectiveSubscriptions[0] = value.VisibleEntities.ObserveAdd()
-                    .Subscribe(add => EntityInstances[add.Value].FadeIn(EntityFadeTime));
-                _perspectiveSubscriptions[1] = value.VisibleEntities.ObserveRemove()
-                    .Where(removeEvent => EntityInstances.ContainsKey(removeEvent.Value))
-                    .Subscribe(removeEvent => EntityInstances[removeEvent.Value].FadeOut(EntityFadeTime));
-            }
+            if (inst == null) return;
+            if (immediate) inst.SetFadeImmediate(visible ? 1f : 0f);
+            else if (visible) inst.FadeIn(EntityFadeTime);
+            else inst.FadeOut(EntityFadeTime);
+        }
+
+        if (_revealAll)
+        {
+            foreach (var e in EntityInstances.Values)
+                ApplyFade(e, true);
+        }
+        else if (perspectiveEntity == null)
+        {
+            foreach (var e in EntityInstances.Values)
+                ApplyFade(e, false);
+        }
+        else
+        {
+            foreach (var entity in EntityInstances.Values)
+                ApplyFade(entity, false);
+            foreach (var entity in perspectiveEntity.VisibleEntities)
+                if (EntityInstances.TryGetValue(entity, out var visibleInstance))
+                    ApplyFade(visibleInstance, true);
+            if (EntityInstances.TryGetValue(perspectiveEntity, out var selfInstance))
+                ApplyFade(selfInstance, true);
+            _perspectiveSubscriptions[0] = perspectiveEntity.VisibleEntities.ObserveAdd()
+                .Subscribe(add =>
+                {
+                    if (EntityInstances.TryGetValue(add.Value, out var addedInstance))
+                        addedInstance.FadeIn(EntityFadeTime);
+                });
+            _perspectiveSubscriptions[1] = perspectiveEntity.VisibleEntities.ObserveRemove()
+                .Where(removeEvent => EntityInstances.ContainsKey(removeEvent.Value))
+                .Subscribe(removeEvent => EntityInstances[removeEvent.Value].FadeOut(EntityFadeTime));
         }
     }
 
@@ -394,6 +423,15 @@ public class ZoneRenderer : MonoBehaviour
     public void ClearZone()
     {
         if (Zone == null) return;
+        _perspectiveSubscriptions[0]?.Dispose();
+        _perspectiveSubscriptions[0] = null;
+        _perspectiveSubscriptions[1]?.Dispose();
+        _perspectiveSubscriptions[1] = null;
+        _perspectiveEntity = null;
+        _revealAll = false;
+        _root = null;
+        _rootFound = false;
+
         _leviathans?.Clear();
         _gravityWells?.Release();
         _gravityWells = null;
@@ -442,6 +480,7 @@ public class ZoneRenderer : MonoBehaviour
             _tourPlanets.Clear();
         }
         Map.Clear();
+        Zone = null;
     }
 
     void LoadEntity(Entity entity)
@@ -478,6 +517,8 @@ public class ZoneRenderer : MonoBehaviour
         instance.SetEntity(this, entity);
         
         EntityInstances.Add(entity, instance);
+        if (_revealAll)
+            instance.SetFadeImmediate(1f);
     }
 
     public void UnloadEntity(Entity entity)
@@ -558,14 +599,16 @@ public class ZoneRenderer : MonoBehaviour
 
     void LateUpdate()
     {
-        if (!ActionGameManager.RunLive) return;
+        if (!HasZone) return;
         Map.Draw(Zone, ActionGameManager.Clock.Lead);
     }
 
     // The instanced draw of every belt, at the drawn time: Update's belt step, public so the end-to-end verify can run it on a loaded zone.
-    public void DrawBelts(float lead)
+    public void DrawBelts(float lead, Camera camera = null)
     {
-        Plane[] planes = GeometryUtility.CalculateFrustumPlanes(MainCamera);
+        camera ??= ActiveCamera != null ? ActiveCamera : MainCamera;
+        if (camera == null) return;
+        Plane[] planes = GeometryUtility.CalculateFrustumPlanes(camera);
         bool isVisible(Bounds bounds) => GeometryUtility.TestPlanesAABB(planes, bounds);
 
         foreach (var (key, belt) in Zone.AsteroidBelts)
@@ -593,7 +636,11 @@ public class ZoneRenderer : MonoBehaviour
                             Quaternion.Euler(cos(transform.z) * 100, sin(transform.z) * 100, (float)rock.Rock / transforms.Length * 360),
                             Vector3.one * rock.Scale);
                     }
-                    DrawInstanced(draw.Meshes[m].Mesh, draw.Meshes[m].Material, matrices[m]);
+                    if (DrawInstanced != DefaultDrawInstanced)
+                        DrawInstanced(draw.Meshes[m].Mesh, draw.Meshes[m].Material, matrices[m]);
+                    else
+                        Graphics.DrawMeshInstanced(draw.Meshes[m].Mesh, 0, draw.Meshes[m].Material, matrices[m], matrices[m].Length,
+                            null, UnityEngine.Rendering.ShadowCastingMode.On, true, 0, camera);
                 }
             }
         }
@@ -601,13 +648,16 @@ public class ZoneRenderer : MonoBehaviour
 
     void Update()
     {
-        if (!ActionGameManager.RunLive) return;
+        if (!HasZone) return;
         var lead = ActionGameManager.Clock.Lead;
         Terms = GravityLowering.Lower(Zone, lead, ref _gravityWells);
-        foreach (var loot in _floatingItems.Values)
+        if (PerspectiveEntity != null)
         {
-            loot.ViewOrigin = DrawAhead.Position(PerspectiveEntity, lead);
-            loot.ViewDirection = PerspectiveEntity.Aim;
+            foreach (var loot in _floatingItems.Values)
+            {
+                loot.ViewOrigin = DrawAhead.Position(PerspectiveEntity, lead);
+                loot.ViewDirection = PerspectiveEntity.Aim;
+            }
         }
         
         // if (SlimeRenderer.SpawnPositions.Length != _suns.Length)
@@ -618,8 +668,9 @@ public class ZoneRenderer : MonoBehaviour
         // }
         
 
-        DrawBelts(lead);
-        _leviathans?.Present(Zone, DrawAhead.Time(Zone, lead), MainCamera != null ? MainCamera : Camera.main);
+        var activeCamera = ActiveCamera != null ? ActiveCamera : MainCamera;
+        DrawBelts(lead, activeCamera);
+        _leviathans?.Present(Zone, DrawAhead.Time(Zone, lead), activeCamera != null ? activeCamera : Camera.main);
 
         foreach (var planet in Planets)
         {
@@ -641,24 +692,38 @@ public class ZoneRenderer : MonoBehaviour
 
         foreach (var entityInstance in EntityInstances.Values)
         {
-            if(entityInstance.CompassIcon)
+            if (entityInstance.CompassIcon)
             {
-                var difference = DrawAhead.Position(entityInstance.Entity, lead).xz - DrawAhead.Position(PerspectiveEntity, lead).xz;
-                var distance = length(difference);
-                
-                entityInstance.CompassIcon.gameObject.SetActive(
-                    PerspectiveEntity.ContactOf(entityInstance.Entity).Tracked &&
-                    distance > _minimapDistance);
-                entityInstance.CompassIcon.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(difference.y, difference.x) * Mathf.Rad2Deg - 90);
+                if (PerspectiveEntity == null)
+                {
+                    entityInstance.CompassIcon.gameObject.SetActive(false);
+                }
+                else
+                {
+                    var difference = DrawAhead.Position(entityInstance.Entity, lead).xz - DrawAhead.Position(PerspectiveEntity, lead).xz;
+                    var distance = length(difference);
+
+                    entityInstance.CompassIcon.gameObject.SetActive(
+                        PerspectiveEntity.ContactOf(entityInstance.Entity).Tracked &&
+                        distance > _minimapDistance);
+                    entityInstance.CompassIcon.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(difference.y, difference.x) * Mathf.Rad2Deg - 90);
+                }
             }
         }
 
         foreach (var wormhole in WormholeInstances.Values)
         {
-            var difference = wormhole.gravity.transform.position.Flatland() - DrawAhead.Position(PerspectiveEntity, lead).xz.ToUnity();
-            var distance = difference.magnitude;
-            wormhole.icon.gameObject.SetActive(distance > _minimapDistance);
-            wormhole.icon.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(difference.y, difference.x) * Mathf.Rad2Deg - 90);
+            if (PerspectiveEntity == null)
+            {
+                wormhole.icon.gameObject.SetActive(false);
+            }
+            else
+            {
+                var difference = wormhole.gravity.transform.position.Flatland() - DrawAhead.Position(PerspectiveEntity, lead).xz.ToUnity();
+                var distance = difference.magnitude;
+                wormhole.icon.gameObject.SetActive(distance > _minimapDistance);
+                wormhole.icon.transform.rotation = Quaternion.Euler(0, 0, Mathf.Atan2(difference.y, difference.x) * Mathf.Rad2Deg - 90);
+            }
         }
     }
 }
