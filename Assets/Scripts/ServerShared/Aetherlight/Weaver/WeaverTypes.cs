@@ -502,6 +502,15 @@ namespace Aetheria.Aetherlight.Weaver
             if (string.IsNullOrWhiteSpace(actionId)) throw new ArgumentException("ActionId cannot be empty.", nameof(actionId));
             if (string.IsNullOrWhiteSpace(label)) throw new ArgumentException("Label cannot be empty.", nameof(label));
             if (affordanceId.IsEmpty) throw new ArgumentException("AffordanceId cannot be empty.", nameof(affordanceId));
+            if (speech.HasValue)
+            {
+                string speechValue = speech.Value.Value;
+                if (string.IsNullOrWhiteSpace(speechValue)
+                    || !string.Equals(speechValue, speechValue.Trim(), StringComparison.Ordinal))
+                {
+                    throw new ArgumentException("Speech Statement must be non-empty and trimmed.", nameof(speech));
+                }
+            }
 
             Observer = observer;
             ActionId = actionId;
@@ -567,6 +576,16 @@ namespace Aetheria.Aetherlight.Weaver
                 if (orderPayload != null && orderPayload.Length > 0)
                 {
                     throw new ArgumentException("OrderPayload is forbidden when RequiresOrderPayload is false.", nameof(orderPayload));
+                }
+            }
+
+            if (Speech.HasValue)
+            {
+                string speechValue = Speech.Value.Value;
+                if (string.IsNullOrWhiteSpace(speechValue)
+                    || !string.Equals(speechValue, speechValue.Trim(), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Speech Statement must be non-empty and trimmed.");
                 }
             }
 
