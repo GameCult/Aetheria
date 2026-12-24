@@ -183,21 +183,21 @@ public static class StationServices
     // The bays where the station's outputs land (StationWants.OutputBays: its silo, or every bay with no silo) giving the ship the units of
     // `goods` they hold, as far as the ship's bays take them. The one writer of a station-to-hauler move; a hauler docks to call it (ruling
     // docking-is-enclosed-bays). Returns the units moved.
-    public static int Load(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship)
+    public static int Load(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship, Action<ItemInstance> moved = null)
     {
         var into = ship.CargoBays.ToArray();
         var loaded = 0;
         foreach (var good in goods)
             foreach (var bay in StationWants.OutputBays(station, good).ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(good)).ToArray())
-                    loaded += MoveParts(bay, into, stack, null);
+                    loaded += MoveParts(bay, into, stack, moved);
         return loaded;
     }
 
     // The ship giving back to the station's output bays the units of `goods` its hold carries, as far as those bays take them: the
     // load a buyer refused, returned to where it was made (ruling leftover-unloads-at-from). The one writer of a hauler-to-station return;
     // a hauler docks to call it. Returns the units moved.
-    public static int Return(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship)
+    public static int Return(Entity station, IReadOnlyCollection<CultRecordKey> goods, Entity ship, Action<ItemInstance> moved = null)
     {
         var returned = 0;
         foreach (var good in goods)
@@ -205,7 +205,7 @@ public static class StationServices
             var into = StationWants.OutputBays(station, good).ToArray();
             foreach (var bay in ship.CargoBays.ToArray())
                 foreach (var stack in bay.Cargo.Keys.OfType<ICommodityStack>().Where(stack => ((ItemInstance) stack).Data.Key.Equals(good)).ToArray())
-                    returned += MoveParts(bay, into, stack, null);
+                    returned += MoveParts(bay, into, stack, moved);
         }
         return returned;
     }

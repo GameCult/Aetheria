@@ -69,6 +69,8 @@ public abstract class Entity
     public CultRecordRef<HaulOrderData> Haul;
     // What this ship last saw at its To door (HaulRun.Saw): its own dated knowledge, null before its first visit. Saved with it.
     public HaulSeen HaulSeen;
+    // Observer-bounded covert supply-chain intel gathered from scans and docked visits; persists across zone transitions and saves.
+    public SupplyChainIntel SupplyChainIntel;
     public EquippableItem Hull;
     public EquippedItem EquippedHull;
     
@@ -1365,6 +1367,22 @@ public abstract class Entity
             if (item == subject.EquippedHull || item.EquippableItem.IsDestroyed) continue;
             RecordReveal(subject, item, RevealKind.Scan, Spectrum.Zero, subject.ClaimOf(item));
         }
+
+        if (subject == null || !_active || Zone == null || !Zone.Entities.Contains(subject)) return;
+        SupplyChainIntel ??= new SupplyChainIntel();
+        if (subject is OrbitalEntity station)
+            SupplyChainIntel.RecordStation(this, station, fromScan: true);
+        else
+            SupplyChainIntel.RecordShip(this, subject);
+    }
+
+    // Records public/workshop/offered knowledge of the station this entity is currently docked at without reading RecentShipments.
+    public bool ObserveDockedStation()
+    {
+        if (!(Parent is OrbitalEntity station)) return false;
+        SupplyChainIntel ??= new SupplyChainIntel();
+        SupplyChainIntel.RecordStation(this, station, fromScan: false);
+        return true;
     }
 
     // This observer resolves `subject`'s gear (ContactOf's Identified gate) and `item` of it is destroyed: the one rule
@@ -1576,6 +1594,17 @@ public abstract class Entity
             if (!entities.Contains(subject) && !_reveals.ContainsKey(subject)) _agedSubjects.Add(subject);
         for (var i = 0; i < _agedSubjects.Count; i++) EndReveals(_agedSubjects[i], null);
         _agedSubjects.Clear();
+
+        if (SupplyChainIntel != null && Zone.Shipments.Count > 0)
+        {
+            var shipments = Zone.Shipments;
+            for (var i = 0; i < shipments.Count; i++)
+            {
+                var pulse = shipments[i];
+                if (VisibleEntities.Contains(pulse.Station))
+                    SupplyChainIntel.RecordLiveShipment(pulse, Zone.ExactTime);
+            }
+        }
     }
 
     public Entity(ItemManager itemManager, Zone zone, EquippableItem hull, EntitySettings settings)

@@ -310,9 +310,8 @@ public class ItemManager
         (item is CraftedItemInstance crafted ? Brand(crafted).Product?.Name : null) ?? GetData(item).Name;
 
     // The tier name and colour follow price, so they hide the same sleepers.
-    public (RarityTier tier, int upgrades) GetTier(CraftedItemInstance item)
+    public (RarityTier tier, int upgrades) GetTier(float quality)
     {
-        var quality = GetLot(item).EffectiveQuality();
         var tier = GameplaySettings.Tiers[0];
         foreach (var t in GameplaySettings.Tiers)
             if (quality + .001f > t.Quality)
@@ -320,4 +319,7 @@ public class ItemManager
         int upgrades = (int) ((quality - tier.Quality) / .0499f);
         return (tier, upgrades);
     }
+
+    public (RarityTier tier, int upgrades) GetTier(CraftedItemInstance item) =>
+        GetTier(GetLot(item).EffectiveQuality());
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using CultMath;
+using GameCult.Caching;
 
 // What one side's brain may know of other ships. A side is a faction, or one unaffiliated ship (brain-one-per-side-r2);
 // its view reads only that side's members: their sensors (VisibleEntities, VisibleEnemies, EntityInfoGathered), their
@@ -230,5 +231,68 @@ public sealed class PilotView
     public void SelectItem(Ship member, RevealId? reveal)
     {
         if (Holds(member)) member.Command.SelectItem(reveal == null ? null : Item(reveal.Value));
+    }
+
+    public ObservedShipIntel? ObservedShipIntel(Ship member, ContactId contact)
+    {
+        if (!Holds(member) || member.SupplyChainIntel == null) return null;
+        var subject = Subject(contact);
+        return subject == null ? (ObservedShipIntel?) null : member.SupplyChainIntel.GetShipIntel(subject);
+    }
+
+    public IReadOnlyList<ObservedShipIntel> ObservedShips(Ship member)
+    {
+        if (!Holds(member) || member.SupplyChainIntel == null) return Array.Empty<ObservedShipIntel>();
+        return member.SupplyChainIntel.GetShips();
+    }
+
+    public ObservedStationIntel? ObservedStationIntel(Ship member, ContactId contact)
+    {
+        if (!Holds(member) || member.SupplyChainIntel == null) return null;
+        return Subject(contact) is OrbitalEntity station ? member.SupplyChainIntel.GetStationIntel(station) : null;
+    }
+
+    public ObservedStationIntel? ObservedStationIntel(Ship member, CultRecordKey orbit)
+    {
+        if (!Holds(member) || member.SupplyChainIntel == null || !orbit.IsSet()) return null;
+        return member.SupplyChainIntel.GetStationIntel(orbit.Value);
+    }
+
+    public IReadOnlyList<ObservedStationIntel> ObservedStations(Ship member)
+    {
+        if (!Holds(member) || member.SupplyChainIntel == null) return Array.Empty<ObservedStationIntel>();
+        return member.SupplyChainIntel.GetStations();
+    }
+
+    public bool ObserveDockedStation(Ship member) =>
+        Holds(member) && member.ObserveDockedStation();
+
+    public string OwnLotTag(Ship member, CraftedItemInstance item)
+    {
+        if (!Holds(member) || item == null || item.Lot <= 0) return "";
+        if (ReferenceEquals(member.Hull, item))
+            return SupplyChainIntel.FormatLotTag(item.Lot);
+        foreach (var equipped in member.Equipment)
+            if (ReferenceEquals(equipped?.EquippableItem, item))
+                return SupplyChainIntel.FormatLotTag(item.Lot);
+        foreach (var bay in member.CargoBays)
+        {
+            if (bay == null) continue;
+            if (ReferenceEquals(bay.EquippableItem, item))
+                return SupplyChainIntel.FormatLotTag(item.Lot);
+            foreach (var held in bay.Cargo.Keys)
+                if (ReferenceEquals(held, item))
+                    return SupplyChainIntel.FormatLotTag(item.Lot);
+        }
+        foreach (var bay in member.DockingBays)
+        {
+            if (bay == null) continue;
+            if (ReferenceEquals(bay.EquippableItem, item))
+                return SupplyChainIntel.FormatLotTag(item.Lot);
+            foreach (var held in bay.Cargo.Keys)
+                if (ReferenceEquals(held, item))
+                    return SupplyChainIntel.FormatLotTag(item.Lot);
+        }
+        return "";
     }
 }
