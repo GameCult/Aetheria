@@ -425,7 +425,10 @@ namespace Aetheria.UI.HUD
                     {
                         var (item, tokens) = ownRows[i];
                         var rot = item.EquippableItem?.Rotation ?? ItemRotation.None;
-                        var drawing = BrokkrGearCatalog.Build(item.Data, rot);
+                        var maker = (item.EquippableItem != null && item.ItemManager != null)
+                            ? item.ItemManager.Brand(item.EquippableItem).Maker
+                            : null;
+                        var drawing = BrokkrGearCatalog.Build(item.Data, rot, maker?.ShortName);
 
                         string line1 = FormatOwnRowTitle(item);
                         string line2 = FormatOwnRowTelemetry(item);
@@ -663,8 +666,14 @@ namespace Aetheria.UI.HUD
             sb.Append(player?.GetHashCode() ?? 0).Append(':').Append(ownItems.Count);
             for (int i = 0; i < ownItems.Count; i++)
             {
-                var eq = ownItems[i].EquippableItem;
-                sb.Append('|').Append(ownItems[i].GetHashCode()).Append(':').Append((int)(eq?.Rotation ?? ItemRotation.None));
+                var item = ownItems[i];
+                var eq = item.EquippableItem;
+                var maker = (eq != null && item.ItemManager != null)
+                    ? item.ItemManager.Brand(eq).Maker
+                    : null;
+                sb.Append('|').Append(item.GetHashCode())
+                  .Append(':').Append((int)(eq?.Rotation ?? ItemRotation.None))
+                  .Append(':').Append(maker?.ShortName ?? string.Empty);
             }
             sb.Append('#').Append(target?.GetHashCode() ?? 0);
             if (targetRows != null)

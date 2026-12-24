@@ -783,13 +783,15 @@ namespace Aetheria.BrokkrSchematics
                 {
                     float topY = cy - hSpan * 0.50f, botY = cy + hSpan * 0.50f, midY = cy;
                     float sm = wSpan * 0.42f, sb = wSpan * 0.54f;
-                    float gap = era == BrokkrEra.LateExotic ? 0.035f : 0.042f;
+                    float gap = era == BrokkrEra.EarlyIndustrial ? 0.048f : (era == BrokkrEra.LateExotic ? 0.035f : 0.042f);
+                    float strutW = era == BrokkrEra.EarlyIndustrial ? 0.048f : (era == BrokkrEra.LateExotic ? 0.034f : 0.040f);
                     for (int sIdx = -1; sIdx <= 1; sIdx += 2)
                     {
                         float s = sIdx;
-                        d.AddAngledStrut(cx + s * 0.01f, midY + 0.08f, cx + s * sm * 0.85f, botY - 0.12f, 0.040f, 0.006f);
+                        d.AddAngledStrut(cx + s * 0.01f, midY + 0.08f, cx + s * sm * 0.85f, botY - 0.12f, strutW, 0.006f);
                         float x0 = cx + s * (gap * 0.5f), xSh = cx + s * (sm * 0.88f);
-                        const float wu = 0.11f, wl = 0.125f;
+                        float wu = era == BrokkrEra.EarlyIndustrial ? 0.12f : 0.11f;
+                        const float wl = 0.125f;
                         d.AddPoly(new[]
                         {
                             new BrokkrPoint(x0, topY), new BrokkrPoint(x0 + s * 0.032f, topY + 0.012f),
@@ -837,16 +839,25 @@ namespace Aetheria.BrokkrSchematics
                 }
                 case BrokkrChassisTopology.BoomGantry:
                 {
-                    float bx = cx - wSpan * 0.28f, by = cy + 0.05f, bw = 0.25f, bh = hSpan * 0.68f;
+                    float bx = cx - wSpan * 0.28f, by = cy + 0.05f;
+                    float bw = era == BrokkrEra.EarlyIndustrial ? 0.28f : (era == BrokkrEra.LateExotic ? 0.22f : 0.25f);
+                    float bh = hSpan * 0.68f;
                     float ex = cx + wSpan * 0.05f, ey = cy - hSpan * 0.32f;
                     float tx = cx + wSpan * 0.44f, ty = cy - hSpan * 0.10f;
+                    float boomW = era == BrokkrEra.EarlyIndustrial ? 0.090f : (era == BrokkrEra.LateExotic ? 0.068f : 0.082f);
+                    float foreW = era == BrokkrEra.EarlyIndustrial ? 0.078f : (era == BrokkrEra.LateExotic ? 0.060f : 0.072f);
                     d.AddChamferedRect(bx, by, bw, bh, MathF.Min(0.048f, ch * 0.45f));
                     for (int sy = -1; sy <= 1; sy += 2)
                         d.AddChamferedRect(bx - 0.02f, by + sy * (bh * 0.5f + 0.02f), bw * 0.70f, 0.048f, 0.010f);
-                    d.AddAngledStrut(bx + bw * 0.12f, by - bh * 0.26f, ex, ey, 0.082f, 0.012f);
+                    d.AddAngledStrut(bx + bw * 0.12f, by - bh * 0.26f, ex, ey, boomW, 0.012f);
                     d.AddAngledStrut(bx + bw * 0.22f, by - bh * 0.10f, ex - 0.03f, ey + 0.05f, 0.036f, 0.006f);
-                    d.AddAngledStrut(ex, ey, tx, ty, 0.072f, 0.012f);
-                    d.AddRing(ex, ey, 0.054f);
+                    if (era == BrokkrEra.EarlyIndustrial)
+                        d.AddAngledStrut(bx + bw * 0.18f, by + bh * 0.12f, 0.5f * (bx + ex), 0.5f * (by + ey), 0.038f, 0.006f);
+                    d.AddAngledStrut(ex, ey, tx, ty, foreW, 0.012f);
+                    if (era == BrokkrEra.LateExotic)
+                        d.AddOctagon(ex, ey, 0.056f);
+                    else
+                        d.AddRing(ex, ey, 0.054f);
                     d.AddRing(ex, ey, 0.024f, null, BrokkrFillKind.Cutout);
                     float angF = MathF.Atan2(ty - ey, tx - ex) * (180f / MathF.PI);
                     d.AddChamferedRect(tx, ty + 0.014f, 0.090f, 0.064f, 0.012f, angF);
@@ -862,13 +873,20 @@ namespace Aetheria.BrokkrSchematics
                 }
                 case BrokkrChassisTopology.TwinSpineLadder:
                 {
-                    float rxOff = wSpan * 0.24f, rw = 0.125f, rh = hSpan * 0.98f;
+                    float rxOff = wSpan * 0.24f;
+                    float rw = era == BrokkrEra.EarlyIndustrial ? 0.135f : (era == BrokkrEra.LateExotic ? 0.108f : 0.125f);
+                    float rh = hSpan * 0.98f;
                     int nRungs = Math.Max(3, (int)MathF.Round(3f * hCells));
                     for (int s = -1; s <= 1; s += 2)
                     {
                         float px = cx + s * rxOff;
                         d.AddChamferedRect(px, cy, rw, rh, MathF.Min(0.022f, ch * 0.22f));
                         d.AddChamferedRect(px, cy, rw * 0.52f, rh - 0.06f, 0.008f, 0f, BrokkrFillKind.Cutout);
+                        if (era == BrokkrEra.EarlyIndustrial)
+                        {
+                            for (int sy = -1; sy <= 1; sy += 2)
+                                d.AddChamferedRect(px, cy + sy * (rh * 0.47f), rw * 1.32f, 0.052f, 0.008f);
+                        }
                     }
                     float rungW = rxOff * 2f + rw * 1.15f;
                     for (int i = 0; i < nRungs; i++)
@@ -877,6 +895,8 @@ namespace Aetheria.BrokkrSchematics
                         float ry = cy + frac * (rh * 0.64f);
                         d.AddChamferedRect(cx, ry, rungW, 0.082f, 0.014f);
                         d.AddChamferedRect(cx, ry, rxOff * 1.38f, 0.034f, 0.006f, 0f, BrokkrFillKind.Cutout);
+                        if (era == BrokkrEra.LateExotic)
+                            d.AddOctagon(cx, ry, 0.044f);
                     }
                     sockets.CoreR = rxOff * 0.55f;
                     sockets.LeftX = cx - rxOff - rw * 0.5f;
@@ -886,7 +906,9 @@ namespace Aetheria.BrokkrSchematics
                 case BrokkrChassisTopology.DiamondStealth:
                 {
                     float topY = cy - hSpan * 0.52f, botY = cy + hSpan * 0.52f;
-                    float hw = wSpan * 0.34f, nw = 0.068f, sw = wSpan * 0.26f;
+                    float hw = era == BrokkrEra.EarlyIndustrial ? wSpan * 0.39f : (era == BrokkrEra.LateExotic ? wSpan * 0.31f : wSpan * 0.34f);
+                    float nw = era == BrokkrEra.EarlyIndustrial ? 0.084f : (era == BrokkrEra.LateExotic ? 0.048f : 0.068f);
+                    float sw = wSpan * 0.26f;
                     for (int s = -1; s <= 1; s += 2)
                     {
                         d.AddPoly(new[]
@@ -896,6 +918,10 @@ namespace Aetheria.BrokkrSchematics
                             new BrokkrPoint(cx + s * hw, botY),
                             new BrokkrPoint(cx + s * (hw * 0.28f), botY - 0.08f),
                         }, closed: true);
+                        if (era == BrokkrEra.EarlyIndustrial)
+                            d.AddMountingLug(cx + s * (hw * 0.94f), cy + 0.02f, s > 0 ? 0f : 180f, 0.062f, 0.066f, 0.012f);
+                        else if (era == BrokkrEra.LateExotic)
+                            d.AddAngledStrut(cx + s * (nw * 0.85f), topY + 0.12f, cx + s * (hw * 1.06f), cy - 0.08f, 0.026f, 0.005f);
                     }
                     var outerPts = new[]
                     {
@@ -957,17 +983,27 @@ namespace Aetheria.BrokkrSchematics
                 }
                 case BrokkrChassisTopology.OpenTruss:
                 {
-                    const float rw = 0.068f;
+                    float rw = era == BrokkrEra.LateExotic ? 0.056f : 0.068f;
+                    float railW = era == BrokkrEra.LateExotic ? 0.012f : 0.016f;
+                    bool crossX = era == BrokkrEra.EarlyIndustrial;
                     int bays = Math.Max(3, (int)MathF.Round(wSpan / 0.16f));
                     float hw = wSpan * 0.5f - rw * 0.5f, hh = hSpan * 0.5f - rw * 0.5f;
-                    d.AddTrussBeam(cx - hw, cy - hh, cx + hw, cy - hh, rw, bays, railW: 0.016f);
-                    d.AddTrussBeam(cx - hw, cy + hh, cx + hw, cy + hh, rw, bays, railW: 0.016f);
-                    d.AddTrussBeam(cx - hw, cy - hh, cx - hw, cy + hh, rw, bays, railW: 0.016f);
-                    d.AddTrussBeam(cx + hw, cy - hh, cx + hw, cy + hh, rw, bays, railW: 0.016f);
-                    const float gusset = 0.12f;
+                    d.AddTrussBeam(cx - hw, cy - hh, cx + hw, cy - hh, rw, bays, crossX: crossX, railW: railW);
+                    d.AddTrussBeam(cx - hw, cy + hh, cx + hw, cy + hh, rw, bays, crossX: crossX, railW: railW);
+                    d.AddTrussBeam(cx - hw, cy - hh, cx - hw, cy + hh, rw, bays, crossX: crossX, railW: railW);
+                    d.AddTrussBeam(cx + hw, cy - hh, cx + hw, cy + hh, rw, bays, crossX: crossX, railW: railW);
+                    float gusset = era == BrokkrEra.EarlyIndustrial ? 0.135f : 0.115f;
+                    float rivetR = era == BrokkrEra.EarlyIndustrial ? 0.011f : 0.008f;
                     for (int sx = -1; sx <= 1; sx += 2)
                     for (int sy = -1; sy <= 1; sy += 2)
-                        d.AddRivetedHatchPanel(cx + sx * (wSpan * 0.5f - gusset * 0.44f), cy + sy * (hSpan * 0.5f - gusset * 0.44f), gusset, gusset, MathF.Min(0.036f, ch * 0.35f), 0.008f);
+                    {
+                        float gx = cx + sx * (wSpan * 0.5f - gusset * 0.44f);
+                        float gy = cy + sy * (hSpan * 0.5f - gusset * 0.44f);
+                        if (era == BrokkrEra.LateExotic)
+                            d.AddOctagon(gx, gy, gusset * 0.46f);
+                        else
+                            d.AddRivetedHatchPanel(gx, gy, gusset, gusset, MathF.Min(0.036f, ch * 0.35f), rivetR);
+                    }
                     sockets.CoreR = minSpan * 0.28f;
                     break;
                 }
