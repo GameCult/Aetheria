@@ -1,0 +1,1729 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Aetheria.Aetherlight.Sifter;
+using Aetheria.Aetherlight.Weaver;
+using GameCult.Caching;
+using UniRx;
+
+namespace Aetheria.Aetherlight
+{
+    public sealed class RunPilotSeed
+    {
+        public string PilotKey { get; }
+        public string Label { get; }
+        public Faction Faction { get; }
+        public int ZoneIndex { get; }
+        public OfficeName? Office { get; }
+        public IReadOnlyList<AuthorityKindName> DelegatedAuthority { get; }
+
+        public RunPilotSeed(
+            string pilotKey,
+            string label,
+            Faction faction,
+            int zoneIndex = 0,
+            OfficeName? office = null,
+            IReadOnlyList<AuthorityKindName> delegatedAuthority = null)
+        {
+            if (string.IsNullOrWhiteSpace(pilotKey))
+            {
+                throw new ArgumentException("PilotKey cannot be empty or whitespace.", nameof(pilotKey));
+            }
+
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                throw new ArgumentException("Label cannot be empty or whitespace.", nameof(label));
+            }
+
+            if (office.HasValue && faction == null)
+            {
+                throw new ArgumentException("Faction is required when Office is specified.", nameof(faction));
+            }
+
+            PilotKey = pilotKey.Trim();
+            Label = label.Trim();
+            Faction = faction;
+            ZoneIndex = zoneIndex;
+            Office = office;
+            DelegatedAuthority = delegatedAuthority ?? Array.Empty<AuthorityKindName>();
+        }
+    }
+
+    public sealed class AetherlightRunHost : IDisposable
+    {
+        private const string KernelSpeakHandle = "ghostlight.affordance.speak";
+        private const string AffordanceSpeakKind = "speak";
+        private const string AffordanceRespondToFavorKind = "respond_to_favor";
+        private const string AffordanceDialogueActKind = "dialogue_act";
+        private const string AffordanceAcceptContractKind = "accept_contract";
+        private const int MaxCustodyPilotKeyBytes = 192;
+        private const int MaxReputationEventRefBytes = 159;
+
+        private readonly CultCache _cache;
+        private readonly AetherlightSystemBridge _bridge;
+        private readonly AetherlightDeltaSifter _sifter;
+        private readonly StoryletCatalog _storylets;
+        private readonly SeenBeatLedger _seenLedger;
+        private readonly StoryletWeaver _weaver;
+        private readonly Dictionary<ImportKey, FactionVoiceTag> _defaultImportKeyVoices;
+
+        private readonly Dictionary<SubjectId, string> _subjectDisplayNames = new Dictionary<SubjectId, string>();
+        private readonly Dictionary<EntityId, string> _entityDisplayNames = new Dictionary<EntityId, string>();
+        private readonly Dictionary<string, EntityId> _resourceIdsByLabel = new Dictionary<string, EntityId>(StringComparer.Ordinal);
+        private readonly Dictionary<(EntityId From, EntityId To), EdgeId> _routesByEndpoints = new Dictionary<(EntityId, EntityId), EdgeId>();
+        private readonly Dictionary<EntityId, EntityId> _channelsByPlace = new Dictionary<EntityId, EntityId>();
+        private readonly Dictionary<string, AffordanceId> _affordancesByKind = new Dictionary<string, AffordanceId>(StringComparer.Ordinal);
+
+        private readonly Dictionary<Entity, SubjectId> _entityToSubject = new Dictionary<Entity, SubjectId>();
+        private readonly Dictionary<Zone, ZoneAttachment> _attachedZones = new Dictionary<Zone, ZoneAttachment>();
+
+        private ulong _indexedRevision;
+        private bool _disposed;
+
+        private sealed class EntityWatchState
+        {
+            public IDisposable DeathSub;
+            public IDisposable DockedSub;
+            public IDisposable UndockedSub;
+
+            public void DisposeDockWatches()
+            {
+                DockedSub?.Dispose();
+                DockedSub = null;
+                UndockedSub?.Dispose();
+                UndockedSub = null;
+            }
+
+            public void DisposeAll()
+            {
+                DeathSub?.Dispose();
+                DeathSub = null;
+                DisposeDockWatches();
+            }
+        }
+
+        private sealed class ZoneAttachment
+        {
+            public readonly List<IDisposable> ZoneSubscriptions = new List<IDisposable>();
+            public readonly Dictionary<Entity, EntityWatchState> EntityWatches = new Dictionary<Entity, EntityWatchState>();
+            public readonly HashSet<Entity> WatchedEntities = new HashSet<Entity>();
+        }
+
+        private AetherlightRunHost(
+            CultCache cache,
+            AetherlightSystemBridge bridge,
+            AetherlightDeltaSifter sifter,
+            StoryletCatalog storylets,
+            SeenBeatLedger seenLedger,
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> defaultImportKeyVoices)
+        {
+            _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+            _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
+            _sifter = sifter ?? throw new ArgumentNullException(nameof(sifter));
+            _storylets = storylets ?? throw new ArgumentNullException(nameof(storylets));
+            _seenLedger = seenLedger ?? throw new ArgumentNullException(nameof(seenLedger));
+            _weaver = new StoryletWeaver(_sifter, _storylets, _seenLedger);
+            _defaultImportKeyVoices = defaultImportKeyVoices != null
+                ? new Dictionary<ImportKey, FactionVoiceTag>(defaultImportKeyVoices)
+                : new Dictionary<ImportKey, FactionVoiceTag>();
+
+            ReindexAllFromZero();
+        }
+
+        public AetherlightObserverView Observer
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _bridge.Observer;
+            }
+        }
+
+        public ulong HeadRevision
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _bridge.Observer.GetHead().Revision;
+            }
+        }
+
+        public static AetherlightRunHost CreateForRun(
+            CultCache cache,
+            Galaxy galaxy,
+            IReadOnlyList<RunPilotSeed> pilots = null,
+            IReadOnlyList<string> resources = null,
+            PrincipalId? owner = null,
+            string title = null,
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> defaultImportKeyVoices = null,
+            IReadOnlyList<ISiftPattern> patterns = null,
+            StoryletCatalog storylets = null)
+        {
+            if (cache == null) throw new ArgumentNullException(nameof(cache));
+            if (galaxy == null) throw new ArgumentNullException(nameof(galaxy));
+            if (galaxy.Zones == null || galaxy.Zones.Length == 0)
+            {
+                throw new ArgumentException("Galaxy must contain at least one zone.", nameof(galaxy));
+            }
+
+            PrincipalId effectiveOwner = owner ?? new PrincipalId("run@aetheria.local");
+            string effectiveTitle = string.IsNullOrWhiteSpace(title) ? "Aetheria Run" : title.Trim();
+
+            var declarations = new List<GenesisDeclaration>();
+            var operations = new List<GenesisOp>();
+
+            var respondFavorDraft = new DraftHandle("aff:respond_to_favor");
+            var dialogueActDraft = new DraftHandle("aff:dialogue_act");
+            var acceptContractDraft = new DraftHandle("aff:accept_contract");
+            var speakRef = Ref<AffordanceId>.Draft(new DraftHandle(KernelSpeakHandle));
+            var respondFavorRef = Ref<AffordanceId>.Draft(respondFavorDraft);
+            var dialogueActRef = Ref<AffordanceId>.Draft(dialogueActDraft);
+            var acceptContractRef = Ref<AffordanceId>.Draft(acceptContractDraft);
+
+            var singleBand = new[] { new OutcomeBand(1u) };
+            var colocatedBroadcast = new[] { Precondition.CanBroadcast(AudienceSpec.Colocated) };
+
+            declarations.Add(GenesisDeclaration.Affordance(
+                respondFavorDraft,
+                new AffordanceKindName(AffordanceRespondToFavorKind),
+                roles: Array.Empty<RoleSpec>(),
+                preconditions: colocatedBroadcast,
+                effectSlots: Array.Empty<EffectSlot>(),
+                outcomeBands: singleBand,
+                carriesSpeech: true,
+                carriesOrder: false));
+
+            declarations.Add(GenesisDeclaration.Affordance(
+                dialogueActDraft,
+                new AffordanceKindName(AffordanceDialogueActKind),
+                roles: Array.Empty<RoleSpec>(),
+                preconditions: colocatedBroadcast,
+                effectSlots: Array.Empty<EffectSlot>(),
+                outcomeBands: singleBand,
+                carriesSpeech: true,
+                carriesOrder: false));
+
+            declarations.Add(GenesisDeclaration.Affordance(
+                acceptContractDraft,
+                new AffordanceKindName(AffordanceAcceptContractKind),
+                roles: Array.Empty<RoleSpec>(),
+                preconditions: Array.Empty<Precondition>(),
+                effectSlots: Array.Empty<EffectSlot>(),
+                outcomeBands: singleBand,
+                carriesSpeech: false,
+                carriesOrder: true));
+
+            var pilotAffordances = new[] { speakRef, respondFavorRef, dialogueActRef, acceptContractRef };
+            var institutionAffordances = new[] { speakRef, dialogueActRef };
+
+            var zoneHandles = new DraftHandle[galaxy.Zones.Length];
+            var seenStations = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < galaxy.Zones.Length; i++)
+            {
+                GalaxyZone gz = galaxy.Zones[i];
+                var zoneHandle = new DraftHandle($"zone:{i}");
+                zoneHandles[i] = zoneHandle;
+                string zoneLabel = !string.IsNullOrWhiteSpace(gz?.Name) ? gz.Name.Trim() : $"Zone {i}";
+
+                declarations.Add(GenesisDeclaration.Place(
+                    zoneHandle,
+                    zoneLabel,
+                    container: null,
+                    key: PlaceKey.Installation($"zone:{i}")));
+
+                declarations.Add(GenesisDeclaration.Channel(
+                    new DraftHandle($"chan:zone:{i}"),
+                    $"{zoneLabel} Radio",
+                    GenesisReach.Place(Ref<EntityId>.Draft(zoneHandle))));
+
+                List<(string OrbitKey, string Label)> stations = CollectZoneStations(gz);
+                for (int s = 0; s < stations.Count; s++)
+                {
+                    (string orbitKey, string stationLabel) = stations[s];
+                    if (!seenStations.Add(orbitKey))
+                    {
+                        continue;
+                    }
+
+                    declarations.Add(GenesisDeclaration.Place(
+                        new DraftHandle($"station:{orbitKey}"),
+                        stationLabel,
+                        container: Ref<EntityId>.Draft(zoneHandle),
+                        key: PlaceKey.Installation($"station:{orbitKey}")));
+                }
+            }
+
+            var factionEntries = new List<(Faction Faction, string Key, DraftHandle Handle)>();
+            var factionHandles = new Dictionary<Faction, DraftHandle>();
+            if (galaxy.Factions != null)
+            {
+                for (int i = 0; i < galaxy.Factions.Length; i++)
+                {
+                    Faction faction = galaxy.Factions[i];
+                    if (faction == null || factionHandles.ContainsKey(faction))
+                    {
+                        continue;
+                    }
+
+                    string factionKey = ResolveFactionKey(cache, faction);
+                    var handle = new DraftHandle($"faction:{factionKey}");
+                    factionHandles.Add(faction, handle);
+                    factionEntries.Add((faction, factionKey, handle));
+                }
+
+                factionEntries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+                for (int i = 0; i < factionEntries.Count; i++)
+                {
+                    (Faction faction, string factionKey, DraftHandle handle) = factionEntries[i];
+                    int homeIndex = 0;
+                    if (galaxy.HomeZones != null && galaxy.HomeZones.TryGetValue(faction, out GalaxyZone homeZone))
+                    {
+                        int idx = Array.IndexOf(galaxy.Zones, homeZone);
+                        if (idx >= 0)
+                        {
+                            homeIndex = idx;
+                        }
+                    }
+
+                    string factionLabel = !string.IsNullOrWhiteSpace(faction.Name) ? faction.Name.Trim() : factionKey;
+                    declarations.Add(GenesisDeclaration.Subject(
+                        handle,
+                        factionLabel,
+                        SubjectKind.Institution,
+                        affordances: institutionAffordances,
+                        position: Ref<EntityId>.Draft(zoneHandles[homeIndex]),
+                        importKey: new ImportKey("aetheria.faction", factionKey)));
+                }
+            }
+
+            if (resources != null)
+            {
+                var seenResources = new HashSet<string>(StringComparer.Ordinal);
+                int resIndex = 0;
+                for (int i = 0; i < resources.Count; i++)
+                {
+                    string raw = resources[i];
+                    if (string.IsNullOrWhiteSpace(raw))
+                    {
+                        throw new ArgumentException("Resource label cannot be null or whitespace.", nameof(resources));
+                    }
+
+                    string trimmed = raw.Trim();
+                    if (!seenResources.Add(trimmed))
+                    {
+                        continue;
+                    }
+
+                    declarations.Add(GenesisDeclaration.Resource(
+                        new DraftHandle($"res:{resIndex++}"),
+                        trimmed));
+                }
+            }
+
+            if (pilots != null)
+            {
+                var seenPilots = new HashSet<string>(StringComparer.Ordinal);
+                var openedOffices = new HashSet<(Faction Faction, OfficeName Office)>();
+
+                for (int i = 0; i < pilots.Count; i++)
+                {
+                    RunPilotSeed seed = pilots[i] ?? throw new ArgumentException("Pilot seed cannot be null.", nameof(pilots));
+                    ValidatePilotKey(seed.PilotKey);
+
+                    if (!seenPilots.Add(seed.PilotKey))
+                    {
+                        throw new ArgumentException($"Duplicate PilotKey '{seed.PilotKey}' in genesis roster.", nameof(pilots));
+                    }
+
+                    if (seed.ZoneIndex < 0 || seed.ZoneIndex >= galaxy.Zones.Length)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(pilots),
+                            $"Pilot '{seed.PilotKey}' ZoneIndex {seed.ZoneIndex} is outside 0..{galaxy.Zones.Length - 1}.");
+                    }
+
+                    var pilotHandle = new DraftHandle($"pilot:{seed.PilotKey}");
+                    declarations.Add(GenesisDeclaration.Subject(
+                        pilotHandle,
+                        seed.Label,
+                        SubjectKind.Person,
+                        affordances: pilotAffordances,
+                        position: Ref<EntityId>.Draft(zoneHandles[seed.ZoneIndex]),
+                        importKey: new ImportKey("aetheria.pilot", seed.PilotKey)));
+
+                    if (seed.Office.HasValue)
+                    {
+                        if (!factionHandles.TryGetValue(seed.Faction, out DraftHandle factionHandle))
+                        {
+                            throw new ArgumentException(
+                                $"Pilot '{seed.PilotKey}' references faction '{seed.Faction.Name}' which is not present in galaxy.Factions.",
+                                nameof(pilots));
+                        }
+
+                        var officeKey = (seed.Faction, seed.Office.Value);
+                        if (!openedOffices.Add(officeKey))
+                        {
+                            throw new ArgumentException(
+                                $"Multiple genesis pilots claim office '{seed.Office.Value}' at faction '{seed.Faction.Name}'.",
+                                nameof(pilots));
+                        }
+
+                        var factionRef = Ref<SubjectId>.Draft(factionHandle);
+                        operations.Add(GenesisOp.OpenOffice(factionRef, seed.Office.Value, seed.DelegatedAuthority));
+                        operations.Add(GenesisOp.InstallIncumbent(factionRef, seed.Office.Value, Ref<SubjectId>.Draft(pilotHandle)));
+                    }
+                }
+            }
+
+            var genesis = new GenesisRequest(
+                effectiveOwner,
+                effectiveTitle,
+                grammar: null,
+                declarations: declarations,
+                operations: operations);
+
+            var sifter = new AetherlightDeltaSifter(patterns ?? StarterPatterns.CreateAll());
+            StoryletCatalog effectiveStorylets = storylets ?? StarterStorylets.CreateDefault();
+            var seenLedger = new SeenBeatLedger();
+
+            AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _);
+            try
+            {
+                sifter.Drain(bridge);
+                return new AetherlightRunHost(
+                    cache,
+                    bridge,
+                    sifter,
+                    effectiveStorylets,
+                    seenLedger,
+                    defaultImportKeyVoices);
+            }
+            catch
+            {
+                bridge.Dispose();
+                throw;
+            }
+        }
+
+        public static AetherlightRunHost Load(
+            CultCache cache,
+            Galaxy galaxy = null,
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> defaultImportKeyVoices = null,
+            IReadOnlyList<ISiftPattern> patterns = null,
+            StoryletCatalog storylets = null)
+        {
+            if (cache == null) throw new ArgumentNullException(nameof(cache));
+
+            AetherlightRunState state = RunSave.Narrative(cache);
+            if (state == null)
+            {
+                throw new InvalidOperationException("No AetherlightRunState exists in the run store.");
+            }
+
+            if (state.JournalBytes == null || state.JournalBytes.Length == 0)
+            {
+                throw new InvalidOperationException("Stored AetherlightRunState has empty JournalBytes.");
+            }
+
+            if (string.IsNullOrWhiteSpace(state.ExpectedStateDigest))
+            {
+                throw new InvalidOperationException("Stored AetherlightRunState has empty ExpectedStateDigest.");
+            }
+
+            IReadOnlyList<SeenBeatRecord> seenBeatEntries = state.ToSeenBeatRecords();
+            SeenBeatLedger seenLedger = SeenBeatLedger.FromRecords(seenBeatEntries);
+
+            var openMeta = new OpenMeta(new ExpectedHead(state.ExpectedRevision, state.ExpectedStateDigest));
+            AetherlightSystemBridge bridge = AetherlightSystemBridge.Open(state.JournalBytes, openMeta, out _);
+            try
+            {
+                var sifter = new AetherlightDeltaSifter(patterns ?? StarterPatterns.CreateAll());
+                sifter.Rebuild(bridge);
+                StoryletCatalog effectiveStorylets = storylets ?? StarterStorylets.CreateDefault();
+
+                return new AetherlightRunHost(
+                    cache,
+                    bridge,
+                    sifter,
+                    effectiveStorylets,
+                    seenLedger,
+                    defaultImportKeyVoices);
+            }
+            catch
+            {
+                bridge.Dispose();
+                throw;
+            }
+        }
+
+        public AetherlightRunState CaptureRunState()
+        {
+            ThrowIfDisposed();
+            HeadSnapshot head = _bridge.Observer.GetHead();
+            byte[] journalBytes = _bridge.Export();
+            IReadOnlyList<SeenBeatRecord> seen = _seenLedger.CaptureRecords();
+            return AetherlightRunState.FromSeenBeatRecords(journalBytes, head.Revision, head.StateDigest, seen);
+        }
+
+        public SubjectId LookupPilot(string pilotKey)
+        {
+            ThrowIfDisposed();
+            ValidatePilotKey(pilotKey);
+            return LookupSubjectByImportKey(new ImportKey("aetheria.pilot", pilotKey.Trim()));
+        }
+
+        public SubjectId LookupFaction(CultCache cache, Faction faction)
+        {
+            ThrowIfDisposed();
+            if (cache == null) throw new ArgumentNullException(nameof(cache));
+            if (faction == null) throw new ArgumentNullException(nameof(faction));
+
+            string factionKey = ResolveFactionKey(cache, faction);
+            return LookupSubjectByImportKey(new ImportKey("aetheria.faction", factionKey));
+        }
+
+        public EntityId LookupZonePlace(int zoneIndex)
+        {
+            ThrowIfDisposed();
+            if (zoneIndex < 0) throw new ArgumentOutOfRangeException(nameof(zoneIndex));
+            return LookupPlaceByImportKey(new ImportKey("aetheria.installation", $"zone:{zoneIndex}"));
+        }
+
+        public EntityId LookupStationPlace(string orbitKey)
+        {
+            ThrowIfDisposed();
+            if (string.IsNullOrWhiteSpace(orbitKey))
+            {
+                throw new ArgumentException("OrbitKey cannot be empty or whitespace.", nameof(orbitKey));
+            }
+
+            return LookupPlaceByImportKey(new ImportKey("aetheria.installation", $"station:{orbitKey.Trim()}"));
+        }
+
+        public EntityId LookupResource(string label)
+        {
+            ThrowIfDisposed();
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                throw new ArgumentException("Resource label cannot be empty or whitespace.", nameof(label));
+            }
+
+            string trimmed = label.Trim();
+            if (_resourceIdsByLabel.TryGetValue(trimmed, out EntityId id))
+            {
+                return id;
+            }
+
+            throw new KeyNotFoundException($"No narrative resource registered with label '{trimmed}'.");
+        }
+
+        public EntityId LookupZoneChannel(int zoneIndex)
+        {
+            ThrowIfDisposed();
+            EntityId zonePlace = LookupZonePlace(zoneIndex);
+            if (_channelsByPlace.TryGetValue(zonePlace, out EntityId channelId))
+            {
+                return channelId;
+            }
+
+            throw new KeyNotFoundException($"No radio channel registered for zone index {zoneIndex}.");
+        }
+
+        public bool TryGetBoundSubject(Entity entity, out SubjectId subject)
+        {
+            ThrowIfDisposed();
+            if (entity == null)
+            {
+                subject = default;
+                return false;
+            }
+
+            return _entityToSubject.TryGetValue(entity, out subject);
+        }
+
+        public void BindEntity(Entity entity, SubjectId subject)
+        {
+            ThrowIfDisposed();
+            if (entity == null) throw new ArgumentNullException(nameof(entity));
+            if (subject.IsEmpty) throw new ArgumentException("SubjectId cannot be empty.", nameof(subject));
+
+            _entityToSubject[entity] = subject;
+            if (entity.Zone != null && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment))
+            {
+                EnsureEntityWatched(entity.Zone, attachment, entity);
+            }
+        }
+
+        public void Attach(Zone zone)
+        {
+            ThrowIfDisposed();
+            if (zone == null) throw new ArgumentNullException(nameof(zone));
+            if (_attachedZones.ContainsKey(zone))
+            {
+                return;
+            }
+
+            var attachment = new ZoneAttachment();
+            _attachedZones.Add(zone, attachment);
+
+            attachment.ZoneSubscriptions.Add(zone.InspectionCompleted.Subscribe(ev =>
+                OnInspectionCompleted(ev.Observer, ev.Target)));
+
+            attachment.ZoneSubscriptions.Add(zone.PilotHailed.Subscribe(ev =>
+                OnPilotHailed(ev.Speaker, ev.Message)));
+
+            attachment.ZoneSubscriptions.Add(zone.CargoGained.Subscribe(gain =>
+                OnCargoGained(gain)));
+
+            attachment.ZoneSubscriptions.Add(zone.CargoTransferred.Subscribe(tx =>
+                OnCargoTransferred(tx.giver, tx.receiver, tx.design, tx.moved, tx.endReason)));
+
+            attachment.ZoneSubscriptions.Add(zone.Entities.ObserveAdd().Subscribe(ev =>
+                EnsureEntityWatched(zone, attachment, ev.Value)));
+
+            attachment.ZoneSubscriptions.Add(zone.Entities.ObserveRemove().Subscribe(ev =>
+                OnEntityRemovedFromZone(attachment, ev.Value)));
+
+            foreach (Entity existing in zone.Entities)
+            {
+                EnsureEntityWatched(zone, attachment, existing);
+            }
+
+            foreach (Entity boundEntity in _entityToSubject.Keys)
+            {
+                if (ReferenceEquals(boundEntity.Zone, zone))
+                {
+                    EnsureEntityWatched(zone, attachment, boundEntity);
+                }
+            }
+        }
+
+        public void Detach(Zone zone)
+        {
+            if (zone == null) throw new ArgumentNullException(nameof(zone));
+            if (!_attachedZones.TryGetValue(zone, out ZoneAttachment attachment))
+            {
+                return;
+            }
+
+            _attachedZones.Remove(zone);
+
+            for (int i = 0; i < attachment.ZoneSubscriptions.Count; i++)
+            {
+                attachment.ZoneSubscriptions[i].Dispose();
+            }
+            attachment.ZoneSubscriptions.Clear();
+
+            foreach (EntityWatchState watch in attachment.EntityWatches.Values)
+            {
+                watch.DisposeAll();
+            }
+            attachment.EntityWatches.Clear();
+
+            var toEvict = new List<Entity>();
+            foreach (Entity entity in _entityToSubject.Keys)
+            {
+                if (ReferenceEquals(entity.Zone, zone) || attachment.WatchedEntities.Contains(entity))
+                {
+                    toEvict.Add(entity);
+                }
+            }
+
+            for (int i = 0; i < toEvict.Count; i++)
+            {
+                _entityToSubject.Remove(toEvict[i]);
+            }
+
+            attachment.WatchedEntities.Clear();
+        }
+
+        public SubmitReceipt SubmitPlay(NarrativeCommand command, ulong? expectedRevision = null)
+        {
+            ThrowIfDisposed();
+            if (command == null) throw new ArgumentNullException(nameof(command));
+
+            ulong rev = expectedRevision ?? HeadRevision;
+            SubmitReceipt receipt = _bridge.Submit(rev, command);
+            _sifter.Drain(_bridge);
+            IndexNewDeltas();
+            return receipt;
+        }
+
+        public SubmitReceipt AdvanceTime(uint minutes, ulong? expectedRevision = null)
+        {
+            return SubmitPlay(NarrativeCommand.AdvanceTime(minutes), expectedRevision);
+        }
+
+        public SubjectId RegisterPilot(RunPilotSeed seed)
+        {
+            ThrowIfDisposed();
+            if (seed == null) throw new ArgumentNullException(nameof(seed));
+            ValidatePilotKey(seed.PilotKey);
+
+            EntityId zonePlace = LookupZonePlace(seed.ZoneIndex);
+            var pilotAffordances = new[]
+            {
+                RequireAffordance(AffordanceSpeakKind),
+                RequireAffordance(AffordanceRespondToFavorKind),
+                RequireAffordance(AffordanceDialogueActKind),
+                RequireAffordance(AffordanceAcceptContractKind),
+            };
+
+            var importKey = new ImportKey("aetheria.pilot", seed.PilotKey);
+            SubmitPlay(NarrativeCommand.RegisterSubject(
+                new DraftHandle($"reg_pilot:{seed.PilotKey}"),
+                seed.Label,
+                SubjectKind.Person,
+                affordances: pilotAffordances,
+                position: zonePlace,
+                importKey: importKey));
+
+            SubjectId pilotId = LookupPilot(seed.PilotKey);
+
+            if (seed.Office.HasValue)
+            {
+                SubjectId institutionId = LookupFaction(_cache, seed.Faction);
+                ObserverSnapshot instSnap = _bridge.Observer.GetKnowledge(institutionId);
+                bool alreadyOpen = false;
+                for (int i = 0; i < instSnap.OfficesGranted.Count; i++)
+                {
+                    if (instSnap.OfficesGranted[i].Office == seed.Office.Value)
+                    {
+                        alreadyOpen = true;
+                        break;
+                    }
+                }
+
+                if (!alreadyOpen)
+                {
+                    SubmitPlay(NarrativeCommand.OpenOffice(institutionId, seed.Office.Value, seed.DelegatedAuthority));
+                }
+
+                SubmitPlay(NarrativeCommand.InstallIncumbent(institutionId, seed.Office.Value, pilotId));
+            }
+
+            return pilotId;
+        }
+
+        public void EjectToPod(SubjectId pilot)
+        {
+            ThrowIfDisposed();
+            string pilotKey = ResolvePilotKeyForCustody(pilot);
+            EntityId podPlace = EnsureCustodyPlace(pilotKey, CustodySlot.Pod);
+            EnsureRouteAndRelocate(pilot, podPlace, $"Eject to Pod ({pilotKey})");
+        }
+
+        public void RecoverPod(SubjectId pilot, int returnZoneIndex)
+        {
+            ThrowIfDisposed();
+            string pilotKey = ResolvePilotKeyForCustody(pilot);
+            EntityId podPlace = EnsureCustodyPlace(pilotKey, CustodySlot.Pod);
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(pilot);
+            if (!snap.Position.HasValue || snap.Position.Value != podPlace)
+            {
+                throw new InvalidOperationException($"Pilot {pilot} is not currently in CustodySlot.Pod.");
+            }
+
+            EntityId returnZone = LookupZonePlace(returnZoneIndex);
+            EnsureRouteAndRelocate(pilot, returnZone, $"Recover Pod to Zone {returnZoneIndex} ({pilotKey})");
+        }
+
+        public void MoveToAirlock(SubjectId pilot)
+        {
+            ThrowIfDisposed();
+            string pilotKey = ResolvePilotKeyForCustody(pilot);
+            EntityId airlockPlace = EnsureCustodyPlace(pilotKey, CustodySlot.Airlock);
+            EnsureRouteAndRelocate(pilot, airlockPlace, $"Move to Airlock ({pilotKey})");
+        }
+
+        public void BringAboard(SubjectId pilot)
+        {
+            ThrowIfDisposed();
+            string pilotKey = ResolvePilotKeyForCustody(pilot);
+            EntityId aboardPlace = EnsureCustodyPlace(pilotKey, CustodySlot.Aboard);
+            EnsureRouteAndRelocate(pilot, aboardPlace, $"Bring Aboard ({pilotKey})");
+        }
+
+        public void RetirePilot(SubjectId pilot)
+        {
+            ThrowIfDisposed();
+            if (pilot.IsEmpty) throw new ArgumentException("Pilot SubjectId cannot be empty.", nameof(pilot));
+            SubmitPlay(NarrativeCommand.RetireSubject(pilot));
+        }
+
+        public EntityId DeclareClaimedReputation(
+            SubjectId subject,
+            ReputationAspect aspect,
+            string eventRef,
+            string label,
+            Statement statement,
+            IReadOnlyList<SubjectId> deliverTo = null,
+            Confidence confidence = Confidence.Believed)
+        {
+            ThrowIfDisposed();
+            if (subject.IsEmpty) throw new ArgumentException("SubjectId cannot be empty.", nameof(subject));
+            if (string.IsNullOrWhiteSpace(eventRef))
+            {
+                throw new ArgumentException("EventRef cannot be empty or whitespace.", nameof(eventRef));
+            }
+
+            int eventRefBytes = Encoding.UTF8.GetByteCount(eventRef);
+            if (eventRefBytes < 1 || eventRefBytes > MaxReputationEventRefBytes)
+            {
+                throw new ArgumentException(
+                    $"Reputation eventRef UTF-8 byte length must be 1..{MaxReputationEventRefBytes}, got {eventRefBytes}.",
+                    nameof(eventRef));
+            }
+
+            if (string.IsNullOrWhiteSpace(label))
+            {
+                throw new ArgumentException("Label cannot be empty or whitespace.", nameof(label));
+            }
+
+            FactKey key = FactKey.Reputation(subject, aspect, eventRef);
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    label.Trim(),
+                    statement,
+                    FactBatchStanding.Claimed(subject),
+                    confidence,
+                    key: key,
+                    deliverTo: deliverTo),
+            }));
+
+            string aspectTag = aspect == ReputationAspect.Capability ? "cap" : "dis";
+            var importKey = new ImportKey("aetheria.reputation", $"{subject.Value:D}/{aspectTag}/{eventRef}");
+            return LookupFactByImportKey(importKey);
+        }
+
+        public EntityId LowerScanObservation(SubjectId observer, in ObservedShipIntel intel)
+        {
+            ThrowIfDisposed();
+            if (observer.IsEmpty) throw new ArgumentException("Observer SubjectId cannot be empty.", nameof(observer));
+
+            string entryKey = $"scan:ship:{observer.Value:N}:{HeadRevision}";
+            string zoneLabel = string.IsNullOrWhiteSpace(intel.Zone) ? "unknown" : intel.Zone.Trim();
+            string hullKey = intel.Hull.IsSet() ? intel.Hull.Key.Value : "unknown";
+            string factionKey = intel.Faction.IsSet() ? intel.Faction.Key.Value : "unaffiliated";
+            string cargoSummary = FormatObservedItems(intel.Cargo);
+            string haulText = intel.Haul.HasValue
+                ? $" haul={intel.Haul.Value.From.Key.Value}->{intel.Haul.Value.To.Key.Value}"
+                : string.Empty;
+
+            var statement = new Statement(
+                $"Scanned ship at {zoneLabel}: hull={hullKey}, faction={factionKey}, gear={intel.Gear.Count}, cargo=[{cargoSummary}]{haulText}");
+
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    $"Ship Scan ({zoneLabel})",
+                    statement,
+                    FactBatchStanding.Claimed(observer),
+                    Confidence.Believed,
+                    key: FactKey.EconomyRecord(entryKey),
+                    deliverTo: new[] { observer }),
+            }));
+
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision - 1UL);
+        }
+
+        public EntityId LowerScanObservation(SubjectId observer, in ObservedStationIntel intel)
+        {
+            ThrowIfDisposed();
+            if (observer.IsEmpty) throw new ArgumentException("Observer SubjectId cannot be empty.", nameof(observer));
+
+            string entryKey = $"scan:station:{observer.Value:N}:{HeadRevision}";
+            string zoneLabel = string.IsNullOrWhiteSpace(intel.Zone) ? "unknown" : intel.Zone.Trim();
+            string orbitKey = intel.Orbit.IsSet() ? intel.Orbit.Key.Value : "unknown";
+            string factionKey = intel.Faction.IsSet() ? intel.Faction.Key.Value : "unaffiliated";
+            string offeredSummary = FormatObservedItems(intel.Offered);
+
+            var statement = new Statement(
+                $"Scanned station at {zoneLabel}: orbit={orbitKey}, faction={factionKey}, offered=[{offeredSummary}], shipments={intel.Shipments.Count}");
+
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    $"Station Scan ({zoneLabel})",
+                    statement,
+                    FactBatchStanding.Claimed(observer),
+                    Confidence.Believed,
+                    key: FactKey.EconomyRecord(entryKey),
+                    deliverTo: new[] { observer }),
+            }));
+
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision - 1UL);
+        }
+
+        public EntityId? LowerPilotHail(SubjectId speaker, string message)
+        {
+            ThrowIfDisposed();
+            if (speaker.IsEmpty) throw new ArgumentException("Speaker SubjectId cannot be empty.", nameof(speaker));
+
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return null;
+            }
+
+            string trimmed = message.Trim();
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(speaker);
+            if (snap.Retired)
+            {
+                return null;
+            }
+
+            AffordanceId speakAffordance = RequireAffordance(AffordanceSpeakKind);
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.Act(
+                actor: speaker,
+                affordance: speakAffordance,
+                speech: new Statement(trimmed)));
+
+            DeltaBatch batch = _bridge.PullDeltas(receipt.ResultingRevision - 1UL, 1u);
+            if (batch.Commits.Count == 1 && batch.Commits[0].Effect is CommitEffect.ActedEffect acted)
+            {
+                return acted.Speech;
+            }
+
+            return null;
+        }
+
+        public IReadOnlyList<WovenBeat> WeaveFor(
+            SubjectId actor,
+            DeliverySurface surface,
+            WeaverContext context = null)
+        {
+            ThrowIfDisposed();
+            return _weaver.WeaveFor(_bridge.Observer, actor, surface, BuildEffectiveContext(context));
+        }
+
+        public IReadOnlyList<WovenContractOffer> QueryContracts(
+            SubjectId actor,
+            WeaverContext context = null)
+        {
+            ThrowIfDisposed();
+            IReadOnlyList<WovenBeat> beats = WeaveFor(actor, DeliverySurface.ContractBoard, context);
+            if (beats.Count == 0)
+            {
+                return Array.Empty<WovenContractOffer>();
+            }
+
+            var offers = new List<WovenContractOffer>(beats.Count);
+            for (int i = 0; i < beats.Count; i++)
+            {
+                if (beats[i].ContractOffer != null)
+                {
+                    offers.Add(beats[i].ContractOffer);
+                }
+            }
+
+            return offers;
+        }
+
+        public SubmitReceipt ExecuteAction(
+            SubjectId actor,
+            ProposedWeaverAction action,
+            ulong expectedRevision,
+            byte[] orderPayload = null)
+        {
+            ThrowIfDisposed();
+            if (action == null) throw new ArgumentNullException(nameof(action));
+
+            NarrativeCommand cmd = action.ToCommand(actor, orderPayload);
+            return SubmitPlay(cmd, expectedRevision);
+        }
+
+        public IReadOnlyList<WovenBeat> DeliverInterceptHails(
+            Entity ship,
+            SubjectId actor,
+            SubjectId? targetHint = null,
+            WeaverContext context = null)
+        {
+            ThrowIfDisposed();
+            if (ship == null) throw new ArgumentNullException(nameof(ship));
+            if (actor.IsEmpty) throw new ArgumentException("Actor SubjectId cannot be empty.", nameof(actor));
+
+            IReadOnlyList<WovenBeat> candidates = WeaveFor(actor, DeliverySurface.InterceptHail, context);
+            if (candidates.Count == 0)
+            {
+                return Array.Empty<WovenBeat>();
+            }
+
+            HeadSnapshot head = _bridge.Observer.GetHead();
+            var delivered = new List<WovenBeat>(candidates.Count);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                WovenBeat beat = candidates[i];
+                if (targetHint.HasValue && !BindingsContainSubject(beat.CausalReceipt.Bindings, targetHint.Value))
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(beat.FormattedText))
+                {
+                    continue;
+                }
+
+                ship.SetMessage(beat.FormattedText);
+                _seenLedger.MarkDelivered(beat, head.Now, head.Revision);
+                delivered.Add(beat);
+            }
+
+            return delivered;
+        }
+
+        public IReadOnlyList<WovenBeat> DeliverZoneRadio(
+            Entity receiver,
+            SubjectId actor,
+            WeaverContext context = null)
+        {
+            ThrowIfDisposed();
+            if (receiver == null) throw new ArgumentNullException(nameof(receiver));
+            if (actor.IsEmpty) throw new ArgumentException("Actor SubjectId cannot be empty.", nameof(actor));
+
+            IReadOnlyList<WovenBeat> candidates = WeaveFor(actor, DeliverySurface.ZoneRadio, context);
+            if (candidates.Count == 0)
+            {
+                return Array.Empty<WovenBeat>();
+            }
+
+            HeadSnapshot head = _bridge.Observer.GetHead();
+            var delivered = new List<WovenBeat>(candidates.Count);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                WovenBeat beat = candidates[i];
+                if (string.IsNullOrWhiteSpace(beat.FormattedText))
+                {
+                    continue;
+                }
+
+                receiver.SetMessage(beat.FormattedText);
+                _seenLedger.MarkDelivered(beat, head.Now, head.Revision);
+                delivered.Add(beat);
+            }
+
+            return delivered;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            var zones = new List<Zone>(_attachedZones.Keys);
+            for (int i = 0; i < zones.Count; i++)
+            {
+                Detach(zones[i]);
+            }
+
+            _bridge.Dispose();
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(AetherlightRunHost));
+            }
+        }
+
+        private void ReindexAllFromZero()
+        {
+            _subjectDisplayNames.Clear();
+            _entityDisplayNames.Clear();
+            _resourceIdsByLabel.Clear();
+            _routesByEndpoints.Clear();
+            _channelsByPlace.Clear();
+            _affordancesByKind.Clear();
+            _indexedRevision = 0UL;
+            IndexNewDeltas();
+        }
+
+        private void IndexNewDeltas()
+        {
+            while (true)
+            {
+                DeltaBatch batch = _bridge.PullDeltas(_indexedRevision, 256u);
+                if (batch.Commits.Count == 0)
+                {
+                    break;
+                }
+
+                for (int i = 0; i < batch.Commits.Count; i++)
+                {
+                    CommitDelta commit = batch.Commits[i];
+                    if (commit.Effect is CommitEffect.WorldCreatedEffect created)
+                    {
+                        IndexPatch(created.Resolved);
+                    }
+                    else if (commit.Effect is CommitEffect.PatchAdmittedEffect admitted)
+                    {
+                        IndexPatch(admitted.Resolved);
+                    }
+                }
+
+                _indexedRevision = batch.NextRevision;
+                if (!batch.HasMore)
+                {
+                    break;
+                }
+            }
+        }
+
+        private void IndexPatch(ResolvedPatch resolved)
+        {
+            if (resolved == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < resolved.Affordances.Count; i++)
+            {
+                ResolvedAffordance aff = resolved.Affordances[i];
+                _affordancesByKind[aff.Kind.Value] = aff.AffordanceId;
+            }
+
+            for (int i = 0; i < resolved.Subjects.Count; i++)
+            {
+                ResolvedSubject sub = resolved.Subjects[i];
+                _subjectDisplayNames[sub.SubjectId] = sub.Label;
+            }
+
+            for (int i = 0; i < resolved.Entities.Count; i++)
+            {
+                ResolvedEntity ent = resolved.Entities[i];
+                _entityDisplayNames[ent.EntityId] = ent.Label;
+                if (ent.Kind == EntityKind.Resource)
+                {
+                    _resourceIdsByLabel[ent.Label] = ent.EntityId;
+                }
+            }
+
+            for (int i = 0; i < resolved.Facts.Count; i++)
+            {
+                ResolvedFact fact = resolved.Facts[i];
+                _entityDisplayNames[fact.EntityId] = fact.Label;
+            }
+
+            for (int i = 0; i < resolved.Channels.Count; i++)
+            {
+                ResolvedChannel chan = resolved.Channels[i];
+                _entityDisplayNames[chan.EntityId] = chan.Label;
+                if (chan.Reach is ChannelReach.PlaceReach placeReach)
+                {
+                    _channelsByPlace[placeReach.PlaceId] = chan.EntityId;
+                }
+            }
+
+            for (int i = 0; i < resolved.Routes.Count; i++)
+            {
+                ResolvedRoute route = resolved.Routes[i];
+                _routesByEndpoints[(route.From, route.To)] = route.EdgeId;
+            }
+        }
+
+        private WeaverContext BuildEffectiveContext(WeaverContext callerContext)
+        {
+            var effectiveVoices = new Dictionary<ImportKey, FactionVoiceTag>(_defaultImportKeyVoices);
+            if (callerContext?.ImportKeyVoices != null)
+            {
+                foreach (KeyValuePair<ImportKey, FactionVoiceTag> kv in callerContext.ImportKeyVoices)
+                {
+                    effectiveVoices[kv.Key] = kv.Value;
+                }
+            }
+
+            var effectiveSubjectNames = new Dictionary<SubjectId, string>(_subjectDisplayNames);
+            if (callerContext?.SubjectDisplayNames != null)
+            {
+                foreach (KeyValuePair<SubjectId, string> kv in callerContext.SubjectDisplayNames)
+                {
+                    effectiveSubjectNames[kv.Key] = kv.Value;
+                }
+            }
+
+            var effectiveEntityNames = new Dictionary<EntityId, string>(_entityDisplayNames);
+            if (callerContext?.EntityDisplayNames != null)
+            {
+                foreach (KeyValuePair<EntityId, string> kv in callerContext.EntityDisplayNames)
+                {
+                    effectiveEntityNames[kv.Key] = kv.Value;
+                }
+            }
+
+            return new WeaverContext(
+                voiceOverride: callerContext?.VoiceOverride,
+                importKeyVoices: effectiveVoices,
+                subjectDisplayNames: effectiveSubjectNames,
+                entityDisplayNames: effectiveEntityNames,
+                minConfidence: callerContext?.MinConfidence ?? Confidence.Believed,
+                maxBeats: callerContext?.MaxBeats ?? 8);
+        }
+
+        private void EnsureEntityWatched(Zone zone, ZoneAttachment attachment, Entity entity)
+        {
+            if (entity == null || _disposed)
+            {
+                return;
+            }
+
+            attachment.WatchedEntities.Add(entity);
+            if (!attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch))
+            {
+                watch = new EntityWatchState();
+                attachment.EntityWatches[entity] = watch;
+            }
+
+            if (watch.DeathSub == null)
+            {
+                watch.DeathSub = entity.Death.Subscribe(cause =>
+                {
+                    OnEntityDeath(entity, cause);
+                    if (attachment.EntityWatches.Remove(entity, out EntityWatchState completedWatch))
+                    {
+                        completedWatch.DisposeAll();
+                    }
+                });
+            }
+
+            if (entity is Ship ship)
+            {
+                if (watch.DockedSub == null)
+                {
+                    watch.DockedSub = ship.Docked.Subscribe(station =>
+                    {
+                        OnShipDocked(ship, station);
+                        if (!zone.Entities.Contains(ship))
+                        {
+                            watch.DisposeDockWatches();
+                        }
+                    });
+                }
+
+                if (watch.UndockedSub == null)
+                {
+                    watch.UndockedSub = ship.Undocked.Subscribe(station =>
+                    {
+                        OnShipUndocked(ship, station);
+                    });
+                }
+            }
+        }
+
+        private static void OnEntityRemovedFromZone(ZoneAttachment attachment, Entity entity)
+        {
+            if (entity == null)
+            {
+                return;
+            }
+
+            if (entity is Ship ship && ship.Parent != null)
+            {
+                // TryDock calls SetParent then Zone.Remove before Ship.Docked fires.
+                return;
+            }
+
+            if (attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch))
+            {
+                watch.DisposeDockWatches();
+            }
+        }
+
+        private void OnInspectionCompleted(Entity observer, Entity target)
+        {
+            if (_disposed || observer == null || target == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(observer, out SubjectId observerSubject))
+            {
+                return;
+            }
+
+            SupplyChainIntel intel = observer.SupplyChainIntel;
+            if (intel == null)
+            {
+                return;
+            }
+
+            if (target is OrbitalEntity station)
+            {
+                ObservedStationIntel? stationIntel = intel.GetStationIntel(station);
+                if (stationIntel.HasValue)
+                {
+                    LowerScanObservation(observerSubject, stationIntel.Value);
+                }
+            }
+            else
+            {
+                ObservedShipIntel? shipIntel = intel.GetShipIntel(target);
+                if (shipIntel.HasValue)
+                {
+                    LowerScanObservation(observerSubject, shipIntel.Value);
+                }
+            }
+        }
+
+        private void OnPilotHailed(Entity speaker, string message)
+        {
+            if (_disposed || speaker == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(speaker, out SubjectId speakerSubject))
+            {
+                return;
+            }
+
+            LowerPilotHail(speakerSubject, message);
+        }
+
+        private void OnCargoGained(CargoGain gain)
+        {
+            if (_disposed || gain.Taker == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(gain.Taker, out SubjectId takerSubject))
+            {
+                return;
+            }
+
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(takerSubject);
+            if (snap.Retired)
+            {
+                return;
+            }
+
+            string designKey = gain.Design.IsSet() ? gain.Design.Key.Value : "cargo";
+            string entryKey = $"cargo:gain:{takerSubject.Value:N}:{HeadRevision}";
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Cargo Gained",
+                    new Statement($"{gain.Kind}: {gain.Stored} {designKey} (adrift {gain.Adrift})"),
+                    FactBatchStanding.Canonical($"sim:cargo_gain:{takerSubject.Value:N}:{HeadRevision}"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(entryKey),
+                    witnessAt: snap.Position,
+                    deliverTo: new[] { takerSubject }),
+            }));
+        }
+
+        private void OnCargoTransferred(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)
+        {
+            if (_disposed || (moved <= 0 && !endReason.HasValue))
+            {
+                return;
+            }
+
+            SubjectId giverSubject = default;
+            SubjectId receiverSubject = default;
+            bool hasGiver = giver != null && _entityToSubject.TryGetValue(giver, out giverSubject);
+            bool hasReceiver = receiver != null && _entityToSubject.TryGetValue(receiver, out receiverSubject);
+            if (!hasGiver && !hasReceiver)
+            {
+                return;
+            }
+
+            var recipients = new List<SubjectId>(2);
+            EntityId? witnessAt = null;
+            if (hasGiver)
+            {
+                ObserverSnapshot giverSnap = _bridge.Observer.GetKnowledge(giverSubject);
+                if (!giverSnap.Retired)
+                {
+                    recipients.Add(giverSubject);
+                    witnessAt ??= giverSnap.Position;
+                }
+            }
+
+            if (hasReceiver && (!hasGiver || receiverSubject != giverSubject))
+            {
+                ObserverSnapshot receiverSnap = _bridge.Observer.GetKnowledge(receiverSubject);
+                if (!receiverSnap.Retired)
+                {
+                    recipients.Add(receiverSubject);
+                    witnessAt ??= receiverSnap.Position;
+                }
+            }
+
+            if (recipients.Count == 0)
+            {
+                return;
+            }
+
+            string itemLabel = !string.IsNullOrWhiteSpace(design?.Name) ? design.Name.Trim() : "cargo";
+            string endText = endReason.HasValue ? $" ({endReason.Value})" : string.Empty;
+            string entryKey = $"cargo:tx:{HeadRevision}";
+
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Cargo Transfer",
+                    new Statement($"Transferred {moved} {itemLabel}{endText}"),
+                    FactBatchStanding.Canonical($"sim:cargo_tx:{HeadRevision}"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(entryKey),
+                    witnessAt: witnessAt,
+                    deliverTo: recipients),
+            }));
+        }
+
+        private void OnEntityDeath(Entity entity, CauseOfDeath cause)
+        {
+            if (_disposed || entity == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(entity, out SubjectId victimSubject))
+            {
+                return;
+            }
+
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(victimSubject);
+            if (snap.Retired)
+            {
+                return;
+            }
+
+            string label = _subjectDisplayNames.TryGetValue(victimSubject, out string cachedName)
+                ? cachedName
+                : victimSubject.Value.ToString("N");
+            string entryKey = $"death:{victimSubject.Value:N}:{HeadRevision}";
+
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Ship Lost",
+                    new Statement($"{label} lost hull ({cause})."),
+                    FactBatchStanding.Canonical($"sim:entity_death:{victimSubject.Value:N}:{HeadRevision}"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(entryKey),
+                    witnessAt: snap.Position,
+                    deliverTo: new[] { victimSubject }),
+            }));
+        }
+
+        private void OnShipDocked(Ship ship, Entity station)
+        {
+            if (_disposed || ship == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(ship, out SubjectId pilotSubject))
+            {
+                return;
+            }
+
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(pilotSubject);
+            if (snap.Retired)
+            {
+                return;
+            }
+
+            string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
+            string entryKey = $"dock:{pilotSubject.Value:N}:{HeadRevision}";
+
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Ship Docked",
+                    new Statement($"Docked at {stationLabel}."),
+                    FactBatchStanding.Canonical($"sim:dock:{pilotSubject.Value:N}:{HeadRevision}"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(entryKey),
+                    witnessAt: snap.Position,
+                    deliverTo: new[] { pilotSubject }),
+            }));
+        }
+
+        private void OnShipUndocked(Ship ship, Entity station)
+        {
+            if (_disposed || ship == null)
+            {
+                return;
+            }
+
+            if (!_entityToSubject.TryGetValue(ship, out SubjectId pilotSubject))
+            {
+                return;
+            }
+
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(pilotSubject);
+            if (snap.Retired)
+            {
+                return;
+            }
+
+            string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
+            string entryKey = $"undock:{pilotSubject.Value:N}:{HeadRevision}";
+
+            SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Ship Undocked",
+                    new Statement($"Undocked from {stationLabel}."),
+                    FactBatchStanding.Canonical($"sim:undock:{pilotSubject.Value:N}:{HeadRevision}"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(entryKey),
+                    witnessAt: snap.Position,
+                    deliverTo: new[] { pilotSubject }),
+            }));
+        }
+
+        private EntityId EnsureCustodyPlace(string pilotKey, CustodySlot slot)
+        {
+            string slotPrefix = CustodySlotPrefix(slot);
+            var importKey = new ImportKey("aetheria.custody", $"{slotPrefix}/{pilotKey}");
+            LookupImportKeyResult lookup = _bridge.LookupImportKey(importKey);
+            if (lookup.Found is ImportKeyTarget.PlaceTarget existing)
+            {
+                return existing.Id;
+            }
+
+            SubmitPlay(NarrativeCommand.RegisterPlace(
+                new DraftHandle($"custody:{slotPrefix}:{pilotKey}"),
+                $"{pilotKey} ({slotPrefix})",
+                container: null,
+                key: PlaceKey.Custody(pilotKey, slot)));
+
+            return LookupPlaceByImportKey(importKey);
+        }
+
+        private void EnsureRouteAndRelocate(SubjectId pilot, EntityId destination, string routeLabel)
+        {
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(pilot);
+            if (snap.Retired)
+            {
+                throw new InvalidOperationException($"Pilot {pilot} is retired.");
+            }
+
+            if (!snap.Position.HasValue)
+            {
+                throw new InvalidOperationException($"Pilot {pilot} has no current position.");
+            }
+
+            EntityId from = snap.Position.Value;
+            if (from == destination)
+            {
+                return;
+            }
+
+            if (!_routesByEndpoints.TryGetValue((from, destination), out EdgeId routeId))
+            {
+                SubmitPlay(NarrativeCommand.DeclareRoute(
+                    new DraftHandle($"route:{HeadRevision}"),
+                    routeLabel,
+                    from,
+                    destination,
+                    AccessKind.Public,
+                    1u));
+
+                if (!_routesByEndpoints.TryGetValue((from, destination), out routeId))
+                {
+                    throw new InvalidOperationException($"Failed to index newly declared route ({from} -> {destination}).");
+                }
+            }
+
+            SubmitPlay(NarrativeCommand.OpenRouteAndRelocate(pilot, routeId));
+        }
+
+        private string ResolvePilotKeyForCustody(SubjectId pilot)
+        {
+            if (pilot.IsEmpty)
+            {
+                throw new ArgumentException("Pilot SubjectId cannot be empty.", nameof(pilot));
+            }
+
+            ObserverSnapshot snap = _bridge.Observer.GetKnowledge(pilot);
+            string key = snap.ImportKey.HasValue && !string.IsNullOrWhiteSpace(snap.ImportKey.Value.RecordKey)
+                ? snap.ImportKey.Value.RecordKey
+                : pilot.Value.ToString("N");
+
+            ValidatePilotKey(key);
+            return key;
+        }
+
+        private AffordanceId RequireAffordance(string kind)
+        {
+            if (_affordancesByKind.TryGetValue(kind, out AffordanceId id))
+            {
+                return id;
+            }
+
+            throw new InvalidOperationException($"Affordance '{kind}' is not registered in this world.");
+        }
+
+        private SubjectId LookupSubjectByImportKey(ImportKey key)
+        {
+            LookupImportKeyResult res = _bridge.LookupImportKey(key);
+            if (res.Found is ImportKeyTarget.SubjectTarget target)
+            {
+                return target.Id;
+            }
+
+            throw new KeyNotFoundException($"No narrative subject found for ImportKey '{key}'.");
+        }
+
+        private EntityId LookupPlaceByImportKey(ImportKey key)
+        {
+            LookupImportKeyResult res = _bridge.LookupImportKey(key);
+            if (res.Found is ImportKeyTarget.PlaceTarget target)
+            {
+                return target.Id;
+            }
+
+            throw new KeyNotFoundException($"No narrative place found for ImportKey '{key}'.");
+        }
+
+        private EntityId LookupFactByImportKey(ImportKey key)
+        {
+            LookupImportKeyResult res = _bridge.LookupImportKey(key);
+            if (res.Found is ImportKeyTarget.FactTarget target)
+            {
+                return target.Id;
+            }
+
+            throw new KeyNotFoundException($"No narrative fact found for ImportKey '{key}'.");
+        }
+
+        private EntityId ResolveSingleDeclaredFactId(ulong commitRevision)
+        {
+            DeltaBatch batch = _bridge.PullDeltas(commitRevision, 1u);
+            if (batch.Commits.Count == 1
+                && batch.Commits[0].Effect is CommitEffect.PatchAdmittedEffect admitted
+                && admitted.Resolved.Facts.Count > 0)
+            {
+                return admitted.Resolved.Facts[0].EntityId;
+            }
+
+            throw new InvalidOperationException($"Expected declared fact at revision {commitRevision}.");
+        }
+
+        private static bool BindingsContainSubject(ThreadBindings bindings, SubjectId subject)
+        {
+            IReadOnlyList<ThreadBindingEntry> entries = bindings.Entries;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].Value.TryGetSubject(out SubjectId sid) && sid == subject)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static List<(string OrbitKey, string Label)> CollectZoneStations(GalaxyZone gz)
+        {
+            var stations = new List<(string OrbitKey, string Label)>();
+            if (gz == null)
+            {
+                return stations;
+            }
+
+            if (gz.Contents != null)
+            {
+                foreach (Entity entity in gz.Contents.Entities)
+                {
+                    if (entity is OrbitalEntity station && station.OrbitData.IsSet())
+                    {
+                        string orbitKey = station.OrbitData.Value;
+                        string label = !string.IsNullOrWhiteSpace(station.Name) ? station.Name.Trim() : $"Station {orbitKey}";
+                        stations.Add((orbitKey, label));
+                    }
+                }
+            }
+            else if (gz.PackedContents?.Entities != null)
+            {
+                for (int i = 0; i < gz.PackedContents.Entities.Count; i++)
+                {
+                    if (gz.PackedContents.Entities[i] is OrbitalEntityPack stationPack && stationPack.Orbit.IsSet())
+                    {
+                        string orbitKey = stationPack.Orbit.Key.Value;
+                        string label = !string.IsNullOrWhiteSpace(stationPack.Name) ? stationPack.Name.Trim() : $"Station {orbitKey}";
+                        stations.Add((orbitKey, label));
+                    }
+                }
+            }
+
+            stations.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.OrbitKey, b.OrbitKey));
+            return stations;
+        }
+
+        private static string ResolveFactionKey(CultCache cache, Faction faction)
+        {
+            if (!(cache.TryGetHandle(faction) is { } handle) || !handle.Key.IsSet())
+            {
+                throw new InvalidOperationException($"Faction '{faction.Name}' is not registered in the provided CultCache.");
+            }
+
+            return handle.Key.Value;
+        }
+
+        private static void ValidatePilotKey(string pilotKey)
+        {
+            if (string.IsNullOrWhiteSpace(pilotKey))
+            {
+                throw new ArgumentException("PilotKey cannot be empty or whitespace.", nameof(pilotKey));
+            }
+
+            string trimmed = pilotKey.Trim();
+            int byteCount = Encoding.UTF8.GetByteCount(trimmed);
+            if (byteCount < 1 || byteCount > MaxCustodyPilotKeyBytes)
+            {
+                throw new ArgumentException(
+                    $"PilotKey UTF-8 byte length must be 1..{MaxCustodyPilotKeyBytes}, got {byteCount}.",
+                    nameof(pilotKey));
+            }
+        }
+
+        private static string CustodySlotPrefix(CustodySlot slot)
+        {
+            switch (slot)
+            {
+                case CustodySlot.Carrier: return "carrier";
+                case CustodySlot.Pod: return "pod";
+                case CustodySlot.Airlock: return "airlock";
+                case CustodySlot.Aboard: return "aboard";
+                default: throw new ArgumentOutOfRangeException(nameof(slot), slot, "Unsupported CustodySlot.");
+            }
+        }
+
+        private static string FormatObservedItems(IReadOnlyList<ObservedItemIntel> items)
+        {
+            if (items == null || items.Count == 0)
+            {
+                return "none";
+            }
+
+            var sb = new StringBuilder();
+            int limit = Math.Min(items.Count, 4);
+            for (int i = 0; i < limit; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                ObservedItemIntel item = items[i];
+                string tag = string.IsNullOrWhiteSpace(item.LotTag) ? "untagged" : item.LotTag;
+                sb.Append($"{tag}:{item.Band}x{item.Quantity}");
+            }
+
+            if (items.Count > limit)
+            {
+                sb.Append($", +{items.Count - limit} more");
+            }
+
+            return sb.ToString();
+        }
+    }
+}
