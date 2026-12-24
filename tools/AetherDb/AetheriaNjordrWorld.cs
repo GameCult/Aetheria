@@ -2140,7 +2140,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     else if (behavior is Habitation habitation)
                     {
                         total[sideId]++;
-                        if (habitation.Shortfall.Count == 0)
+                        if (habitation.BasicShortfall.Count == 0)
                         {
                             nonStalled[sideId]++;
                         }
@@ -2196,7 +2196,17 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         List<StrategicRecord> factsOut)
     {
         var facilityShortages = new SortedDictionary<CommodityKey, (int SlotOrdinal, long MissingUnits)>();
-        var habShortages = new SortedDictionary<CommodityKey, long>();
+        var basicHabShortages = new SortedDictionary<CommodityKey, long>();
+        var discretionaryShortages = new SortedDictionary<CommodityKey, long>();
+
+        long MissingUnitsFor(CommodityKey commodityKey)
+        {
+            long stock = _ledger.GetStock(place, commodityKey);
+            long target = _ledger.TryGetMarketConfig(place, commodityKey, out MarketBandConfig cfg) && cfg != null
+                ? cfg.Band.TargetStock
+                : DefaultTargetStock;
+            return Math.Max(1L, target - stock);
+        }
 
         int facilityOrdinal = 0;
         foreach (EquippedItem unit in station.Equipment)
@@ -2240,20 +2250,27 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
                     facilityOrdinal++;
                 }
-                else if (behavior is Habitation habitation && habitation.Shortfall.Count > 0)
+                else if (behavior is Habitation habitation)
                 {
-                    for (int i = 0; i < habitation.Shortfall.Count; i++)
+                    for (int i = 0; i < habitation.BasicShortfall.Count; i++)
                     {
-                        CultRecordKey shortKey = habitation.Shortfall[i];
+                        CultRecordKey shortKey = habitation.BasicShortfall[i];
                         if (!_commodityByRecord.TryGetValue(shortKey, out CommodityEntry entry)) continue;
-                        if (facilityShortages.ContainsKey(entry.Key) || habShortages.ContainsKey(entry.Key)) continue;
+                        if (facilityShortages.ContainsKey(entry.Key) || basicHabShortages.ContainsKey(entry.Key)) continue;
 
-                        long stock = _ledger.GetStock(place, entry.Key);
-                        long target = _ledger.TryGetMarketConfig(place, entry.Key, out MarketBandConfig cfg) && cfg != null
-                            ? cfg.Band.TargetStock
-                            : DefaultTargetStock;
-                        long missing = Math.Max(1L, target - stock);
-                        habShortages[entry.Key] = missing;
+                        discretionaryShortages.Remove(entry.Key);
+                        basicHabShortages[entry.Key] = MissingUnitsFor(entry.Key);
+                    }
+
+                    for (int i = 0; i < habitation.DiscretionaryShortfall.Count; i++)
+                    {
+                        CultRecordKey shortKey = habitation.DiscretionaryShortfall[i];
+                        if (!_commodityByRecord.TryGetValue(shortKey, out CommodityEntry entry)) continue;
+                        if (facilityShortages.ContainsKey(entry.Key) ||
+                            basicHabShortages.ContainsKey(entry.Key) ||
+                            discretionaryShortages.ContainsKey(entry.Key)) continue;
+
+                        discretionaryShortages[entry.Key] = MissingUnitsFor(entry.Key);
                     }
                 }
             }
@@ -2269,7 +2286,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 new ShortageRecord(kvp.Key, kvp.Value.SlotOrdinal, kvp.Value.MissingUnits, "facility-inputs")));
         }
 
-        foreach (KeyValuePair<CommodityKey, long> kvp in habShortages)
+        foreach (KeyValuePair<CommodityKey, long> kvp in basicHabShortages)
         {
             factsOut.Add(CreateOriginRecord(
                 place,
@@ -2277,6 +2294,16 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 owner,
                 cell,
                 new ShortageRecord(kvp.Key, null, kvp.Value, "habitation-shortfall")));
+        }
+
+        foreach (KeyValuePair<CommodityKey, long> kvp in discretionaryShortages)
+        {
+            factsOut.Add(CreateOriginRecord(
+                place,
+                now,
+                owner,
+                cell,
+                new ShortageRecord(kvp.Key, null, kvp.Value, "consumer-shortfall")));
         }
     }
 
