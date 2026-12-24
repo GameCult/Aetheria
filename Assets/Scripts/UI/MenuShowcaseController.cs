@@ -22,7 +22,7 @@ using static CultMath.math;
 /// </summary>
 public sealed class MenuShowcaseController : MonoBehaviour
 {
-    private const float TerminusFovDegrees = 35f;
+    private const float TerminusFovDegrees = 40f;
     private const float StrategicFovDegrees = 38f;
     private const float StrategicPitchDegrees = 16f;
 
@@ -311,9 +311,7 @@ public sealed class MenuShowcaseController : MonoBehaviour
         StrategicCamera.cullingMask = 1 << 0;
         StrategicCamera.fieldOfView = StrategicFovDegrees;
         StrategicCamera.nearClipPlane = 1f;
-        StrategicCamera.farClipPlane = _showcaseZone != null
-            ? Mathf.Max(_showcaseZone.Pack.Radius * 3f, 6000f)
-            : 6000f;
+        StrategicCamera.farClipPlane = 2.2f * StrategicViewRadius();
 
         var shader = HologramShader != null ? HologramShader : Shader.Find("UI/MenuHologram3D");
         if (shader != null)
@@ -341,13 +339,14 @@ public sealed class MenuShowcaseController : MonoBehaviour
         float lead = ActionGameManager.Clock.Lead;
         var shipPos = DrawAhead.Position(_heroShip, lead).ToUnity();
         var sunPos2 = MenuOrbitPilot.SunPosition(_showcaseZone);
-        var sunPos = new Vector3(sunPos2.x, DrawAhead.Height(_showcaseZone, sunPos2, lead), sunPos2.y);
 
-        var toShipXZ = new Vector3(shipPos.x - sunPos.x, 0f, shipPos.z - sunPos.z);
+        var toShipXZ = new Vector3(shipPos.x - sunPos2.x, 0f, shipPos.z - sunPos2.y);
         var radial = toShipXZ.sqrMagnitude > 1e-4f ? toShipXZ.normalized : Vector3.right;
         var tangent = new Vector3(-radial.z, 0f, radial.x);
 
-        var camPos = shipPos - tangent * 20f + radial * 44f + Vector3.up * 7.5f;
+        var camPos = shipPos - tangent * 36f + radial * 38f;
+        float localWellHeight = DrawAhead.Height(_showcaseZone, new CultMath.float2(camPos.x, camPos.z), lead);
+        camPos.y = Mathf.Max(shipPos.y, localWellHeight) + 16f;
         var toShip = (shipPos - camPos).normalized;
         var right = Vector3.Cross(Vector3.up, toShip).normalized;
         var up = Vector3.Cross(toShip, right);
@@ -359,15 +358,18 @@ public sealed class MenuShowcaseController : MonoBehaviour
         float aspect = MainCamera.aspect > 0.1f ? MainCamera.aspect : 16f / 9f;
         float tanHalfY = Mathf.Tan(TerminusFovDegrees * 0.5f * Mathf.Deg2Rad);
         float tanHalfX = tanHalfY * aspect;
-        // Frame hero ship bottom-right (0.72, 0.28) so sun sits near the left horizon.
-        var camForward = (toShip - right * ((0.72f - 0.5f) * 2f * tanHalfX) - up * ((0.28f - 0.5f) * 2f * tanHalfY)).normalized;
+        // Frame hero ship bottom-right (0.76, 0.26) so sun sits near the left horizon.
+        var camForward = (toShip - right * ((0.76f - 0.5f) * 2f * tanHalfX) - up * ((0.26f - 0.5f) * 2f * tanHalfY)).normalized;
         MainCamera.transform.SetPositionAndRotation(camPos, Quaternion.LookRotation(camForward, Vector3.up));
     }
+
+    private float StrategicViewRadius() =>
+        _showcaseZone != null ? Mathf.Clamp(_showcaseZone.PopulatedRadius, 900f, 2200f) : 1200f;
 
     private void PoseStrategicCamera()
     {
         if (StrategicCamera == null) return;
-        float viewRadius = Mathf.Clamp(_showcaseZone.PopulatedRadius, 900f, 2200f);
+        float viewRadius = StrategicViewRadius();
         float dist = 1.12f * viewRadius;
         float pitchRad = StrategicPitchDegrees * Mathf.Deg2Rad;
         float yawRad = -0.32f + _strategicTime * 0.025f;
