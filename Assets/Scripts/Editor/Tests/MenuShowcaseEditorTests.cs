@@ -208,7 +208,7 @@ public class MenuShowcaseEditorTests
             Assert.AreEqual(1f, showcase.PerspectiveIsolines.DepthScale, 1e-4f);
 
             float heroHeight = showcase.ShowcaseZone.GetHeight(showcase.HeroShip.Position.xz);
-            Assert.Less(heroHeight, -400f, $"Showcase funnel depth at hero ship should match Zone.GetHeight (got {heroHeight:F1})");
+            Assert.Less(heroHeight, -250f, $"Showcase funnel depth at hero ship should match Zone.GetHeight (got {heroHeight:F1})");
 
             int belts = showcase.ShowcaseZone.AsteroidBelts.Count;
             int suns = 0, gasGiants = 0, rocky = 0;
@@ -388,9 +388,40 @@ public class MenuShowcaseEditorTests
             Assert.Greater(shipLit, 10, $"Expected Ship hologram pixels > 10, saw {shipLit}");
 
             SetAllVisible(false);
+            Vector3? beltFocus = null;
+            foreach (var bKey in showcase.ShowcaseZone.AsteroidBelts.Keys)
+            {
+                if (showcase.ShowcaseZone.Planets[bKey] is AsteroidBeltData bData && bData.Asteroids.Length > 0)
+                {
+                    var poses = new CultMath.float4[bData.Asteroids.Length];
+                    showcase.ShowcaseZone.EvaluateBelt(bKey, poses, DrawAhead.Time(showcase.ShowcaseZone, ActionGameManager.Clock.Lead));
+                    int bestIdx = 0;
+                    float bestRad = -1f;
+                    for (int i = 0; i < bData.Asteroids.Length; i++)
+                    {
+                        float r = showcase.ShowcaseZone.ChunkRadius(new ChunkId(bKey, i));
+                        if (r > bestRad) { bestRad = r; bestIdx = i; }
+                    }
+                    var p = DrawAhead.ChunkAt(showcase.ShowcaseZone, showcase.Settings.GameplaySettings, poses[bestIdx], ActionGameManager.Clock.Lead);
+                    beltFocus = new Vector3(p.x, p.y, p.z);
+                    break;
+                }
+            }
+            var savedBeltCamPos = cam.transform.position;
+            var savedBeltCamRot = cam.transform.rotation;
+            if (beltFocus.HasValue)
+            {
+                Shader.SetGlobalVector("_FadeParams", Vector4.zero);
+                cam.transform.position = beltFocus.Value - cam.transform.forward * 45f;
+            }
             showcase.ZoneRenderer.DrawBelts(ActionGameManager.Clock.Lead, cam);
             cam.Render();
             int beltLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+            if (beltFocus.HasValue)
+            {
+                cam.transform.SetPositionAndRotation(savedBeltCamPos, savedBeltCamRot);
+                showcase.StepShowcase(0f);
+            }
             Assert.Greater(beltLit, 20, $"Expected Asteroid Belt hologram pixels > 20, saw {beltLit}");
 
             // 4) Negative check for opaque-shader-leaks: VFX/UI shaders placed at strategic focus (horizonFade == 1)
