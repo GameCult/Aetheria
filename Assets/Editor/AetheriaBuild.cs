@@ -38,11 +38,12 @@ public static class AetheriaBuild
             var version = Argument("-aetheriaVersion");
             if (!SemVer.IsMatch(version)) throw new InvalidOperationException("-aetheriaVersion is not a semver");
             var output = Path.GetFullPath(Argument("-aetheriaOut"));
-            var target = Target(Argument("-aetheriaTarget", "win64"));
+            var targetName = Argument("-aetheriaTarget", "win64");
+            var target = Target(targetName);
             var repoRoot = Directory.GetParent(UnityEngine.Application.dataPath).FullName;
 
             step = "preflight";
-            PlayerStaging.Validate(repoRoot);
+            PlayerStaging.Validate(repoRoot, targetName);
             var assetFailures = EngineAssetCheck.RunCheck(out var checkedCount);
             if (assetFailures.Count > 0)
             {
@@ -72,7 +73,7 @@ public static class AetheriaBuild
                 throw new InvalidOperationException($"BuildPlayer ended {report.summary.result} with {report.summary.totalErrors} errors");
 
             step = "gamedata";
-            PlayerStaging.Stage(repoRoot, output);
+            PlayerStaging.Stage(repoRoot, output, targetName);
 
             step = "aetherdb";
             Publish(repoRoot, Path.Combine(output, "ModTools"), target.runtime, target.aetherDb);
