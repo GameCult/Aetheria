@@ -673,4 +673,83 @@ public sealed class ConsumerDemandTests : IDisposable
             Assert.All(waterShortages, sr => Assert.Equal("habitation-shortfall", sr.ReasonCode));
         }
     }
+
+    [Fact]
+    public void NjordrPrecedenceHoldsWhenHabitationPrecedesStalledFacility()
+    {
+        var dir = NextDir("njordr-hab-before-fac");
+        var cache = TestCatalog.OpenCopy(dir, withRunStore: false);
+        var catalogPath = Path.Combine(dir, "Aetheria.cc");
+
+        var procKind = cache.Get<StationKindData>(StationKindData.KeyOf("processing"));
+        var procFacilityKey = procKind.Facilities.First(f => StationKinds.IsRecipeFacility(cache.Get(f))).Key;
+        var ironOre = cache.GetAll<SimpleCommodityData>()
+            .First(c => c.Name.Contains("Iron", StringComparison.OrdinalIgnoreCase) &&
+                        Tooling.BookOf(cache, procFacilityKey).Any(r => Production.Draws(cache, r).Contains(cache.RefOf<ItemData>(c).Key)));
+        var oreRef = new CultRecordRef<ItemData>(cache.RefOf<ItemData>(ironOre).Key);
+
+        var crewQuarters = cache.GetAll<GearData>().Single(g => g.Name == "Crew Quarters");
+        var hab = crewQuarters.Behaviors.OfType<HabitationData>().Single();
+        hab.Table.Clear();
+        hab.Table.Add(new HabitationRow { Commodity = oreRef, PerOccupantHour = 3.0f, Basic = false });
+        hab.Table.Add(new HabitationRow { Commodity = oreRef, PerOccupantHour = 3.0f, Basic = true });
+        cache.Upsert(crewQuarters);
+        cache.FlushAsync().Wait();
+        cache.Dispose();
+
+        var root = TestCatalog.FindRepoRoot();
+        var fixture = new MatchFixture(
+            0,
+            "demo-terminus",
+            1,
+            string.Empty,
+            new[] { new SideSpec("contender", 1) },
+            new[] { "p0" });
+
+        using var world = new AetheriaNjordrWorld(root, catalogPath, Path.Combine(dir, "run.cc"), fixture, 1UL);
+        var drawnKey = oreRef.Key;
+        var procPlace = world.GetAllPlaces().First(p =>
+        {
+            var s = world.GetStationEntity(p);
+            return s.Kind.Key.Equals(StationKindData.KeyOf("processing")) &&
+                   s.Equipment.Any(e => e.Behaviors.OfType<Facility>().Any() &&
+                       Tooling.RunList(s, e.EquippableItem).Any(r => Production.Draws(world.Cache, r).Contains(drawnKey)));
+        });
+        var procStation = world.GetStationEntity(procPlace);
+
+        var facUnit = procStation.Equipment.First(e =>
+            e.Behaviors.OfType<Facility>().Any() &&
+            Tooling.RunList(procStation, e.EquippableItem).Any(r => Production.Draws(world.Cache, r).Contains(drawnKey)));
+        var partIndex = facUnit.PartIndex;
+        var pos = facUnit.Position;
+        var live = procStation.Active;
+        if (live) procStation.Deactivate();
+        var facItem = procStation.TryUnequip(facUnit);
+        Assert.NotNull(facItem);
+        Assert.True(procStation.TryEquip(facItem, partIndex, pos));
+        if (live) procStation.Activate();
+
+        var equipment = procStation.Equipment.ToList();
+        var habIndex = equipment.FindIndex(e => e.Behaviors.OfType<Habitation>().Any());
+        var facIndex = equipment.FindIndex(e => ReferenceEquals(e.EquippableItem, facItem));
+        Assert.True(habIndex >= 0 && facIndex > habIndex, "Expected Habitation before Facility in station.Equipment.");
+
+        var reEquippedFac = equipment[facIndex];
+        var drawnNjordr = world.ToNjordrCommodity(drawnKey);
+
+        var tick1 = world.Step(1L, new FictionalMinutes(1L), new TickMinutes(1), Array.AsReadOnly(Array.Empty<StrategicOrder>()), 0UL);
+
+        var habBehavior = equipment[habIndex].Behaviors.OfType<Habitation>().Single();
+        var facBehavior = reEquippedFac.Behaviors.OfType<Facility>().Single();
+        Assert.Equal(Stall.Inputs, facBehavior.Stall);
+        Assert.Contains(drawnKey, habBehavior.BasicShortfall);
+        Assert.Contains(drawnKey, habBehavior.DiscretionaryShortfall);
+
+        var shortages = tick1.FactsOut
+            .Where(r => r.Id.IssuerPlace == procPlace && r.Payload is ShortageRecord sr && sr.Commodity == drawnNjordr)
+            .Select(r => (ShortageRecord) r.Payload)
+            .ToArray();
+        var only = Assert.Single(shortages);
+        Assert.Equal("facility-inputs", only.ReasonCode);
+    }
 }

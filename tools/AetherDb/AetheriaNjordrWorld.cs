@@ -2241,6 +2241,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                                         missing > existing.MissingUnits ||
                                         (missing == existing.MissingUnits && facilityOrdinal < existing.SlotOrdinal))
                                     {
+                                        basicHabShortages.Remove(entry.Key);
+                                        discretionaryShortages.Remove(entry.Key);
                                         facilityShortages[entry.Key] = (facilityOrdinal, missing);
                                     }
                                 }
