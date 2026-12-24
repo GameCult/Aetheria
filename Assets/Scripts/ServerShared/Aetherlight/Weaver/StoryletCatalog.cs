@@ -312,12 +312,12 @@ namespace Aetheria.Aetherlight.Weaver
 
             if (rv.TryGetOffice(out OfficeName office))
             {
-                return string.IsNullOrEmpty(office.Value) ? "office:unknown" : "office:" + office.Value;
+                return string.IsNullOrEmpty(office.Value) ? "unknown office" : office.Value.Replace('_', ' ');
             }
 
             if (rv.TryGetCommitment(out CommitmentKey ck))
             {
-                return $"commit:{ck.Command.Value.ToString("N").Substring(0, 8)}:{ck.Index}";
+                return $"marker {ck.Command.Value.ToString("N").Substring(0, 6)}-{ck.Index}";
             }
 
             if (rv.TryGetAspect(out ReputationAspect aspect))
