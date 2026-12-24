@@ -54,14 +54,26 @@ Shader "UI/MenuHologram3D"
         return o;
     }
 
+    half EvalHorizonFade(float3 worldPos)
+    {
+        if (_FadeParams.w <= _FadeParams.z) return 1.0h;
+        float distXZ = length(worldPos.xz - _FadeParams.xy);
+        return (half)(1.0 - smoothstep(_FadeParams.z, _FadeParams.w, distXZ));
+    }
+
     half4 fragDepth(v2f IN) : SV_Target
     {
+        half horizonFade = EvalHorizonFade(IN.worldPos);
+        clip(horizonFade - 1e-2h);
         return 0;
     }
 
     half4 fragHolo(v2f IN) : SV_Target
     {
         UNITY_SETUP_INSTANCE_ID(IN);
+        half horizonFade = EvalHorizonFade(IN.worldPos);
+        clip(horizonFade - 1e-2h);
+
         half4 baseColor = _HoloTint.a > 0.0001h ? _HoloTint : half4(0.35h, 0.90h, 1.0h, 0.85h);
         half fresnelPow = _FresnelPower > 0.01h ? _FresnelPower : 2.2h;
         half fresnelStr = _FresnelStrength > 0.001h ? _FresnelStrength : 1.35h;
@@ -84,13 +96,6 @@ Shader "UI/MenuHologram3D"
         float scanPhase = IN.worldPos.y * scanFreq - _Time.y * scanSpeed;
         half scanWave = (half)(0.5 + 0.5 * sin(scanPhase * 6.2831853));
         half scan = 1.0h - scanDepth * (1.0h - scanWave);
-
-        half horizonFade = 1.0h;
-        if (_FadeParams.w > _FadeParams.z)
-        {
-            float distXZ = length(IN.worldPos.xz - _FadeParams.xy);
-            horizonFade = (half)(1.0 - smoothstep(_FadeParams.z, _FadeParams.w, distXZ));
-        }
 
         half alpha = saturate(baseColor.a * saturate(rim) * scan) * horizonFade;
         half3 rgb = baseColor.rgb * rim * scan * horizonFade;

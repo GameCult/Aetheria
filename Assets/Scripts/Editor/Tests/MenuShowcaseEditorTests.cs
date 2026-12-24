@@ -6,12 +6,15 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using Aetheria.Thing;
 using Cinemachine;
 using CultMath;
+using CultMath.UnityBridge;
 using GameCult.Caching;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -154,6 +157,67 @@ public class MenuShowcaseEditorTests
         Assert.IsFalse(showcase.StrategicCamera.enabled);
         Assert.AreEqual(0, showcase.StrategicCamera.GetCommandBuffers(CameraEvent.BeforeForwardOpaque).Length,
             "StrategicCamera CommandBuffer must detach when leaving ProfitsRising");
+
+        // Terminus camera clearance and sun/ship framing across a full 360-degree orbit on Open Courtyard.
+        var mainCam = showcase.MainCamera;
+        var primarySun = zoneRef.PlanetInstances.Values.OfType<Sun>().FirstOrDefault();
+        Assert.IsNotNull(primarySun, "Open Courtyard showcase must have a primary sun");
+        float prevSimScale = showcase.SimTimeScale;
+        mainCam.aspect = 16f / 9f;
+        showcase.SimTimeScale = 6f;
+        try
+        {
+            double sweptAngle = 0.0;
+            var sunPos0 = MenuOrbitPilot.SunPosition(zoneRef);
+            var prevRel = heroRef.Position.xz - sunPos0;
+            for (int step = 0; step < 1000; step++)
+            {
+                showcase.StepShowcase(0.1f);
+                float lead = ActionGameManager.Clock.Lead;
+                var camPos = mainCam.transform.position;
+                float wellAtCam = DrawAhead.Height(zoneRef, new CultMath.float2(camPos.x, camPos.z), lead);
+                Assert.GreaterOrEqual(camPos.y - wellAtCam, 15.9f,
+                    $"Terminus camera must clear local well height by >=15.9u at step {step} (camY={camPos.y:F2}, well={wellAtCam:F2})");
+
+                var shipWorld = DrawAhead.Position(heroRef, lead).ToUnity();
+                var shipVp = mainCam.WorldToViewportPoint(shipWorld);
+                Assert.Greater(shipVp.z, 0f, "Hero ship must remain in front of Terminus camera");
+                Assert.That(shipVp.x, Is.InRange(0.65f, 0.85f), $"Hero ship X framing drifted at step {step}: {shipVp}");
+                Assert.That(shipVp.y, Is.InRange(0.12f, 0.38f), $"Hero ship Y framing drifted at step {step}: {shipVp}");
+
+                var sunXZ = MenuOrbitPilot.SunPosition(zoneRef);
+                float sunHeight = DrawAhead.Height(zoneRef, sunXZ, lead);
+                var sunCenter = new Vector3(sunXZ.x, sunHeight + primarySun.BodyRadius * 2f, sunXZ.y);
+                var sunVp = mainCam.WorldToViewportPoint(sunCenter);
+                Assert.Greater(sunVp.z, 0f, "Primary sun must remain in front of Terminus camera");
+                Assert.That(sunVp.x, Is.InRange(0.20f, 0.36f), $"Sun X framing drifted at step {step}: {sunVp}");
+                Assert.That(sunVp.y, Is.InRange(0.28f, 0.88f), $"Sun Y framing drifted at step {step}: {sunVp}");
+
+                // Ray from camera to sun center must stay cleanly above the gravity funnel floor.
+                for (int s = 1; s <= 8; s++)
+                {
+                    float frac = s / 9f;
+                    var samplePos = Vector3.Lerp(camPos, sunCenter, frac);
+                    float sampleWell = DrawAhead.Height(zoneRef, new CultMath.float2(samplePos.x, samplePos.z), lead);
+                    Assert.Greater(samplePos.y - sampleWell, 0f,
+                        $"Sun sightline dipped below gravity floor at step {step}, t={frac:F2}");
+                }
+
+                var rel = heroRef.Position.xz - sunXZ;
+                float crossVal = prevRel.x * rel.y - prevRel.y * rel.x;
+                float dotVal = prevRel.x * rel.x + prevRel.y * rel.y;
+                sweptAngle += Math.Abs(Math.Atan2(crossVal, dotVal));
+                prevRel = rel;
+                if (sweptAngle >= 2.0 * Math.PI) break;
+            }
+            Assert.GreaterOrEqual(sweptAngle, 2.0 * Math.PI,
+                $"Expected 360-degree Terminus orbit sweep, only swept {sweptAngle * Mathf.Rad2Deg:F1} deg");
+        }
+        finally
+        {
+            showcase.SimTimeScale = prevSimScale;
+            mainCam.ResetAspect();
+        }
 
         showcase.ExitShowcase();
         Assert.IsTrue(brain.enabled, "CinemachineBrain must be re-enabled on ExitShowcase");
@@ -424,7 +488,7 @@ public class MenuShowcaseEditorTests
             }
             Assert.Greater(beltLit, 20, $"Expected Asteroid Belt hologram pixels > 20, saw {beltLit}");
 
-            // 4) Negative check for opaque-shader-leaks: VFX/UI shaders placed at strategic focus (horizonFade == 1)
+            // 4) Negative check for opaque-shader-leaks: VFX/UI shaders and Invisible.mat placed at strategic focus (horizonFade == 1)
             // must NOT be replaced into cyan hologram geometry.
             string[] transparentShaders =
             {
@@ -451,6 +515,92 @@ public class MenuShowcaseEditorTests
                 UnityEngine.Object.DestroyImmediate(q);
                 UnityEngine.Object.DestroyImmediate(mat);
             }
+
+            var invisibleMat = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Invisible.mat");
+            Assert.IsNotNull(invisibleMat, "Expected Assets/Materials/Invisible.mat");
+            Assert.AreEqual("Transparent", invisibleMat.GetTag("RenderType", false),
+                "Invisible.mat must carry RenderType=Transparent so MenuHologram3D replacement skips it");
+            {
+                var q = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                q.layer = 0;
+                q.transform.SetPositionAndRotation(cam.transform.position + cam.transform.forward * focusDist, cam.transform.rotation);
+                q.transform.localScale = Vector3.one * 400f;
+                q.GetComponent<MeshRenderer>().sharedMaterial = invisibleMat;
+                cam.Render();
+                int invLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+                UnityEngine.Object.DestroyImmediate(q);
+                Assert.AreEqual(0, invLit, $"Invisible.mat leaked into MenuHologram3D replacement pass (lit={invLit})");
+            }
+
+            // 4b) Strategic horizon-fade clip & farClipPlane tightening:
+            // Opaque geometry outside _FadeParams.w (fadeEnd) and sub-1% faint edge (< 0.01 horizonFade) must emit 0 lit pixels
+            // and write 0 depth in HoloDepthPrepass.
+            Assert.AreEqual(2.2f * viewRadius, cam.farClipPlane, 1e-2f,
+                "StrategicCamera.farClipPlane must match 2.2 * StrategicViewRadius()");
+            SetAllVisible(false);
+            var sunPos2 = MenuOrbitPilot.SunPosition(showcase.ShowcaseZone);
+            var fadeParams = Shader.GetGlobalVector("_FadeParams");
+            float fadeStart = fadeParams.z;
+            float fadeEnd = fadeParams.w;
+            Assert.Greater(fadeEnd, fadeStart, "Expected valid _FadeParams fade range");
+
+            var savedHoloTint2 = showcase.HoloTint;
+            var savedCoreFill2 = showcase.CoreFill;
+            var savedScanDepth2 = showcase.ScanlineDepth;
+            Shader.SetGlobalColor("_HoloTint", new Color(0f, 1f, 0f, 1f));
+            Shader.SetGlobalFloat("_CoreFill", 1f);
+            Shader.SetGlobalFloat("_ScanlineDepth", 0f);
+
+            var camFwdXZ = new Vector3(cam.transform.forward.x, 0f, cam.transform.forward.z).normalized;
+            Vector3 PlaceAtFadeDist(float distFromSunXZ)
+            {
+                var pXZ = new Vector3(sunPos2.x, 0f, sunPos2.y) + camFwdXZ * distFromSunXZ;
+                float t = Vector3.Dot(pXZ - cam.transform.position, cam.transform.forward);
+                return cam.transform.position + cam.transform.forward * t;
+            }
+
+            var farSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            farSphere.layer = 0;
+            farSphere.transform.position = PlaceAtFadeDist(fadeEnd + 80f);
+            farSphere.transform.localScale = Vector3.one * 80f; // radius 40 -> nearest XZ point is still > fadeEnd + 35
+            cam.Render();
+            int farLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+            Assert.AreEqual(0, farLit, $"Opaque sphere beyond _FadeParams.w must emit 0 lit pixels, saw {farLit}");
+
+            // Faint edge below 0.01 horizonFade (smoothstep(0.965) = 0.9963 -> 1 - smoothstep = 0.0037 < 0.01) must also clip.
+            var faintSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            faintSphere.layer = 0;
+            faintSphere.transform.position = PlaceAtFadeDist(Mathf.Lerp(fadeStart, fadeEnd, 0.975f));
+            faintSphere.transform.localScale = Vector3.one * 10f;
+            cam.Render();
+            int faintLit = CountLit(ReadPixelsFromRt(rt), cam.backgroundColor);
+            UnityEngine.Object.DestroyImmediate(faintSphere);
+            Assert.AreEqual(0, faintLit, $"Faint edge geometry below 0.01 horizonFade must clip, saw {faintLit}");
+
+            // Zero depth writes: place green sphere at horizonFade == 1 directly behind farSphere; it must remain unoccluded.
+            farSphere.transform.position = cam.transform.position + cam.transform.forward * focusDist;
+            farSphere.transform.localScale = Vector3.one * 80f; // radius 40
+            var behindSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            behindSphere.layer = 0;
+            behindSphere.transform.position = cam.transform.position + cam.transform.forward * (focusDist + 240f);
+            behindSphere.transform.localScale = Vector3.one * 240f; // radius 120
+            var behindXZ = new Vector2(behindSphere.transform.position.x, behindSphere.transform.position.z);
+            Shader.SetGlobalVector("_FadeParams", new Vector4(behindXZ.x, behindXZ.y, 140f, 160f));
+            // Nearest XZ point of farSphere (radius 40) to behindXZ must lie outside fadeEnd=160 while behindSphere (radius 120) stays inside fadeStart=140.
+            float farFromCenter = Vector2.Distance(new Vector2(farSphere.transform.position.x, farSphere.transform.position.z), behindXZ) - 40f;
+            Assert.Greater(farFromCenter, 175f, $"Test geometry setup: farSphere must lie outside temporary fadeEnd (nearest dist={farFromCenter:F1})");
+            cam.Render();
+            var depthTestPixels = ReadPixelsFromRt(rt);
+            Color depthCenter = depthTestPixels[(rt.height / 2) * rt.width + (rt.width / 2)];
+            Assert.Greater(depthCenter.g, 0.65f,
+                $"Beyond-fadeEnd sphere in front must write 0 depth so behind sphere renders unoccluded, got {depthCenter}");
+
+            UnityEngine.Object.DestroyImmediate(farSphere);
+            UnityEngine.Object.DestroyImmediate(behindSphere);
+            Shader.SetGlobalColor("_HoloTint", savedHoloTint2);
+            Shader.SetGlobalFloat("_CoreFill", savedCoreFill2);
+            Shader.SetGlobalFloat("_ScanlineDepth", savedScanDepth2);
+            showcase.StepShowcase(0f); // restores _FadeParams
 
             foreach (var q in leakQuads) UnityEngine.Object.DestroyImmediate(q);
             leakQuads.Clear();
@@ -501,6 +651,186 @@ public class MenuShowcaseEditorTests
                 rt.Release();
                 UnityEngine.Object.DestroyImmediate(rt);
             }
+            Application.logMessageReceived -= onLog;
+        }
+
+        foreach (var (type, message) in capturedLogs)
+        {
+            Assert.IsFalse(message.Contains("Releasing render texture", StringComparison.OrdinalIgnoreCase),
+                $"Unexpected render texture leak warning: {message}");
+            Assert.IsFalse(type == LogType.Error || type == LogType.Exception,
+                $"Unexpected log {type}: {message}");
+            Assert.IsFalse(message.Contains("Shader error", StringComparison.OrdinalIgnoreCase),
+                $"Unexpected shader error: {message}");
+        }
+    }
+
+    [Test]
+    public void IsolineGlowAndDashContinuity()
+    {
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            Assert.Ignore("Requires GPU device (-nographics omitted)");
+
+        Assert.AreEqual(40, System.Runtime.InteropServices.Marshal.SizeOf<IsolineExtractor.IsoSegment>(),
+            "IsoSegment must be 40 bytes (10 words) after dropping sA/sB");
+
+        var extract = AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/Shaders/IsolineExtract.compute");
+        var render = AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/Shaders/IsolineRender.compute");
+        var settings = AssetDatabase.LoadAssetAtPath<GameSettings>("Assets/Resources/Settings.asset");
+        Assert.IsNotNull(extract, "Expected IsolineExtract.compute");
+        Assert.IsNotNull(render, "Expected IsolineRender.compute");
+        Assert.IsNotNull(settings, "Expected Settings.asset");
+
+        var capturedLogs = new List<(LogType type, string message)>();
+        Application.LogCallback onLog = (cond, stack, type) => capturedLogs.Add((type, cond));
+        Application.logMessageReceived += onLog;
+
+        const int Size = 256;
+        RenderTexture colorRt = null, rawContourRt = null, rawRayRt = null;
+        Texture2D readTex = null;
+        ComputeBuffer wellsBuffer = null;
+        GameObject camObj = null;
+        IsolineRenderer isoRenderer = null;
+
+        try
+        {
+            colorRt = new RenderTexture(Size, Size, 0, RenderTextureFormat.ARGBHalf) { enableRandomWrite = true };
+            colorRt.Create();
+            rawContourRt = new RenderTexture(Size, Size, 0, RenderTextureFormat.ARGBFloat) { enableRandomWrite = true };
+            rawContourRt.Create();
+            rawRayRt = new RenderTexture(Size, Size, 0, RenderTextureFormat.ARGBFloat) { enableRandomWrite = true };
+            rawRayRt.Create();
+            readTex = new Texture2D(Size, Size, TextureFormat.RGBAFloat, false);
+
+            Color[] ReadRt(RenderTexture src)
+            {
+                RenderTexture.active = src;
+                readTex.ReadPixels(new Rect(0, 0, Size, Size), 0, 0);
+                readTex.Apply();
+                RenderTexture.active = null;
+                return readTex.GetPixels();
+            }
+
+            camObj = new GameObject("IsolineTestCam");
+            var cam = camObj.AddComponent<Camera>();
+            cam.orthographic = true;
+            cam.orthographicSize = 300f;
+            cam.aspect = 1f;
+            cam.nearClipPlane = 1f;
+            cam.farClipPlane = 1000f;
+            cam.transform.SetPositionAndRotation(new Vector3(0f, 500f, 0f), Quaternion.Euler(90f, 0f, 0f));
+
+            var viewProj = GL.GetGPUProjectionMatrix(cam.projectionMatrix, true) * cam.worldToCameraMatrix;
+            var look = settings.MapIsolines.Look;
+            var levels = new IsolineExtractor.IsolineLevels(0f, 150f, 1e-3f);
+            IsolineView.GridPerspective(Vector2.zero, 300f, 64, out var origin, out var perTexel, out var grid);
+
+            wellsBuffer = new ComputeBuffer(1, System.Runtime.InteropServices.Marshal.SizeOf<GravityLowering.TermRecord>());
+            var well = new GravityLowering.TermRecord
+            {
+                Position = Vector2.zero,
+                Strength = 40f,
+                Softening = 25f,
+                Inner = 0f,
+                Outer = float.PositiveInfinity,
+                Reference = 40f * 0.5f * Mathf.Log(1000f * 1000f + 625f)
+            };
+            wellsBuffer.SetData(new[] { well });
+            var terms = new GravityLowering.GravityTerms(wellsBuffer, 1, 1f);
+
+            isoRenderer = new IsolineRenderer(extract, render, 131072, 1048576);
+            var cmd = new CommandBuffer { name = "IsolineGlowAndDashTest" };
+            isoRenderer.Record(cmd, terms, origin, perTexel, grid, levels, viewProj, colorRt, look, 0f);
+            isoRenderer.Draw(cmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, viewProj, rawContourRt, look, 0f, raw: true, rawFamily: 0);
+            isoRenderer.Draw(cmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, viewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+            Graphics.ExecuteCommandBuffer(cmd);
+            cmd.Release();
+
+            var colorPx = ReadRt(colorRt);
+            var rawContourPx = ReadRt(rawContourRt);
+            var rawRayPx = ReadRt(rawRayRt);
+
+            float maxHaloAlpha = 0f;
+            float maxCoreAlpha = 0f;
+            int haloChecked = 0;
+            int haloLit = 0;
+            int coreChecked = 0;
+
+            for (int i = 0; i < colorPx.Length; i++)
+            {
+                float hC = rawContourPx[i].g;
+                float hR = rawRayPx[i].g;
+                float a = colorPx[i].a;
+                if (hC <= 0.35f)
+                {
+                    coreChecked++;
+                    if (a > maxCoreAlpha) maxCoreAlpha = a;
+                }
+                if (hC >= 3.2f && hC < 1e8f && hR >= 3.2f)
+                {
+                    haloChecked++;
+                    if (a > 0.05f) haloLit++;
+                    if (a > maxHaloAlpha) maxHaloAlpha = a;
+                    Assert.LessOrEqual(a, 0.501f,
+                        $"Halo-only pixel at hC={hC:F2}, hR={hR:F2} exceeded 0.5 cap (alpha={a:F4})");
+                }
+            }
+
+            Assert.Greater(coreChecked, 100, "Expected steep-well contour core pixels");
+            Assert.Greater(maxCoreAlpha, 0.80f, $"Core stroke must stand proud above 0.5 halo (maxCoreAlpha={maxCoreAlpha:F4})");
+            Assert.Greater(haloChecked, 100, "Expected halo-only pixels around contours");
+            Assert.Greater(haloLit, 20, "Expected visible halo pixels (>0.05 alpha) to verify 0..0.5 cap");
+            Assert.LessOrEqual(maxHaloAlpha, 0.501f, $"Max halo alpha must stay <= 0.501, saw {maxHaloAlpha:F4}");
+
+            // Moving-well ray dash phase continuity across sample-grid cell boundaries (step = 0.5u across 9.375u cell).
+            float period = look.Ray.Period;
+            Assert.Greater(period, 0f);
+            Color[] prevRawRay = rawRayPx;
+            float maxDeltaPhase = 0f;
+            int comparedPixels = 0;
+
+            for (int step = 1; step <= 20; step++)
+            {
+                well.Position = new Vector2(step * 0.5f, 0f);
+                wellsBuffer.SetData(new[] { well });
+                var moveCmd = new CommandBuffer { name = "IsolineMoveStep" };
+                isoRenderer.Extractor.Extract(moveCmd, terms, origin, perTexel, grid, levels);
+                isoRenderer.Draw(moveCmd, isoRenderer.Extractor.Segments, isoRenderer.Extractor.Count, levels, viewProj, rawRayRt, look, 0f, raw: true, rawFamily: 1);
+                Graphics.ExecuteCommandBuffer(moveCmd);
+                moveCmd.Release();
+
+                var curRawRay = ReadRt(rawRayRt);
+                for (int i = 0; i < curRawRay.Length; i++)
+                {
+                    float h0 = prevRawRay[i].g;
+                    float h1 = curRawRay[i].g;
+                    if (h0 < 1.2f && h1 < 1.2f)
+                    {
+                        Assert.AreEqual(-1f, curRawRay[i].a, 1e-3f, "Ray dir must be -1 (toward greater depth)");
+                        float dPhase = (curRawRay[i].b - prevRawRay[i].b) / period;
+                        float wrapped = Mathf.Abs(dPhase - Mathf.Round(dPhase));
+                        if (wrapped > maxDeltaPhase) maxDeltaPhase = wrapped;
+                        comparedPixels++;
+                        Assert.Less(wrapped, 0.05f,
+                            $"Ray dash phase jumped at step {step} pixel {i}: prevS={prevRawRay[i].b:F2}, curS={curRawRay[i].b:F2}, dPhase={wrapped:F4}");
+                    }
+                }
+                prevRawRay = curRawRay;
+            }
+
+            Assert.Greater(comparedPixels, 200, "Expected ray pixels tracked across moving well steps");
+            Assert.Less(maxDeltaPhase, 0.05f, $"Max ray dash phase delta across 0.5u well shifts must be < 0.05 period (saw {maxDeltaPhase:F4})");
+        }
+        finally
+        {
+            isoRenderer?.Release();
+            wellsBuffer?.Release();
+            if (camObj != null) UnityEngine.Object.DestroyImmediate(camObj);
+            RenderTexture.active = null;
+            if (readTex != null) UnityEngine.Object.DestroyImmediate(readTex);
+            if (colorRt != null) { colorRt.Release(); UnityEngine.Object.DestroyImmediate(colorRt); }
+            if (rawContourRt != null) { rawContourRt.Release(); UnityEngine.Object.DestroyImmediate(rawContourRt); }
+            if (rawRayRt != null) { rawRayRt.Release(); UnityEngine.Object.DestroyImmediate(rawRayRt); }
             Application.logMessageReceived -= onLog;
         }
 

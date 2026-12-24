@@ -261,15 +261,17 @@ Hit Resolve(uint index, float u)
     float tau = u * q.wA / denominator;
     float t = lerp(q.t0, q.t1, tau);
     Hit r;
-    r.s = lerp(g.sA, g.sB, t);
     r.slope = lerp(g.slopeA, g.slopeB, t);
     r.depth = lerp(g.depthA, g.depthB, t);
     r.worldXZ = lerp(g.a, g.b, t);
-    // motion toward greater depth: the sign of the depth change along +s (isoline-flow-direction-from-depth)
-    r.dir = sign((g.sB - g.sA) * (g.depthB - g.depthA));
+    // Analytic depth-based ray phase: smooth across moving wells and chain topology changes.
+    float raySlope = max(_Shared.z, 1e-4);
+    r.s = -r.depth / raySlope;
+    // Motion toward greater depth: depth grows as s becomes more negative, so +depth is -1 along +s.
+    r.dir = -1.0;
     float length_ = max(length(q.b - q.a), 1e-3);
     float dtauDu = q.wA * q.wB / (denominator * denominator);
-    r.dsdp = abs(g.sB - g.sA) * (q.t1 - q.t0) * dtauDu / length_;
+    r.dsdp = abs(g.depthB - g.depthA) * (q.t1 - q.t0) * dtauDu / (raySlope * length_);
     return r;
 }
 
@@ -277,9 +279,8 @@ groupshared float4 gGeom[64];
 groupshared uint gFamily[64];
 groupshared uint gIndex[64];
 
-// One family's share of a pixel's light: its argmin segment's ink, glow and the density bloom. Writes the smoke-only raw
-// reading when asked.
-float3 FamilyLight(uint f, float h, float u, uint index, float density)
+// One family's share of a pixel's light: core stroke separated from halo (glow + density bloom) so halo tonemaps within 0..0.5.
+void FamilyLight(uint f, float h, float u, uint index, float density, out float3 coreLight, out float3 haloLight)
 {
     Hit hit = Resolve(index, u);
     float4 baseColour = _Fam[f * 3u];
@@ -300,7 +301,8 @@ float3 FamilyLight(uint f, float h, float u, uint index, float density)
         fade *= (1.0 - smoothstep(_Levels.x, _Levels.x + _Levels.y, hit.depth)) * hit.slope / _Shared.z;
     if (_FadeParams.w > _FadeParams.z)
         fade *= 1.0 - smoothstep(_FadeParams.z, _FadeParams.w, length(hit.worldXZ - _FadeParams.xy));
-    return hue * fade * (coverage * pattern + glow + dash.w * max(density - 1.0, 0.0));
+    coreLight = hue * fade * (coverage * pattern);
+    haloLight = hue * fade * (glow + dash.w * max(density - 1.0, 0.0));
 }
 
 [numthreads(8, 8, 1)]
@@ -377,10 +379,25 @@ void Shade(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint3 id : SV_D
     }
     _Target[id.xy] = raw;
 #else
-    float3 light = 0.0;
-    if (h0 < NO_HIT) light += FamilyLight(0u, h0, u0, i0, d0);
-    if (h1 < NO_HIT) light += FamilyLight(1u, h1, u1, i1, d1);
-    float3 toned = 1.0 - exp(-_Shared.w * light);
+    float3 coreLight = 0.0;
+    float3 haloLight = 0.0;
+    if (h0 < NO_HIT)
+    {
+        float3 c0, l0;
+        FamilyLight(0u, h0, u0, i0, d0, c0, l0);
+        coreLight += c0;
+        haloLight += l0;
+    }
+    if (h1 < NO_HIT)
+    {
+        float3 c1, l1;
+        FamilyLight(1u, h1, u1, i1, d1, c1, l1);
+        coreLight += c1;
+        haloLight += l1;
+    }
+    float3 coreToned = 1.0 - exp(-_Shared.w * coreLight);
+    float3 haloToned = 0.5 * (1.0 - exp(-_Shared.w * haloLight));
+    float3 toned = max(coreToned, haloToned);
     float alpha = max(toned.r, max(toned.g, toned.b));
     _Target[id.xy] = alpha > 0.0 ? float4(toned / alpha, alpha) : 0.0;
 #endif

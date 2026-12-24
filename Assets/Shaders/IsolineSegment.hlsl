@@ -1,6 +1,6 @@
 // The isoline segment buffer's published layout (campaign aetheria-release, cut isoline-extraction): one segment of one
 // isoline of a gravity field texture, endpoints in world xz. Written by IsolineExtract.compute, read by whichever renderer
-// draws the lines. IsolineExtractor.IsoSegment mirrors this struct; the Editor smoke asserts both are 48 bytes.
+// draws the lines. IsolineExtractor.IsoSegment mirrors this struct (40 bytes / 10 words).
 //
 // Count buffer: uint[2]. [0] = segments written (<= capacity); [1] = segments requested (overflow when > capacity).
 // There is no indirect-args layout here: a renderer derives its own args from Count[0].
@@ -10,7 +10,6 @@
 struct IsoSegment
 {
     float2 a, b;            // endpoints, world xz
-    float sA, sB;           // along-line parameter at each endpoint, world units: chain arclength from the tail on rays, 0 on contours
     float slopeA, slopeB;   // |grad d| at each endpoint, world units of depth per world unit
     float depthA, depthB;   // d at each endpoint (the field value; deeper is larger)
     uint key;               // bits 0-7 level index, 8 family, 9-31 reserved (0)
