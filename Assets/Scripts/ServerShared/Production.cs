@@ -186,6 +186,7 @@ public static class Production
                 }
                 RecipeData start = null;
                 var skippedForRoom = false;
+                var anyRunnable = false;
                 var sawUnrunnable = false;
                 int[] startedInputLots = null;
                 List<RoleFill> startedRoleFills = null;
@@ -198,6 +199,7 @@ public static class Production
                     if (candidate == null) continue;
                     var isGraded = catalog.Get(candidate.Output) is CraftedItemData;
                     if (isGraded && (!(hold is IGradedProductionHold) || facilityLot <= 0)) { sawUnrunnable = true; continue; }
+                    anyRunnable = true;
                     if (Recipes.IsRaw(catalog, candidate) && !(hold.Deposit(candidate.Output.Key) > 0f)) continue;
                     var slots = TakeSlots(catalog, candidate, hold);
                     if (slots == null) continue;
@@ -248,7 +250,7 @@ public static class Production
                         if (hold.TryTake(units)) start = candidate;
                     }
                 }
-                if (start == null) return (run, skippedForRoom ? Stall.Room : sawUnrunnable ? Stall.Unrunnable : Stall.Inputs);
+                if (start == null) return (run, skippedForRoom ? Stall.Room : (!anyRunnable && sawUnrunnable) ? Stall.Unrunnable : Stall.Inputs);
                 run = new FacilityRun
                 {
                     Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)),

@@ -249,7 +249,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(Iron, recipe.Output.Key);
         Assert.Equal(new[] { Iron }, StationWants.Makes(world.Station));
         Assert.Equal(Production.Draws(_cache, recipe).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Consumed(world.Station).OrderBy(good => good.Value, StringComparer.Ordinal));
-        Assert.Equal(18, RefineryRuns.Count);
+        Assert.Equal(19, RefineryRuns.Count);
     }
 
     // The book is what a design can be tooled for: another design's recipe, a rig, and a unit mid-cycle all refuse.
@@ -310,14 +310,19 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void RunListIsTheRule()
     {
-        var expected = new Dictionary<string, int> { ["Refinery"] = 18, ["Munitions Line"] = 5, ["Algae Vats"] = 1,
-            ["Fabrication Line"] = 0, ["Extraction Rig"] = 19, ["Volatiles Skimmer"] = 3 };
+        var expected = new Dictionary<string, int> { ["Refinery"] = 19, ["Munitions Line"] = 10, ["Algae Vats"] = 1,
+            ["Fabrication Line"] = 21, ["Extraction Rig"] = 20, ["Volatiles Skimmer"] = 3 };
         foreach (var design in _cache.GetAll<GearData>().Where(StationKinds.IsRecipeFacility))
         {
             var key = _cache.RefOf(design).Key;
             var rule = _cache.GetAll<RecipeData>()
                 .Where(recipe => recipe.Facility.IsSet() && recipe.Facility.Key.Equals(key))
-                .Where(recipe => _cache.Get(recipe.Output) is SimpleCommodityData)
+                .Where(recipe =>
+                {
+                    var output = _cache.Get(recipe.Output);
+                    return output is SimpleCommodityData
+                        || (output is CraftedItemData && !(output is HullData hull && (hull.HullType == HullType.Station || hull.HullType == HullType.Turret)));
+                })
                 .OrderBy(recipe => RecipeData.KeyOf(recipe.Output.Key).Value, StringComparer.Ordinal)
                 .ToArray();
             Assert.Equal(rule, Production.RunList(_cache, key));
@@ -333,7 +338,7 @@ public sealed class FacilityProductionTests : IDisposable
             Assert.Null(world.Unit.Run);
         }
         Assert.All(new[] { "Extraction Rig", "Volatiles Skimmer" }, name => Assert.Empty(Tooling.RunList(Build(name).Station, Build(name).Unit)));
-        var fabrication = Build("Fabrication Line");
+        var fabrication = Build("Fabrication Line", tooled: "");
         Step(fabrication, 2);
         Assert.Equal(Stall.Unrunnable, fabrication.Facility.Stall);
         Assert.Null(fabrication.Unit.Run);
@@ -760,12 +765,12 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(RecipeData.KeyOf(new CultRecordKey("commodity:copper")), run.Recipe.Key);
     }
 
-    // A running cycle whose recipe the catalog changed under it is dropped, whatever the change: the recipe removed or given a compound
-    // output (a graded output needs a lot). The facility's list is rebuilt and it moves on. A recipe made raw is not among them: a raw recipe
+    // A running cycle whose recipe the catalog changed under it is dropped, whatever the change: the recipe removed or given a non-runnable
+    // Station HullData output. The facility's list is rebuilt and it moves on. A recipe made raw is not among them: a raw recipe
     // runs (it takes from the ground), so its running cycle goes on.
     [Theory]
     [InlineData("removed")]
-    [InlineData("compound")]
+    [InlineData("station-hull")]
     public void ARunningCycleWhoseRecipeStoppedRunningIsDropped(string change)
     {
         var world = Build();
@@ -774,7 +779,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(RecipeData.KeyOf(Iron), world.Unit.Run.Recipe.Key);
         var ironKey = RecipeData.KeyOf(Iron);
         if (change == "removed") _cache.Remove(ironKey);
-        else Edit(ironKey, recipe => recipe.Output = new CultRecordRef<ItemData>(_cache.RefOf<ItemData>(_cache.GetAll<CompoundCommodityData>().First()).Key));
+        else Edit(ironKey, recipe => recipe.Output = new CultRecordRef<ItemData>(_cache.RefOf<ItemData>(_cache.GetByName<HullData>("Test Yard")).Key));
 
         Step(world, 2);
         Assert.Null(world.Unit.Run);

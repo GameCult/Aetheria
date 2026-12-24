@@ -58,8 +58,8 @@ public sealed class StationWantsTests : RegionFixture
         Assert.True(checkedRecipes > 10, $"{checkedRecipes} recipes checked");
     }
 
-    // The wants of the Pirates' refinery are the draws of its run list and nothing else: Gun Forging makes a compound, so it is on the
-    // facility's RunOn list but not its run list, and what only it draws is not wanted.
+    // The wants of the Pirates' refinery are the draws of its run list and nothing else: a unit runs only the recipe it is
+    // tooled for (Tooling.RunList), so recipes outside its tooled recipe are skipped and what only they draw is not wanted.
     [Fact]
     public void AFacilityThatRunsNothingWantsNothing()
     {
