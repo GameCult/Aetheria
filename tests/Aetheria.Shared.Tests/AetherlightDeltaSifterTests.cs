@@ -238,6 +238,12 @@ public sealed class AetherlightDeltaSifterTests
             Assert.Contains(
                 sifter.GetObservableThreads(wA.Bridge.Observer, wA.Employer, Confidence.Believed),
                 a => a.ThreadId == arcA.ThreadId);
+
+            // Once SubjectSource(leaker) pressure is resolved and victim lacks Told(leaker)/Claimed(leaker) provenance,
+            // victim no longer observes BlownCover (closing SiftRole.Leaker leak), while employer still observes it.
+            wA.Bridge.Submit(rev++, NarrativeCommand.ResolvePressure(PressureSource.Subject(wA.Leaker), wA.Victim));
+            Assert.False(arcA.IsObservableBy(wA.Bridge.Observer, wA.Victim, Confidence.Doubted));
+            Assert.True(arcA.IsObservableBy(wA.Bridge.Observer, wA.Employer, Confidence.Believed));
         }
 
         // Lane B: Player-vs-NPC (AcquireKnowledge on Claimed(leaker) + ReputationKey(victim) fact).
@@ -713,20 +719,31 @@ public sealed class AetherlightDeltaSifterTests
         Assert.Equal(0UL, sifter.Projection.GetTotalPressure(target));
         Assert.Equal(partialsWithSqueeze - 1, sifter.Diagnostics.LivePartials);
 
-        // 3. ResolvePressure kills partial so subsequent shift does NOT fire.
+        // 3. ResolvePressure kills partial so subsequent shift does NOT fire even if another pressure source >= threshold remains!
+        var secondAggKey = new ImportKey("aetheria.npc", "sq-aggressor-2");
+        // Use bystander as second SubjectSource pressure source alongside aggressor.
         bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(aggressor), target, 2));
+        bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(bystander), target, 2));
         sifter.Drain(bridge);
         Assert.Equal(partialsWithSqueeze, sifter.Diagnostics.LivePartials);
         bridge.Submit(rev++, NarrativeCommand.ResolvePressure(PressureSource.Subject(aggressor), target));
         sifter.Drain(bridge);
         Assert.Equal(partialsWithSqueeze - 1, sifter.Diagnostics.LivePartials);
+        Assert.Equal(2UL, sifter.Projection.GetTotalPressure(target)); // bystander pressure still >= threshold!
+        // Subsequent Stage 3 shift MUST NOT bypass the removed partial!
+        bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(depRoute, open: false));
+        sifter.Drain(bridge);
+        Assert.DoesNotContain(sifter.GetRankedThreads(), t => t.PatternId == StarterPatternIds.PredatorySqueezeEscalation);
 
-        // 4. Re-apply sustained pressure >= threshold + shift -> emits Squeeze with Aggressor, Target, Installation.
+        // Re-open route, re-arm via AdvancePressure, then close route -> emits Squeeze with Stage 2 SupportingRevisions preserved.
+        bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(depRoute, open: true));
+        ulong armCommitRevision = rev + 1;
         bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(aggressor), target, 2));
         bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(depRoute, open: false));
         sifter.Drain(bridge);
 
         DetectedArc squeeze = Assert.Single(sifter.GetRankedThreads(), t => t.PatternId == StarterPatternIds.PredatorySqueezeEscalation);
+        Assert.Contains(armCommitRevision, squeeze.SupportingRevisions);
         Assert.Equal(target, squeeze.Bindings.GetSubject(SiftRole.Target));
         Assert.Equal(station, squeeze.Bindings.GetEntity(SiftRole.Installation));
         Assert.Equal(aggressor, squeeze.Bindings.GetSubject(SiftRole.Aggressor));
@@ -907,6 +924,20 @@ public sealed class AetherlightDeltaSifterTests
         sifter.Drain(bridge);
         Assert.Equal(2L, sifter.Diagnostics.CompletedTotal);
         Assert.Equal(other, Assert.Single(sifter.GetRankedThreads()).Bindings.GetSubject(SiftRole.Subject));
+
+        // ReputationStreakThreshold > 3: waits for 4 facts, caps Specificity & ObservableRequirements to 3 bound roles.
+        var sifterThresh4 = new AetherlightDeltaSifter(
+            StarterPatterns.CreateAll(),
+            new SifterOptions(reputationStreakThreshold: 4));
+        sifterThresh4.Drain(bridge);
+        DetectedArc streak4 = Assert.Single(
+            sifterThresh4.GetRankedThreads(),
+            a => a.Bindings.GetSubject(SiftRole.Subject) == pilot);
+        Assert.Equal(3, streak4.Specificity);
+        Assert.Equal(3, streak4.ObservableRequirements.Count);
+        Assert.True(streak4.Bindings.TryGetEntity(SiftRole.EvidenceFact1, out _));
+        Assert.True(streak4.Bindings.TryGetEntity(SiftRole.EvidenceFact2, out _));
+        Assert.True(streak4.Bindings.TryGetEntity(SiftRole.EvidenceFact3, out _));
     }
 
     [Fact]
@@ -1207,8 +1238,16 @@ public sealed class AetherlightDeltaSifterTests
             new Regex(@"\b(UnityEngine|unsafe|float|double|Random|Regex|DateTime|DateTimeOffset|Stopwatch|TickCount|NewGuid|IsPlayer|isPlayer|PlayerId)\b"),
             new Regex(@"\.GetHashCode\(|\.Statement\b|\.Label\b"),
             new Regex(@"\brecord\s+[A-Z]|\binit\s*;"),
-            new Regex(@"AetherlightSystemBridge\s+_|\\.Submit\(|\\.Export\("),
+            new Regex(@"AetherlightSystemBridge\s+_|\.Submit\(|\.Export\("),
         };
+
+        // Positive sanity checks proving every forbidden regex rule catches real violations.
+        Assert.Matches(forbiddenRules[0], "float x = 1;");
+        Assert.Matches(forbiddenRules[1], "x.GetHashCode(); x.Statement;");
+        Assert.Matches(forbiddenRules[2], "public record Foo(); int X { get; init; }");
+        Assert.Matches(forbiddenRules[3], "bridge.Submit(0, cmd);");
+        Assert.Matches(forbiddenRules[3], "bridge.Export();");
+        Assert.Matches(forbiddenRules[3], "private readonly AetherlightSystemBridge _bridge;");
 
         foreach (string file in files)
         {
@@ -1481,6 +1520,236 @@ public sealed class AetherlightDeltaSifterTests
             Assert.Equal(e.SupportingRevisions, a.SupportingRevisions);
             Assert.Equal(e.Bindings, a.Bindings);
             Assert.Equal(e.ObservableRequirements.Count, a.ObservableRequirements.Count);
+            for (int k = 0; k < e.ObservableRequirements.Count; k++)
+            {
+                Assert.Equal(e.ObservableRequirements[k], a.ObservableRequirements[k]);
+            }
+        }
+    }
+
+    [Fact]
+    public void NoCartesianRecordLinking_UnrelatedPatchOpsNeverImplicateBystanders()
+    {
+        var stationKey = new ImportKey("aetheria.installation", "cart-station");
+        var instKey = new ImportKey("aetheria.inst", "cart-inst");
+        var aliceKey = new ImportKey("aetheria.npc", "cart-alice");
+        var bobKey = new ImportKey("aetheria.npc", "cart-bob");
+        var carolKey = new ImportKey("aetheria.npc", "cart-carol");
+        var daveKey = new ImportKey("aetheria.npc", "cart-dave");
+
+        var genesis = new GenesisRequest(
+            new PrincipalId("owner@example.test"),
+            "NoCartesian World",
+            declarations: new[]
+            {
+                GenesisDeclaration.Place(new DraftHandle("station"), "Station", key: PlaceKey.Installation("cart-station")),
+                GenesisDeclaration.Place(new DraftHandle("depot"), "Depot"),
+                GenesisDeclaration.Route(
+                    new DraftHandle("cart_route"),
+                    "Cart Route",
+                    Ref<EntityId>.Draft(new DraftHandle("station")),
+                    Ref<EntityId>.Draft(new DraftHandle("depot")),
+                    AccessKind.Public,
+                    1),
+                GenesisDeclaration.Subject(new DraftHandle("inst"), "Guild", SubjectKind.Institution, importKey: instKey),
+                GenesisDeclaration.Subject(new DraftHandle("alice"), "Alice", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: aliceKey),
+                GenesisDeclaration.Subject(new DraftHandle("bob"), "Bob", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: bobKey),
+                GenesisDeclaration.Subject(new DraftHandle("carol"), "Carol", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: carolKey),
+                GenesisDeclaration.Subject(new DraftHandle("dave"), "Dave", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: daveKey),
+                GenesisDeclaration.Fact(
+                    new DraftHandle("alice_rec"),
+                    "Alice Record",
+                    new Statement("Alice shipment manifest."),
+                    GenesisFactStanding.Claimed(Ref<SubjectId>.Draft(new DraftHandle("alice"))),
+                    FactKey.EconomyRecord("alice-rec-01")),
+            },
+            operations: new[]
+            {
+                GenesisOp.OpenOffice(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("magistrate"),
+                    new[] { new AuthorityKindName("magistrate_auth") }),
+                GenesisOp.InstallIncumbent(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("magistrate"),
+                    Ref<SubjectId>.Draft(new DraftHandle("dave"))),
+                GenesisOp.Bind(
+                    Ref<SubjectId>.Draft(new DraftHandle("bob")),
+                    GenesisDependencyTarget.Route(Ref<EdgeId>.Draft(new DraftHandle("cart_route")))),
+                GenesisOp.GrantAuthority(
+                    Ref<SubjectId>.Draft(new DraftHandle("bob")),
+                    new AuthorityKindName("dock_ops"),
+                    GenesisAuthorityTarget.PlaceSubtree(Ref<EntityId>.Draft(new DraftHandle("station")))),
+                GenesisOp.CreateCommitment(
+                    Ref<SubjectId>.Draft(new DraftHandle("carol")),
+                    Ref<SubjectId>.Draft(new DraftHandle("dave")),
+                    CommitmentKind.Obligation,
+                    new FictionalMinutes(100),
+                    null,
+                    Array.Empty<GenesisPreconditionRef>(),
+                    new Statement("Unrelated obligation.")),
+            });
+
+        using AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _);
+        SubjectId alice = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(aliceKey).Found).Id;
+        EntityId aliceRec = Assert.IsType<ImportKeyTarget.FactTarget>(bridge.LookupImportKey(new ImportKey("aetheria.record", "alice-rec-01")).Found).Id;
+
+        bridge.Submit(0, NarrativeCommand.AcquireKnowledge(alice, aliceRec, AuthoredSource.Witnessed, Confidence.Believed));
+
+        var sifter = new AetherlightDeltaSifter(StarterPatterns.CreateAll());
+        sifter.Drain(bridge);
+
+        Assert.True(sifter.Projection.TryGetLinkedSubjects(aliceRec, out IReadOnlyCollection<SubjectId> linked));
+        Assert.Single(linked);
+        Assert.Contains(alice, linked);
+        Assert.Empty(sifter.GetRankedThreads());
+    }
+
+    [Fact]
+    public void PartialPoolEvictionAndExpiration_BlocksSubsequentCompletionForSqueezeAndFavorCalled()
+    {
+        var stationKey = new ImportKey("aetheria.installation", "pool-station");
+        var instKey = new ImportKey("aetheria.inst", "pool-inst");
+        var targetKey = new ImportKey("aetheria.npc", "pool-target");
+        var creditorKey = new ImportKey("aetheria.npc", "pool-creditor");
+
+        var genesis = new GenesisRequest(
+            new PrincipalId("owner@example.test"),
+            "Pool Gate World",
+            declarations: new[]
+            {
+                GenesisDeclaration.Place(new DraftHandle("station"), "Station", key: PlaceKey.Installation("pool-station")),
+                GenesisDeclaration.Resource(new DraftHandle("ore"), "Ore"),
+                GenesisDeclaration.Subject(new DraftHandle("inst"), "Guild", SubjectKind.Institution, importKey: instKey),
+                GenesisDeclaration.Subject(new DraftHandle("target"), "Target", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: targetKey),
+                GenesisDeclaration.Subject(new DraftHandle("creditor"), "Creditor", SubjectKind.Person, position: Ref<EntityId>.Draft(new DraftHandle("station")), importKey: creditorKey),
+            },
+            operations: new[]
+            {
+                GenesisOp.OpenOffice(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("clerk"),
+                    new[] { new AuthorityKindName("clerk_auth") }),
+                GenesisOp.OpenOffice(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("auditor"),
+                    new[] { new AuthorityKindName("auditor_auth") }),
+                GenesisOp.InstallIncumbent(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("clerk"),
+                    Ref<SubjectId>.Draft(new DraftHandle("target"))),
+                GenesisOp.InstallIncumbent(
+                    Ref<SubjectId>.Draft(new DraftHandle("inst")),
+                    new OfficeName("auditor"),
+                    Ref<SubjectId>.Draft(new DraftHandle("creditor"))),
+                GenesisOp.Admit(
+                    Ref<SubjectId>.Draft(new DraftHandle("target")),
+                    Ref<EntityId>.Draft(new DraftHandle("ore")),
+                    5,
+                    "ev:ore:pool"),
+            },
+            evidence: new[] { "ev:ore:pool" });
+
+        // Case 1: MaxIdleCommits=2 expires both FavorCalled (on creditor) and Squeeze (on target) -> subsequent VacateOffice/GrantAuthority must NOT emit.
+        using (AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _))
+        {
+            EntityId station = Assert.IsType<ImportKeyTarget.PlaceTarget>(bridge.LookupImportKey(stationKey).Found).Id;
+            SubjectId inst = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(instKey).Found).Id;
+            SubjectId target = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(targetKey).Found).Id;
+            SubjectId creditor = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(creditorKey).Found).Id;
+
+            var sifter = new AetherlightDeltaSifter(
+                StarterPatterns.CreateAll(),
+                new SifterOptions(maxPoolSize: 8, maxIdleCommits: 2));
+
+            ulong rev = 0;
+            bridge.Submit(
+                rev++,
+                NarrativeCommand.CreateCommitment(
+                    creditor,
+                    target,
+                    CommitmentKind.Obligation,
+                    new FictionalMinutes(500),
+                    null,
+                    Array.Empty<BoundPrecondition>(),
+                    new Statement("Loan.")));
+            bridge.Submit(
+                rev++,
+                NarrativeCommand.DeclareFactsBatch(new[]
+                {
+                    new FactBatchItem(
+                        "Rec",
+                        new Statement("Target debt."),
+                        FactBatchStanding.Claimed(target),
+                        Confidence.Certain,
+                        key: FactKey.EconomyRecord("pool-rec"),
+                        deliverTo: new[] { target }),
+                }));
+            bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(creditor), target, 2));
+            sifter.Drain(bridge);
+            Assert.Equal(2, sifter.Diagnostics.LivePartials);
+
+            // Advance 3 idle commits (exceeding MaxIdleCommits=2) -> all partials expire!
+            bridge.Submit(rev++, NarrativeCommand.AdvanceTime(1));
+            bridge.Submit(rev++, NarrativeCommand.AdvanceTime(1));
+            bridge.Submit(rev++, NarrativeCommand.AdvanceTime(1));
+            sifter.Drain(bridge);
+            Assert.Equal(0, sifter.Diagnostics.LivePartials);
+            Assert.Equal(2L, sifter.Diagnostics.ExpiredPartials);
+
+            // Subsequent Stage 2/3 triggers must NOT bypass expired partials.
+            bridge.Submit(rev++, NarrativeCommand.VacateOffice(inst, new OfficeName("auditor")));
+            bridge.Submit(rev++, NarrativeCommand.GrantAuthority(creditor, new AuthorityKindName("dock_fee"), AuthorityTarget.PlaceSubtree(station)));
+            sifter.Drain(bridge);
+            Assert.Equal(0L, sifter.Diagnostics.CompletedTotal);
+        }
+
+        // Case 2: MaxPoolSize=1 evicts FavorCalled partial when Squeeze partial enters -> VacateOffice must NOT emit FavorCalled.
+        using (AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _))
+        {
+            EntityId station = Assert.IsType<ImportKeyTarget.PlaceTarget>(bridge.LookupImportKey(stationKey).Found).Id;
+            SubjectId inst = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(instKey).Found).Id;
+            SubjectId target = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(targetKey).Found).Id;
+            SubjectId creditor = Assert.IsType<ImportKeyTarget.SubjectTarget>(bridge.LookupImportKey(creditorKey).Found).Id;
+
+            var sifter = new AetherlightDeltaSifter(
+                StarterPatterns.CreateAll(),
+                new SifterOptions(maxPoolSize: 1, maxIdleCommits: 50));
+
+            ulong rev = 0;
+            bridge.Submit(
+                rev++,
+                NarrativeCommand.CreateCommitment(
+                    creditor,
+                    target,
+                    CommitmentKind.Obligation,
+                    new FictionalMinutes(500),
+                    null,
+                    Array.Empty<BoundPrecondition>(),
+                    new Statement("Loan.")));
+            sifter.Drain(bridge);
+            Assert.Equal(1, sifter.Diagnostics.LivePartials);
+
+            bridge.Submit(
+                rev++,
+                NarrativeCommand.DeclareFactsBatch(new[]
+                {
+                    new FactBatchItem(
+                        "Rec2",
+                        new Statement("Target debt 2."),
+                        FactBatchStanding.Claimed(target),
+                        Confidence.Certain,
+                        key: FactKey.EconomyRecord("pool-rec-2"),
+                        deliverTo: new[] { target }),
+                }));
+            bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(creditor), target, 2));
+            sifter.Drain(bridge);
+            Assert.Equal(1, sifter.Diagnostics.LivePartials);
+            Assert.Equal(1L, sifter.Diagnostics.EvictedPartials);
+
+            bridge.Submit(rev++, NarrativeCommand.VacateOffice(inst, new OfficeName("auditor")));
+            sifter.Drain(bridge);
+            Assert.DoesNotContain(sifter.GetRankedThreads(), t => t.PatternId == StarterPatternIds.FavorCalledOrEvaporating);
         }
     }
 
