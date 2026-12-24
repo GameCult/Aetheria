@@ -1236,7 +1236,9 @@ public sealed class AetherlightDeltaSifterTests
         var forbiddenRules = new[]
         {
             new Regex(@"\b(UnityEngine|unsafe|float|double|Random|Regex|DateTime|DateTimeOffset|Stopwatch|TickCount|NewGuid|IsPlayer|isPlayer|PlayerId)\b"),
-            new Regex(@"\.GetHashCode\(|\.Statement\b|\.Label\b"),
+            // Cut S5: FactEntry.Label (from ResolvedFact.Label) is allowed for deterministic kind tags (e.g. "econ-Shortage");
+            // .Statement prose and .GetHashCode() remain strictly forbidden in Sifter/*.cs.
+            new Regex(@"\.GetHashCode\(|\.Statement\b"),
             new Regex(@"\brecord\s+[A-Z]|\binit\s*;"),
             new Regex(@"AetherlightSystemBridge\s+_|\.Submit\(|\.Export\("),
         };

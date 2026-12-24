@@ -563,6 +563,7 @@ namespace Aetheria.Aetherlight.Sifter
     public abstract class ParsedFactKey
     {
         public const int MaxReputationEventRefBytes = 159;
+        public const int MaxScandalShortRefBytes = 149;
 
         private ParsedFactKey() { }
 
@@ -667,6 +668,48 @@ namespace Aetheria.Aetherlight.Sifter
 
             parsed = None;
             return false;
+        }
+
+        public static bool TryParseAboutSubject(string recordId, out SubjectId subject)
+        {
+            const string Prefix = "scandal:";
+            const string Marker = ":about:";
+            const int GuidLength = 36;
+
+            if (string.IsNullOrEmpty(recordId)
+                || !recordId.StartsWith(Prefix, StringComparison.Ordinal)
+                || Encoding.UTF8.GetByteCount(recordId) > 200)
+            {
+                subject = default;
+                return false;
+            }
+
+            int markerIndex = recordId.Length - Marker.Length - GuidLength;
+            if (markerIndex <= Prefix.Length
+                || string.CompareOrdinal(recordId, markerIndex, Marker, 0, Marker.Length) != 0)
+            {
+                subject = default;
+                return false;
+            }
+
+            string shortRef = recordId.Substring(Prefix.Length, markerIndex - Prefix.Length);
+            int shortRefBytes = Encoding.UTF8.GetByteCount(shortRef);
+            if (shortRefBytes < 1 || shortRefBytes > MaxScandalShortRefBytes || string.IsNullOrWhiteSpace(shortRef))
+            {
+                subject = default;
+                return false;
+            }
+
+            string guidText = recordId.Substring(markerIndex + Marker.Length);
+            if (!Guid.TryParseExact(guidText, "D", out Guid guid)
+                || !string.Equals(guidText, guid.ToString("D"), StringComparison.Ordinal))
+            {
+                subject = default;
+                return false;
+            }
+
+            subject = new SubjectId(guid);
+            return true;
         }
 
         public sealed class NoneKey : ParsedFactKey
