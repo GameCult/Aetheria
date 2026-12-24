@@ -353,7 +353,14 @@ namespace Aetheria.Aetherlight.Weaver
                     bindings,
                     snap,
                     context,
-                    out string speechText) || string.IsNullOrWhiteSpace(speechText))
+                    out string speechText))
+                {
+                    action = null;
+                    return false;
+                }
+
+                speechText = speechText.Trim();
+                if (speechText.Length == 0)
                 {
                     action = null;
                     return false;
@@ -497,6 +504,9 @@ namespace Aetheria.Aetherlight.Weaver
                             action: primaryAction);
                     }
                 }
+
+                // Fail closed: never drop a bound CommitmentKey and emit CommitmentKey=null.
+                return null;
             }
 
             if (primaryAction != null)
