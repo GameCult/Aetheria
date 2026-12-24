@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -278,6 +280,102 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             JsonElement lz = ExtractSingleLivingZoneState(dDoc);
             Assert.Equal("narrative_deliver_hails:unavailable", lz.GetProperty("last_action_result").GetString());
         }
+
+        using (JsonDocument hDoc = RunSessionCommand(host, session, step++, CustomOpCmd(new { op = "narrative_hail", text = "hello in null mode" })))
+        {
+            JsonElement lz = ExtractSingleLivingZoneState(hDoc);
+            Assert.Equal("narrative_hail:pending_tick", lz.GetProperty("last_action_result").GetString());
+            Assert.Equal(JsonValueKind.Null, lz.GetProperty("narrative").ValueKind);
+        }
+
+        VerifyNullModeZeroAetherlightDllLoad();
+    }
+
+    private sealed class FfiGuardLoadContext : AssemblyLoadContext
+    {
+        private readonly string _baseDir;
+        public int AetherlightLoadRequests { get; private set; }
+
+        public FfiGuardLoadContext(string baseDir) : base(isCollectible: true)
+        {
+            _baseDir = baseDir;
+        }
+
+        protected override Assembly Load(AssemblyName assemblyName)
+        {
+            string candidate = Path.Combine(_baseDir, assemblyName.Name + ".dll");
+            return File.Exists(candidate) ? LoadFromAssemblyPath(candidate) : null;
+        }
+
+        protected override IntPtr LoadUnmanagedDll(string unmanagedDllName)
+        {
+            if (unmanagedDllName.Contains("aetherlight", StringComparison.OrdinalIgnoreCase))
+            {
+                AetherlightLoadRequests++;
+                throw new InvalidOperationException($"Unexpected native DLL load in FFI-free null mode: {unmanagedDllName}");
+            }
+
+            return IntPtr.Zero;
+        }
+    }
+
+    private static void VerifyNullModeZeroAetherlightDllLoad()
+    {
+        string repoRoot = TestCatalog.FindRepoRoot();
+        var alc = new FfiGuardLoadContext(AppContext.BaseDirectory);
+        try
+        {
+            Assembly aetherDbAsm = alc.LoadFromAssemblyName(new AssemblyName("AetherDb"));
+            Type assetsType = aetherDbAsm.GetType("AetheriaArenaAssets", throwOnError: true);
+            Type hostType = aetherDbAsm.GetType("AetheriaLivingZoneHamrHost", throwOnError: true);
+            Type devOpType = alc.LoadFromAssemblyName(new AssemblyName("GameCult.Hamr"))
+                .GetType("GameCult.Hamr.HamrDevOp", throwOnError: true);
+
+            object isolatedAssets = assetsType.GetMethod("Load", BindingFlags.Public | BindingFlags.Static)
+                .Invoke(null, new object[] { repoRoot });
+            try
+            {
+                ConstructorInfo hostCtor = hostType.GetConstructors()
+                    .Single(c => c.GetParameters().Length >= 2);
+                object[] args = hostCtor.GetParameters()
+                    .Select((p, idx) => idx == 0 ? isolatedAssets : idx == 1 ? (object)42 : p.DefaultValue)
+                    .ToArray();
+                object isolatedHost = hostCtor.Invoke(args);
+                try
+                {
+                    MethodInfo syncPause = hostType.GetMethod("SyncPauseState");
+                    MethodInfo applyDevOp = hostType.GetMethod("ApplyDevOp");
+                    MethodInfo drainEvents = hostType.GetMethod("DrainEvents");
+
+                    syncPause.Invoke(isolatedHost, new object[] { true });
+
+                    object op = Activator.CreateInstance(devOpType);
+                    devOpType.GetProperty("CustomOp").SetValue(op, "{\"op\":\"narrative_hail\",\"text\":\"isolated null hail\"}");
+                    applyDevOp.Invoke(isolatedHost, new[] { op });
+
+                    var events = new List<string>();
+                    drainEvents.Invoke(isolatedHost, new object[] { events });
+                    string lzRaw = events.Single(e => e.StartsWith("living_zone_state:", StringComparison.Ordinal))
+                        .Substring("living_zone_state:".Length);
+                    using JsonDocument doc = JsonDocument.Parse(lzRaw);
+                    Assert.Equal("narrative_hail:pending_tick", doc.RootElement.GetProperty("last_action_result").GetString());
+                    Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("narrative").ValueKind);
+                    Assert.Equal(0, alc.AetherlightLoadRequests);
+                }
+                finally
+                {
+                    ((IDisposable)isolatedHost).Dispose();
+                }
+            }
+            finally
+            {
+                ((IDisposable)isolatedAssets).Dispose();
+            }
+        }
+        finally
+        {
+            alc.Unload();
+        }
     }
 
     [Fact]
@@ -316,6 +414,43 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
 
         WovenContractOffer vexOffer = Assert.Single(vexBinding.QueryContracts());
         Assert.Throws<ArgumentException>(() => playerBinding.ExecuteAction(vexOffer.Action, playerBinding.HeadRevision));
+
+        // Forged/unoffered actions with matching Observer == playerId must be rejected without advancing HeadRevision.
+        ObserverSnapshot playerSnap = narrativeHost.Observer.GetKnowledge(playerId);
+        var speakAff = playerSnap.Affordances.First(a => a.Kind.Value == "speak");
+        var acceptAff = playerSnap.Affordances.First(a => a.Kind.Value == "accept_contract");
+        ulong revBeforeForged = narrativeHost.HeadRevision;
+
+        var forgedSpeak = new ProposedWeaverAction(
+            observer: playerId,
+            actionId: "forged_unoffered_speak",
+            label: "Forged Speak",
+            affordanceId: speakAff.Id,
+            affordanceKind: speakAff.Kind,
+            bindings: Array.Empty<RoleBinding>(),
+            proposedEffects: Array.Empty<ProposedEffect>(),
+            requiresOrderPayload: false,
+            commitment: null,
+            speech: new Statement("Unoffered forged speech through binding."),
+            renderPath: speakAff.RenderPath);
+
+        var forgedOrder = new ProposedWeaverAction(
+            observer: playerId,
+            actionId: "forged_unoffered_order",
+            label: "Forged Order",
+            affordanceId: acceptAff.Id,
+            affordanceKind: acceptAff.Kind,
+            bindings: Array.Empty<RoleBinding>(),
+            proposedEffects: Array.Empty<ProposedEffect>(),
+            requiresOrderPayload: true,
+            commitment: null,
+            speech: null,
+            renderPath: acceptAff.RenderPath);
+
+        Assert.Throws<InvalidOperationException>(() => playerBinding.ExecuteAction(forgedSpeak, revBeforeForged));
+        Assert.Throws<InvalidOperationException>(() =>
+            playerBinding.ExecuteAction(forgedOrder, revBeforeForged, Encoding.UTF8.GetBytes("spoofed-order")));
+        Assert.Equal(revBeforeForged, narrativeHost.HeadRevision);
     }
 
     [Fact]
@@ -519,21 +654,34 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             pilots: new[]
             {
                 new RunPilotSeed("player", "Kael", run.ZheFaction, zoneIndex: run.ZheZoneIndex),
-                new RunPilotSeed("broker", "Broker", run.AeroFaction, zoneIndex: run.ZheZoneIndex),
+                new RunPilotSeed("vex", "Vex", run.AeroFaction, (run.ZheZoneIndex + 1) % run.Galaxy.Zones.Length),
+                new RunPilotSeed("broker", "Broker", run.AeroFaction, (run.ZheZoneIndex + 1) % run.Galaxy.Zones.Length),
             },
             storylets: new StoryletCatalog(customDefs));
 
         SubjectId playerId = narrativeHost.LookupPilot("player");
+        SubjectId vexId = narrativeHost.LookupPilot("vex");
         SubjectId brokerId = narrativeHost.LookupPilot("broker");
 
-        // Create TWO distinct commitments for player -> two ContractBoard threads both offering "respond_to_favor".
+        // Create TWO distinct commitments for player -> two ContractBoard threads both offering "respond_to_favor",
+        // plus one private commitment between vex and broker that player must never be able to act on.
         narrativeHost.SubmitPlay(NarrativeCommand.CreateCommitment(
             playerId, brokerId, CommitmentKind.Obligation, new FictionalMinutes(5),
             null, Array.Empty<BoundPrecondition>(), new Statement("First marker.")));
         narrativeHost.SubmitPlay(NarrativeCommand.CreateCommitment(
             playerId, brokerId, CommitmentKind.Obligation, new FictionalMinutes(6),
             null, Array.Empty<BoundPrecondition>(), new Statement("Second marker.")));
+        narrativeHost.SubmitPlay(NarrativeCommand.CreateCommitment(
+            vexId, brokerId, CommitmentKind.Obligation, new FictionalMinutes(5),
+            null, Array.Empty<BoundPrecondition>(), new Statement("Vex-Broker private marker.")));
         narrativeHost.AdvanceTime(15u);
+
+        string[] playerThreadIds = narrativeHost.WeaveFor(playerId, DeliverySurface.ContractBoard)
+            .Select(b => b.CausalReceipt.ThreadId.ToString())
+            .ToArray();
+        string vexPrivateThread = narrativeHost.WeaveFor(vexId, DeliverySurface.ContractBoard)
+            .First(b => !playerThreadIds.Contains(b.CausalReceipt.ThreadId.ToString(), StringComparer.Ordinal))
+            .CausalReceipt.ThreadId.ToString();
 
         // Trigger DiscretionOrCapabilityStreak (3 reputation facts) so custom_order_board (RequiresOrderPayload=true) also fires.
         for (int i = 1; i <= 3; i++)
@@ -585,7 +733,7 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             Assert.Equal("narrative_act:not_found", lzState.GetProperty("last_action_result").GetString());
         }
 
-        // Reject order_payload_base64 on non-order action (respond_to_favor has RequiresOrderPayload == false).
+        // Reject order_payload_base64 on non-order action (including empty and whitespace strings).
         using (JsonDocument extraPayloadDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
         {
             op = "narrative_act",
@@ -597,6 +745,71 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
         {
             lzState = ExtractSingleLivingZoneState(extraPayloadDoc);
             Assert.Equal("narrative_act:invalid_order_payload", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        using (JsonDocument emptyOnNonOrderDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            thread_id = secondFavorThread,
+            action_id = "respond_to_favor",
+            expected_revision = narrativeHost.HeadRevision,
+            order_payload_base64 = "",
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(emptyOnNonOrderDoc);
+            Assert.Equal("narrative_act:invalid_order_payload", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        using (JsonDocument wsOnNonOrderDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            thread_id = secondFavorThread,
+            action_id = "respond_to_favor",
+            expected_revision = narrativeHost.HeadRevision,
+            order_payload_base64 = "   ",
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(wsOnNonOrderDoc);
+            Assert.Equal("narrative_act:invalid_order_payload", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        // Reject private 3rd-party cross-actor thread_id, cross-surface action_id, and invalid expected_revision JSON types.
+        using (JsonDocument crossActorDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            thread_id = vexPrivateThread,
+            action_id = "respond_to_favor",
+            expected_revision = narrativeHost.HeadRevision,
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(crossActorDoc);
+            Assert.Equal("narrative_act:not_found", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        using (JsonDocument crossSurfaceDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            surface = "zone_radio",
+            thread_id = secondFavorThread,
+            action_id = "respond_to_favor",
+            expected_revision = narrativeHost.HeadRevision,
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(crossSurfaceDoc);
+            Assert.Equal("narrative_act:not_found", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        foreach (object badRev in new object[] { -1, 1.5, "1" })
+        {
+            using JsonDocument badRevDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+            {
+                op = "narrative_act",
+                thread_id = secondFavorThread,
+                action_id = "respond_to_favor",
+                expected_revision = badRev,
+            }));
+            lzState = ExtractSingleLivingZoneState(badRevDoc);
+            Assert.Equal("narrative_act:missing_expected_revision", lzState.GetProperty("last_action_result").GetString());
         }
 
         // Disambiguate and execute the second favor thread cleanly.
@@ -638,6 +851,32 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
         {
             lzState = ExtractSingleLivingZoneState(badB64Doc);
             Assert.Equal("narrative_act:invalid_order_payload", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        using (JsonDocument wsOrderDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            thread_id = orderThread,
+            action_id = "accept_contract",
+            expected_revision = narrativeHost.HeadRevision,
+            order_payload_base64 = "   ",
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(wsOrderDoc);
+            Assert.Equal("narrative_act:invalid_order_payload", lzState.GetProperty("last_action_result").GetString());
+        }
+
+        using (JsonDocument oversizedOrderDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
+        {
+            op = "narrative_act",
+            thread_id = orderThread,
+            action_id = "accept_contract",
+            expected_revision = narrativeHost.HeadRevision,
+            order_payload_base64 = Convert.ToBase64String(new byte[5000]),
+        })))
+        {
+            lzState = ExtractSingleLivingZoneState(oversizedOrderDoc);
+            Assert.Equal("narrative_act:rejected:action_rejected", lzState.GetProperty("last_action_result").GetString());
         }
 
         ulong revBeforeOrder = narrativeHost.HeadRevision;
@@ -824,6 +1063,169 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             Assert.Equal("narrative_deliver_hails:ok:count=0", lz2.GetProperty("last_action_result").GetString());
         }
         Assert.Empty(reloadedHauler.Messages);
+    }
+
+    [Fact]
+    public void DockedResetAndDispose_EvictAllBoundShipsAndPreserveCallerNarrativeHost()
+    {
+        using var run = new NarrativeRunFixture(_assets);
+        using var narrativeHost = AetherlightRunHost.CreateForRun(
+            run.Cache,
+            run.Galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("player", "Kael", run.ZheFaction, zoneIndex: run.ZheZoneIndex),
+                new RunPilotSeed("vex", "Vex", run.AeroFaction, zoneIndex: run.ZheZoneIndex),
+            });
+
+        SubjectId playerId = narrativeHost.LookupPilot("player");
+        SubjectId vexId = narrativeHost.LookupPilot("vex");
+        Ship boundHauler = null;
+        int binderCalls = 0;
+
+        var hamrHost = new AetheriaLivingZoneHamrHost(
+            _assets,
+            seed: 42,
+            narrativeHost: narrativeHost,
+            playerNarrativeSubject: playerId,
+            narrativeBinder: (nh, world) =>
+            {
+                binderCalls++;
+                boundHauler = world.Zone.Entities.OfType<Ship>()
+                    .First(s => !ReferenceEquals(s, world.Player));
+                nh.BindEntity(boundHauler, vexId);
+            });
+
+        try
+        {
+            hamrHost.SyncPauseState(true);
+            hamrHost.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"narrative_query\",\"surface\":\"zone_radio\"}" });
+            var drainList = new List<string>();
+            hamrHost.DrainEvents(drainList);
+
+            List<OrbitalEntity> stations = hamrHost.Zone.Entities.OfType<OrbitalEntity>()
+                .Where(s => s.DockingBays.Count > 0)
+                .ToList();
+            Ship oldPlayer = hamrHost.Player;
+            Ship oldHauler = boundHauler;
+            Assert.NotNull(stations[0].TryDock(oldPlayer));
+            Assert.NotNull(stations[Math.Min(1, stations.Count - 1)].TryDock(oldHauler));
+
+            // Reset while both player and bound NPC ship are docked.
+            hamrHost.ApplyDevOp(new HamrDevOp { Reset = true });
+            Assert.Equal(2, binderCalls);
+            Assert.False(narrativeHost.TryGetBoundSubject(oldPlayer, out _));
+            Assert.False(narrativeHost.TryGetBoundSubject(oldHauler, out _));
+            Assert.True(narrativeHost.TryGetBoundSubject(hamrHost.Player, out SubjectId reboundPlayer));
+            Assert.Equal(playerId, reboundPlayer);
+            Assert.True(narrativeHost.TryGetBoundSubject(boundHauler, out SubjectId reboundHauler));
+            Assert.Equal(vexId, reboundHauler);
+
+            drainList.Clear();
+            hamrHost.DrainEvents(drainList);
+            string lzRaw = drainList.Single(e => e.StartsWith("living_zone_state:", StringComparison.Ordinal))
+                .Substring("living_zone_state:".Length);
+            using (JsonDocument doc = JsonDocument.Parse(lzRaw))
+            {
+                Assert.Equal("contract_board", doc.RootElement.GetProperty("narrative").GetProperty("last_surface").GetString());
+            }
+
+            // Dispose while player is docked again; caller-owned narrativeHost survives.
+            Ship finalPlayer = hamrHost.Player;
+            Ship finalHauler = boundHauler;
+            OrbitalEntity dockStation = hamrHost.Zone.Entities.OfType<OrbitalEntity>().First(s => s.DockingBays.Count > 0);
+            Assert.NotNull(dockStation.TryDock(finalPlayer));
+            hamrHost.Dispose();
+
+            Assert.False(narrativeHost.TryGetBoundSubject(finalPlayer, out _));
+            Assert.False(narrativeHost.TryGetBoundSubject(finalHauler, out _));
+            Assert.NotEmpty(narrativeHost.CaptureRunState().JournalBytes);
+        }
+        finally
+        {
+            hamrHost.Dispose();
+        }
+    }
+
+    [Fact]
+    public void BlownCoverDispossessionHail_DeliversWithoutFeedbackLoopsAndSurvivesReset()
+    {
+        using var run = new NarrativeRunFixture(_assets);
+        using var dir = new TempSessionDir("aeth-al7b-bc-");
+
+        using var narrativeHost = AetherlightRunHost.CreateForRun(
+            run.Cache,
+            run.Galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("player", "Kael", run.ZheFaction, zoneIndex: (run.ZheZoneIndex + 1) % run.Galaxy.Zones.Length),
+                new RunPilotSeed("victim", "Mira", run.ZheFaction, zoneIndex: run.ZheZoneIndex, office: new OfficeName("harbor_master")),
+                new RunPilotSeed("leaker", "Sable", run.AeroFaction, zoneIndex: run.ZheZoneIndex),
+            },
+            resources: new[] { "Apt 4B" });
+
+        SubjectId playerId = narrativeHost.LookupPilot("player");
+        SubjectId victimId = narrativeHost.LookupPilot("victim");
+        SubjectId leakerId = narrativeHost.LookupPilot("leaker");
+        SubjectId zheInst = narrativeHost.LookupFaction(run.Cache, run.ZheFaction);
+        EntityId apt = narrativeHost.LookupResource("Apt 4B");
+
+        narrativeHost.SubmitPlay(NarrativeCommand.BindDependency(victimId, DependencyTarget.Resource(apt)));
+        narrativeHost.DeclareClaimedReputation(
+            victimId,
+            ReputationAspect.Discretion,
+            "dis-apt-leak",
+            "Leaked Manifest",
+            new Statement("Slipped berth clearance."),
+            deliverTo: new[] { leakerId, victimId });
+        EntityId repFact = narrativeHost.Observer.GetKnowledge(leakerId).Knowledge
+            .First(k => k.Statement.Value.Contains("Slipped berth", StringComparison.Ordinal))
+            .Fact;
+        narrativeHost.SubmitPlay(NarrativeCommand.CommunicateFact(leakerId, repFact, Audience.Colocated));
+        narrativeHost.SubmitPlay(NarrativeCommand.ReleaseDependency(victimId, DependencyTarget.Resource(apt)));
+        narrativeHost.SubmitPlay(NarrativeCommand.VacateOffice(zheInst, new OfficeName("harbor_master")));
+        narrativeHost.SubmitPlay(NarrativeCommand.AdvancePressure(PressureSource.Subject(leakerId), victimId, 2u));
+
+        Assert.Contains(
+            narrativeHost.WeaveFor(victimId, DeliverySurface.InterceptHail),
+            b => b.StoryletId.Value == "bc_dispossess_hail_default");
+        Assert.Empty(narrativeHost.WeaveFor(playerId, DeliverySurface.InterceptHail));
+
+        Ship npcShip = null;
+        using var hamrHost = new AetheriaLivingZoneHamrHost(
+            _assets,
+            seed: 42,
+            narrativeHost: narrativeHost,
+            playerNarrativeSubject: playerId,
+            narrativeBinder: (nh, world) =>
+            {
+                npcShip = world.Zone.Entities.OfType<Ship>()
+                    .First(s => !ReferenceEquals(s, world.Player));
+                nh.BindEntity(npcShip, victimId);
+            });
+
+        HamrSession session = CreateHeadlessSession(hamrHost, dir.Path);
+        int pilotHailedEvents = 0;
+        using IDisposable hailSub = hamrHost.Zone.PilotHailed.Subscribe(_ => pilotHailedEvents++);
+
+        using (JsonDocument deliverDoc = RunSessionCommand(hamrHost, session, 1, CustomOpCmd(new { op = "narrative_deliver_hails" })))
+        {
+            JsonElement lz = ExtractSingleLivingZoneState(deliverDoc);
+            Assert.Equal("narrative_deliver_hails:ok:count=1", lz.GetProperty("last_action_result").GetString());
+        }
+
+        Assert.Equal(0, pilotHailedEvents);
+        Assert.Empty(hamrHost.Player.Messages);
+        Assert.Contains(npcShip.Messages.Keys, m => m.Contains("Apt 4B", StringComparison.Ordinal) && m.Contains("Slipped berth clearance.", StringComparison.Ordinal));
+
+        // Reset preserves OncePerThread on narrativeHost; subsequent delivery emits count=0.
+        hamrHost.ApplyDevOp(new HamrDevOp { Reset = true });
+        using (JsonDocument afterResetDoc = RunSessionCommand(hamrHost, session, 2, CustomOpCmd(new { op = "narrative_deliver_hails" })))
+        {
+            JsonElement lz2 = ExtractSingleLivingZoneState(afterResetDoc);
+            Assert.Equal("narrative_deliver_hails:ok:count=0", lz2.GetProperty("last_action_result").GetString());
+        }
+        Assert.Empty(npcShip.Messages);
     }
 
     [Fact]
