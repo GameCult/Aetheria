@@ -1360,12 +1360,13 @@ namespace Aetheria.Aetherlight.Sifter
                 return null;
             }
 
+            string expectedShortageTag = $"econ-Shortage:{target.Value:D}";
             foreach (EntityId factId in knownFacts)
             {
                 if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
                     || !(entry.Key is ParsedFactKey.EconomyRecordKey)
                     || !(entry.Standing is FactStandingView.CanonicalStanding)
-                    || !string.Equals(entry.Label, "econ-Shortage", StringComparison.Ordinal))
+                    || !string.Equals(entry.Label, expectedShortageTag, StringComparison.Ordinal))
                 {
                     continue;
                 }

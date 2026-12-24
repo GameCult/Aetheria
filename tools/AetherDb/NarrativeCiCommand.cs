@@ -428,6 +428,9 @@ public sealed class NarrativeSoakSeedSummary
     [JsonPropertyName("max_per_source_pressure")]
     public uint MaxPerSourcePressure { get; }
 
+    [JsonPropertyName("max_commitment_pressure")]
+    public uint MaxCommitmentPressure { get; }
+
     [JsonPropertyName("fallback_token_leaks")]
     public int FallbackTokenLeaks { get; }
 
@@ -461,6 +464,7 @@ public sealed class NarrativeSoakSeedSummary
         bool conservationOk,
         int nanCount,
         uint maxPerSourcePressure,
+        uint maxCommitmentPressure,
         int fallbackTokenLeaks,
         int bystanderLeaks,
         int peacefulScanLeverageCount,
@@ -484,6 +488,7 @@ public sealed class NarrativeSoakSeedSummary
         ConservationOk = conservationOk;
         NanCount = nanCount;
         MaxPerSourcePressure = maxPerSourcePressure;
+        MaxCommitmentPressure = maxCommitmentPressure;
         FallbackTokenLeaks = fallbackTokenLeaks;
         BystanderLeaks = bystanderLeaks;
         PeacefulScanLeverageCount = peacefulScanLeverageCount;
@@ -539,6 +544,9 @@ public sealed class NarrativeSoakReport
     [JsonPropertyName("max_per_source_pressure")]
     public uint MaxPerSourcePressure { get; }
 
+    [JsonPropertyName("max_commitment_pressure")]
+    public uint MaxCommitmentPressure { get; }
+
     [JsonPropertyName("fallback_token_leaks")]
     public int FallbackTokenLeaks { get; }
 
@@ -576,6 +584,7 @@ public sealed class NarrativeSoakReport
         bool conservationOk,
         int nanCount,
         uint maxPerSourcePressure,
+        uint maxCommitmentPressure,
         int fallbackTokenLeaks,
         int bystanderLeaks,
         int peacefulScanLeverageCount,
@@ -599,6 +608,7 @@ public sealed class NarrativeSoakReport
         ConservationOk = conservationOk;
         NanCount = nanCount;
         MaxPerSourcePressure = maxPerSourcePressure;
+        MaxCommitmentPressure = maxCommitmentPressure;
         FallbackTokenLeaks = fallbackTokenLeaks;
         BystanderLeaks = bystanderLeaks;
         PeacefulScanLeverageCount = peacefulScanLeverageCount;
@@ -1572,6 +1582,7 @@ public static class NarrativeCiCommand
         bool allConservationOk = true;
         int totalNanCount = 0;
         uint maxPressure = 0u;
+        uint maxCommitPressure = 0u;
         int totalFallbackLeaks = 0;
         int totalBystanderLeaks = 0;
         int totalPeacefulScanLeverage = 0;
@@ -1618,6 +1629,10 @@ public static class NarrativeCiCommand
                 {
                     maxPressure = seedSummary.MaxPerSourcePressure;
                 }
+                if (seedSummary.MaxCommitmentPressure > maxCommitPressure)
+                {
+                    maxCommitPressure = seedSummary.MaxCommitmentPressure;
+                }
                 totalFallbackLeaks += seedSummary.FallbackTokenLeaks;
                 totalBystanderLeaks += seedSummary.BystanderLeaks;
                 totalPeacefulScanLeverage += seedSummary.PeacefulScanLeverageCount;
@@ -1654,6 +1669,10 @@ public static class NarrativeCiCommand
         {
             failureReasons.Add($"Max per-source pressure {maxPressure} exceeded {AetherlightTickBridge.MaxStrategicSqueezePressure}.");
         }
+        if (maxCommitPressure > AetherlightTickBridge.MaxStrategicSqueezePressure)
+        {
+            failureReasons.Add($"Max commitment pressure {maxCommitPressure} exceeded {AetherlightTickBridge.MaxStrategicSqueezePressure}.");
+        }
         if (totalFallbackLeaks > 0) failureReasons.Add($"Fallback token leaks: {totalFallbackLeaks}.");
         if (totalBystanderLeaks > 0) failureReasons.Add($"Bystander leaks: {totalBystanderLeaks}.");
         if (totalPeacefulScanLeverage > 0) failureReasons.Add($"False leverage on peaceful scans: {totalPeacefulScanLeverage}.");
@@ -1675,6 +1694,7 @@ public static class NarrativeCiCommand
             allConservationOk,
             totalNanCount,
             maxPressure,
+            maxCommitPressure,
             totalFallbackLeaks,
             totalBystanderLeaks,
             totalPeacefulScanLeverage,
@@ -1700,6 +1720,7 @@ public static class NarrativeCiCommand
             preDigest.ConservationOk,
             preDigest.NanCount,
             preDigest.MaxPerSourcePressure,
+            preDigest.MaxCommitmentPressure,
             preDigest.FallbackTokenLeaks,
             preDigest.BystanderLeaks,
             preDigest.PeacefulScanLeverageCount,
@@ -1957,6 +1978,7 @@ public static class NarrativeCiCommand
             bool conservationOk = true;
             int nanCount = 0;
             uint maxPerSourcePressure = 0u;
+            uint maxCommitmentPressure = 0u;
             int fallbackTokenLeaks = 0;
             int bystanderLeaks = 0;
             int peacefulScanLeverageCount = 0;
@@ -2125,25 +2147,36 @@ public static class NarrativeCiCommand
                     }
                 }
 
-                // Check max per-source squeeze pressure in Sifter observer (Dependency/Subject squeeze sources bounded <= 4u;
-                // kernel-clock overdue CommitmentSource ticks independently under Rust AdvanceTime).
+                // Check max per-source squeeze pressure and CommitmentSource pressure explicitly in Sifter observer.
                 for (int o = 0; o < observerIds.Count; o++)
                 {
                     Al.ObserverSnapshot pSnap = activeHost.Observer.GetKnowledge(observerIds[o]);
                     for (int p = 0; p < pSnap.Pressures.Count; p++)
                     {
+                        uint mag = pSnap.Pressures[p].Magnitude.Value;
                         if (pSnap.Pressures[p].Source is Al.PressureSource.CommitmentSource)
                         {
+                            if (mag > maxCommitmentPressure)
+                            {
+                                maxCommitmentPressure = mag;
+                            }
+                            if (mag > AetherlightTickBridge.MaxStrategicSqueezePressure)
+                            {
+                                string cKey = $"commit:{observerIds[o].Value:N}:{mag}";
+                                if (loggedOver4.Add(cKey))
+                                {
+                                    failureDetails.Add($"seed-{seed} tick-{t}: commitment pressure>{AetherlightTickBridge.MaxStrategicSqueezePressure} obs={observerIds[o].Value:N} mag={mag}");
+                                }
+                            }
                             continue;
                         }
 
-                        uint mag = pSnap.Pressures[p].Magnitude.Value;
-                        if (mag > 4u)
+                        if (mag > AetherlightTickBridge.MaxStrategicSqueezePressure)
                         {
                             string pKey = $"{observerIds[o].Value:N}:{pSnap.Pressures[p].Source.GetType().Name}:{mag}";
                             if (loggedOver4.Add(pKey))
                             {
-                                failureDetails.Add($"seed-{seed} tick-{t}: pressure>4 obs={observerIds[o].Value:N} src={pSnap.Pressures[p].Source.GetType().Name} mag={mag}");
+                                failureDetails.Add($"seed-{seed} tick-{t}: pressure>{AetherlightTickBridge.MaxStrategicSqueezePressure} obs={observerIds[o].Value:N} src={pSnap.Pressures[p].Source.GetType().Name} mag={mag}");
                             }
                         }
                         if (mag > maxPerSourcePressure)
@@ -2244,6 +2277,7 @@ public static class NarrativeCiCommand
                 conservationOk,
                 nanCount,
                 maxPerSourcePressure,
+                maxCommitmentPressure,
                 fallbackTokenLeaks,
                 bystanderLeaks,
                 peacefulScanLeverageCount,
@@ -2290,16 +2324,22 @@ public static class NarrativeCiCommand
         }
     }
 
+    private static bool ContainsLeakOrPunctuationDefect(string text) =>
+        !string.IsNullOrEmpty(text) &&
+        (FallbackTokenLeakRegex.IsMatch(text) ||
+         text.Contains("..", StringComparison.Ordinal) ||
+         text.Contains(".).", StringComparison.Ordinal));
+
     internal static bool ContainsFallbackToken(Alw.WovenBeat beat)
     {
         if (beat == null) return false;
-        if (!string.IsNullOrEmpty(beat.Title) && FallbackTokenLeakRegex.IsMatch(beat.Title)) return true;
-        if (!string.IsNullOrEmpty(beat.FormattedText) && FallbackTokenLeakRegex.IsMatch(beat.FormattedText)) return true;
+        if (ContainsLeakOrPunctuationDefect(beat.Title)) return true;
+        if (ContainsLeakOrPunctuationDefect(beat.FormattedText)) return true;
         for (int i = 0; i < beat.ProposedActions.Count; i++)
         {
             Alw.ProposedWeaverAction action = beat.ProposedActions[i];
-            if (!string.IsNullOrEmpty(action.Label) && FallbackTokenLeakRegex.IsMatch(action.Label)) return true;
-            if (action.Speech.HasValue && !string.IsNullOrEmpty(action.Speech.Value.Value) && FallbackTokenLeakRegex.IsMatch(action.Speech.Value.Value)) return true;
+            if (ContainsLeakOrPunctuationDefect(action.Label)) return true;
+            if (action.Speech.HasValue && ContainsLeakOrPunctuationDefect(action.Speech.Value.Value)) return true;
         }
 
         return false;
@@ -3375,7 +3415,7 @@ public static class NarrativeCiCommand
         sb.AppendFormat(CultureInfo.InvariantCulture, "Rebuild drift count: {0}\n", report.RebuildDriftCount);
         sb.AppendFormat(CultureInfo.InvariantCulture, "Evicted partials/threads: {0}/{1}\n", report.EvictedPartials, report.EvictedThreads);
         sb.AppendFormat(CultureInfo.InvariantCulture, "Njordr rejections: {0}, ConservationOk: {1}, NaNs: {2}\n", report.NjordrRejections, report.ConservationOk, report.NanCount);
-        sb.AppendFormat(CultureInfo.InvariantCulture, "Max per-source pressure: {0}\n", report.MaxPerSourcePressure);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "Max per-source pressure: {0}, Max commitment pressure: {1}\n", report.MaxPerSourcePressure, report.MaxCommitmentPressure);
         sb.AppendFormat(CultureInfo.InvariantCulture, "Fallback leaks: {0}, Bystander leaks: {1}, Peaceful scan leverage: {2}\n", report.FallbackTokenLeaks, report.BystanderLeaks, report.PeacefulScanLeverageCount);
         sb.AppendFormat(CultureInfo.InvariantCulture, "Determinism digest: {0}\n", report.DeterminismDigest);
         sb.Append("Patterns:\n");

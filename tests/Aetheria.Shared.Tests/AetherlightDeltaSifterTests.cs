@@ -1929,4 +1929,102 @@ public sealed class AetherlightDeltaSifterTests
             }
         }
     }
+
+    [Fact]
+    public void PredatorySqueezeEscalation_DoesNotCiteRivalShortageInSameCell()
+    {
+        var cellKey = new ImportKey("aetheria.installation", "shared-cell");
+        var targetKey = new ImportKey("aetheria.office_incumbent", "factor-a");
+        var rivalKey = new ImportKey("aetheria.office_incumbent", "factor-b");
+
+        var genesis = new GenesisRequest(
+            new PrincipalId("owner@example.test"),
+            "Rival Shortage Isolation",
+            declarations: new[]
+            {
+                GenesisDeclaration.Place(new DraftHandle("cell"), "Shared Cell", key: PlaceKey.Installation("shared-cell")),
+                GenesisDeclaration.Place(new DraftHandle("depot"), "Depot"),
+                GenesisDeclaration.Route(
+                    new DraftHandle("cell_route"),
+                    "Supply Route",
+                    Ref<EntityId>.Draft(new DraftHandle("cell")),
+                    Ref<EntityId>.Draft(new DraftHandle("depot")),
+                    AccessKind.Public,
+                    1),
+                GenesisDeclaration.Subject(
+                    new DraftHandle("target"),
+                    "Factor A",
+                    SubjectKind.Person,
+                    position: Ref<EntityId>.Draft(new DraftHandle("cell")),
+                    importKey: targetKey),
+                GenesisDeclaration.Subject(
+                    new DraftHandle("rival"),
+                    "Factor B",
+                    SubjectKind.Person,
+                    position: Ref<EntityId>.Draft(new DraftHandle("cell")),
+                    importKey: rivalKey),
+            });
+
+        using AetherlightSystemBridge bridge = AetherlightSystemBridge.Create(genesis, out _);
+        var sifter = new AetherlightDeltaSifter(StarterPatterns.CreateAll());
+        sifter.Drain(bridge);
+
+        EntityId cell = ((ImportKeyTarget.PlaceTarget)bridge.LookupImportKey(cellKey).Found).Id;
+        SubjectId target = ((ImportKeyTarget.SubjectTarget)bridge.LookupImportKey(targetKey).Found).Id;
+        SubjectId rival = ((ImportKeyTarget.SubjectTarget)bridge.LookupImportKey(rivalKey).Found).Id;
+        EdgeId route = ((CommitEffect.WorldCreatedEffect)bridge.PullDeltas(0, 1).Commits[0].Effect).Resolved.Routes[0].EdgeId;
+
+        ulong rev = 0UL;
+        // Rival suffers a witnessed canonical shortage in the shared cell; target ALSO witnesses it at cell place.
+        bridge.Submit(
+            rev++,
+            NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    $"econ-Shortage:{rival.Value:D}",
+                    new Statement("Economy shortage recorded."),
+                    FactBatchStanding.Canonical("njordr:rival-short-1"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord("rival-short-1"),
+                    evidence: new[] { "njordr:rival-short-1" },
+                    witnessAt: cell),
+            }));
+        sifter.Drain(bridge);
+
+        // Pressuring target and closing the route must NOT arm/complete PredatorySqueezeEscalation citing rival's shortage.
+        bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(rival), target, 2u));
+        sifter.Drain(bridge);
+        bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(route, open: false));
+        sifter.Drain(bridge);
+
+        Assert.Equal(0u, sifter.PatternCounts.TryGetValue(StarterPatternIds.PredatorySqueezeEscalation, out uint beforeOwnShortage) ? beforeOwnShortage : 0u);
+
+        // Once target has its OWN tagged shortage fact, PredatorySqueezeEscalation arms and completes citing target's shortage.
+        bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(route, open: true));
+        sifter.Drain(bridge);
+        bridge.Submit(
+            rev++,
+            NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    $"econ-Shortage:{target.Value:D}",
+                    new Statement("Economy shortage recorded."),
+                    FactBatchStanding.Canonical("njordr:target-short-1"),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord("target-short-1"),
+                    evidence: new[] { "njordr:target-short-1" },
+                    witnessAt: cell),
+            }));
+        sifter.Drain(bridge);
+
+        bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(rival), target, 1u));
+        sifter.Drain(bridge);
+        bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(route, open: false));
+        sifter.Drain(bridge);
+
+        Assert.Equal(1u, sifter.PatternCounts[StarterPatternIds.PredatorySqueezeEscalation]);
+        DetectedArc squeezeArc = Assert.Single(sifter.GetRankedThreads(), a => a.PatternId == StarterPatternIds.PredatorySqueezeEscalation);
+        EntityId citedFact = squeezeArc.Bindings.GetEntity(SiftRole.Fact);
+        Assert.Equal($"econ-Shortage:{target.Value:D}", sifter.Projection.Facts[citedFact].Label);
+    }
 }

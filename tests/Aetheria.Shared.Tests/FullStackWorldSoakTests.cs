@@ -48,6 +48,7 @@ public sealed class FullStackWorldSoakTests
         Assert.Equal(0, report.PeacefulScanLeverageCount);
         Assert.True(report.WovenBeats > 0);
         Assert.True(report.MaxPerSourcePressure <= AetherlightTickBridge.MaxStrategicSqueezePressure);
+        Assert.True(report.MaxCommitmentPressure <= AetherlightTickBridge.MaxStrategicSqueezePressure);
 
         Assert.Equal(5, report.PatternCounts.Count);
         Assert.All(report.PatternCounts.Values, count => Assert.True(count > 0u));
@@ -314,7 +315,7 @@ public sealed class FullStackWorldSoakTests
         sys.Submit(rev++, NarrativeCommand.DeclareFactsBatch(new[]
         {
             new FactBatchItem(
-                "econ-Shortage",
+                $"econ-Shortage:{subjId.Value:D}",
                 new Statement("Economy shortage recorded."),
                 FactBatchStanding.Canonical("njordr:forget-1"),
                 Confidence.Certain,
@@ -333,6 +334,171 @@ public sealed class FullStackWorldSoakTests
 
         Assert.False(sifter.Projection.HasKnowledge(subjId, factId));
         Assert.False(sifter.Projection.TryGetKnownFacts(subjId, out _));
+    }
+
+    [Fact]
+    public void Negative_PendingContractOutcomesGuard_ChildSubtreeFilter_ReattachMissingAffordancesAndCrossWorld_AndBenignExposeRefusal()
+    {
+        using var fixture = CreateMiniDemoFixture(seed: 1);
+        Zone zone0 = fixture.World.Galaxy.Zones[0].Contents;
+        Faction f0 = fixture.World.GetSideFaction(0);
+        Faction f1 = fixture.World.GetSideFaction(1);
+        Faction employerFaction = fixture.World.Galaxy.Factions.FirstOrDefault(f =>
+            fixture.World.Galaxy.HomeZones != null &&
+            fixture.World.Galaxy.HomeZones.TryGetValue(f, out GalaxyZone hz) &&
+            ReferenceEquals(hz, fixture.World.Galaxy.Zones[0])) ?? f1;
+        int employerZoneIndex = fixture.World.Galaxy.HomeZones != null &&
+            fixture.World.Galaxy.HomeZones.TryGetValue(employerFaction, out GalaxyZone empHz)
+            ? Math.Max(0, Array.IndexOf(fixture.World.Galaxy.Zones, empHz))
+            : 0;
+
+        var pilots = new[]
+        {
+            new RunPilotSeed("debtor", "Kael", f0, zoneIndex: 0),
+            new RunPilotSeed("creditor", "Vex", employerFaction, zoneIndex: employerZoneIndex, office: new OfficeName("berth_factor")),
+            new RunPilotSeed("target", "Corin", f1, zoneIndex: 0),
+        };
+
+        using var host = AetherlightRunHost.CreateForRun(
+            fixture.World.Cache,
+            fixture.World.Galaxy,
+            pilots: pilots,
+            resources: new[] { "Harbor Berth 9A" },
+            extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+
+        SubjectId debtorId = host.LookupPilot("debtor");
+        SubjectId creditorId = host.LookupPilot("creditor");
+        SubjectId targetId = host.LookupPilot("target");
+        SubjectId employerId = host.LookupFaction(fixture.World.Cache, employerFaction);
+        EntityId berthId = host.LookupResource("Harbor Berth 9A");
+
+        using (AetherlightTickBridge bridge = AetherlightTickBridge.AttachToRunHost(host, fixture.World, NarrativeCiCommand.VoiceForFaction))
+        {
+            // Guard (c1): ReattachRunHost refuses a host missing wired order affordances without unlocking old host.
+            using var missingAffHost = AetherlightRunHost.CreateForRun(
+                fixture.World.Cache,
+                fixture.World.Galaxy,
+                pilots: pilots,
+                resources: new[] { "Harbor Berth 9A" });
+            var missingAffEx = Assert.Throws<InvalidOperationException>(() =>
+                bridge.ReattachRunHost(missingAffHost, fixture.World, bridge.SnapshotRecords(), NarrativeCiCommand.VoiceForFaction));
+            Assert.Contains("missing order affordance", missingAffEx.Message, StringComparison.Ordinal);
+            Assert.True(host.HasExternalClock);
+            Assert.False(missingAffHost.HasExternalClock);
+
+            // Guard (c2): ReattachRunHost refuses a host built from a different seed/world without unlocking old host.
+            using var otherFixture = CreateMiniDemoFixture(seed: 2);
+            using var crossWorldHost = AetherlightRunHost.CreateForRun(
+                otherFixture.World.Cache,
+                otherFixture.World.Galaxy,
+                extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+            Assert.Throws<InvalidOperationException>(() =>
+                bridge.ReattachRunHost(crossWorldHost, fixture.World, bridge.SnapshotRecords(), NarrativeCiCommand.VoiceForFaction));
+            Assert.True(host.HasExternalClock);
+            Assert.False(crossWorldHost.HasExternalClock);
+        }
+
+        // Guard (d): Benign scans and reputation facts MUST be refused by ReportExposedIntel (explicit :about: required).
+        host.SubmitPlay(NarrativeCommand.BindDependency(creditorId, DependencyTarget.Resource(berthId)));
+        HullData hull = fixture.World.Cache.GetAll<HullData>().First(h => h.HullType == HullType.Ship);
+        CargoBayData bayData = fixture.World.Cache.GetAll<CargoBayData>().OrderBy(b => b.Name, StringComparer.Ordinal).First();
+        SimpleCommodityData oreData = fixture.World.Cache.GetAll<SimpleCommodityData>().OrderBy(c => c.Name, StringComparer.Ordinal).First();
+
+        Ship SpawnWithHold(Faction owner, string name, CultMath.float3 pos)
+        {
+            var s = new Ship(fixture.World.Items, zone0, (EquippableItem)fixture.World.Items.CreateInstance(fixture.World.Items.CreateLot(hull, fixture.World.Cache.RefOf(owner), 0.5f)), new EntitySettings())
+            {
+                Name = name,
+                Faction = owner,
+                Position = pos,
+            };
+            s.CargoBays.Add(new EquippedCargoBay(fixture.World.Items, (EquippableItem)fixture.World.Items.CreateInstance(fixture.World.Items.CreateLot(bayData, fixture.World.Cache.RefOf(owner), 0.5f)), new CultMath.int2(1, 1), s, "hold"));
+            zone0.Admit(s, piloted: false);
+            return s;
+        }
+
+        Ship debtorShip = SpawnWithHold(f0, "Kael Skiff", new CultMath.float3(100f, 0f, 0f));
+        Ship targetShip = SpawnWithHold(f1, "Corin Hauler", new CultMath.float3(105f, 0f, 0f));
+        host.Attach(zone0);
+        host.BindEntity(debtorShip, debtorId);
+        host.BindEntity(targetShip, targetId);
+
+        EntityId scanFactId = host.LowerScanObservation(debtorId, new ObservedShipIntel(
+            zone: "Zone 0",
+            hull: fixture.World.Cache.RefOf<ItemData>(hull),
+            faction: fixture.World.Cache.RefOf(f1),
+            observedAt: 1f,
+            gear: Array.Empty<ObservedItemIntel>(),
+            cargo: Array.Empty<ObservedItemIntel>(),
+            haul: null));
+        Assert.Throws<InvalidOperationException>(() => host.ReportExposedIntel(debtorId, scanFactId, employerId, channelId: null));
+
+        EntityId repFactId = host.DeclareClaimedReputation(
+            creditorId,
+            ReputationAspect.Discretion,
+            "benign-rep-1",
+            "Clean Record",
+            new Statement("Routine dock audit."),
+            deliverTo: new[] { debtorId, creditorId });
+        Assert.Throws<InvalidOperationException>(() => host.ReportExposedIntel(debtorId, repFactId, employerId, channelId: null));
+
+        // Verify creditor office and dependency stayed intact after both refused calls.
+        host.FlushPendingNarrativeOutcomes();
+        Assert.Single(host.Observer.GetKnowledge(creditorId).OfficesHeld);
+        Assert.Single(host.Observer.GetKnowledge(creditorId).Dependencies);
+        Assert.Equal(0u, host.PatternCounts.TryGetValue(StarterPatternIds.BlownCoverCareerRuin, out uint bcCount) ? bcCount : 0u);
+
+        // Guard (b): FilterOutsideWitnessSubtree filters a recipient positioned on a child station under zone0
+        // when CargoTransferred emits witnessAt: zone0 (without throwing kernel duplicate AcquireKnowledge).
+        EntityId zonePlace = host.LookupZonePlace(0);
+        SubmitReceipt childPlaceReceipt = host.SubmitPlay(NarrativeCommand.RegisterPlace(
+            new DraftHandle("child_berth"),
+            "Child Berth",
+            container: zonePlace));
+        var childPlaceEffect = Assert.IsType<CommitEffect.PatchAdmittedEffect>(
+            host.PullDeltas(childPlaceReceipt.ResultingRevision, 1u).Commits[0].Effect);
+        EntityId stationPlace = Assert.Single(childPlaceEffect.Resolved.Entities).EntityId;
+        SubmitReceipt routeReceipt = host.SubmitPlay(NarrativeCommand.DeclareRoute(
+            new DraftHandle("reloc_z0_st"),
+            "Zone to Station",
+            zonePlace,
+            stationPlace,
+            AccessKind.Public,
+            1u));
+        var routeEffect = Assert.IsType<CommitEffect.PatchAdmittedEffect>(
+            host.PullDeltas(routeReceipt.ResultingRevision, 1u).Commits[0].Effect);
+        EdgeId relocRoute = Assert.Single(routeEffect.Resolved.Routes).EdgeId;
+        host.SubmitPlay(NarrativeCommand.RelocateSubject(targetId, relocRoute));
+        Assert.Equal(stationPlace, host.Observer.GetKnowledge(targetId).Position);
+
+        debtorShip.CargoBays[0].TryStore(new SimpleCommodity { Data = fixture.World.Cache.RefOf<ItemData>(oreData), Quantity = 1 });
+        var txItem = debtorShip.CargoBays[0].Cargo.Keys.OfType<SimpleCommodity>().Single();
+        ulong revBeforeTx = host.HeadRevision;
+        CargoTransfer.Begin(debtorShip, new GiveOrder(targetShip, txItem, 1));
+        for (int f = 0; f < 5; f++) zone0.Update(1.0f);
+        Assert.Equal(GiveEnd.Done, debtorShip.LastGiveEnd);
+        Assert.True(host.HeadRevision > revBeforeTx);
+
+        // Guard (a): CaptureRunState refuses non-empty _pendingContractCapOutcomes after ExecuteAction,
+        // and succeeds once FlushPendingNarrativeOutcomes drains it.
+        host.SubmitPlay(NarrativeCommand.CreateCommitment(
+            debtorId,
+            creditorId,
+            Al.CommitmentKind.Obligation,
+            new Al.FictionalMinutes(20),
+            null,
+            Array.Empty<BoundPrecondition>(),
+            new Statement("Deliver berth voucher.")));
+        host.AdvanceTime(25u);
+
+        WovenContractOffer offer = Assert.Single(host.QueryContracts(debtorId));
+        Assert.NotNull(offer.Action);
+        host.ExecuteAction(debtorId, offer.Action, host.HeadRevision);
+        Assert.Throws<InvalidOperationException>(() => host.CaptureRunState());
+
+        host.FlushPendingNarrativeOutcomes();
+        AetherlightRunState savedState = host.CaptureRunState();
+        Assert.NotEmpty(savedState.JournalBytes);
     }
 
     private sealed class InjectingRecordWorld : INjordrWorld

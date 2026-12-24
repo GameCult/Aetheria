@@ -1460,6 +1460,15 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     $"Journal actor count ({staged._actorSubjects.Count}) does not match world actors ({world.GetAllActors().Count}).");
             }
 
+            for (int k = 0; k < WiredOrderSpecs.Length; k++)
+            {
+                if (!staged._affordancesByKind.ContainsKey(WiredOrderSpecs[k].Kind))
+                {
+                    throw new InvalidOperationException(
+                        $"Reloaded RunHost is missing order affordance '{WiredOrderSpecs[k].CivicName}'. Pass AetherlightTickBridge.CreateOrderAffordanceDeclarations() to CreateForRun.");
+                }
+            }
+
             // Atomic swap after all staging checks pass.
             Al.AetherlightRunHost oldHost = _attachedHost;
             reloadedHost.BindExternalClock();
@@ -1926,8 +1935,30 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     batchEvidence = 0;
                 }
 
+                bool isOwnShortage = !record.IsCarriedCopy &&
+                    record.Payload is Nj.ShortageRecord &&
+                    _placeOwners.TryGetValue(record.Id.IssuerPlace, out Nj.ActorKey ownerActor);
+
+                Al.SubjectId? shortageIncumbentId = null;
+                if (isOwnShortage)
+                {
+                    Nj.OfficeKey ownerOffice = AetheriaNjordrWorld.OfficeKeyFor(ownerActor, record.Cell);
+                    if (_officeInstitutions.ContainsKey(ownerOffice))
+                    {
+                        shortageOfficesThisTick.Add(ownerOffice);
+                        if (_officeIncumbents.TryGetValue(ownerOffice, out Al.SubjectId incId))
+                        {
+                            shortageIncumbentId = incId;
+                        }
+                    }
+                }
+
+                string factLabel = shortageIncumbentId.HasValue
+                    ? $"econ-Shortage:{shortageIncumbentId.Value.Value:D}"
+                    : $"econ-{record.Payload.Kind}";
+
                 batchItems.Add(new Al.FactBatchItem(
-                    label: $"econ-{record.Payload.Kind}",
+                    label: factLabel,
                     statement: new Al.Statement(DescribeRecordNonNumeric(record.Payload.Kind)),
                     standing: standing,
                     confidence: MapConfidence(record.Confidence),
@@ -1940,17 +1971,6 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
 
                 _seenRecordIds.Add(record.Id);
                 _recordsByFactImportKey[importKey] = record;
-
-                if (!record.IsCarriedCopy &&
-                    record.Payload is Nj.ShortageRecord &&
-                    _placeOwners.TryGetValue(record.Id.IssuerPlace, out Nj.ActorKey ownerActor))
-                {
-                    Nj.OfficeKey ownerOffice = AetheriaNjordrWorld.OfficeKeyFor(ownerActor, record.Cell);
-                    if (_officeInstitutions.ContainsKey(ownerOffice))
-                    {
-                        shortageOfficesThisTick.Add(ownerOffice);
-                    }
-                }
             }
 
             if (batchItems.Count > 0)
@@ -3330,6 +3350,30 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         return new Nj.ActorKey(text);
     }
 
+    private static readonly string[] CharterRegions =
+    {
+        "north", "south", "east", "west", "inner", "outer", "high", "low",
+        "far", "near", "mid", "deep", "open", "upper", "lower", "free",
+    };
+
+    private static readonly string[] CharterRoutes =
+    {
+        "berth", "quay", "beacon", "channel", "transit", "harbor", "lock", "lane",
+        "convoy", "wharf", "basin", "shoal", "point", "reach", "strait", "gate",
+    };
+
+    private static readonly string[] CharterMaterials =
+    {
+        "ore", "hull", "iron", "amber", "silver", "copper", "steel", "timber",
+        "alloy", "grain", "fuel", "water", "cobalt", "carbon", "nickel", "resin",
+    };
+
+    private static readonly string[] CharterKinds =
+    {
+        "charter", "covenant", "accord", "guarantee", "pledge", "compact", "indenture", "retainer",
+        "settlement", "dispatch", "voucher", "warrant", "lease", "bond", "stipend", "trust",
+    };
+
     private static string FormatCommitmentStatement(Nj.CommitmentKey ck)
     {
         byte[] utf8 = Utf8NoBom.GetBytes(ck.ToString());
@@ -3342,7 +3386,12 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             }
         }
 
-        return $"strategic charter {Convert.ToHexString(hash.Slice(0, 6)).ToLowerInvariant()}-{ck.Index}";
+        string region = CharterRegions[hash[0] & 0x0F];
+        string route = CharterRoutes[hash[1] & 0x0F];
+        string mat = CharterMaterials[hash[2] & 0x0F];
+        string kind = CharterKinds[hash[3] & 0x0F];
+        string clause = ck.Index == 0 ? string.Empty : $" clause {ck.Index + 1}";
+        return $"{region} {route} {mat} {kind}{clause}";
     }
 
     private static string NormalizeCivicOfficeName(string rawOfficeName)

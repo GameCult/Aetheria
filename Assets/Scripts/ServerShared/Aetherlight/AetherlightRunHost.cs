@@ -1457,6 +1457,18 @@ namespace Aetheria.Aetherlight
                 }
             }
 
+            SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(factId);
+            if (!implicated.HasValue)
+            {
+                throw new InvalidOperationException(
+                    $"Fact {factId} does not implicate a subject via an explicit :about: key and cannot be exposed as intel.");
+            }
+
+            if (implicated.Value == reporter)
+            {
+                throw new ArgumentException("Reporter cannot expose intel implicating themselves.", nameof(factId));
+            }
+
             bool employerAlreadyHeld = _sifter.Projection.HasKnowledge(employer, factId);
             SubmitPlay(NarrativeCommand.CommunicateFact(reporter, factId, audience));
 
@@ -1499,7 +1511,7 @@ namespace Aetheria.Aetherlight
                 for (int i = 0; i < exposed.Count; i++)
                 {
                     PendingExposedIntel item = exposed[i];
-                    SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(item.FactId, item.Reporter);
+                    SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(item.FactId);
                     if (!implicated.HasValue || implicated.Value == item.Reporter || _sifter.Projection.IsRetired(implicated.Value))
                     {
                         continue;
@@ -1552,44 +1564,13 @@ namespace Aetheria.Aetherlight
             }
         }
 
-        private SubjectId? ResolveImplicatedSubjectForExposedIntel(EntityId factId, SubjectId reporter)
+        private SubjectId? ResolveImplicatedSubjectForExposedIntel(EntityId factId)
         {
-            if (_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry))
+            if (_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry)
+                && entry.Key is ParsedFactKey.EconomyRecordKey econ
+                && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
             {
-                if (entry.Key is ParsedFactKey.EconomyRecordKey econ
-                    && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
-                {
-                    return aboutSubject;
-                }
-
-                if (entry.Key is ParsedFactKey.ReputationKey rep)
-                {
-                    return rep.Subject;
-                }
-
-                if (entry.Standing is FactStandingView.ClaimedStanding claimed && claimed.By != reporter)
-                {
-                    return claimed.By;
-                }
-            }
-
-            if (_sifter.Projection.TryGetLinkedSubjects(factId, out IReadOnlyCollection<SubjectId> linked))
-            {
-                SubjectId? best = null;
-                foreach (SubjectId candidate in linked)
-                {
-                    if (candidate == reporter)
-                    {
-                        continue;
-                    }
-
-                    if (!best.HasValue || candidate.CompareTo(best.Value) < 0)
-                    {
-                        best = candidate;
-                    }
-                }
-
-                return best;
+                return aboutSubject;
             }
 
             return null;
