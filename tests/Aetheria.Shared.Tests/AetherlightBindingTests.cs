@@ -56,6 +56,7 @@ public sealed class AetherlightBindingTests
         {
             Path.Combine(root, "native", "aetherlight", "target", "release", fileName),
             Path.Combine(root, "native", "aetherlight", "target", "debug", fileName),
+            Path.Combine(root, "Assets", "Plugins", "x86_64", fileName),
         };
 
         for (int i = 0; i < candidates.Length; i++)
