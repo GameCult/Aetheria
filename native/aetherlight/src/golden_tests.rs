@@ -2422,3 +2422,213 @@ fn random_patch_sequences_agree_with_the_scan_references() {
     // The generator must reach both sides, or the loop proves nothing.
     assert!(accepted >= 40 && refused >= 40 && multi >= 1, "{accepted} accepted, {refused} refused, {multi} multi");
 }
+
+fn al4_golden_session() -> (WorldKernel, String) {
+    use crate::patch::{
+        AuthoredSource, AuthorityTargetRef, EntityDeclaration, EvidenceRef, FactDeclaration,
+        FactStandingRef, GrievanceKindName, ImportKey, kernel_speak_grant,
+    };
+    use crate::{Confidence, CreateWorld, EntityKind, SubjectDeclaration, SubjectKind};
+
+    let station_key = ImportKey::new("aetheria.installation", "station-alpha");
+    let pilot_key = ImportKey::new("aetheria.pilot", "pilot-1");
+    let broker_key = ImportKey::new("aetheria.npc", "broker-1");
+    let (mut kernel, _) = WorldKernel::create(
+        CreateWorld {
+            owner: owner(),
+            title: "AL4 Golden".into(),
+            grammar: None,
+            patch: WorldPatch {
+                declarations: vec![
+                    Declaration::Entity(EntityDeclaration {
+                        handle: DraftHandle::new("station"),
+                        label: "Station Alpha".into(),
+                        kind: EntityKind::Place,
+                        container: None,
+                        import_key: Some(station_key.clone()),
+                    }),
+                    Declaration::Affordance(AffordanceDeclaration {
+                        handle: DraftHandle::new("dispatch_order"),
+                        kind: AffordanceKindName("dispatch_order".into()),
+                        roles: Vec::new(),
+                        preconditions: Vec::new(),
+                        effect_slots: Vec::new(),
+                        outcome_bands: vec![OutcomeBand {
+                            weight: 1,
+                            effects: Vec::new(),
+                        }],
+                        carries_speech: false,
+                        carries_order: true,
+                    }),
+                    Declaration::Subject(SubjectDeclaration {
+                        handle: DraftHandle::new("pilot"),
+                        label: "The Pilot".into(),
+                        kind: SubjectKind::Person,
+                        affordances: std::collections::BTreeSet::from([
+                            Ref::Draft(DraftHandle::new("dispatch_order")),
+                            Ref::Draft(DraftHandle::new(crate::patch::KERNEL_SPEAK_HANDLE)),
+                        ]),
+                        position: Some(Ref::Draft(DraftHandle::new("station"))),
+                        import_key: Some(pilot_key),
+                    }),
+                    Declaration::Subject(SubjectDeclaration {
+                        handle: DraftHandle::new("broker"),
+                        label: "The Broker".into(),
+                        kind: SubjectKind::Person,
+                        affordances: kernel_speak_grant(),
+                        position: Some(Ref::Draft(DraftHandle::new("station"))),
+                        import_key: Some(broker_key),
+                    }),
+                    Declaration::Subject(SubjectDeclaration {
+                        handle: DraftHandle::new("guild"),
+                        label: "The Harbour Guild".into(),
+                        kind: SubjectKind::Institution,
+                        affordances: std::collections::BTreeSet::new(),
+                        position: None,
+                        import_key: None,
+                    }),
+                ],
+                operations: vec![ComponentOp::OpenForum {
+                    grievance: GrievanceKindName("salvage_dispute".into()),
+                    forum: Ref::Draft(DraftHandle::new("guild")),
+                    standing: AuthorityTargetRef::PlaceSubtree(Ref::Draft(DraftHandle::new(
+                        "station",
+                    ))),
+                }],
+                evidence: Vec::new(),
+            },
+        },
+        &auth_principal(owner()),
+    )
+    .expect("AL4 golden world created");
+
+    let pilot = subject_by_label(&kernel.state, "The Pilot");
+    let broker = subject_by_label(&kernel.state, "The Broker");
+    let Some(crate::ImportKeyOwner::Place(station)) = kernel.state.lookup_import_key(&station_key)
+    else {
+        panic!("station import key must resolve to Place");
+    };
+
+    let rep_key = ImportKey::new(
+        "aetheria.reputation",
+        format!("{}/cap/salvage-01", pilot.0),
+    );
+    let rec_key = ImportKey::new("aetheria.record", "econ-rec-001");
+    let snapshot = kernel.snapshot().unwrap();
+    submit_play(
+        &mut kernel,
+        &snapshot,
+        CommandBody::AdmitPatch {
+            patch: WorldPatch {
+                declarations: vec![
+                    Declaration::Fact(FactDeclaration {
+                        handle: DraftHandle::new("econ"),
+                        label: "Economy Manifest".into(),
+                        statement: Statement::new("Manifest 001 cleared harbour tariff.").unwrap(),
+                        standing: FactStandingRef::Canonical {
+                            evidence: EvidenceRef::new("njordr:receipt:001"),
+                        },
+                        import_key: Some(rec_key.clone()),
+                    }),
+                    Declaration::Fact(FactDeclaration {
+                        handle: DraftHandle::new("rep"),
+                        label: "Capability Rep".into(),
+                        statement: Statement::new("Pilot docked clean in zero-G crosswind.")
+                            .unwrap(),
+                        standing: FactStandingRef::Claimed {
+                            by: Ref::Existing(broker),
+                        },
+                        import_key: Some(rep_key.clone()),
+                    }),
+                ],
+                operations: vec![
+                    ComponentOp::Witness {
+                        fact: Ref::Draft(DraftHandle::new("econ")),
+                        place: Ref::Existing(station),
+                        confidence: Confidence::Certain,
+                    },
+                    ComponentOp::AcquireKnowledge {
+                        subject: Ref::Existing(broker),
+                        fact: Ref::Draft(DraftHandle::new("rep")),
+                        source: AuthoredSource::Witnessed,
+                        confidence: Confidence::Believed,
+                    },
+                ],
+                evidence: vec![EvidenceRef::new("njordr:receipt:001")],
+            },
+        },
+    );
+    assert!(matches!(
+        kernel.state.lookup_import_key(&rec_key),
+        Some(crate::ImportKeyOwner::Fact(_))
+    ));
+    assert!(matches!(
+        kernel.state.lookup_import_key(&rep_key),
+        Some(crate::ImportKeyOwner::Fact(_))
+    ));
+
+    let snapshot = kernel.snapshot().unwrap();
+    let dispatch = affordance_named(&snapshot, "dispatch_order");
+    submit_play(
+        &mut kernel,
+        &snapshot,
+        CommandBody::Act {
+            actor: pilot,
+            invocation: DecisionInvocation {
+                affordance: dispatch,
+                bindings: Vec::new(),
+                proposed: Vec::new(),
+                speech: None,
+                display: None,
+                order_payload: Some(vec![0x01, 0x02, 0x03, 0x04]),
+            },
+        },
+    );
+
+    let snapshot = kernel.snapshot().unwrap();
+    submit_play(
+        &mut kernel,
+        &snapshot,
+        operations(vec![ComponentOp::CreateCommitment {
+            subject: Ref::Existing(pilot),
+            counterparty: Some(Ref::Existing(broker)),
+            kind: CommitmentKind::Obligation,
+            due: FictionalMinutes(10),
+            period: None,
+            checks: Vec::new(),
+            statement: Statement::new("Deliver salvage cut to Broker.").unwrap(),
+        }]),
+    );
+    assert_eq!(crate::favors_owed_to(&kernel.state, broker).len(), 1);
+
+    let snapshot = kernel.snapshot().unwrap();
+    submit_play(&mut kernel, &snapshot, tick_body(15));
+    assert!(kernel.state.pressures.contains_key(&pilot));
+    let (deltas, has_more) = kernel.journal.commits_since(0, 512);
+    assert_eq!(deltas.len(), 5);
+    assert!(!has_more);
+
+    let mut file = String::new();
+    for commit in kernel.journal.commits_for_test() {
+        file.push_str(&format!(
+            "{} {} {}\n",
+            commit.resulting_revision, commit.resulting_state_digest, commit.digest
+        ));
+    }
+    let export = kernel.export().unwrap();
+    file.push_str(&format!("export sha256:{:x}\n", Sha256::digest(&export)));
+    (kernel, file)
+}
+
+#[test]
+fn al4_golden_session_digests_are_fixed() {
+    let (_, computed) = al4_golden_session();
+    let (_, again) = al4_golden_session();
+    assert_eq!(computed, again, "one AL4 session, two runs, one file");
+    let fixture: Vec<&str> = include_str!("../fixtures/golden_al4.digests").lines().collect();
+    let computed_lines: Vec<&str> = computed.lines().collect();
+    assert!(
+        fixture == computed_lines,
+        "the AL4 golden digests moved; the computed file is:\n{computed}"
+    );
+}

@@ -169,24 +169,14 @@ Kept untouched for AL2b: controllers and `ControllerMode`, consumers
 (Opportunities, scope digests, the attention order, `ExerciseDecision` and
 `DeclineDecision` went in AL2b-1, below.)
 
-## Leave-set vocabulary still compiled (AL2b's and AL4's triage list)
+## Leave-set vocabulary still compiled (AL2b's and AL4's triage list, resolved in AL4)
 
-`#![allow(dead_code)]` still hides the dead code of a crate with no entry point.
-What the cut deletes is gone; what remains is part B's:
-
-- Authenticated-caller vocabulary: `AuthenticatedCaller::fixture`,
-  `verified_principal` and `verified_play`; id helpers `text` and `nil_for_test`;
-  `commits_for_test`; grammar `verbs`. AL4's ABI
-  decides which of these it needs.
-- Patch ingress: `decode_patch`, `check_patch_caps`, `PatchDecodeError` and
-  `MAX_PATCH_BYTES`, `MAX_PATCH_DECLARATIONS`, `MAX_PATCH_OPERATIONS`,
-  `MAX_PATCH_EVIDENCE`; the consumer ingress and elaboration lane read them, and
-  nothing here does. They stay: AL4's ABI decides whether it decodes patches
-  itself.
-- Mailbox and vault comments (`WorldMailbox`, `vault:` evidence strings).
-
-Reproduce the list with `RUSTFLAGS=--force-warn dead_code cargo test --lib --no-run`:
-under test configuration the items nothing exercises show up.
+At AL2a, `#![allow(dead_code)]` hid code pending AL4's ABI. Cut AL4 (`r2`)
+removed `#![allow(dead_code)]`, deleted `decode_patch`, `CommandId::key`,
+`WorldId::text`, and `GrammarBinding::verbs`, gated test-only helpers (`snapshot`,
+`kernel_speak_grant`, `FactStandingView::Ruled`) under `#[cfg(test)]`, and
+wired `verified_principal`, `verified_play`, `check_patch_caps`, and
+`PatchDecodeError` into `src/abi.rs`.
 
 ## Cut AL2b-1: Play's Act replaces opportunity-based exercise
 
@@ -626,3 +616,37 @@ references to one answer. The retirement-flip clause of `touched_holders` is gon
 point reads bypass by design, and wire patches are capped at 128 operations
 (`MAX_PATCH_OPERATIONS`), so the flat-read gates measure patches no larger than that;
 nothing measures a patch whose operation count grows with the world.
+
+## Cut AL4 (r2): cdylib + 8-export boxed-slice C ABI
+
+Authority: cut `aetherlight-al4-abi` r2 (`aetheria-release:cut_spec:cut-aetherlight-al4-abi.r2`)
+of campaign `aetheria-release`; rulings `aetherlight-narrative-state-owner`,
+`aetherlight-play-only-after-genesis`, `dialogue-is-world-action`,
+`terminus-clockwork-world`, `sifter-placement`, `offline-vs-live-sifting`,
+`storylet-epistemic-gate`, `political-power-and-grudge-model`. Base `bdb1bd788`.
+
+- **FFI contract (`src/abi.rs`, `cdylib` + `rlib`):** 8 `#[unsafe(no_mangle)] extern "C"`
+  exports (`al_abi_version` -> `1`, `al_create`, `al_open`, `al_free_world`,
+  `al_free_buffer`, `al_submit`, `al_export`, `al_query`) with boxed-slice
+  `AlBuffer { ptr, len }`, `!Sync *mut AlWorld`, `catch_unwind` + handle poisoning,
+  null/empty/cap guards (`MAX_FRAME_BYTES = 1_048_576`, `MAX_JOURNAL_BYTES = 67_108_864`),
+  and default unwinding panic mode (no `panic = "abort"`).
+- **Framing vs journal decoding:** `al_open` keeps strict `to_vec_named` roundtrip
+  canonical decoding on raw `aetherlight.journal.v1` bytes plus optional
+  `OpenMeta.expected_head` (`HeadMismatch = 10`). Request frames accept named-map
+  MessagePack in any key order (`MessagePack-CSharp 3.1.7` interop) behind a
+  zero-dep pre-scan (`depth <= 32`, unique UTF-8 map keys, exact EOF) and
+  recursive `MapOnlyDe` (`deny_unknown_fields`, adjacently tagged enums,
+  no arrays-as-structs). `order_payload` uses `abi::opt_bin_bytes` (MessagePack `bin`).
+- **Schema, indexes, and cleanup:** `EntityRecord.import_key` (Place | Fact) indexed
+  by `EntityIndex`, `ByCounterparty` on `commitments`, `Affordance.carries_order`,
+  `DecisionInvocation.order_payload`, `DecisionEvent.order_payload_digest`,
+  `WorldJournal::commits_since`, `DeclareFactsBatch` (`1..=64` items),
+  `ObserverQuery` vs `SystemQuery` split (zero omniscient snapshot on ABI;
+  `PullDeltas` strips `EvidenceRef` at all 4 sites and preserves `Ruled`;
+  `ObserverKnowledge` collapses `Ruled -> Canonical`), strict `SubjectId` symmetry.
+  Removed `#![allow(dead_code)]` and `decode_patch`; preserved `fixtures/golden.digests`
+  byte-identical and added `fixtures/golden_al4.digests`.
+- **External forged-value proof:** `tests/abi_admission.rs` fulfills the obligation
+  left by the dropped `tests/external_admission.rs` by driving strictly the 8
+  `extern "C"` exports, keeping all 8 `compile_fail` seal doc-tests in `src/lib.rs` intact.
