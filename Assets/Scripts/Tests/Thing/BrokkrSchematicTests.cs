@@ -63,8 +63,12 @@ namespace Aetheria.Thing.Tests
                 new VapourDumpData(),
                 new CockpitData(),
                 new TargetingSystemData(),
+                new TurretControllerData(),
+                new LaunchSuppressorData(),
                 new PickupData(),
                 new FacilityData(),
+                new ThermotoggleData(),
+                new HeatData(),
             };
             foreach (var b in keyBehaviors)
             {
@@ -443,6 +447,419 @@ namespace Aetheria.Thing.Tests
         }
 
         [Test]
+        public void AllDesignCollisionGroupsHaveDistinctLayerSignatures()
+        {
+            static string Sig(BrokkrDrawing d)
+            {
+                var layers = BrokkrPathBuilder.EmitFillOnlyLayers(d, 64f);
+                return $"{layers.Count}:{string.Join(",", layers.Select(l => $"{(int)l.Group}:{l.CacheKey}"))}";
+            }
+
+            static void AssertPairwiseDistinct(string groupName, (string label, EquippableItemData data)[] items)
+            {
+                var seen = new Dictionary<string, string>();
+                foreach (var (label, data) in items)
+                {
+                    var d = BrokkrGearCatalog.Build(data);
+                    AssertPureNonZeroDrawing(label, d);
+                    string s = Sig(d);
+                    if (seen.TryGetValue(s, out string prev))
+                        Assert.Fail($"[{groupName}] Design collision between '{prev}' and '{label}': {s}");
+                    seen[s] = label;
+                }
+            }
+
+            // 1. Ballistic 1x2
+            AssertPairwiseDistinct("Ballistic 1x2", new (string, EquippableItemData)[]
+            {
+                ("Light Machine Gun", MakeWeapon("Light Machine Gun", HardpointType.Ballistic, 1, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Small, WeaponRange.Short)),
+                ("Slug Rifle", MakeWeapon("Slug Rifle", HardpointType.Ballistic, 1, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Medium, WeaponRange.Medium)),
+                ("Long Slug Rifle", MakeWeapon("Long Slug Rifle", HardpointType.Ballistic, 1, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Medium, WeaponRange.Long)),
+                ("Flak Gun", MakeWeapon("Flak Gun", HardpointType.Ballistic, 1, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Medium, WeaponRange.Short)),
+            });
+
+            // 2. Ballistic 2x2
+            AssertPairwiseDistinct("Ballistic 2x2", new (string, EquippableItemData)[]
+            {
+                ("Autocannon", MakeWeapon("Autocannon", HardpointType.Ballistic, 2, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Large, WeaponRange.Medium)),
+                ("Cluster Cannon", MakeWeapon("Cluster Cannon", HardpointType.Ballistic, 2, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Large, WeaponRange.Medium, WeaponFireType.Direct, WeaponModifiers.Cluster)),
+                ("Charged Scattergun", MakeWeapon("Charged Scattergun", HardpointType.Ballistic, 2, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Medium, WeaponRange.Short, WeaponFireType.Charged, WeaponModifiers.None)),
+            });
+
+            // 3. Lasers
+            AssertPairwiseDistinct("Lasers", new (string, EquippableItemData)[]
+            {
+                ("Light Laser", MakeWeapon("Light Laser", HardpointType.Energy, 1, 2, WeaponType.Laser, WeaponCaliber.Small, WeaponRange.Short)),
+                ("Long Laser", MakeWeapon("Long Laser", HardpointType.Energy, 1, 2, WeaponType.Laser, WeaponCaliber.Medium, WeaponRange.Long)),
+                ("Heavy Beam Laser", MakeWeapon("Heavy Beam Laser", HardpointType.Energy, 1, 2, WeaponType.Laser, WeaponCaliber.Large, WeaponRange.Long)),
+            });
+
+            // 4. Particle
+            AssertPairwiseDistinct("Particle", new (string, EquippableItemData)[]
+            {
+                ("Charged Blaster", MakeWeapon("Charged Blaster", HardpointType.Energy, 2, 2, WeaponType.ParticleProjection, WeaponCaliber.Medium, WeaponRange.Medium, WeaponFireType.Charged, WeaponModifiers.None)),
+                ("Charged Scatter Blaster", MakeWeapon("Charged Scatter Blaster", HardpointType.Energy, 2, 2, WeaponType.ParticleProjection, WeaponCaliber.Medium, WeaponRange.Short, WeaponFireType.Charged, WeaponModifiers.Cluster)),
+            });
+
+            // 5. MicroMissile 3x2
+            AssertPairwiseDistinct("MicroMissile 3x2", new (string, EquippableItemData)[]
+            {
+                ("Long-Range Missile Rack", MakeWeapon("Long-Range Missile Rack", HardpointType.Launcher, 3, 2, WeaponType.MicroMissile, WeaponCaliber.Medium, WeaponRange.Long, WeaponFireType.Seeking, WeaponModifiers.None)),
+                ("Short-Range Missile Rack", MakeWeapon("Short-Range Missile Rack", HardpointType.Launcher, 3, 2, WeaponType.MicroMissile, WeaponCaliber.Medium, WeaponRange.Short, WeaponFireType.Direct, WeaponModifiers.None)),
+            });
+
+            // 6. Radiators 2x1 (all must retain RadiatorFin group)
+            var radItems = new (string, EquippableItemData)[]
+            {
+                ("Radiator", MakeGear("Radiator", HardpointType.Radiator, 2, 1, new ThermotoggleData(), new RadiatorData())),
+                ("Adaptive Radiator", MakeGear("Adaptive Radiator", HardpointType.Radiator, 2, 1, new ThermotoggleData(), new RadiatorData())),
+                ("Cryogenic Heat Pump", MakeGear("Cryogenic Heat Pump", HardpointType.Radiator, 2, 1, new ThermotoggleData(), new RadiatorData())),
+                ("Heat Pump", MakeGear("Heat Pump", HardpointType.Radiator, 2, 1, new ThermotoggleData(), new RadiatorData())),
+            };
+            AssertPairwiseDistinct("Radiators 2x1", radItems);
+            foreach (var (label, data) in radItems)
+            {
+                var layers = BrokkrPathBuilder.EmitFillOnlyLayers(BrokkrGearCatalog.Build(data), 64f);
+                Assert.IsTrue(layers.Any(l => l.Group == BrokkrThermalGroup.RadiatorFin), $"{label} must retain RadiatorFin layer");
+            }
+
+            // 7. Reactors 2x2 and 3x3
+            AssertPairwiseDistinct("Reactors 2x2", new (string, EquippableItemData)[]
+            {
+                ("Compact Reactor", MakeGear("Compact Reactor", HardpointType.Reactor, 2, 2, new ReactorData())),
+                ("Muon Fusion Reactor", MakeGear("Muon Fusion Reactor", HardpointType.Reactor, 2, 2, new ReactorData(), new StatModifierData())),
+            });
+            AssertPairwiseDistinct("Reactors 3x3", new (string, EquippableItemData)[]
+            {
+                ("Heavy Reactor", MakeGear("Heavy Reactor", HardpointType.Reactor, 3, 3, new ReactorData())),
+                ("High-Yield Reactor", MakeGear("High-Yield Reactor", HardpointType.Reactor, 3, 3, new ReactorData())),
+            });
+
+            // 8. Thrusters 2x1 and 2x2
+            AssertPairwiseDistinct("Thrusters 2x1", new (string, EquippableItemData)[]
+            {
+                ("Medium Drive", MakeGear("Medium Drive", HardpointType.Thruster, 2, 1, new ThrusterData())),
+                ("Rugged Drive", MakeGear("Rugged Drive", HardpointType.Thruster, 2, 1, new ThrusterData())),
+                ("Racing Drive", MakeGear("Racing Drive", HardpointType.Thruster, 2, 1, new ThrusterData())),
+            });
+            AssertPairwiseDistinct("Thrusters 2x2", new (string, EquippableItemData)[]
+            {
+                ("Large Drive", MakeGear("Large Drive", HardpointType.Thruster, 2, 2, new ThrusterData())),
+                ("High-Thrust Drive", MakeGear("High-Thrust Drive", HardpointType.Thruster, 2, 2, new ThrusterData())),
+                ("Burn Drive", MakeGear("Burn Drive", HardpointType.Thruster, 2, 2, new ThrusterData())),
+            });
+
+            // 9. 1x1 Tools
+            AssertPairwiseDistinct("1x1 Tools", new (string, EquippableItemData)[]
+            {
+                ("Turret Control Module", MakeGear("Turret Control Module", HardpointType.ControlModule, 1, 1, new TurretControllerData())),
+                ("Targeting Computer", MakeGear("Targeting Computer", HardpointType.ControlModule, 1, 1, new TargetingSystemData())),
+                ("Launch Baffle", MakeGear("Launch Baffle", HardpointType.ControlModule, 1, 1, new LaunchSuppressorData())),
+                ("Launch Suppressor", MakeGear("Launch Suppressor", HardpointType.ControlModule, 1, 1, new LaunchSuppressorData())),
+            });
+        }
+
+        [Test]
+        public void IndustrialThermostaticHeaterUsesThermalCoilNotMiningClaws()
+        {
+            static string Sig(BrokkrDrawing d)
+            {
+                var layers = BrokkrPathBuilder.EmitFillOnlyLayers(d, 64f);
+                return $"{layers.Count}:{string.Join(",", layers.Select(l => $"{(int)l.Group}:{l.CacheKey}"))}";
+            }
+
+            var heater = MakeGear(
+                "Industrial Thermostatic Heater",
+                HardpointType.Tool,
+                4, 4,
+                new ThermotoggleData(), new EnergyDrawData(), new HeatData());
+            var heaterRecipe = BrokkrGearCatalog.ResolveRecipe(heater);
+            Assert.AreNotEqual(BrokkrChassisTopology.BoomGantry, heaterRecipe.Chassis);
+            Assert.AreNotEqual(BrokkrHeadOrNozzleType.MiningShears, heaterRecipe.HeadOrNozzle);
+            Assert.IsFalse(heaterRecipe.IsRadiator);
+
+            var heaterDrawing = BrokkrGearCatalog.Build(heater);
+            AssertPureNonZeroDrawing("Industrial Thermostatic Heater", heaterDrawing);
+            var heaterLayers = BrokkrPathBuilder.EmitFillOnlyLayers(heaterDrawing, 64f);
+            Assert.IsFalse(heaterLayers.Any(l => l.Group == BrokkrThermalGroup.RadiatorFin), "Heater must emit 0 RadiatorFin layers");
+
+            var genericToolDrawing = BrokkrGearCatalog.Build(HardpointType.Tool, 4, 4);
+            Assert.AreNotEqual(Sig(genericToolDrawing), Sig(heaterDrawing), "Heater must differ from HardpointType.Tool mining claws");
+
+            // ThermotoggleData listed FIRST in Behaviors must never hijack Radiator or Cockpit 2x2
+            var radiator = MakeGear("Radiator", HardpointType.Radiator, 2, 1, new ThermotoggleData(), new RadiatorData());
+            var radRecipe = BrokkrGearCatalog.ResolveRecipe(radiator);
+            Assert.IsTrue(radRecipe.IsRadiator);
+            Assert.AreEqual(BrokkrChassisTopology.TwinSpineLadder, radRecipe.Chassis);
+            Assert.AreNotEqual(Sig(BrokkrGearCatalog.Build(radiator)), Sig(heaterDrawing));
+
+            var cockpit = MakeGear("Cockpit 2x2", HardpointType.ControlModule, 2, 2, new ThermotoggleData(), new CockpitData());
+            var ckpRecipe = BrokkrGearCatalog.ResolveRecipe(cockpit);
+            Assert.AreEqual(BrokkrChassisTopology.DiamondStealth, ckpRecipe.Chassis);
+            Assert.AreEqual(BrokkrHeadOrNozzleType.CrescentDish, ckpRecipe.HeadOrNozzle);
+            Assert.AreNotEqual(Sig(BrokkrGearCatalog.Build(cockpit)), Sig(heaterDrawing));
+        }
+
+        [Test]
+        public void ManufacturerEraAndBrandVariantsDifferVisibly()
+        {
+            static string Sig(BrokkrDrawing d)
+            {
+                var layers = BrokkrPathBuilder.EmitFillOnlyLayers(d, 64f);
+                return $"{layers.Count}:{string.Join(",", layers.Select(l => $"{(int)l.Group}:{l.CacheKey}"))}";
+            }
+
+            // All 16 Aetheria factions (ShortName + key full/curly-apostrophe aliases)
+            var expectedEras = new (string name, BrokkrEra era)[]
+            {
+                ("Zhestokost", BrokkrEra.EarlyIndustrial),
+                ("Forge", BrokkrEra.EarlyIndustrial),
+                ("Orbital Forge", BrokkrEra.EarlyIndustrial),
+                ("Pirates", BrokkrEra.EarlyIndustrial),
+                ("DME", BrokkrEra.EarlyIndustrial),
+                ("Death Monkey Explosives", BrokkrEra.EarlyIndustrial),
+                ("AU", BrokkrEra.CorporateModular),
+                ("Aeronautics Unlimited", BrokkrEra.CorporateModular),
+                ("Lightsail", BrokkrEra.CorporateModular),
+                ("Lightsail Express", BrokkrEra.CorporateModular),
+                ("R&D", BrokkrEra.CorporateModular),
+                ("Rossum & Douglas", BrokkrEra.CorporateModular),
+                ("Aya", BrokkrEra.CorporateModular),
+                ("Aya Collective", BrokkrEra.CorporateModular),
+                ("Ewan Hart", BrokkrEra.CorporateModular),
+                ("Ewan Hart Inc", BrokkrEra.CorporateModular),
+                ("Miss Terri's", BrokkrEra.CorporateModular),
+                ("Miss Terri\u2019s", BrokkrEra.CorporateModular),
+                ("Miss Terri\u2019s Sugariffic Snack Company", BrokkrEra.CorporateModular),
+                ("Alakrita", BrokkrEra.LateExotic),
+                ("Lucent", BrokkrEra.LateExotic),
+                ("Lucent Media", BrokkrEra.LateExotic),
+                ("NiteLife", BrokkrEra.LateExotic),
+                ("NiteLife Energy", BrokkrEra.LateExotic),
+                ("Finch", BrokkrEra.LateExotic),
+                ("Finch Cybernetics", BrokkrEra.LateExotic),
+                ("Adrasteia", BrokkrEra.LateExotic),
+                ("Megiddo", BrokkrEra.LateExotic),
+            };
+            foreach (var (name, era) in expectedEras)
+                Assert.AreEqual(era, BrokkrGearCatalog.ResolveManufacturerEra(name), $"Mismatch for {name}");
+
+            Assert.IsNull(BrokkrGearCatalog.ResolveManufacturerEra(null));
+            Assert.IsNull(BrokkrGearCatalog.ResolveManufacturerEra(""));
+            Assert.IsNull(BrokkrGearCatalog.ResolveManufacturerEra("UnknownMaker"));
+
+            Assert.AreEqual(-1, BrokkrGearCatalog.ResolveBrandVariant("Miss Terri's"));
+            Assert.AreEqual(-1, BrokkrGearCatalog.ResolveBrandVariant("Miss Terri\u2019s"));
+            Assert.AreEqual(-1, BrokkrGearCatalog.ResolveBrandVariant(null));
+
+            var lmg = MakeWeapon("Light Machine Gun", HardpointType.Ballistic, 1, 2, WeaponType.ExplosivelyPropelled, WeaponCaliber.Small, WeaponRange.Short);
+            Assert.AreEqual(Sig(BrokkrGearCatalog.Build(lmg, ItemRotation.None)), Sig(BrokkrGearCatalog.Build(lmg, ItemRotation.None, (string)null)));
+            string lmgForge = Sig(BrokkrGearCatalog.Build(lmg, ItemRotation.None, "Forge"));
+            string lmgAu = Sig(BrokkrGearCatalog.Build(lmg, ItemRotation.None, "AU"));
+            string lmgUnbranded = Sig(BrokkrGearCatalog.Build(lmg, ItemRotation.None));
+            Assert.AreNotEqual(lmgForge, lmgAu);
+            Assert.AreNotEqual(lmgForge, lmgUnbranded);
+            Assert.AreNotEqual(lmgAu, lmgUnbranded);
+
+            var lightLaser = MakeWeapon("Light Laser", HardpointType.Energy, 1, 2, WeaponType.Laser, WeaponCaliber.Small, WeaponRange.Short);
+            string llAlakrita = Sig(BrokkrGearCatalog.Build(lightLaser, ItemRotation.None, "Alakrita"));
+            string llLucent = Sig(BrokkrGearCatalog.Build(lightLaser, ItemRotation.None, "Lucent"));
+            string llForge = Sig(BrokkrGearCatalog.Build(lightLaser, ItemRotation.None, "Forge"));
+            string llAu = Sig(BrokkrGearCatalog.Build(lightLaser, ItemRotation.None, "AU"));
+            Assert.AreEqual(4, new HashSet<string> { llAlakrita, llLucent, llForge, llAu }.Count, "Intra-era and cross-era branded Light Lasers must all differ");
+
+            // All 12 non-None chassis topologies must differ across all 3 BrokkrEra values and pass ValidatePureNonZero
+            foreach (BrokkrChassisTopology chassis in Enum.GetValues(typeof(BrokkrChassisTopology)))
+            {
+                if (chassis == BrokkrChassisTopology.None) continue;
+                var eraSigs = new HashSet<string>();
+                foreach (BrokkrEra era in Enum.GetValues(typeof(BrokkrEra)))
+                {
+                    var d = BrokkrGearCatalog.ComposeCustom(chassis, BrokkrCoreType.None, BrokkrHeadOrNozzleType.None, null, 2, 2, era);
+                    AssertPureNonZeroDrawing($"{chassis}:{era}", d);
+                    Assert.IsTrue(eraSigs.Add(Sig(d)), $"Chassis {chassis} did not differentiate era {era}");
+                }
+            }
+        }
+
+        [Test]
+        public void NewWeaponTypesAndThrusterNozzleRotationsStayValid()
+        {
+            static string Sig(BrokkrDrawing d)
+            {
+                var layers = BrokkrPathBuilder.EmitFillOnlyLayers(d, 64f);
+                return $"{layers.Count}:{string.Join(",", layers.Select(l => $"{(int)l.Group}:{l.CacheKey}"))}";
+            }
+
+            var weaponSigs = new HashSet<string>();
+            foreach (WeaponType wt in Enum.GetValues(typeof(WeaponType)))
+            {
+                var d = BrokkrGearCatalog.Build(wt, 2, 2);
+                AssertPureNonZeroDrawing($"wt:{wt}", d);
+                Assert.IsTrue(weaponSigs.Add(Sig(d)), $"Duplicate WeaponType layer signature for {wt}");
+            }
+
+            var emMed = BrokkrGearCatalog.Build(WeaponType.ElectromagneticallyPropelled, 1, 2, range: WeaponRange.Medium);
+            var emLong = BrokkrGearCatalog.Build(WeaponType.ElectromagneticallyPropelled, 1, 2, range: WeaponRange.Long);
+            Assert.AreNotEqual(Sig(emMed), Sig(emLong), "EM Medium vs Long must differ");
+
+            var drives = new (string name, int w, int h)[]
+            {
+                ("Racing Drive", 2, 1),
+                ("Burn Drive", 2, 2),
+                ("Rugged Drive", 2, 1),
+                ("Large Drive", 2, 2),
+                ("High-Thrust Drive", 2, 2),
+            };
+            foreach (var (name, w, h) in drives)
+            {
+                var data = MakeGear(name, HardpointType.Thruster, w, h, new ThrusterData());
+
+                var rev = BrokkrGearCatalog.Build(data, ItemRotation.Reversed);
+                Assert.AreEqual(w, rev.WCells, name);
+                Assert.AreEqual(h, rev.HCells, name);
+                AssertPureNonZeroDrawing($"{name}:Reversed", rev);
+                Assert.Greater(ComputeNozzleCentroid(rev).y, rev.HCells * 0.5f, $"{name} Reversed must point DOWN (+Y_thing)");
+
+                var none = BrokkrGearCatalog.Build(data, ItemRotation.None);
+                Assert.AreEqual(w, none.WCells, name);
+                Assert.AreEqual(h, none.HCells, name);
+                AssertPureNonZeroDrawing($"{name}:None", none);
+                Assert.Less(ComputeNozzleCentroid(none).y, none.HCells * 0.5f, $"{name} None must point UP (-Y_thing)");
+
+                var cw = BrokkrGearCatalog.Build(data, ItemRotation.Clockwise);
+                Assert.AreEqual(h, cw.WCells, name);
+                Assert.AreEqual(w, cw.HCells, name);
+                AssertPureNonZeroDrawing($"{name}:Clockwise", cw);
+                Assert.Greater(ComputeNozzleCentroid(cw).x, cw.WCells * 0.5f, $"{name} Clockwise must point RIGHT (+X_thing)");
+
+                var ccw = BrokkrGearCatalog.Build(data, ItemRotation.CounterClockwise);
+                Assert.AreEqual(h, ccw.WCells, name);
+                Assert.AreEqual(w, ccw.HCells, name);
+                AssertPureNonZeroDrawing($"{name}:CounterClockwise", ccw);
+                Assert.Less(ComputeNozzleCentroid(ccw).x, ccw.WCells * 0.5f, $"{name} CounterClockwise must point LEFT (-X_thing)");
+            }
+        }
+
+        [Test]
+        public void HudOwnShipThreadsBrandWhileTargetNeverReadsEnemyMaker()
+        {
+            var hudCtrlType = Type.GetType("Aetheria.UI.HUD.ThingHudSchematicController, Assembly-CSharp");
+            Assert.IsNotNull(hudCtrlType, "Expected ThingHudSchematicController in Assembly-CSharp");
+            var buildDocMethod = hudCtrlType.GetMethod("BuildDocument", BindingFlags.Public | BindingFlags.Static);
+            Assert.IsNotNull(buildDocMethod);
+
+            using var fixture = new SimFixture();
+            var forge = fixture.UpsertFaction("Orbital Forge", "Forge");
+            var au = fixture.UpsertFaction("Aeronautics Unlimited", "AU");
+
+            var playerForge = fixture.BuildShip(withRadiator: false, withReactor: true, withWeapon: true, weaponMaker: forge);
+            var playerAu = fixture.BuildShip(withRadiator: false, withReactor: true, withWeapon: true, weaponMaker: au);
+
+            var ownListForge = playerForge.Equipment.Select((e, i) => (e, new GearTokenGroup($"own.{i}"))).ToList();
+            var ownListAu = playerAu.Equipment.Select((e, i) => (e, new GearTokenGroup($"own.{i}"))).ToList();
+
+            var docOwnForge = (SurfaceDocument)buildDocMethod.Invoke(null, new object[] { 1L, playerForge, ownListForge, null, null, null });
+            var docOwnAu = (SurfaceDocument)buildDocMethod.Invoke(null, new object[] { 2L, playerAu, ownListAu, null, null, null });
+
+            var ownKeysForge = CollectPathNodes(docOwnForge.Root)
+                .Where(p => p.Common.Id != null && p.Common.Id.StartsWith("own-g", StringComparison.Ordinal))
+                .Select(p => p.CacheKey)
+                .ToArray();
+            var ownKeysAu = CollectPathNodes(docOwnAu.Root)
+                .Where(p => p.Common.Id != null && p.Common.Id.StartsWith("own-g", StringComparison.Ordinal))
+                .Select(p => p.CacheKey)
+                .ToArray();
+            Assert.IsFalse(ownKeysForge.SequenceEqual(ownKeysAu), "Own-ship LMG attributed to Forge vs AU must emit distinct CacheKeys");
+
+            // Enemy targets with identical revealed design attributed to Forge vs AU must emit identical unbranded CacheKeys
+            var enemyForge = fixture.BuildShip(withRadiator: false, withReactor: true, withWeapon: true, weaponMaker: forge);
+            var enemyAu = fixture.BuildShip(withRadiator: false, withReactor: true, withWeapon: true, weaponMaker: au);
+            enemyForge.Position = float3(20f, 0f, 0f);
+            enemyAu.Position = float3(30f, 0f, 0f);
+
+            var recordReveal = typeof(Entity).GetMethod("RecordReveal", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.IsNotNull(recordReveal);
+
+            playerForge.EntityInfoGathered[enemyForge] = 100f;
+            var wpnForge = enemyForge.Equipment.First(e => e.Behaviors.Any(b => b is Weapon));
+            recordReveal.Invoke(playerForge, new object[] { enemyForge, wpnForge, RevealKind.Emission, Spectrum.Zero, wpnForge.Data });
+            var tgtListForge = playerForge.SchematicRows(enemyForge).Select((r, i) => (r, new GearTokenGroup($"tgt.{i}"))).ToList();
+
+            playerForge.EntityInfoGathered[enemyAu] = 100f;
+            var wpnAu = enemyAu.Equipment.First(e => e.Behaviors.Any(b => b is Weapon));
+            recordReveal.Invoke(playerForge, new object[] { enemyAu, wpnAu, RevealKind.Emission, Spectrum.Zero, wpnAu.Data });
+            var tgtListAu = playerForge.SchematicRows(enemyAu).Select((r, i) => (r, new GearTokenGroup($"tgt.{i}"))).ToList();
+
+            var docTgtForge = (SurfaceDocument)buildDocMethod.Invoke(null, new object[] { 3L, playerForge, ownListForge, enemyForge, tgtListForge, null });
+            var docTgtAu = (SurfaceDocument)buildDocMethod.Invoke(null, new object[] { 4L, playerForge, ownListForge, enemyAu, tgtListAu, null });
+
+            var tgtKeysForge = CollectPathNodes(docTgtForge.Root)
+                .Where(p => p.Common.Id != null && p.Common.Id.StartsWith("tgt-g", StringComparison.Ordinal))
+                .Select(p => p.CacheKey)
+                .ToArray();
+            var tgtKeysAu = CollectPathNodes(docTgtAu.Root)
+                .Where(p => p.Common.Id != null && p.Common.Id.StartsWith("tgt-g", StringComparison.Ordinal))
+                .Select(p => p.CacheKey)
+                .ToArray();
+            Assert.Greater(tgtKeysForge.Length, 0);
+            Assert.IsTrue(tgtKeysForge.SequenceEqual(tgtKeysAu), "Target panel must stay unbranded regardless of enemy lot manufacturer");
+
+            var unbrandedWeaponKeys = BrokkrPathBuilder.EmitFillOnlyLayers(BrokkrGearCatalog.Build(wpnForge.Data, ItemRotation.None), 64f)
+                .Select(l => (long?)l.CacheKey)
+                .ToArray();
+            foreach (var k in unbrandedWeaponKeys)
+                Assert.Contains(k, tgtKeysForge, "Target weapon CacheKeys must match unbranded Build(row.Claimed, ItemRotation.None)");
+        }
+
+        private static GearData MakeGear(string name, HardpointType hp, int w, int h, params BehaviorData[] behaviors)
+        {
+            var gd = new GearData
+            {
+                Name = name,
+                Hardpoint = hp,
+                Shape = MakeSolidShape(w, h),
+            };
+            foreach (var b in behaviors)
+                gd.Behaviors.Add(b);
+            return gd;
+        }
+
+        private static WeaponItemData MakeWeapon(
+            string name,
+            HardpointType hp,
+            int w,
+            int h,
+            WeaponType wt,
+            WeaponCaliber caliber,
+            WeaponRange range,
+            WeaponFireType fireTypes = WeaponFireType.None,
+            WeaponModifiers modifiers = WeaponModifiers.None) => new WeaponItemData
+        {
+            Name = name,
+            Hardpoint = hp,
+            Shape = MakeSolidShape(w, h),
+            WeaponType = wt,
+            WeaponCaliber = caliber,
+            WeaponRange = range,
+            WeaponFireTypes = fireTypes,
+            WeaponModifiers = modifiers,
+        };
+
+        private static void AssertPureNonZeroDrawing(string name, BrokkrDrawing d)
+        {
+            var layers = BrokkrPathBuilder.EmitFillOnlyLayers(d, 64f);
+            Assert.GreaterOrEqual(layers.Count, 1, $"Expected >=1 layer for {name}");
+            for (int i = 0; i < layers.Count; i++)
+            {
+                bool ok = BrokkrPathBuilder.ValidatePureNonZero(layers[i].Ops, out int subs, out int cwOuters, out _, out string err);
+                Assert.IsTrue(ok, $"{name} layer {i} failed pure nonzero check: {err}");
+                Assert.GreaterOrEqual(subs, 1, $"{name} layer {i} has no subpaths");
+                Assert.GreaterOrEqual(cwOuters, 1, $"{name} layer {i} missing CW outer contour");
+            }
+        }
+
+        [Test]
         public void ArpgSceneCachesKryptonFontBytes()
         {
             string scenePath = Path.Combine(Application.dataPath, "Scenes", "ARPG.unity");
@@ -506,7 +923,7 @@ namespace Aetheria.Thing.Tests
         private static (float x, float y) ComputeNozzleCentroid(BrokkrDrawing d)
         {
             // Nozzle bell lip is the widest shape in the exhaust direction; inspect shapes containing a CubicTo (nozzle bell)
-            // or average the outermost shape's centroid weighted by non-circular bell ops.
+            // or fall back to the tail shapes (Aerospike louver vents/trapezoid emitted at the exhaust end).
             double sumX = 0, sumY = 0;
             int count = 0;
             foreach (var sh in d.Shapes)
@@ -517,6 +934,16 @@ namespace Aetheria.Thing.Tests
                 foreach (var (pts, _) in BrokkrPathBuilder.FlattenSubpaths(sh.Ops, 8))
                 {
                     foreach (var p in pts) { sumX += p.X; sumY += p.Y; count++; }
+                }
+            }
+            if (count == 0 && d.Shapes.Count >= 2)
+            {
+                for (int si = d.Shapes.Count - 2; si < d.Shapes.Count; si++)
+                {
+                    foreach (var (pts, _) in BrokkrPathBuilder.FlattenSubpaths(d.Shapes[si].Ops, 8))
+                    {
+                        foreach (var p in pts) { sumX += p.X; sumY += p.Y; count++; }
+                    }
                 }
             }
             Assert.Greater(count, 0, "Expected nozzle bell curve points");
@@ -687,7 +1114,15 @@ namespace Aetheria.Thing.Tests
                 _zone = new Zone(_items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "TestZone" }, null);
             }
 
-            public Ship BuildShip(bool withRadiator, bool withReactor, bool withWeapon = false)
+            public Faction UpsertFaction(string name, string shortName)
+            {
+                var faction = new Faction { Name = name, ShortName = shortName };
+                _cache.Upsert(faction);
+                _cache.FlushAsync().Wait();
+                return faction;
+            }
+
+            public Ship BuildShip(bool withRadiator, bool withReactor, bool withWeapon = false, Faction weaponMaker = null)
             {
                 var hullData = _cache.GetByName<HullData>("TestHull");
                 var hull = Mint(hullData);
@@ -701,21 +1136,21 @@ namespace Aetheria.Thing.Tests
                 if (withRadiator)
                     Assert.IsTrue(ship.TryEquip(Mint(_cache.GetByName<GearData>("TestRadiator")), new int2(2, 1)));
                 if (withWeapon)
-                    Assert.IsTrue(ship.TryEquip(Mint(_cache.GetByName<WeaponItemData>("TestAutocannon")), new int2(3, 1)));
+                    Assert.IsTrue(ship.TryEquip(Mint(_cache.GetByName<WeaponItemData>("TestAutocannon"), weaponMaker), new int2(3, 1)));
 
                 _zone.Admit(ship, piloted: false);
                 ship.Activate();
                 return ship;
             }
 
-            private EquippableItem Mint(EquippableItemData design) => new EquippableItem
+            private EquippableItem Mint(EquippableItemData design, Faction maker = null) => new EquippableItem
             {
                 Data = _cache.RefOf<ItemData>(design),
                 Durability = design.Durability,
                 Lot = _items.Lots.Add(new Lot
                 {
                     Design = _cache.RefOf<ItemData>(design),
-                    Origin = new Attributed(),
+                    Origin = maker != null ? new Attributed { Faction = _cache.RefOf(maker) } : new Attributed(),
                     Quality = 0.5f,
                     Roles = new List<RoleFill>(),
                 }),
