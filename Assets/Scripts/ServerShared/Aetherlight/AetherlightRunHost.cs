@@ -71,6 +71,7 @@ namespace Aetheria.Aetherlight
         private readonly Dictionary<EntityId, string> _entityDisplayNames = new Dictionary<EntityId, string>();
         private readonly Dictionary<string, EntityId> _resourceIdsByLabel = new Dictionary<string, EntityId>(StringComparer.Ordinal);
         private readonly Dictionary<(EntityId From, EntityId To), EdgeId> _routesByEndpoints = new Dictionary<(EntityId, EntityId), EdgeId>();
+        private readonly Dictionary<EdgeId, bool> _routeOpenById = new Dictionary<EdgeId, bool>();
         private readonly Dictionary<EntityId, EntityId> _channelsByPlace = new Dictionary<EntityId, EntityId>();
         private readonly Dictionary<string, AffordanceId> _affordancesByKind = new Dictionary<string, AffordanceId>(StringComparer.Ordinal);
 
@@ -369,7 +370,10 @@ namespace Aetheria.Aetherlight
                         }
 
                         var factionRef = Ref<SubjectId>.Draft(factionHandle);
-                        operations.Add(GenesisOp.OpenOffice(factionRef, seed.Office.Value, seed.DelegatedAuthority));
+                        IReadOnlyList<AuthorityKindName> delegated = seed.DelegatedAuthority.Count > 0
+                            ? seed.DelegatedAuthority
+                            : new[] { new AuthorityKindName(seed.Office.Value.Value) };
+                        operations.Add(GenesisOp.OpenOffice(factionRef, seed.Office.Value, delegated));
                         operations.Add(GenesisOp.InstallIncumbent(factionRef, seed.Office.Value, Ref<SubjectId>.Draft(pilotHandle)));
                     }
                 }
@@ -696,7 +700,10 @@ namespace Aetheria.Aetherlight
 
                 if (!alreadyOpen)
                 {
-                    SubmitPlay(NarrativeCommand.OpenOffice(institutionId, seed.Office.Value, seed.DelegatedAuthority));
+                    IReadOnlyList<AuthorityKindName> delegated = seed.DelegatedAuthority.Count > 0
+                        ? seed.DelegatedAuthority
+                        : new[] { new AuthorityKindName(seed.Office.Value.Value) };
+                    SubmitPlay(NarrativeCommand.OpenOffice(institutionId, seed.Office.Value, delegated));
                 }
 
                 SubmitPlay(NarrativeCommand.InstallIncumbent(institutionId, seed.Office.Value, pilotId));
@@ -825,7 +832,7 @@ namespace Aetheria.Aetherlight
                     deliverTo: new[] { observer }),
             }));
 
-            return ResolveSingleDeclaredFactId(receipt.ResultingRevision - 1UL);
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision);
         }
 
         public EntityId LowerScanObservation(SubjectId observer, in ObservedStationIntel intel)
@@ -853,7 +860,7 @@ namespace Aetheria.Aetherlight
                     deliverTo: new[] { observer }),
             }));
 
-            return ResolveSingleDeclaredFactId(receipt.ResultingRevision - 1UL);
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision);
         }
 
         public EntityId? LowerPilotHail(SubjectId speaker, string message)
@@ -879,7 +886,7 @@ namespace Aetheria.Aetherlight
                 affordance: speakAffordance,
                 speech: new Statement(trimmed)));
 
-            DeltaBatch batch = _bridge.PullDeltas(receipt.ResultingRevision - 1UL, 1u);
+            DeltaBatch batch = _bridge.PullDeltas(receipt.ResultingRevision, 1u);
             if (batch.Commits.Count == 1 && batch.Commits[0].Effect is CommitEffect.ActedEffect acted)
             {
                 return acted.Speech;
@@ -1038,6 +1045,7 @@ namespace Aetheria.Aetherlight
             _entityDisplayNames.Clear();
             _resourceIdsByLabel.Clear();
             _routesByEndpoints.Clear();
+            _routeOpenById.Clear();
             _channelsByPlace.Clear();
             _affordancesByKind.Clear();
             _indexedRevision = 0UL;
@@ -1064,6 +1072,10 @@ namespace Aetheria.Aetherlight
                     else if (commit.Effect is CommitEffect.PatchAdmittedEffect admitted)
                     {
                         IndexPatch(admitted.Resolved);
+                    }
+                    else if (commit.Effect is CommitEffect.ActedEffect acted)
+                    {
+                        IndexOps(acted.Effects);
                     }
                 }
 
@@ -1124,6 +1136,29 @@ namespace Aetheria.Aetherlight
             {
                 ResolvedRoute route = resolved.Routes[i];
                 _routesByEndpoints[(route.From, route.To)] = route.EdgeId;
+                _routeOpenById[route.EdgeId] = route.Open;
+            }
+
+            IndexOps(resolved.Operations);
+        }
+
+        private void IndexOps(IReadOnlyList<ResolvedOp> ops)
+        {
+            if (ops == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < ops.Count; i++)
+            {
+                if (ops[i] is ResolvedOp.OpenRouteOp opened)
+                {
+                    _routeOpenById[opened.EdgeId] = true;
+                }
+                else if (ops[i] is ResolvedOp.CloseRouteOp closed)
+                {
+                    _routeOpenById[closed.EdgeId] = false;
+                }
             }
         }
 
@@ -1305,14 +1340,16 @@ namespace Aetheria.Aetherlight
 
             string designKey = gain.Design.IsSet() ? gain.Design.Key.Value : "cargo";
             string entryKey = $"cargo:gain:{takerSubject.Value:N}:{HeadRevision}";
+            string evidenceTag = $"sim:cargo_gain:{takerSubject.Value:N}:{HeadRevision}";
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
                     "Cargo Gained",
                     new Statement($"{gain.Kind}: {gain.Stored} {designKey} (adrift {gain.Adrift})"),
-                    FactBatchStanding.Canonical($"sim:cargo_gain:{takerSubject.Value:N}:{HeadRevision}"),
+                    FactBatchStanding.Canonical(evidenceTag),
                     Confidence.Certain,
                     key: FactKey.EconomyRecord(entryKey),
+                    evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
                     deliverTo: new[] { takerSubject }),
             }));
@@ -1364,15 +1401,17 @@ namespace Aetheria.Aetherlight
             string itemLabel = !string.IsNullOrWhiteSpace(design?.Name) ? design.Name.Trim() : "cargo";
             string endText = endReason.HasValue ? $" ({endReason.Value})" : string.Empty;
             string entryKey = $"cargo:tx:{HeadRevision}";
+            string evidenceTag = $"sim:cargo_tx:{HeadRevision}";
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
                     "Cargo Transfer",
                     new Statement($"Transferred {moved} {itemLabel}{endText}"),
-                    FactBatchStanding.Canonical($"sim:cargo_tx:{HeadRevision}"),
+                    FactBatchStanding.Canonical(evidenceTag),
                     Confidence.Certain,
                     key: FactKey.EconomyRecord(entryKey),
+                    evidence: new[] { evidenceTag },
                     witnessAt: witnessAt,
                     deliverTo: recipients),
             }));
@@ -1400,15 +1439,17 @@ namespace Aetheria.Aetherlight
                 ? cachedName
                 : victimSubject.Value.ToString("N");
             string entryKey = $"death:{victimSubject.Value:N}:{HeadRevision}";
+            string evidenceTag = $"sim:entity_death:{victimSubject.Value:N}:{HeadRevision}";
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
                     "Ship Lost",
                     new Statement($"{label} lost hull ({cause})."),
-                    FactBatchStanding.Canonical($"sim:entity_death:{victimSubject.Value:N}:{HeadRevision}"),
+                    FactBatchStanding.Canonical(evidenceTag),
                     Confidence.Certain,
                     key: FactKey.EconomyRecord(entryKey),
+                    evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
                     deliverTo: new[] { victimSubject }),
             }));
@@ -1434,15 +1475,17 @@ namespace Aetheria.Aetherlight
 
             string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
             string entryKey = $"dock:{pilotSubject.Value:N}:{HeadRevision}";
+            string evidenceTag = $"sim:dock:{pilotSubject.Value:N}:{HeadRevision}";
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
                     "Ship Docked",
                     new Statement($"Docked at {stationLabel}."),
-                    FactBatchStanding.Canonical($"sim:dock:{pilotSubject.Value:N}:{HeadRevision}"),
+                    FactBatchStanding.Canonical(evidenceTag),
                     Confidence.Certain,
                     key: FactKey.EconomyRecord(entryKey),
+                    evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
                     deliverTo: new[] { pilotSubject }),
             }));
@@ -1468,15 +1511,17 @@ namespace Aetheria.Aetherlight
 
             string stationLabel = !string.IsNullOrWhiteSpace(station?.Name) ? station.Name.Trim() : "station";
             string entryKey = $"undock:{pilotSubject.Value:N}:{HeadRevision}";
+            string evidenceTag = $"sim:undock:{pilotSubject.Value:N}:{HeadRevision}";
 
             SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
             {
                 new FactBatchItem(
                     "Ship Undocked",
                     new Statement($"Undocked from {stationLabel}."),
-                    FactBatchStanding.Canonical($"sim:undock:{pilotSubject.Value:N}:{HeadRevision}"),
+                    FactBatchStanding.Canonical(evidenceTag),
                     Confidence.Certain,
                     key: FactKey.EconomyRecord(entryKey),
+                    evidence: new[] { evidenceTag },
                     witnessAt: snap.Position,
                     deliverTo: new[] { pilotSubject }),
             }));
@@ -1536,7 +1581,15 @@ namespace Aetheria.Aetherlight
                 }
             }
 
-            SubmitPlay(NarrativeCommand.OpenRouteAndRelocate(pilot, routeId));
+            bool isOpen = !_routeOpenById.TryGetValue(routeId, out bool trackedOpen) || trackedOpen;
+            if (isOpen)
+            {
+                SubmitPlay(NarrativeCommand.RelocateSubject(pilot, routeId));
+            }
+            else
+            {
+                SubmitPlay(NarrativeCommand.OpenRouteAndRelocate(pilot, routeId));
+            }
         }
 
         private string ResolvePilotKeyForCustody(SubjectId pilot)
