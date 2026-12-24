@@ -27,6 +27,7 @@ public sealed class MunitionPartsTests : IDisposable
         ("Short-Range Missile Rack", 1600, 2400, 400, 600, 1f),
         ("Swarm Rocket Pod", 500, 2000, 400, 600, 1f),
         ("Incendiary Rocket Pod", 500, 2000, 400, 600, 1f),
+        ("Split-Warhead Missile Pod", 600, 1600, 400, 600, 1f),
     };
 
     private static PerformanceStat Flat(float value) => new PerformanceStat { Min = value, Max = value };

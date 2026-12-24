@@ -135,8 +135,8 @@ public sealed class MinorPowersRunStartTests : RunStartFixture
 
         var terri = For("Miss Terri's", 1);
         var theirs = _cache.GetAll<FactionProductData>().Where(p => LoadoutGenerator.IsOffered(_cache, p) && new[] { "Aya", "Megiddo", "Forge" }.Contains(_cache.Get(p.Manufacturer).ShortName)).ToArray();
-        // 10 until the shield projectors: Awning (Aya) and Migdal (Megiddo) join their makers' lines.
-        Assert.Equal(12, theirs.Length);
+        // 10 -> 12 (shields) -> 25 (world-expansion: +4 Aya, +3 Megiddo, +6 Forge).
+        Assert.Equal(25, theirs.Length);
         Assert.All(theirs, product => Assert.False(terri.IsAvailable(product), product.Name));
     }
 }

@@ -74,9 +74,9 @@ public sealed class RangeFalloffTests : CombatFixture
     {
         using var cache = TestCatalog.OpenReadOnly();
         var weapons = cache.GetAll<WeaponItemData>().SelectMany(i => i.Behaviors.OfType<WeaponData>().Select(w => (i.Name, w))).ToArray();
-        Assert.Equal(27, weapons.Length);
+        Assert.Equal(31, weapons.Length);
         var falling = weapons.Where(x => !(x.w is LockWeaponData || x.w is GuidedWeaponData || x.w is MineLayerData)).ToArray();
-        Assert.Equal(21, falling.Length);
+        Assert.Equal(24, falling.Length);
         foreach (var (name, weapon) in falling)
         {
             Assert.True(weapon.EffectiveRange.Min == weapon.Range.Min * .5f && weapon.EffectiveRange.Max == weapon.Range.Max * .5f, $"{name}: effective range is half the range");

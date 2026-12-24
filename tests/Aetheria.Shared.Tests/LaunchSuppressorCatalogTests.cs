@@ -18,6 +18,8 @@ public sealed class LaunchSuppressorCatalogTests
     // The observer's sensor, named: the reveal readings below are this design's PassiveInfo, so a catalog that gains an earlier
     // sensor must not change which one the observer fits.
     private const string SensorName = "Compact Sensor";
+    private const string BurnThrusterName = "Burn Drive";
+    private const string RacingThrusterName = "Racing Drive";
     private const float Flash = 1000f;
     private const float Tick = .25f; // exact in floats: four ticks are one second
 
@@ -55,7 +57,7 @@ public sealed class LaunchSuppressorCatalogTests
             Ship = new Ship(items, zone, new EquippableItem { Data = Cache.RefOf<ItemData>(hull), Durability = hull.Durability, Lot = 1 }, settings.DefaultEntitySettings);
 
             var lot = 2;
-            var thrusters = Cache.GetAll<GearData>().Where(g => g.Hardpoint == HardpointType.Thruster).ToArray();
+            var thrusters = Cache.GetAll<GearData>().Where(g => g.Name == BurnThrusterName || g.Name == RacingThrusterName).ToArray();
             foreach (var hardpoint in hull.Hardpoints.Where(h => h.Type == HardpointType.Thruster))
             {
                 var thruster = thrusters.First(hardpoint.IsFilledBy);

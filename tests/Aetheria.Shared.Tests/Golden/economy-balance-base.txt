@@ -1,124 +1,202 @@
-median implied wage 0.00722 per worker-second, spread 2, 74 links, 0 unpriced
-14 faults
-H-wage (14)
-  043997a8-0661-4206-ab8a-10215ecf4efc: Regolith: implied wage 0.00071 is 0.1x the median 0.00722, outside the spread of 2.
-  commodity:ammonia: Ammonia: implied wage 0.025 is 3.46x the median 0.00722, outside the spread of 2.
-  commodity:anorthite: Anorthite: implied wage 0.00333 is 0.46x the median 0.00722, outside the spread of 2.
-  commodity:brannerite: Brannerite: implied wage 0.015 is 2.08x the median 0.00722, outside the spread of 2.
-  commodity:columbite: Columbite: implied wage 0.03333 is 4.62x the median 0.00722, outside the spread of 2.
-  commodity:isoferroplatinum: Isoferroplatinum: implied wage 0.18056 is 25x the median 0.00722, outside the spread of 2.
-  commodity:monazite: Monazite: implied wage 0.02667 is 3.69x the median 0.00722, outside the spread of 2.
-  commodity:native-gold: Native Gold: implied wage 0.09722 is 13.46x the median 0.00722, outside the spread of 2.
-  commodity:orthoclase: Orthoclase: implied wage 0.00067 is 0.09x the median 0.00722, outside the spread of 2.
-  commodity:sperrylite: Sperrylite: implied wage 0.09375 is 12.98x the median 0.00722, outside the spread of 2.
-  commodity:sylvite: Sylvite: implied wage 0.00167 is 0.23x the median 0.00722, outside the spread of 2.
-  commodity:troilite: Troilite: implied wage 0.00267 is 0.37x the median 0.00722, outside the spread of 2.
-  commodity:uraninite: Uraninite: implied wage 0.02 is 2.77x the median 0.00722, outside the spread of 2.
-  commodity:wolframite: Wolframite: implied wage 0.02 is 2.77x the median 0.00722, outside the spread of 2.
+median implied wage 0.00722 per worker-second, spread 2, 167 links, 0 unpriced
+0 faults
 
 Links by wage over the median (output | station kind | labour | price | derived cost | wage | ratio)
-  commodity:orthoclase (Orthoclase) | Mining Station | 6000 | 1 | 10.83 | 0.00067 | 0.09x
-  043997a8-0661-4206-ab8a-10215ecf4efc (Regolith) | Mining Station | 8400 | 1 | 10.11 | 0.00071 | 0.1x
-  commodity:sylvite (Sylvite) | Mining Station | 4800 | 2 | 8.67 | 0.00167 | 0.23x
-  commodity:troilite (Troilite) | Mining Station | 6000 | 4 | 10.83 | 0.00267 | 0.37x
-  commodity:anorthite (Anorthite) | Mining Station | 7200 | 6 | 13 | 0.00333 | 0.46x
   commodity:magnetite (Magnetite) | Mining Station | 6000 | 6 | 10.83 | 0.004 | 0.55x
+  043997a8-0661-4206-ab8a-10215ecf4efc (Regolith) | Mining Station | 1200 | 1 | 1.44 | 0.005 | 0.69x
   commodity:native-copper (Native Copper) | Mining Station | 6000 | 16 | 21.67 | 0.00533 | 0.74x
-  commodity:primer (Primer) | Munitions Works | 4800 | 9 | 10.17 | 0.00646 | 0.89x
+  commodity:primer (Primer) | Munitions Works | 4800 | 9 | 9.41 | 0.00646 | 0.89x
   00b5b3b2-2fc5-4adb-a1d7-c1a35d19afd3 (Nickel-Iron) | Mining Station | 6000 | 10 | 10.83 | 0.00667 | 0.92x
   214fe497-cda4-4cdb-a7c4-fe656e5ff61c (Methane) | Volatiles Station | 2400 | 4 | 4.33 | 0.00667 | 0.92x
+  commodity:anorthite (Anorthite) | Mining Station | 3600 | 6 | 6.5 | 0.00667 | 0.92x
   commodity:chalcopyrite (Chalcopyrite) | Mining Station | 7200 | 12 | 13 | 0.00667 | 0.92x
+  commodity:orthoclase (Orthoclase) | Mining Station | 600 | 1 | 1.08 | 0.00667 | 0.92x
   commodity:pentlandite (Pentlandite) | Mining Station | 7200 | 12 | 13 | 0.00667 | 0.92x
-  2e08445d-c130-497c-9fb3-8d752a24e654 (Algae) | Agriculture Station | 7200 | 12 | 14.69 | 0.00708 | 0.98x
-  commodity:steel (Steel) | Processing Station | 12000 | 29 | 32.32 | 0.00708 | 0.98x
-  3c8b2b3d-ca1a-405f-966f-c64662a64418 (Circuit Board) | Fabrication Station | 8400 | 394 | 79.44 | 0.00714 | 0.99x
-  commodity:iron (Iron) | Processing Station | 8400 | 36 | 46.58 | 0.00714 | 0.99x
-  commodity:nitrocellulose (Nitrocellulose) | Munitions Works | 12000 | 103 | 101.47 | 0.00717 | 0.99x
-  commodity:he-warhead (High-Explosive Warhead) | Munitions Works | 21600 | 693 | 587.08 | 0.00718 | 0.99x
-  commodity:coil-barrel (Coil Barrel) | Fabrication Station | 72000 | 6363 | 3582.94 | 0.00719 | 1x
+  commodity:sylvite (Sylvite) | Mining Station | 1200 | 2 | 2.17 | 0.00667 | 0.92x
+  commodity:troilite (Troilite) | Mining Station | 2400 | 4 | 4.33 | 0.00667 | 0.92x
+  2e08445d-c130-497c-9fb3-8d752a24e654 (Algae) | Agriculture Station | 7200 | 12 | 12.16 | 0.00708 | 0.98x
+  commodity:steel (Steel) | Processing Station | 12000 | 29 | 30.15 | 0.00708 | 0.98x
+  3c8b2b3d-ca1a-405f-966f-c64662a64418 (Circuit Board) | Fabrication Station | 8400 | 394 | 261.44 | 0.00714 | 0.99x
+  commodity:iron (Iron) | Processing Station | 8400 | 36 | 36.83 | 0.00714 | 0.99x
+  commodity:nitrocellulose (Nitrocellulose) | Munitions Works | 12000 | 103 | 102.01 | 0.00717 | 0.99x
+  6821495a-4875-4350-a8e8-e813c3576aa8 (Fuel) | Processing Station | 4320 | 57 | 57.2 | 0.00718 | 0.99x
+  commodity:cryo-coolant (Cryo Coolant) | Processing Station | 4320 | 67 | 62.98 | 0.00718 | 0.99x
+  commodity:he-warhead (High-Explosive Warhead) | Munitions Works | 21600 | 693 | 654.78 | 0.00718 | 0.99x
+  commodity:thermal-pump (Thermal Pump) | Fabrication Station | 12960 | 899 | 775.02 | 0.00718 | 0.99x
+  0d6a518d-24e9-40bf-9861-301de17b5161 (Heat Sink Tile) | Fabrication Station | 9600 | 437 | 446.33 | 0.00719 | 1x
+  commodity:coil-barrel (Coil Barrel) | Fabrication Station | 72000 | 6363 | 5524.28 | 0.00719 | 1x
+  b24ee1740ae04cdf9a07fff4105069f2 (Thruster Overdrive) | Fabrication Station | 13200 | 2538 | 1843.98 | 0.0072 | 1x
   commodity:titanium (Titanium) | Processing Station | 16800 | 191 | 186.33 | 0.0072 | 1x
-  commodity:tungsten (Tungsten) | Processing Station | 16800 | 301 | 186.33 | 0.0072 | 1x
-  8ac84e31-f0cf-43b2-8611-3316adfa4010 (Cluster Cannon) | Fabrication Station | 108000 | 9942 | 7844.06 | 0.0072 | 1x
-  13116166-f0c8-43cf-a35f-8fd448bc630c (Autocannon) | Fabrication Station | 72000 | 4856 | 3413.22 | 0.00721 | 1x
-  0271bb97-4ce8-4d64-97c3-8bfd3f76b2c6 (Light Machine Gun) | Fabrication Station | 54000 | 2756 | 2154.75 | 0.00722 | 1x
-  08c07793-bc06-48dc-adc2-c7e61ef2cb2b (Uranium) | Processing Station | 9000 | 155 | 108.33 | 0.00722 | 1x
-  1b4a2bb358eb432eb1cfc0ccf3317303 (Mine Launcher) | Fabrication Station | 43200 | 1716 | 1307.13 | 0.00722 | 1x
-  2fd0d88b-f565-4021-85b4-02d9eae7be58 (Long Slug Rifle) | Fabrication Station | 72000 | 3268 | 2657.42 | 0.00722 | 1x
-  3085fc8a-ec0d-4f6f-a339-ea43edb573e6 (Ammo) | Munitions Works | 18000 | 181 | 183.67 | 0.00722 | 1x
-  36746041-a5bd-4b95-aa18-294acaaeae62 (Gold) | Processing Station | 3600 | 726 | 78 | 0.00722 | 1x
-  679fb6a1-cefb-4adc-a49c-71942602196b (Slug Rifle) | Fabrication Station | 54000 | 3138 | 2527.42 | 0.00722 | 1x
-  6af6446e40cb4cdd90d7a3fee04394d4 (Flak Gun) | Fabrication Station | 72000 | 6022 | 3845.47 | 0.00722 | 1x
+  commodity:tungsten (Tungsten) | Processing Station | 16800 | 301 | 277.33 | 0.0072 | 1x
+  8ac84e31-f0cf-43b2-8611-3316adfa4010 (Cluster Cannon) | Fabrication Station | 108000 | 9942 | 9239.39 | 0.0072 | 1x
+  13116166-f0c8-43cf-a35f-8fd448bc630c (Autocannon) | Fabrication Station | 72000 | 4856 | 4288.56 | 0.00721 | 1x
+  01702b62ba07d3e22ede3c3b59950794 (Light Shield Projector) | Fabrication Station | 81000 | 4574 | 3858.98 | 0.00722 | 1x
+  0271bb97-4ce8-4d64-97c3-8bfd3f76b2c6 (Light Machine Gun) | Fabrication Station | 54000 | 2756 | 2497.08 | 0.00722 | 1x
+  03a842b2-295e-4cf7-9faa-ecc4bc54eb76 (Heavy Beam Laser) | Fabrication Station | 144000 | 2726 | 2571.54 | 0.00722 | 1x
+  04255796-db68-48d2-81e5-8cfdab150706 (Burn Drive) | Fabrication Station | 108000 | 2112 | 2097.15 | 0.00722 | 1x
+  08c07793-bc06-48dc-adc2-c7e61ef2cb2b (Uranium) | Processing Station | 9000 | 155 | 143 | 0.00722 | 1x
+  0d499d62-3b92-454b-9498-37d12616167f (Charged Scatter Blaster) | Fabrication Station | 108000 | 2466 | 2311.54 | 0.00722 | 1x
+  106179618b054e8da61650bbec486c18 (Fire Control Array) | Fabrication Station | 86400 | 4843 | 3718.72 | 0.00722 | 1x
+  1af83f0b-11ae-4d03-acc3-c5d478d55f14 (Spacesuit) | Fabrication Station | 25200 | 1669 | 1686.33 | 0.00722 | 1x
+  1b4a2bb358eb432eb1cfc0ccf3317303 (Mine Launcher) | Fabrication Station | 43200 | 1716 | 1548.17 | 0.00722 | 1x
+  1c0cff5d-8668-45ea-9726-8b08c81d0267 (Short-Range Missile Rack) | Fabrication Station | 99000 | 4383 | 3607.89 | 0.00722 | 1x
+  20376ecd-77fa-4ffe-9be6-185158ee1bfc (All-Surface Stylus) | Fabrication Station | 16200 | 2050 | 1895.98 | 0.00722 | 1x
+  2055f611-ef5d-4791-b1ad-f1757c081a99 (Holo-desk) | Fabrication Station | 28800 | 6113 | 4834.27 | 0.00722 | 1x
+  20e9f41a-6bd2-4f6c-9740-7b707614509c (Cryogenic Heat Pump) | Fabrication Station | 86400 | 2422 | 2315.95 | 0.00722 | 1x
+  2933c4ce-bf41-459c-b0d6-9583466b393d (Long Laser) | Fabrication Station | 72000 | 2206 | 2051.54 | 0.00722 | 1x
+  2935b4d4-2ad5-4b90-8416-a85bbb38171b (Adaptive Radiator) | Fabrication Station | 64800 | 2266 | 2159.95 | 0.00722 | 1x
+  2b44ac34c3c8e60db2973ca35f3267e9 (Precision Sensor Pod) | Fabrication Station | 72000 | 3775 | 3321.21 | 0.00722 | 1x
+  2c911da4-fad0-4a38-be5b-5e327c0c9e43 (Industrial Thermostatic Heater) | Fabrication Station | 50400 | 827 | 837.2 | 0.00722 | 1x
+  2e4c7753e0a24c13849818ac1dcfdba0 (Passive Array) | Fabrication Station | 50400 | 1766 | 1370.78 | 0.00722 | 1x
+  2e5193aa-3703-4ecc-911d-4d8394ce4c2f (Incendiary Rocket Pod) | Fabrication Station | 81000 | 4253 | 3477.89 | 0.00722 | 1x
+  2fd0d88b-f565-4021-85b4-02d9eae7be58 (Long Slug Rifle) | Fabrication Station | 72000 | 3268 | 2999.75 | 0.00722 | 1x
+  3085fc8a-ec0d-4f6f-a339-ea43edb573e6 (Ammo) | Munitions Works | 18000 | 181 | 180.66 | 0.00722 | 1x
+  32157982-b015-461e-ba4e-d321a23c2748 (Long-Range Missile Rack) | Fabrication Station | 108000 | 4448 | 3672.89 | 0.00722 | 1x
+  32934bf0-d7e9-432f-8863-e07c092b67f6 (Inertial Compensating Seatbelt) | Fabrication Station | 25200 | 6410 | 4909.23 | 0.00722 | 1x
+  35f02735-1993-4467-b3de-028c2d6e2276 (Emergency Personal Life Support System) | Fabrication Station | 27000 | 2833 | 2669.26 | 0.00722 | 1x
+  36746041-a5bd-4b95-aa18-294acaaeae62 (Gold) | Processing Station | 3600 | 726 | 459.33 | 0.00722 | 1x
+  3987140a-19c3-4b0b-8fa5-528f43a83afb (Magnetic EVA Boots) | Fabrication Station | 19800 | 1675 | 1564.48 | 0.00722 | 1x
+  3e55938875c78f81e3fa2c599f58f8e3 (Split-Warhead Missile Pod) | Fabrication Station | 99000 | 6224 | 5370.52 | 0.00722 | 1x
+  457ac901-aa54-4ba7-9df6-fbacdfb40b3f (Cell Blaster) | Fabrication Station | 64800 | 2154 | 1999.54 | 0.00722 | 1x
+  480d6cc4-cd8a-49b6-9c89-211033e7c1d5 (Compact Sensor) | Fabrication Station | 57600 | 3671 | 3217.21 | 0.00722 | 1x
+  4810a43b-bbb9-447d-b62e-b723e4d88afc (Antireflective Coating) | Processing Station | 18000 | 712 | 682.5 | 0.00722 | 1x
+  48f2c75422a5c6b9e8cb39f69d73c692 (Heavy Shield Projector) | Fabrication Station | 162000 | 5159 | 4443.98 | 0.00722 | 1x
+  499f7891-c5df-4cbe-8431-9db7108102ec (Charged Blaster) | Fabrication Station | 90000 | 2336 | 2181.54 | 0.00722 | 1x
+  4a41dec8-6b65-46ee-b578-ba805f112c0c (Light Laser) | Fabrication Station | 54000 | 2076 | 1921.54 | 0.00722 | 1x
+  4b019503-1865-4bad-a6e9-c85b558aacea (Long Radiator) | Fabrication Station | 57600 | 878 | 886.6 | 0.00722 | 1x
+  4b3fc716-d362-4379-8c65-f2c471647ed1 (Crash Test Dummy) | Fabrication Station | 23400 | 4016 | 3244.1 | 0.00722 | 1x
+  542169f2-363c-41f7-8d6d-60a5bd7578bd (Heat Pump) | Fabrication Station | 72000 | 2318 | 2211.95 | 0.00722 | 1x
+  5837ec5e-036b-4f73-9098-dbe11339909f (Safety Goggles) | Fabrication Station | 14400 | 1710 | 1651 | 0.00722 | 1x
+  5cd802dd-ef0e-4303-bd87-c30988326e4b (Large Drive) | Fabrication Station | 86400 | 1956 | 1941.15 | 0.00722 | 1x
+  5ee2ff03-0ac4-4cdd-89bc-81e29223900b (Guided Missile Launcher) | Fabrication Station | 72000 | 4188 | 3412.89 | 0.00722 | 1x
+  600131ecbf251bcb33bb3018c781a8c0 (Thermal Sink) | Fabrication Station | 79200 | 2832 | 2734.55 | 0.00722 | 1x
+  632420a6-4419-4647-a92b-5e22ea289025 (Lightning Projector) | Fabrication Station | 99000 | 2401 | 2246.54 | 0.00722 | 1x
+  64fcad5ec5f2d9de3f7078070e7e3a7a (Plasma Torch) | Fabrication Station | 68400 | 2180 | 2025.54 | 0.00722 | 1x
+  679fb6a1-cefb-4adc-a49c-71942602196b (Slug Rifle) | Fabrication Station | 54000 | 3138 | 2869.75 | 0.00722 | 1x
+  6af6446e40cb4cdd90d7a3fee04394d4 (Flak Gun) | Fabrication Station | 72000 | 6022 | 5063.14 | 0.00722 | 1x
+  70473bcb014d9fb37c6b0d0ba0a10545 (High-Bypass Ion Drive) | Fabrication Station | 68400 | 1826 | 1811.15 | 0.00722 | 1x
+  726c1403ced34c2497693bf0f269c898 (Inspection Scanner) | Fabrication Station | 61200 | 2802 | 2614.44 | 0.00722 | 1x
+  72859489-677a-47a4-ae04-550e582ba29e (Sensor Array) | Fabrication Station | 126000 | 4165 | 3711.21 | 0.00722 | 1x
   8776c2fd-45f6-4ca6-8ef0-5214be830182 (Diamond) | Mining Station | 14400 | 104 | 104 | 0.00722 | 1x
-  a8e259fc-fbf1-477a-8248-0277611f1859 (Potassium) | Processing Station | 1800 | 15 | 30.33 | 0.00722 | 1x
-  commodity:aluminium (Aluminium) | Processing Station | 10800 | 108 | 143 | 0.00722 | 1x
-  commodity:autoloader (Autoloader Mechanism) | Fabrication Station | 36000 | 1364 | 751.47 | 0.00722 | 1x
+  88e81a2b-45fd-49de-830f-c896adae8d5b (Racing Drive) | Fabrication Station | 86400 | 1956 | 1941.15 | 0.00722 | 1x
+  8d84faaae78c490cb762289fd362bb0a (Launch Suppressor) | Fabrication Station | 54000 | 1328 | 1337.27 | 0.00722 | 1x
+  9013c312-f37f-42a8-9efc-3d699759923b (Small Drive) | Fabrication Station | 43200 | 1644 | 1629.15 | 0.00722 | 1x
+  a0478430-3ec5-445d-94a7-f30e61b2b8d3 (Swarm Rocket Pod) | Fabrication Station | 81000 | 4253 | 3477.89 | 0.00722 | 1x
+  a828a676cc9e492f86ea7e08d75c4687 (Launch Baffle) | Fabrication Station | 46800 | 1276 | 1285.27 | 0.00722 | 1x
+  a8e259fc-fbf1-477a-8248-0277611f1859 (Potassium) | Processing Station | 1800 | 15 | 15.17 | 0.00722 | 1x
+  b0d64be5094e66eae5d3eb7d4f725947 (Light Railgun) | Fabrication Station | 68400 | 3251 | 2995.42 | 0.00722 | 1x
+  bc3870ae-8e31-45ec-99d9-745a4262f78a (Radiator) | Fabrication Station | 43200 | 774 | 782.6 | 0.00722 | 1x
+  c07ea205005d423bb70d3bed899fdedd (Targeting Computer) | Fabrication Station | 64800 | 4687 | 3562.72 | 0.00722 | 1x
+  commodity:aluminium (Aluminium) | Processing Station | 10800 | 108 | 110.5 | 0.00722 | 1x
+  commodity:antenna-array (Antenna Array) | Fabrication Station | 18000 | 1016 | 994.5 | 0.00722 | 1x
+  commodity:autoloader (Autoloader Mechanism) | Fabrication Station | 36000 | 1364 | 1102.47 | 0.00722 | 1x
+  commodity:capacitor-bank (Capacitor Bank) | Fabrication Station | 18000 | 936 | 813.94 | 0.00722 | 1x
   commodity:copper (Copper) | Processing Station | 14400 | 152 | 156 | 0.00722 | 1x
-  commodity:explosive-fill (Explosive Fill) | Munitions Works | 27000 | 160 | 146.25 | 0.00722 | 1x
-  commodity:fuze (Fuze) | Munitions Works | 10800 | 158 | 75.92 | 0.00722 | 1x
-  commodity:gun-barrel (Gun Barrel) | Fabrication Station | 36000 | 1002 | 1013.28 | 0.00722 | 1x
-  commodity:mine-dispenser (Mine Dispenser) | Fabrication Station | 18000 | 711 | 408.06 | 0.00722 | 1x
-  commodity:missiles (Missiles) | Munitions Works | 28800 | 678 | 626.42 | 0.00722 | 1x
+  commodity:copper-rail-barrel (Copper Rail Barrel) | Fabrication Station | 36000 | 1393 | 1398.94 | 0.00722 | 1x
+  commodity:explosive-fill (Explosive Fill) | Munitions Works | 27000 | 160 | 157.08 | 0.00722 | 1x
+  commodity:fission-core (Fission Core) | Fabrication Station | 64800 | 1210 | 1165.67 | 0.00722 | 1x
+  commodity:focusing-lens (Focusing Lens) | Fabrication Station | 28800 | 894 | 864.5 | 0.00722 | 1x
+  commodity:fuze (Fuze) | Munitions Works | 10800 | 158 | 124.13 | 0.00722 | 1x
+  commodity:gun-barrel (Gun Barrel) | Fabrication Station | 36000 | 1002 | 1004.61 | 0.00722 | 1x
+  commodity:mine-dispenser (Mine Dispenser) | Fabrication Station | 18000 | 711 | 581.39 | 0.00722 | 1x
+  commodity:missiles (Missiles) | Munitions Works | 28800 | 678 | 657.92 | 0.00722 | 1x
   commodity:nickel (Nickel) | Processing Station | 12600 | 131 | 134.33 | 0.00722 | 1x
-  commodity:nitric-acid (Nitric Acid) | Processing Station | 3600 | 31 | 25.28 | 0.00722 | 1x
-  commodity:platinum-group-metals (Platinum Group Metals) | Processing Station | 18000 | 1480 | 208 | 0.00722 | 1x
-  commodity:rare-earth-oxides (Rare Earth Oxides) | Processing Station | 32400 | 474 | 299 | 0.00722 | 1x
-  commodity:rifled-barrel (Rifled Barrel) | Fabrication Station | 36000 | 1384 | 1385.94 | 0.00722 | 1x
-  commodity:rocket-motor (Rocket Motor) | Munitions Works | 18000 | 455 | 457.76 | 0.00722 | 1x
-  commodity:tracking-feed (Tracking Feed) | Fabrication Station | 36000 | 3498 | 1298.92 | 0.00722 | 1x
-  d02bcf71f2c8420b878f036cd1a33bea (Point Defense Gun) | Fabrication Station | 54000 | 4890 | 2702.19 | 0.00722 | 1x
-  3aa1ac05-6d55-4569-8a4b-e1c3c6e07c61 (Charged Scattergun) | Fabrication Station | 144000 | 29221 | 16874.72 | 0.00723 | 1x
-  commodity:lined-barrel (Lined Barrel) | Fabrication Station | 51000 | 1609 | 1390.28 | 0.00724 | 1x
-  commodity:niobium (Niobium) | Processing Station | 21000 | 452 | 216.67 | 0.00724 | 1x
-  commodity:gun-forging (Gun Forging) | Processing Station | 72000 | 638 | 649.28 | 0.00725 | 1x
-  commodity:mines (Mines) | Munitions Works | 18000 | 441 | 390.86 | 0.00728 | 1.01x
-  0b449ae1-7eab-47e8-ac3c-2b6f6ff01f00 (Ballistic Powder) | Munitions Works | 14400 | 148 | 147.72 | 0.00729 | 1.01x
-  commodity:potassium-nitrate (Potassium Nitrate) | Processing Station | 1920 | 30 | 34.74 | 0.00729 | 1.01x
-  commodity:cellulose-pulp (Cellulose Pulp) | Processing Station | 3000 | 29 | 32.86 | 0.00733 | 1.02x
-  commodity:hexamine (Hexamine) | Processing Station | 3000 | 32 | 21.67 | 0.00733 | 1.02x
-  commodity:fragmentation-case (Fragmentation Case) | Fabrication Station | 8400 | 60 | 62.65 | 0.00738 | 1.02x
-  commodity:actuator (Actuator) | Fabrication Station | 9600 | 523 | 213.42 | 0.0074 | 1.02x
+  commodity:nitric-acid (Nitric Acid) | Processing Station | 3600 | 31 | 29.61 | 0.00722 | 1x
+  commodity:platinum-group-metals (Platinum Group Metals) | Processing Station | 18000 | 1480 | 910 | 0.00722 | 1x
+  commodity:power-regulator (Power Regulator) | Fabrication Station | 28800 | 2386 | 1691.44 | 0.00722 | 1x
+  commodity:rare-earth-oxides (Rare Earth Oxides) | Processing Station | 32400 | 474 | 442 | 0.00722 | 1x
+  commodity:reaction-nozzle (Reaction Nozzle) | Fabrication Station | 19800 | 706 | 689 | 0.00722 | 1x
+  commodity:rifled-barrel (Rifled Barrel) | Fabrication Station | 36000 | 1384 | 1377.28 | 0.00722 | 1x
+  commodity:rocket-motor (Rocket Motor) | Munitions Works | 18000 | 455 | 453.06 | 0.00722 | 1x
+  commodity:scan-array (Scan Array) | Fabrication Station | 28800 | 1648 | 1489.94 | 0.00722 | 1x
+  commodity:sensor-receiver (Sensor Receiver) | Fabrication Station | 18000 | 1402 | 1006.78 | 0.00722 | 1x
+  commodity:tracking-feed (Tracking Feed) | Fabrication Station | 36000 | 3498 | 2533.92 | 0.00722 | 1x
+  d02bcf71f2c8420b878f036cd1a33bea (Point Defense Gun) | Fabrication Station | 54000 | 4890 | 3928.53 | 0.00722 | 1x
+  d706ff66-c98c-4e60-a8e5-5dceb8dc3742 (Rugged Drive) | Fabrication Station | 64800 | 1800 | 1785.15 | 0.00722 | 1x
+  ebfb35b5-3905-4510-a8cf-c09528f27172 (High-Thrust Drive) | Fabrication Station | 100800 | 2060 | 2045.15 | 0.00722 | 1x
+  ef0f782e-9fa8-4059-bb8c-f16e1d3de100 (Medium Drive) | Fabrication Station | 57600 | 1748 | 1733.15 | 0.00722 | 1x
+  fa568d572eec4969aad07599444a3892 (Point Defense Laser) | Fabrication Station | 54000 | 2076 | 1921.54 | 0.00722 | 1x
+  291a01746063494fbfcb8c96f82aa8d3 (Muon Fusion Station Reactor) | Fabrication Station | 288000 | 5677 | 4937.11 | 0.00723 | 1x
+  a2ce2da35eff4f4aa6ec220449427a0d (High-Yield Station Reactor) | Fabrication Station | 270000 | 5547 | 4807.11 | 0.00723 | 1x
+  d6e1b44396494e39a4e0a1b51c92a0ef (Ring Station Reactor) | Fabrication Station | 252000 | 5417 | 4677.11 | 0.00723 | 1x
+  b1403776e5fc4bd9bd0ed17d7e2a5e6e (Heavy Station Reactor) | Fabrication Station | 234000 | 5287 | 4547.11 | 0.00723 | 1x
+  08226a8cb09844919c9922fbd7b76bef (Station Reactor) | Fabrication Station | 180000 | 4897 | 4157.11 | 0.00723 | 1x
+  205efba0-16af-477b-80e9-c9597cead5b4 (Ring Reactor) | Fabrication Station | 162000 | 4767 | 4027.11 | 0.00723 | 1x
+  372d23cc-5ef0-42b5-9d96-807f2e412b0d (Muon Fusion Reactor) | Fabrication Station | 153000 | 4702 | 3962.11 | 0.00723 | 1x
+  394612a6-9198-4797-a69b-c70cd0ee3273 (High-Yield Reactor) | Fabrication Station | 144000 | 4637 | 3897.11 | 0.00723 | 1x
+  3aa1ac05-6d55-4569-8a4b-e1c3c6e07c61 (Charged Scattergun) | Fabrication Station | 144000 | 29221 | 25342.06 | 0.00723 | 1x
+  3baa2c43-b389-4438-94cb-fbb04489cd77 (Heavy Reactor) | Fabrication Station | 126000 | 4507 | 3767.11 | 0.00723 | 1x
+  f8a0a827eafff6c0d73328aa79a2cf66 (Heavy Railgun) | Fabrication Station | 162000 | 33620 | 28334.94 | 0.00723 | 1x
+  commodity:lined-barrel (Lined Barrel) | Fabrication Station | 51000 | 1609 | 1563.61 | 0.00724 | 1x
+  4bc1fe6f-347a-425e-be1b-997920175bee (Compact Reactor) | Fabrication Station | 72000 | 4117 | 3377.11 | 0.00724 | 1x
+  commodity:niobium (Niobium) | Processing Station | 21000 | 452 | 411.67 | 0.00724 | 1x
+  34b15c33-c01f-4712-ac75-5fcf779f0685 (Capacitor) | Fabrication Station | 61200 | 3765 | 2947.39 | 0.00724 | 1x
+  commodity:guidance-unit (Guidance Unit) | Fabrication Station | 23760 | 2520 | 1785.04 | 0.00724 | 1x
+  commodity:signal-emitter (Signal Emitter) | Fabrication Station | 23760 | 1141 | 1111.93 | 0.00724 | 1x
+  commodity:gun-forging (Gun Forging) | Processing Station | 72000 | 638 | 640.61 | 0.00725 | 1x
+  4681d1af-1a6d-4c7e-b10d-5ee8295b9a79 (Ship Fins) | Fabrication Station | 12960 | 501 | 500.93 | 0.00725 | 1x
+  675a1ebe-868c-4b27-a2eb-bee2fe5e356b (Paparazzi Drone) | Fabrication Station | 32400 | 7633 | 6126.3 | 0.00725 | 1x
+  commodity:coolant-manifold (Coolant Manifold) | Fabrication Station | 12960 | 462 | 470.6 | 0.00725 | 1x
+  commodity:power-coupling (Power Coupling) | Fabrication Station | 12960 | 792 | 667.04 | 0.00725 | 1x
+  commodity:logic-core (Logic Core) | Fabrication Station | 28800 | 3203 | 2100.22 | 0.00726 | 1x
+  421e9788-d094-4c17-88cc-0d820e3cfeca (Sheet Metal) | Processing Station | 8400 | 133 | 134.33 | 0.00726 | 1.01x
+  1ea0df17-aba1-45bc-8d6e-a430c110e38d (Geiger Counter) | Fabrication Station | 21600 | 5060 | 4447.16 | 0.00727 | 1.01x
+  commodity:superalloy-injector (Superalloy Injector) | Fabrication Station | 19800 | 626 | 628.15 | 0.00727 | 1.01x
+  commodity:mines (Mines) | Munitions Works | 18000 | 441 | 422.55 | 0.00728 | 1.01x
+  0b449ae1-7eab-47e8-ac3c-2b6f6ff01f00 (Ballistic Powder) | Munitions Works | 14400 | 148 | 146.45 | 0.00729 | 1.01x
+  2aa99b2d-80ed-4640-9350-9affcfe6d8cd (Construction Rebar) | Processing Station | 5760 | 114 | 115.27 | 0.00729 | 1.01x
+  6dc76b7c-65c3-4cc1-bc2a-eace8e4f58d2 (Support Strut) | Fabrication Station | 9600 | 213 | 214.75 | 0.00729 | 1.01x
+  commodity:heating-element (Heating Element) | Fabrication Station | 6720 | 463 | 473.2 | 0.00729 | 1.01x
+  commodity:potassium-nitrate (Potassium Nitrate) | Processing Station | 1920 | 30 | 29.32 | 0.00729 | 1.01x
+  c4b20032-8cd3-4206-807f-97b296797425 (Longinus) | Fabrication Station | 864000 | 32907 | 33106.67 | 0.0073 | 1.01x
+  bb5d9f73-612f-4060-8fb4-f72d6b93b616 (Djinni) | Fabrication Station | 1296000 | 56027 | 56376.67 | 0.00731 | 1.01x
+  67111f5b41d5464e958ffc62bb3249da (Coolant Vent) | Fabrication Station | 10800 | 852 | 829.98 | 0.00731 | 1.01x
+  commodity:cellulose-pulp (Cellulose Pulp) | Processing Station | 3000 | 29 | 29.07 | 0.00733 | 1.02x
+  commodity:hexamine (Hexamine) | Processing Station | 3000 | 32 | 30.33 | 0.00733 | 1.02x
+  commodity:fragmentation-case (Fragmentation Case) | Fabrication Station | 8400 | 60 | 60.49 | 0.00738 | 1.02x
+  commodity:actuator (Actuator) | Fabrication Station | 9600 | 523 | 391.08 | 0.0074 | 1.02x
   3acbb2bf-19fb-4591-bef1-dc9d5dde7e7a (Water) | Volatiles Station | 2400 | 3 | 2.89 | 0.0075 | 1.04x
   commodity:oxygen (Oxygen) | Processing Station | 2400 | 9 | 8.67 | 0.0075 | 1.04x
-  commodity:projectile (Projectile) | Fabrication Station | 2880 | 20 | 21.36 | 0.00764 | 1.06x
+  commodity:projectile (Projectile) | Fabrication Station | 2880 | 20 | 20.28 | 0.00764 | 1.06x
   commodity:ilmenite (Ilmenite) | Mining Station | 7200 | 14 | 13 | 0.00778 | 1.08x
-  commodity:shell-casing (Shell Casing) | Fabrication Station | 2880 | 13 | 13.28 | 0.00799 | 1.11x
-  commodity:brannerite (Brannerite) | Mining Station | 6000 | 45 | 21.67 | 0.015 | 2.08x
-  commodity:uraninite (Uraninite) | Mining Station | 6000 | 60 | 21.67 | 0.02 | 2.77x
-  commodity:wolframite (Wolframite) | Mining Station | 6000 | 60 | 21.67 | 0.02 | 2.77x
-  commodity:ammonia (Ammonia) | Volatiles Station | 2400 | 15 | 4.33 | 0.025 | 3.46x
-  commodity:monazite (Monazite) | Mining Station | 6000 | 80 | 21.67 | 0.02667 | 3.69x
-  commodity:columbite (Columbite) | Mining Station | 6000 | 100 | 21.67 | 0.03333 | 4.62x
-  commodity:sperrylite (Sperrylite) | Mining Station | 4800 | 450 | 34.67 | 0.09375 | 12.98x
-  commodity:native-gold (Native Gold) | Mining Station | 3600 | 350 | 26 | 0.09722 | 13.46x
-  commodity:isoferroplatinum (Isoferroplatinum) | Mining Station | 3600 | 650 | 26 | 0.18056 | 25x
+  commodity:shell-casing (Shell Casing) | Fabrication Station | 2880 | 13 | 12.74 | 0.00799 | 1.11x
+  commodity:ammonia (Ammonia) | Volatiles Station | 7200 | 15 | 13 | 0.00833 | 1.15x
+  commodity:brannerite (Brannerite) | Mining Station | 10800 | 45 | 39 | 0.00833 | 1.15x
+  commodity:columbite (Columbite) | Mining Station | 24000 | 100 | 86.67 | 0.00833 | 1.15x
+  commodity:monazite (Monazite) | Mining Station | 19200 | 80 | 69.33 | 0.00833 | 1.15x
+  commodity:uraninite (Uraninite) | Mining Station | 14400 | 60 | 52 | 0.00833 | 1.15x
+  commodity:wolframite (Wolframite) | Mining Station | 14400 | 60 | 52 | 0.00833 | 1.15x
+  commodity:native-gold (Native Gold) | Mining Station | 30000 | 350 | 216.67 | 0.01167 | 1.62x
+  commodity:isoferroplatinum (Isoferroplatinum) | Mining Station | 54000 | 650 | 390 | 0.01204 | 1.67x
+  commodity:sperrylite (Sperrylite) | Mining Station | 36000 | 450 | 260 | 0.0125 | 1.73x
 
 Belts (kind: abundance-weighted price and derived cost per unit; each ore: share, extraction wage ratio, price, cost)
-  Basaltic: price 9.37, cost 12.35
-    043997a8-0661-4206-ab8a-10215ecf4efc 47 % | wage 0.1x | price 1 | cost 10.11
+  Basaltic: price 9.37, cost 9.06
+    043997a8-0661-4206-ab8a-10215ecf4efc 47 % | wage 0.69x | price 1 | cost 1.44
     commodity:ilmenite 14 % | wage 1.08x | price 14 | cost 13
-    commodity:anorthite 19 % | wage 0.46x | price 6 | cost 13
+    commodity:anorthite 19 % | wage 0.92x | price 6 | cost 6.5
     commodity:native-copper 3 % | wage 0.74x | price 16 | cost 21.67
     commodity:chalcopyrite 3 % | wage 0.92x | price 12 | cost 13
-    commodity:orthoclase 7 % | wage 0.09x | price 1 | cost 10.83
-    commodity:uraninite 1 % | wage 2.77x | price 60 | cost 21.67
-    commodity:brannerite 1 % | wage 2.08x | price 45 | cost 21.67
-    commodity:monazite 2 % | wage 3.69x | price 80 | cost 21.67
-    commodity:columbite 1 % | wage 4.62x | price 100 | cost 21.67
-    commodity:wolframite 1 % | wage 2.77x | price 60 | cost 21.67
-  Carbonaceous: price 2.75, cost 10.25
-    043997a8-0661-4206-ab8a-10215ecf4efc 62 % | wage 0.1x | price 1 | cost 10.11
+    commodity:orthoclase 7 % | wage 0.92x | price 1 | cost 1.08
+    commodity:uraninite 1 % | wage 1.15x | price 60 | cost 52
+    commodity:brannerite 1 % | wage 1.15x | price 45 | cost 39
+    commodity:monazite 2 % | wage 1.15x | price 80 | cost 69.33
+    commodity:columbite 1 % | wage 1.15x | price 100 | cost 86.67
+    commodity:wolframite 1 % | wage 1.15x | price 60 | cost 52
+  Carbonaceous: price 2.75, cost 4.02
+    043997a8-0661-4206-ab8a-10215ecf4efc 62 % | wage 0.69x | price 1 | cost 1.44
     commodity:magnetite 19 % | wage 0.55x | price 6 | cost 10.83
     commodity:pentlandite 6 % | wage 0.92x | price 12 | cost 13
-    commodity:sylvite 12 % | wage 0.23x | price 2 | cost 8.67
-  Metallic: price 28.21, cost 11.46
+    commodity:sylvite 12 % | wage 0.92x | price 2 | cost 2.17
+  Metallic: price 28.21, cost 21.34
     00b5b3b2-2fc5-4adb-a1d7-c1a35d19afd3 83 % | wage 0.92x | price 10 | cost 10.83
-    commodity:troilite 13 % | wage 0.37x | price 4 | cost 10.83
-    commodity:native-gold 2 % | wage 13.46x | price 350 | cost 26
-    commodity:isoferroplatinum 2 % | wage 25x | price 650 | cost 26
-  Stony: price 8.23, cost 10.88
-    043997a8-0661-4206-ab8a-10215ecf4efc 63 % | wage 0.1x | price 1 | cost 10.11
-    commodity:troilite 16 % | wage 0.37x | price 4 | cost 10.83
+    commodity:troilite 13 % | wage 0.92x | price 4 | cost 4.33
+    commodity:native-gold 2 % | wage 1.62x | price 350 | cost 216.67
+    commodity:isoferroplatinum 2 % | wage 1.67x | price 650 | cost 390
+  Stony: price 8.23, cost 6.75
+    043997a8-0661-4206-ab8a-10215ecf4efc 63 % | wage 0.69x | price 1 | cost 1.44
+    commodity:troilite 16 % | wage 0.92x | price 4 | cost 4.33
     00b5b3b2-2fc5-4adb-a1d7-c1a35d19afd3 8 % | wage 0.92x | price 10 | cost 10.83
     commodity:pentlandite 6 % | wage 0.92x | price 12 | cost 13
     commodity:chalcopyrite 5 % | wage 0.92x | price 12 | cost 13
-    commodity:sperrylite 1 % | wage 12.98x | price 450 | cost 34.67
+    commodity:sperrylite 1 % | wage 1.73x | price 450 | cost 260

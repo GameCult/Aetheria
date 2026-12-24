@@ -127,6 +127,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
             while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 1 })) { }
         var freed = silos.SelectMany(bay => bay.Cargo.Keys).OfType<ICommodityStack>().First(stack => ((ItemInstance) stack).Data.Key.Equals(good));
         silos.First(bay => bay.Cargo.ContainsKey((ItemInstance) freed)).Remove((ItemInstance) freed);
+        foreach (var existing in leg.Hauler.CargoBays[0].Cargo.Keys.ToArray()) leg.Hauler.CargoBays[0].Remove(existing);
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = max }));
         Assert.True(leg.Hauler.CargoBays[0].TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(good), Quantity = 2 }));
         leg.Hauler.HaulSeen = new HaulSeen { Sights = { new HaulSight { Good = new CultRecordRef<ItemData>(good), At = leg.FromZone.Contents.ExactTime, Left = 1 } } };

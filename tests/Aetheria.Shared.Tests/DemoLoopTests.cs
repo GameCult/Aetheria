@@ -124,7 +124,8 @@ public sealed class DemoLoopTests : RegionFixture
     // design-bills (V 282.149, repair 55404, cheapest authored price 15500; the price re-read at station-sale-by-wants as 2500, since generated stock stops at half the bay and the smaller, cheaper pieces then fit where the full bay refused them, and at region-chain-deck as 8000, the deal's removal of the zone's count draw having moved Zenith's stock draw), and the band is 1/sqrt(10) to sqrt(10) of each, the
     // geometric midpoint between the shipped reading and the least mutant this test claims to catch (a divisor of ten on either side, a
     // ratio of 10 or 0.1): the shipped reading and that mutant each sit 3.16x from a bound.
-    private const double BaseRepairRatio = 0.0050925, BaseBuyRatio = 0.035269;
+    // Re-anchored at world-tech-economy-expansion: repricing offered gear and adding High-Bypass Ion Drive moved Zenith's cheapest authored piece from 8000 to 1826 (V/buy = 0.154517).
+    private const double BaseRepairRatio = 0.0050925, BaseBuyRatio = 0.154517;
     private static readonly double Margin = Math.Sqrt(10);
 
     [Fact]
