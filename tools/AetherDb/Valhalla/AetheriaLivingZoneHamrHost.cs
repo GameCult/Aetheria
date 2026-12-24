@@ -1,0 +1,1298 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using CultMath;
+using GameCult.Caching;
+using GameCult.Einherjar;
+using GameCult.Hamr;
+using GameCult.Valhalla;
+using UniRx;
+using static CultMath.math;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
+using int2 = CultMath.int2;
+
+// Headless living-zone IHamrHost driving a sandbox zone through unmodified HamrSession, PilotView,
+// and AetheriaEinheriAdapter(livingZone: true).
+public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
+{
+    private const int MaxBufferedCollisions = 128;
+    private const int MaxBufferedEvents = 128;
+
+    private sealed class ReferenceIdentityComparer : IEqualityComparer<object>
+    {
+        public static readonly ReferenceIdentityComparer Instance = new ReferenceIdentityComparer();
+        public new bool Equals(object x, object y) => ReferenceEquals(x, y);
+        public int GetHashCode(object obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+
+    private static readonly JsonSerializerOptions AsciiJsonOptions = new JsonSerializerOptions
+    {
+        Encoder = JavaScriptEncoder.Default,
+        WriteIndented = false
+    };
+
+    private readonly AetheriaArenaAssets _assets;
+    private readonly int _seed;
+    private readonly double _fixedDt;
+    private readonly HamrActorProxy _actorProxy;
+
+    private readonly List<HamrCollisionEvent> _pendingCollisions = new List<HamrCollisionEvent>();
+    private readonly List<string> _pendingEvents = new List<string>();
+    private readonly List<string> _pendingScanEvents = new List<string>();
+    private readonly List<ulong> _scanHandleScratch = new List<ulong>();
+
+    private readonly Dictionary<object, string> _itemIds = new Dictionary<object, string>(ReferenceIdentityComparer.Instance);
+    private readonly Dictionary<string, object> _itemsById = new Dictionary<string, object>(StringComparer.Ordinal);
+    private int _nextItemId = 1;
+
+    private LivingZoneSandboxBuilder.SandboxWorld _world;
+    private Zone _zone;
+    private ItemManager _itemManager;
+    private Ship _player;
+    private PilotView _view;
+    private AetheriaEinheriAdapter _adapter;
+    private CompositeDisposable _rxSubs;
+
+    private int _credits;
+    private uint _cachedActorId = 1u;
+    private uint _cachedTeamId = 1u;
+    private int _cachedMatchSeed;
+    private EinheriCapabilities _cachedCapabilities;
+    private EinheriSelfState _lastKnownSelf;
+    private uint _frozenTick;
+    private float _frozenSimTime;
+    private long _tickCount;
+    private EinheriExecutionFeedback? _terminalFeedback;
+    private bool _actorDestroyedEmitted;
+    private bool _isPaused;
+    private bool _stateDirty = true;
+    private string _lastActionResult = "ready";
+    private bool _disposed;
+
+    public IEinheri Actor => _actorProxy;
+    public SmartObjectOntology Ontology => AetheriaSmartObjects.Ontology;
+    public bool ExitRequested { get; private set; }
+    public int ExitCode { get; private set; }
+    public bool IsPaused => _isPaused;
+
+    internal Zone Zone => _zone;
+    internal ItemManager ItemManager => _itemManager;
+    internal Ship Player => _player;
+    internal int Credits => _credits;
+
+    public AetheriaLivingZoneHamrHost(AetheriaArenaAssets assets, int seed, double? fixedDt = null)
+    {
+        _assets = assets ?? throw new ArgumentNullException(nameof(assets));
+        _seed = seed;
+        _fixedDt = fixedDt.HasValue && double.IsFinite(fixedDt.Value) && fixedDt.Value > 0.0
+            ? fixedDt.Value
+            : SimClock.GameStep;
+        _actorProxy = new HamrActorProxy(this);
+        InitializeSandbox();
+    }
+
+    private void InitializeSandbox()
+    {
+        _rxSubs?.Dispose();
+        _rxSubs = null;
+        _world?.Dispose();
+        _world = null;
+
+        _itemIds.Clear();
+        _itemsById.Clear();
+        _nextItemId = 1;
+        _pendingCollisions.Clear();
+        _pendingEvents.Clear();
+        _pendingScanEvents.Clear();
+        _terminalFeedback = null;
+        _actorDestroyedEmitted = false;
+        _tickCount = 0;
+
+        _world = LivingZoneSandboxBuilder.Build(_assets, _seed);
+        _zone = _world.Zone;
+        _itemManager = _world.ItemManager;
+        _player = _world.Player;
+        _credits = _world.StartingCredits;
+
+        _view = new PilotView(_player);
+        _adapter = new AetheriaEinheriAdapter(
+            _player,
+            _view,
+            actorId: _cachedActorId,
+            teamId: _cachedTeamId,
+            matchSeedOverride: _seed,
+            livingZone: true);
+
+        var initialObs = _adapter.Observe();
+        _cachedActorId = initialObs.Tick.ActorId;
+        _cachedTeamId = initialObs.Tick.TeamId;
+        _cachedMatchSeed = initialObs.Tick.MatchSeed;
+        _cachedCapabilities = _adapter.Capabilities;
+        _lastKnownSelf = initialObs.Self;
+        _frozenTick = initialObs.Tick.Tick;
+        _frozenSimTime = initialObs.Tick.ElapsedTimeSec;
+
+        SubscribeHostEvents();
+        _stateDirty = true;
+        _lastActionResult = "ready";
+    }
+
+    private bool IsPlayerAlive =>
+        _player != null &&
+        ((_zone != null && _zone.Entities.Contains(_player)) ||
+         (_player.Parent is OrbitalEntity && (_player.Hull == null || !_player.Hull.IsDestroyed)));
+
+    private AetheriaEinheriAdapter GetLiveAdapter() => IsPlayerAlive ? _adapter : null;
+
+    public void ApplyDevOp(HamrDevOp op)
+    {
+        ThrowIfDisposed();
+        if (op == null) return;
+
+        _stateDirty = true;
+
+        if (op.Reset)
+        {
+            AddEvent("dev_op:reset");
+            InitializeSandbox();
+            return;
+        }
+
+        if (op.Teleport != null)
+        {
+            _lastActionResult = "dev_op:forbidden_in_sandbox";
+            AddEvent("dev_op:forbidden_in_sandbox");
+        }
+
+        if (!string.IsNullOrEmpty(op.SwapArchetype))
+        {
+            _lastActionResult = "dev_op:forbidden_in_sandbox";
+            AddEvent("dev_op:forbidden_in_sandbox");
+        }
+
+        if (!string.IsNullOrEmpty(op.CustomOp))
+        {
+            _lastActionResult = ApplyCustomOp(op.CustomOp);
+            AddEvent("custom_op:" + _lastActionResult);
+        }
+    }
+
+    public void SetCamera(float? yawDeg, float? pitchDeg, string mode)
+    {
+    }
+
+    public void SyncPauseState(bool paused)
+    {
+        _isPaused = paused;
+    }
+
+    public string CaptureFramePng(string outPath)
+    {
+        if (!string.IsNullOrEmpty(outPath))
+        {
+            var file = Path.GetFileName(outPath);
+            if (!string.IsNullOrEmpty(file) && file.StartsWith("frame_", StringComparison.Ordinal))
+                _stateDirty = true;
+        }
+        return null;
+    }
+
+    public void FlushRender()
+    {
+    }
+
+    public void DrainCollisions(List<HamrCollisionEvent> destination)
+    {
+        if (destination == null || _pendingCollisions.Count == 0) return;
+        destination.AddRange(_pendingCollisions);
+        _pendingCollisions.Clear();
+    }
+
+    public void DrainEvents(List<string> destination)
+    {
+        if (destination == null) return;
+        if (_pendingScanEvents.Count > 0)
+        {
+            destination.AddRange(_pendingScanEvents);
+            _pendingScanEvents.Clear();
+        }
+        if (_pendingEvents.Count > 0)
+        {
+            destination.AddRange(_pendingEvents);
+            _pendingEvents.Clear();
+        }
+        if (_stateDirty)
+        {
+            _stateDirty = false;
+            destination.Add("living_zone_state:" + BuildLivingZoneStateJson());
+        }
+    }
+
+    public void RequestQuit(int exitCode)
+    {
+        ExitCode = exitCode;
+        ExitRequested = true;
+        Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _rxSubs?.Dispose();
+        _rxSubs = null;
+        _adapter?.Dispose();
+        _adapter = null;
+        _world?.Dispose();
+        _world = null;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(AetheriaLivingZoneHamrHost));
+    }
+
+    private void FlushScanCompletions()
+    {
+        if (_adapter == null) return;
+        _scanHandleScratch.Clear();
+        _adapter.ConsumeScanCompletedHandles(_scanHandleScratch);
+        if (_scanHandleScratch.Count == 0) return;
+
+        for (int i = 0; i < _scanHandleScratch.Count; i++)
+            _pendingScanEvents.Add($"scan_completed:{_scanHandleScratch[i]}");
+        _stateDirty = true;
+    }
+
+    private string ApplyCustomOp(string raw)
+    {
+        if (!IsPlayerAlive)
+            return "error:player_dead";
+
+        string verb;
+        JsonElement root = default;
+        bool hasJson = false;
+
+        string trimmed = raw.Trim();
+        if (trimmed.StartsWith("{", StringComparison.Ordinal))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    return "error:invalid_json_object";
+                root = doc.RootElement.Clone();
+                hasJson = true;
+                if (!root.TryGetProperty("op", out var opProp) || opProp.ValueKind != JsonValueKind.String)
+                    return "error:missing_op";
+                verb = opProp.GetString() ?? "";
+            }
+            catch (JsonException)
+            {
+                return "error:malformed_json";
+            }
+        }
+        else
+        {
+            verb = trimmed;
+        }
+
+        switch (verb)
+        {
+            case "observe":
+                _adapter.Observe();
+                FlushScanCompletions();
+                return "observe:ok";
+
+            case "scan_target":
+            {
+                if (!hasJson || !TryReadUlong(root, "handle_id", out ulong handleId))
+                    return "scan_target:missing_handle_id";
+                if (_player.Parent is OrbitalEntity)
+                    return "scan_target:docked";
+                _adapter.Observe();
+                return _adapter.SetScanTarget(handleId) ? "scan_target:ok" : "scan_target:invalid_handle";
+            }
+
+            case "declare_hostile":
+            {
+                if (!hasJson || !TryReadUlong(root, "handle_id", out ulong handleId))
+                    return "declare_hostile:missing_handle_id";
+                if (_player.Parent is OrbitalEntity)
+                    return "declare_hostile:docked";
+                _adapter.Observe();
+                if (!_adapter.TryResolveContact(handleId, out var contact))
+                    return "declare_hostile:invalid_handle";
+                _view.SetIff(_player, contact, true);
+                return "declare_hostile:pending_tick";
+            }
+
+            case "dock":
+            {
+                if (_player.Parent is OrbitalEntity)
+                    return "dock:already_docked";
+                if (!hasJson || !TryReadUlong(root, "handle_id", out ulong handleId))
+                    return "dock:missing_handle_id";
+                _adapter.Observe();
+                if (!_adapter.TryResolveStation(handleId, out var station))
+                    return "dock:invalid_handle";
+
+                float dockingDist = _itemManager.GameplaySettings?.DockingDistance ?? 60f;
+                float dist = length(station.Position.xz - _player.Position.xz);
+                if (dist > dockingDist)
+                    return "dock:out_of_range";
+
+                var bay = station.TryDock(_player);
+                if (bay == null)
+                    return "dock:no_bay";
+
+                _adapter.ClearScanTarget();
+                _view.ObserveDockedStation(_player);
+                return "dock:ok";
+            }
+
+            case "undock":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "undock:not_docked";
+                return station.TryUndock(_player, piloted: false) ? "undock:ok" : "undock:failed";
+            }
+
+            case "buy_item":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "buy_item:not_docked";
+                if (!hasJson || !TryReadString(root, "item_id", out string itemId))
+                    return "buy_item:missing_item_id";
+                int qty = 1;
+                if (TryReadInt(root, "quantity", out int parsedQty))
+                    qty = parsedQty;
+                if (qty < 1)
+                    return "buy_item:invalid_quantity";
+
+                if (!TryResolveOfferedStationItem(station, itemId, out var sourceBay, out var stock))
+                    return "buy_item:unknown_item";
+
+                bool Deliver(int moveQty)
+                {
+                    foreach (var playerBay in _player.CargoBays)
+                    {
+                        if (sourceBay.TryTransferItem(playerBay, stock, moveQty))
+                            return true;
+                    }
+                    return false;
+                }
+
+                BuyResult buyResult = stock is ICommodityStack
+                    ? StationServices.TryBuyLots(_itemManager, stock, qty, ref _credits, count => Deliver(count))
+                    : (qty != 1
+                        ? BuyResult.NoRoom
+                        : StationServices.TryBuy(_itemManager, stock, 1, ref _credits, () => Deliver(1)));
+
+                return buyResult switch
+                {
+                    BuyResult.Bought => "buy_item:ok",
+                    BuyResult.ShortOfCredits => "buy_item:short_of_credits",
+                    BuyResult.NoRoom => "buy_item:no_room",
+                    _ => "buy_item:failed"
+                };
+            }
+
+            case "sell_item":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "sell_item:not_docked";
+                if (!hasJson || !TryReadString(root, "item_id", out string itemId))
+                    return "sell_item:missing_item_id";
+                if (!TryResolvePlayerCargoItem(itemId, out var playerBay, out var item))
+                    return "sell_item:unknown_item";
+
+                if (item is ICommodityStack stack)
+                {
+                    var sale = StationServices.TrySellPart(playerBay, station, stack, ref _credits);
+                    return sale.Sold > 0
+                        ? $"sell_item:ok:sold={sale.Sold}:refusal={sale.Refusal}"
+                        : $"sell_item:refused:{sale.Refusal}";
+                }
+
+                return StationServices.TrySell(playerBay, station, item, ref _credits)
+                    ? "sell_item:ok"
+                    : "sell_item:no_room";
+            }
+
+            case "strip_part":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "strip_part:not_docked";
+                if (!hasJson || !TryReadString(root, "target_item_id", out string targetId) ||
+                    !TryReadString(root, "role", out string role))
+                    return "strip_part:missing_args";
+                if (!TryResolvePlayerOwnedItem(targetId, out var targetItem))
+                    return "strip_part:unknown_target";
+
+                var res = WorkshopCommands.StripPartToCargo(station, _player, targetItem, role);
+                return res.Succeeded ? "strip_part:ok" : $"strip_part:refused:{res.Refusal}";
+            }
+
+            case "retrofit_from_donor":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "retrofit_from_donor:not_docked";
+                if (!hasJson || !TryReadString(root, "target_item_id", out string targetId) ||
+                    !TryReadString(root, "role", out string role) ||
+                    !TryReadString(root, "donor_item_id", out string donorId))
+                    return "retrofit_from_donor:missing_args";
+                if (!TryResolvePlayerOwnedItem(targetId, out var targetItem))
+                    return "retrofit_from_donor:unknown_target";
+                if (!TryResolvePlayerOwnedItem(donorId, out var donorItem))
+                    return "retrofit_from_donor:unknown_donor";
+
+                var res = WorkshopCommands.RetrofitFromDonor(station, _player, targetItem, role, donorItem);
+                return res.Succeeded ? "retrofit_from_donor:ok" : $"retrofit_from_donor:refused:{res.Refusal}";
+            }
+
+            case "retrofit_from_part":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "retrofit_from_part:not_docked";
+                if (!hasJson || !TryReadString(root, "target_item_id", out string targetId) ||
+                    !TryReadString(root, "role", out string role) ||
+                    !TryReadString(root, "part_item_id", out string partId))
+                    return "retrofit_from_part:missing_args";
+                if (!TryResolvePlayerOwnedItem(targetId, out var targetItem))
+                    return "retrofit_from_part:unknown_target";
+                if (!TryResolvePlayerOwnedItem(partId, out var partItem))
+                    return "retrofit_from_part:unknown_part";
+
+                var res = WorkshopCommands.RetrofitFromPart(station, _player, targetItem, role, partItem);
+                return res.Succeeded ? "retrofit_from_part:ok" : $"retrofit_from_part:refused:{res.Refusal}";
+            }
+
+            case "retrofit_all_matching_roles":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "retrofit_all_matching_roles:not_docked";
+                if (!hasJson || !TryReadString(root, "target_item_id", out string targetId) ||
+                    !TryReadString(root, "donor_item_id", out string donorId))
+                    return "retrofit_all_matching_roles:missing_args";
+                if (!TryResolvePlayerOwnedItem(targetId, out var targetItem))
+                    return "retrofit_all_matching_roles:unknown_target";
+                if (!TryResolvePlayerOwnedItem(donorId, out var donorItem))
+                    return "retrofit_all_matching_roles:unknown_donor";
+
+                var res = WorkshopCommands.RetrofitAllMatchingRoles(station, _player, targetItem, donorItem);
+                return res.Succeeded ? "retrofit_all_matching_roles:ok" : $"retrofit_all_matching_roles:refused:{res.Refusal}";
+            }
+
+            case "reassemble":
+            {
+                if (!(_player.Parent is OrbitalEntity station))
+                    return "reassemble:not_docked";
+                if (!hasJson || !TryReadString(root, "target_item_id", out string targetId))
+                    return "reassemble:missing_args";
+                if (!TryResolvePlayerOwnedItem(targetId, out var targetItem))
+                    return "reassemble:unknown_target";
+
+                var res = WorkshopCommands.Reassemble(station, _player, targetItem);
+                return res.Succeeded ? "reassemble:ok" : $"reassemble:refused:{res.Refusal}";
+            }
+
+            case "equip":
+            {
+                if (!(_player.Parent is OrbitalEntity))
+                    return "equip:not_docked";
+                if (!hasJson || !TryReadString(root, "item_id", out string itemId))
+                    return "equip:missing_item_id";
+                if (!TryResolvePlayerCargoItem(itemId, out var bay, out var item) || !(item is EquippableItem eqItem))
+                    return "equip:unknown_item";
+
+                var removed = bay.Remove(eqItem, 1);
+                if (!ReferenceEquals(removed, eqItem))
+                    return "equip:remove_failed";
+
+                bool equipped;
+                if (TryReadPosition(root, out var pos))
+                {
+                    int partIndex = TryReadInt(root, "part_index", out var pi) ? pi : 0;
+                    int rotInt = TryReadInt(root, "rotation", out var ri) ? ri : 0;
+                    eqItem.Rotation = (ItemRotation)((rotInt % 4 + 4) % 4);
+                    equipped = _player.TryEquip(eqItem, partIndex, pos);
+                }
+                else
+                {
+                    equipped = TryAutoEquipDocked(eqItem);
+                }
+
+                if (!equipped)
+                {
+                    bay.TryStore(eqItem);
+                    return "equip:no_fit";
+                }
+                return "equip:ok";
+            }
+
+            case "unequip":
+            {
+                if (!(_player.Parent is OrbitalEntity))
+                    return "unequip:not_docked";
+                if (!hasJson || !TryReadString(root, "item_id", out string itemId))
+                    return "unequip:missing_item_id";
+                if (!TryResolvePlayerEquippedItem(itemId, out var equippedItem))
+                    return "unequip:unknown_item";
+
+                var targetBay = _player.CargoBays.FirstOrDefault(b => b.TryFindSpace(equippedItem.EquippableItem));
+                if (targetBay == null)
+                    return "unequip:no_cargo_room";
+
+                var prevPart = equippedItem.PartIndex;
+                var prevPos = equippedItem.Position;
+                var prevRot = equippedItem.EquippableItem.Rotation;
+                var removed = _player.TryUnequip(equippedItem);
+                if (removed == null)
+                    return "unequip:refused";
+
+                if (!targetBay.TryStore(removed))
+                {
+                    removed.Rotation = prevRot;
+                    _player.TryEquip(removed, prevPart, prevPos);
+                    return "unequip:store_failed";
+                }
+                return "unequip:ok";
+            }
+
+            default:
+                return "error:unknown_op";
+        }
+    }
+
+    private bool TryAutoEquipDocked(EquippableItem eqItem)
+    {
+        var data = _itemManager.GetData(eqItem);
+        if (data == null) return false;
+        if (data.HardpointType == HardpointType.Tool)
+            return _player.TryEquip(eqItem);
+
+        var hullData = _itemManager.GetData(_player.Hull) as HullData;
+        if (hullData?.Hardpoints != null)
+        {
+            foreach (var hp in hullData.Hardpoints)
+            {
+                if (hp.Type != data.HardpointType || !hp.Takes(data)) continue;
+                eqItem.Rotation = hp.Rotation;
+                var turned = hp.Rotation == ItemRotation.Clockwise || hp.Rotation == ItemRotation.CounterClockwise
+                    ? new int2(data.Shape.Height, data.Shape.Width)
+                    : new int2(data.Shape.Width, data.Shape.Height);
+                for (int x = 1 - turned.x; x < hp.Shape.Width; x++)
+                    for (int y = 1 - turned.y; y < hp.Shape.Height; y++)
+                    {
+                        if (_player.TryEquip(eqItem, 0, hp.Position + new int2(x, y)))
+                            return true;
+                    }
+            }
+        }
+        return false;
+    }
+
+    private string GetOrAssignItemId(object obj)
+    {
+        if (obj == null) return "";
+        if (!_itemIds.TryGetValue(obj, out var id))
+        {
+            id = "item:" + (_nextItemId++);
+            _itemIds[obj] = id;
+        }
+        _itemsById[id] = obj;
+        return id;
+    }
+
+    private void RefreshLiveItemRegistry()
+    {
+        _itemsById.Clear();
+        if (_player == null) return;
+
+        for (int i = 0; i < _player.Equipment.Count; i++)
+        {
+            var eq = _player.Equipment[i];
+            if (eq?.EquippableItem != null)
+                GetOrAssignItemId(eq.EquippableItem);
+        }
+
+        for (int b = 0; b < _player.CargoBays.Count; b++)
+        {
+            foreach (var item in _player.CargoBays[b].Cargo.Keys)
+                GetOrAssignItemId(item);
+        }
+
+        if (_player.Parent is OrbitalEntity dockedStation)
+        {
+            foreach (var (_, item) in StationServices.Offered(dockedStation))
+                GetOrAssignItemId(item);
+        }
+    }
+
+    private bool TryResolveOfferedStationItem(OrbitalEntity station, string itemId, out EquippedCargoBay sourceBay, out ItemInstance stock)
+    {
+        RefreshLiveItemRegistry();
+        if (_itemsById.TryGetValue(itemId, out var obj))
+        {
+            foreach (var (bay, item) in StationServices.Offered(station))
+            {
+                if (ReferenceEquals(item, obj))
+                {
+                    sourceBay = bay;
+                    stock = item;
+                    return true;
+                }
+            }
+        }
+
+        sourceBay = null;
+        stock = null;
+        return false;
+    }
+
+    private bool TryResolvePlayerCargoItem(string itemId, out EquippedCargoBay playerBay, out ItemInstance item)
+    {
+        RefreshLiveItemRegistry();
+        if (_itemsById.TryGetValue(itemId, out var obj))
+        {
+            for (int b = 0; b < _player.CargoBays.Count; b++)
+            {
+                var bay = _player.CargoBays[b];
+                foreach (var candidate in bay.Cargo.Keys)
+                {
+                    if (ReferenceEquals(candidate, obj))
+                    {
+                        playerBay = bay;
+                        item = candidate;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        playerBay = null;
+        item = null;
+        return false;
+    }
+
+    private bool TryResolvePlayerEquippedItem(string itemId, out EquippedItem equippedItem)
+    {
+        RefreshLiveItemRegistry();
+        if (_itemsById.TryGetValue(itemId, out var obj))
+        {
+            for (int i = 0; i < _player.Equipment.Count; i++)
+            {
+                var eq = _player.Equipment[i];
+                if (eq?.EquippableItem != null && ReferenceEquals(eq.EquippableItem, obj))
+                {
+                    equippedItem = eq;
+                    return true;
+                }
+            }
+        }
+
+        equippedItem = null;
+        return false;
+    }
+
+    private bool TryResolvePlayerOwnedItem(string itemId, out ItemInstance item)
+    {
+        if (TryResolvePlayerEquippedItem(itemId, out var eq))
+        {
+            item = eq.EquippableItem;
+            return true;
+        }
+        if (TryResolvePlayerCargoItem(itemId, out _, out item))
+            return true;
+
+        item = null;
+        return false;
+    }
+
+    private string BuildLivingZoneStateJson()
+    {
+        RefreshLiveItemRegistry();
+
+        var equippedList = new List<object>();
+        if (_player != null)
+        {
+            for (int i = 0; i < _player.Equipment.Count; i++)
+            {
+                var eq = _player.Equipment[i];
+                if (eq?.EquippableItem == null) continue;
+                var eqItem = eq.EquippableItem;
+                var data = _itemManager.GetData(eqItem);
+                var lotTag = _view.OwnLotTag(_player, eqItem);
+                var qBand = QualityBand.From(_itemManager, eqItem.Lot > 0 ? _itemManager.GetLot(eqItem).EffectiveQuality() : 0f);
+                var roleBands = ReadOwnRoleBands(eqItem);
+                var weaponStats = ReadWeaponStats(eq, eqItem, data);
+
+                equippedList.Add(new
+                {
+                    item_id = GetOrAssignItemId(eqItem),
+                    name = Ascii(data?.Name ?? ""),
+                    design_key = Ascii(eqItem.Data.Key.Value ?? ""),
+                    hardpoint_type = data != null ? data.HardpointType.ToString() : "",
+                    active = eq.Active.Value,
+                    lot_tag = Ascii(lotTag),
+                    quality_band = Ascii(qBand.Name),
+                    role_bands = roleBands,
+                    stats = weaponStats
+                });
+            }
+        }
+
+        var cargoList = new List<object>();
+        if (_player != null)
+        {
+            for (int b = 0; b < _player.CargoBays.Count; b++)
+            {
+                foreach (var item in _player.CargoBays[b].Cargo.Keys)
+                {
+                    var data = _itemManager.GetData(item);
+                    var crafted = item as CraftedItemInstance;
+                    var lotTag = crafted != null ? _view.OwnLotTag(_player, crafted) : "";
+                    var qBand = crafted != null
+                        ? QualityBand.From(_itemManager, _itemManager.GetLot(crafted).EffectiveQuality())
+                        : default;
+                    var roleBands = crafted != null ? ReadOwnRoleBands(crafted) : Array.Empty<object>();
+                    int qty = item is ICommodityStack stack ? stack.Quantity : 1;
+                    int sellPrice = StationServices.SellPrice(_itemManager, item);
+
+                    cargoList.Add(new
+                    {
+                        item_id = GetOrAssignItemId(item),
+                        name = Ascii(data?.Name ?? ""),
+                        design_key = Ascii(item.Data.Key.Value ?? ""),
+                        quantity = qty,
+                        sell_price = sellPrice,
+                        is_stack = item is ICommodityStack,
+                        is_compound = item is CompoundCommodity,
+                        lot_tag = Ascii(lotTag),
+                        quality_band = Ascii(qBand.Name),
+                        role_bands = roleBands
+                    });
+                }
+            }
+        }
+
+        object dockedObj = null;
+        if (_player?.Parent is OrbitalEntity dockedStation)
+        {
+            var workshop = WorkshopCommands.FindWorkshop(dockedStation);
+            var wsBand = workshop != null ? QualityBand.From(_itemManager, workshop.AssemblyQuality) : default;
+            var offeredList = new List<object>();
+            foreach (var (_, item) in StationServices.Offered(dockedStation))
+            {
+                var data = _itemManager.GetData(item);
+                var crafted = item as CraftedItemInstance;
+                var lotTag = crafted != null && crafted.Lot > 0 ? SupplyChainIntel.FormatLotTag(crafted.Lot) : "";
+                var qBand = crafted != null && crafted.Lot > 0
+                    ? QualityBand.From(_itemManager, _itemManager.GetLot(crafted).EffectiveQuality())
+                    : default;
+                var roleBands = crafted != null ? ReadOwnRoleBands(crafted) : Array.Empty<object>();
+                int qty = item is ICommodityStack stack ? stack.Quantity : 1;
+                int unitPrice = StationServices.BuyPrice(_itemManager, item, 1);
+
+                offeredList.Add(new
+                {
+                    item_id = GetOrAssignItemId(item),
+                    name = Ascii(data?.Name ?? ""),
+                    design_key = Ascii(item.Data.Key.Value ?? ""),
+                    quantity = qty,
+                    buy_price = unitPrice,
+                    is_stack = item is ICommodityStack,
+                    is_compound = item is CompoundCommodity,
+                    lot_tag = Ascii(lotTag),
+                    quality_band = Ascii(qBand.Name),
+                    role_bands = roleBands
+                });
+            }
+
+            dockedObj = new
+            {
+                orbit_key = Ascii(dockedStation.OrbitData.IsSet() ? dockedStation.OrbitData.Value : ""),
+                kind_key = Ascii(dockedStation.Kind.IsSet() ? dockedStation.Kind.Key.Value : ""),
+                has_workshop = workshop != null,
+                workshop_quality_band = Ascii(wsBand.Name),
+                offered = offeredList
+            };
+        }
+
+        var visibleContactsList = new List<object>();
+        if (_player != null && !(_player.Parent is OrbitalEntity) && IsPlayerAlive)
+        {
+            var obs = _adapter.Observe();
+            for (int i = 0; i < obs.Contacts.Length; i++)
+            {
+                ref readonly var c = ref obs.Contacts[i];
+                bool isStation = _adapter.TryResolveStation(c.HandleId, out var st);
+                bool hasContact = _adapter.TryResolveContact(c.HandleId, out var cid);
+                bool hostile = hasContact && _view.IsHostile(_player, cid);
+                string orbitKey = isStation && st.OrbitData.IsSet() ? st.OrbitData.Value : "";
+                float distM = Vector3.Distance(obs.Self.Position, c.Position);
+
+                visibleContactsList.Add(new
+                {
+                    handle_id = c.HandleId,
+                    entity_kind = isStation ? "station" : "ship",
+                    hostile,
+                    orbit_key = Ascii(orbitKey),
+                    position = new[] { c.Position.X, c.Position.Y, c.Position.Z },
+                    distance_m = distM
+                });
+            }
+        }
+
+        var observedShipsList = new List<object>();
+        var observedStationsList = new List<object>();
+        if (_player != null)
+        {
+            foreach (var shipIntel in _view.ObservedShips(_player))
+            {
+                object haulObj = shipIntel.Haul.HasValue
+                    ? new
+                    {
+                        from_orbit = Ascii(shipIntel.Haul.Value.From.IsSet() ? shipIntel.Haul.Value.From.Key.Value : ""),
+                        to_orbit = Ascii(shipIntel.Haul.Value.To.IsSet() ? shipIntel.Haul.Value.To.Key.Value : ""),
+                        goods = shipIntel.Haul.Value.Goods.Select(g => Ascii(g.Key.Value ?? "")).ToArray()
+                    }
+                    : null;
+
+                observedShipsList.Add(new
+                {
+                    hull_key = Ascii(shipIntel.Hull.Key.Value ?? ""),
+                    faction_key = Ascii(shipIntel.Faction.Key.Value ?? ""),
+                    observed_at = shipIntel.ObservedAt,
+                    zone = Ascii(shipIntel.Zone),
+                    haul = haulObj,
+                    gear = shipIntel.Gear.Select(ProjectObservedItem).ToArray(),
+                    cargo = shipIntel.Cargo.Select(ProjectObservedItem).ToArray()
+                });
+            }
+
+            foreach (var stIntel in _view.ObservedStations(_player))
+            {
+                observedStationsList.Add(new
+                {
+                    orbit_key = Ascii(stIntel.Orbit.Key.Value ?? ""),
+                    hull_key = Ascii(stIntel.Hull.Key.Value ?? ""),
+                    faction_key = Ascii(stIntel.Faction.Key.Value ?? ""),
+                    kind_key = Ascii(stIntel.Kind.Key.Value ?? ""),
+                    observed_at = stIntel.ObservedAt,
+                    last_scanned_at = stIntel.LastScannedAt,
+                    zone = Ascii(stIntel.Zone),
+                    has_operational_workshop = stIntel.HasOperationalWorkshop,
+                    workshop_quality_band = Ascii(stIntel.WorkshopQualityBand.Name),
+                    has_recipe_facility = stIntel.HasRecipeFacility,
+                    offered = stIntel.Offered.Select(ProjectObservedItem).ToArray()
+                });
+            }
+        }
+
+        ulong activeScanHandle = 0;
+        float scanProgress = 0f;
+        if (_adapter != null && _adapter.TryGetScanStatus(out var scanHandle, out var progress))
+        {
+            activeScanHandle = scanHandle;
+            scanProgress = progress;
+        }
+
+        var payload = new
+        {
+            credits = _credits,
+            docked_station = dockedObj,
+            equipped = equippedList,
+            cargo = cargoList,
+            visible_contacts = visibleContactsList,
+            observed_ships = observedShipsList,
+            observed_stations = observedStationsList,
+            active_scan_handle = activeScanHandle,
+            scan_progress = scanProgress,
+            last_action_result = Ascii(_lastActionResult)
+        };
+
+        return Ascii(JsonSerializer.Serialize(payload, AsciiJsonOptions));
+    }
+
+    private object ProjectObservedItem(ObservedItemIntel entry)
+    {
+        var designName = entry.Design.IsSet()
+            ? _itemManager.ItemData.Get<ItemData>(entry.Design.Key)?.Name ?? ""
+            : "";
+        return new
+        {
+            design_key = Ascii(entry.Design.Key.Value ?? ""),
+            design_name = Ascii(designName),
+            lot_tag = Ascii(entry.LotTag),
+            band = Ascii(entry.Band.Name),
+            quantity = entry.Quantity,
+            role_bands = entry.RoleBands.Select(rb => new
+            {
+                role = Ascii(rb.Role),
+                band = Ascii(rb.Band.Name)
+            }).ToArray()
+        };
+    }
+
+    private object[] ReadOwnRoleBands(CraftedItemInstance crafted)
+    {
+        if (crafted == null || crafted.Lot <= 0) return Array.Empty<object>();
+        var lot = _itemManager.GetLot(crafted);
+        if (lot.Roles == null || lot.Roles.Count == 0) return Array.Empty<object>();
+        var list = new List<object>(lot.Roles.Count);
+        for (int i = 0; i < lot.Roles.Count; i++)
+        {
+            var rf = lot.Roles[i];
+            if (rf == null || string.IsNullOrEmpty(rf.Role)) continue;
+            var band = QualityBand.From(_itemManager, rf.Quality);
+            list.Add(new
+            {
+                role = Ascii(rf.Role),
+                band = Ascii(band.Name)
+            });
+        }
+        return list.ToArray();
+    }
+
+    private object ReadWeaponStats(EquippedItem eq, EquippableItem eqItem, ItemData data)
+    {
+        if (!(data is WeaponItemData)) return null;
+        var weapon = eq.GetBehavior<Weapon>();
+        if (weapon != null && _player.Active)
+        {
+            weapon.Rate();
+            float cd = weapon is InstantWeapon iw ? iw.Cooldown : 0f;
+            return new
+            {
+                damage = weapon.Damage,
+                range = weapon.Range,
+                effective_range = weapon.EffectiveRange,
+                velocity = weapon.Velocity,
+                cooldown = cd,
+                energy = weapon.Energy,
+                heat = weapon.Heat,
+                visibility = weapon.Visibility,
+                spread = weapon.Spread
+            };
+        }
+
+        if (data is WeaponItemData wData)
+        {
+            var wBehavior = wData.Behaviors?.OfType<WeaponData>().FirstOrDefault();
+            if (wBehavior != null)
+            {
+                float cd = wBehavior is InstantWeaponData iwd ? _itemManager.Evaluate(iwd.Cooldown, eqItem) : 0f;
+                return new
+                {
+                    damage = _itemManager.Evaluate(wBehavior.Damage, eqItem),
+                    range = _itemManager.Evaluate(wBehavior.Range, eqItem),
+                    effective_range = _itemManager.Evaluate(wBehavior.EffectiveRange, eqItem),
+                    velocity = _itemManager.Evaluate(wBehavior.Velocity, eqItem),
+                    cooldown = cd,
+                    energy = _itemManager.Evaluate(wBehavior.Energy, eqItem),
+                    heat = _itemManager.Evaluate(wBehavior.Heat, eqItem),
+                    visibility = _itemManager.Evaluate(wBehavior.Visibility, eqItem),
+                    spread = _itemManager.Evaluate(wBehavior.Spread, eqItem)
+                };
+            }
+        }
+        return null;
+    }
+
+    private void SubscribeHostEvents()
+    {
+        _rxSubs?.Dispose();
+        var subs = new CompositeDisposable();
+        var zone = _zone;
+        var ship = _player;
+
+        if (zone != null && ship != null)
+        {
+            subs.Add(zone.Contacted.Subscribe(ev =>
+            {
+                Entity other;
+                if (ReferenceEquals(ev.A, ship)) other = ev.B;
+                else if (ReferenceEquals(ev.B, ship)) other = ev.A;
+                else return;
+
+                ulong otherHandle = 0UL;
+                var liveAdapter = GetLiveAdapter();
+                if (liveAdapter != null && other != null)
+                {
+                    if (liveAdapter.TryGetContactHandle(PilotView.Handle(other), out ulong ch))
+                        otherHandle = ch;
+                    else if (liveAdapter.TryGetHandle(other, out ulong oh))
+                        otherHandle = oh;
+                }
+
+                AddCollision(new HamrCollisionEvent
+                {
+                    OtherHandle = otherHandle,
+                    Kind = "ship_contact",
+                    ApproachSpeed = float.IsFinite(ev.ClosingSpeed) ? ev.ClosingSpeed : 0f,
+                    Impulse = 0f,
+                    Point = new[]
+                    {
+                        float.IsFinite(ev.Point.x) ? ev.Point.x : 0f,
+                        0f,
+                        float.IsFinite(ev.Point.y) ? ev.Point.y : 0f
+                    },
+                    SimTimeS = zone.ExactTime
+                });
+            }));
+
+            subs.Add(zone.ShotResolved.Subscribe(outcome =>
+            {
+                if (outcome == null) return;
+                bool isSource = ReferenceEquals(outcome.Source, ship);
+                bool isTarget = ReferenceEquals(outcome.Target, ship);
+                if (!isSource && !isTarget) return;
+                string role = isSource ? (isTarget ? "self" : "source") : "target";
+                AddEvent(string.Format(CultureInfo.InvariantCulture, "shot_resolved:{0}:{1}", role, outcome.Result));
+            }));
+
+            subs.Add(zone.CargoGained.Subscribe(gain =>
+            {
+                if (gain.Kind == GainKind.Collected && ReferenceEquals(gain.Taker, ship))
+                    AddEvent(string.Format(CultureInfo.InvariantCulture, "cargo_collected:stored={0}", gain.Stored));
+            }));
+
+            subs.Add(ship.HullDamage.Subscribe(dmg =>
+                AddEvent(string.Format(CultureInfo.InvariantCulture, "hull_damage:{0:F2}", dmg))));
+
+            subs.Add(ship.HeatstrokeRisk.Subscribe(_ => AddEvent("heatstroke_risk")));
+            subs.Add(ship.HypothermiaRisk.Subscribe(_ => AddEvent("hypothermia_risk")));
+            subs.Add(ship.Death.Subscribe(cause =>
+            {
+                if (!_actorDestroyedEmitted)
+                {
+                    _actorDestroyedEmitted = true;
+                    _stateDirty = true;
+                    AddEvent("actor_destroyed:cause=" + cause);
+                }
+            }));
+        }
+
+        _rxSubs = subs;
+    }
+
+    private void AddCollision(HamrCollisionEvent ev)
+    {
+        if (_pendingCollisions.Count < MaxBufferedCollisions)
+            _pendingCollisions.Add(ev);
+    }
+
+    private void AddEvent(string message)
+    {
+        if (!string.IsNullOrEmpty(message) && _pendingEvents.Count < MaxBufferedEvents)
+            _pendingEvents.Add(Ascii(message));
+    }
+
+    private static string Ascii(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c < 0x20 || c > 0x7E)
+            {
+                var sb = new StringBuilder(text.Length);
+                for (int j = 0; j < text.Length; j++)
+                {
+                    char ch = text[j];
+                    sb.Append(ch >= 0x20 && ch <= 0x7E ? ch : '?');
+                }
+                return sb.ToString();
+            }
+        }
+        return text;
+    }
+
+    private static bool TryReadString(JsonElement obj, string prop, out string value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String)
+        {
+            value = el.GetString();
+            return !string.IsNullOrEmpty(value);
+        }
+        value = null;
+        return false;
+    }
+
+    private static bool TryReadInt(JsonElement obj, string prop, out int value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value))
+            return true;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryReadUlong(JsonElement obj, string prop, out ulong value)
+    {
+        if (obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetUInt64(out value))
+            return true;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryReadPosition(JsonElement obj, out int2 pos)
+    {
+        if (obj.TryGetProperty("position", out var el) && el.ValueKind == JsonValueKind.Array && el.GetArrayLength() == 2)
+        {
+            var xEl = el[0];
+            var yEl = el[1];
+            if (xEl.ValueKind == JsonValueKind.Number && yEl.ValueKind == JsonValueKind.Number &&
+                xEl.TryGetInt32(out int x) && yEl.TryGetInt32(out int y))
+            {
+                pos = new int2(x, y);
+                return true;
+            }
+        }
+        pos = default;
+        return false;
+    }
+
+    private sealed class HamrActorProxy : IEinheri
+    {
+        private readonly AetheriaLivingZoneHamrHost _host;
+
+        public HamrActorProxy(AetheriaLivingZoneHamrHost host) => _host = host;
+
+        public EinheriCapabilities Capabilities =>
+            _host.GetLiveAdapter()?.Capabilities ?? _host._cachedCapabilities;
+
+        public IEinheriMotionModel MotionModel => _host.GetLiveAdapter()?.MotionModel;
+
+        public EinheriObservation Observe()
+        {
+            _host.ThrowIfDisposed();
+            var liveAdapter = _host.GetLiveAdapter();
+            if (liveAdapter != null)
+            {
+                var liveObs = liveAdapter.Observe();
+                _host.FlushScanCompletions();
+                _host._lastKnownSelf = liveObs.Self;
+                _host._frozenTick = liveObs.Tick.Tick;
+                _host._frozenSimTime = liveObs.Tick.ElapsedTimeSec;
+                return liveObs;
+            }
+
+            var deadTick = new EinheriTickContext(
+                _host._frozenTick,
+                (float)_host._fixedDt,
+                _host._frozenSimTime,
+                _host._cachedActorId,
+                _host._cachedTeamId,
+                _host._cachedMatchSeed);
+            var prev = _host._lastKnownSelf;
+            var deadSelf = new EinheriSelfState(
+                position: prev.Position,
+                velocity: Vector3.Zero,
+                forward: prev.Forward,
+                healthRatio: 0f,
+                shieldOrArmorRatio: 0f,
+                heatOrResourceLoad: prev.HeatOrResourceLoad,
+                maxSpeed: prev.MaxSpeed,
+                maxAccel: prev.MaxAccel,
+                turnRateRadPerSec: prev.TurnRateRadPerSec,
+                maxWeaponRange: prev.MaxWeaponRange,
+                preferredRange: prev.PreferredRange,
+                projectileSpeed: prev.ProjectileSpeed,
+                is3D: prev.Is3D,
+                canFire: false,
+                capabilities: _host._cachedCapabilities,
+                actorTags: prev.ActorTags);
+            var deadFb = _host._terminalFeedback ?? EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.Hold,
+                0UL,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
+            return new EinheriObservation(
+                deadTick,
+                deadSelf,
+                ReadOnlySpan<EinheriContact>.Empty,
+                EinheriZonePressure.None,
+                deadFb,
+                motion: null,
+                ontology: AetheriaSmartObjects.Ontology);
+        }
+
+        public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
+        {
+            _host.ThrowIfDisposed();
+            var liveAdapter = _host.GetLiveAdapter();
+            if (liveAdapter == null)
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+            if (_host._player.Parent is OrbitalEntity && intent.Kind != TacticalIntentKind.Hold)
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.PreconditionNotMet);
+            return liveAdapter.EstimateAffordance(in intent);
+        }
+
+        public EinheriExecutionFeedback Execute(in TacticalIntent intent)
+        {
+            _host.ThrowIfDisposed();
+            var liveAdapter = _host.GetLiveAdapter();
+            if (liveAdapter == null)
+            {
+                var deadFb = EinheriExecutionFeedback.Blocked(
+                    intent.Kind,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.InvalidTarget,
+                    isTerminal: true);
+                _host._terminalFeedback = deadFb;
+                return deadFb;
+            }
+
+            if (_host._player.Parent is OrbitalEntity)
+            {
+                _host._zone.Update((float)_host._fixedDt);
+                _host._tickCount++;
+                _host._frozenTick = (uint)Math.Max(0L, _host._tickCount);
+                _host._frozenSimTime = (float)(_host._zone?.ExactTime ?? 0.0);
+
+                if (intent.Kind != TacticalIntentKind.Hold)
+                {
+                    return EinheriExecutionFeedback.Blocked(
+                        intent.Kind,
+                        intent.TargetHandle,
+                        failureReason: EinheriFailureReason.PreconditionNotMet,
+                        isTerminal: true);
+                }
+                return EinheriExecutionFeedback.Accepted(TacticalIntentKind.Hold);
+            }
+
+            var fb = liveAdapter.Execute(in intent);
+            _host._zone.Update((float)_host._fixedDt);
+            _host._tickCount++;
+            _host._frozenTick = (uint)Math.Max(0L, _host._tickCount);
+            _host._frozenSimTime = (float)(_host._zone?.ExactTime ?? 0.0);
+
+            var afterAdapter = _host.GetLiveAdapter();
+            if (afterAdapter == null)
+            {
+                var deadFb = EinheriExecutionFeedback.Blocked(
+                    intent.Kind,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.InvalidTarget,
+                    isTerminal: true);
+                _host._terminalFeedback = deadFb;
+                return deadFb;
+            }
+
+            afterAdapter.Observe();
+            _host.FlushScanCompletions();
+            return fb;
+        }
+    }
+}

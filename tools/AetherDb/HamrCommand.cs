@@ -37,11 +37,13 @@ public static class HamrCommand
             return 2;
         }
 
+        string mode = "arena";
         string leagueId = null;
         string opponentSpec = null;
         int? seed = null;
         string sessionDir = null;
         int controlledSide = 0;
+        bool sideProvided = false;
         int? sides = null;
         double? maxSimSeconds = null;
         double idleTimeoutS = 600.0;
@@ -51,6 +53,9 @@ public static class HamrCommand
             string flag = args[i];
             switch (flag)
             {
+                case "--mode":
+                    if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out mode)) return 2;
+                    break;
                 case "--league":
                     if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out leagueId)) return 2;
                     break;
@@ -66,6 +71,7 @@ public static class HamrCommand
                     break;
                 case "--side":
                     if (!TryReadInt(args, ref i, flag, stderr, out controlledSide)) return 2;
+                    sideProvided = true;
                     break;
                 case "--sides":
                     if (!TryReadInt(args, ref i, flag, stderr, out int parsedSides)) return 2;
@@ -82,6 +88,33 @@ public static class HamrCommand
                     WriteAsciiError(stderr, $"Unknown flag or unexpected argument '{flag}'.");
                     return 2;
             }
+        }
+
+        if (!string.Equals(mode, "arena", StringComparison.Ordinal) &&
+            !string.Equals(mode, "sandbox", StringComparison.Ordinal))
+        {
+            WriteAsciiError(stderr, $"Unsupported --mode '{mode}'. Expected 'arena' or 'sandbox'.");
+            return 2;
+        }
+
+        if (string.Equals(mode, "sandbox", StringComparison.Ordinal))
+        {
+            if (leagueId != null || opponentSpec != null || sideProvided || sides.HasValue || maxSimSeconds.HasValue)
+            {
+                WriteAsciiError(stderr, "Flags --league, --opponent, --side, --sides, and --max-sim-seconds are forbidden in --mode sandbox.");
+                return 2;
+            }
+            if (!seed.HasValue)
+            {
+                WriteAsciiError(stderr, "Missing required --seed <int> flag.");
+                return 2;
+            }
+            if (sessionDir == null)
+            {
+                WriteAsciiError(stderr, "Missing required --session-dir <dir> flag.");
+                return 2;
+            }
+            return RunSandbox(seed.Value, sessionDir, idleTimeoutS, stderr, root);
         }
 
         if (leagueId == null)
@@ -219,6 +252,95 @@ public static class HamrCommand
             session.BeginSession();
 
             double fixedDt = league.FixedDt;
+            const double idlePollDt = 0.02;
+
+            while (!host.ExitRequested && session.Phase != HamrSessionPhase.Done)
+            {
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                {
+                    session.StepProcessFrame(fixedDt);
+                    if (session.Phase == HamrSessionPhase.RunningWindow)
+                    {
+                        session.StepSimulationTick(fixedDt);
+                    }
+                }
+                else if (session.Phase == HamrSessionPhase.IdleWaitingForCommand)
+                {
+                    session.StepProcessFrame(idlePollDt);
+                    if (!host.ExitRequested && session.Phase == HamrSessionPhase.IdleWaitingForCommand)
+                    {
+                        Thread.Sleep(20);
+                    }
+                }
+                else
+                {
+                    session.StepProcessFrame(idlePollDt);
+                }
+            }
+
+            return host.ExitRequested ? host.ExitCode : 0;
+        }
+        catch (Exception ex)
+        {
+            WriteAsciiError(stderr, $"Internal error in hamr command: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunSandbox(
+        int seed,
+        string sessionDir,
+        double idleTimeoutS,
+        TextWriter stderr,
+        string root)
+    {
+        string fullSessionDir;
+        try
+        {
+            fullSessionDir = Path.GetFullPath(sessionDir);
+            if (File.Exists(fullSessionDir))
+            {
+                WriteAsciiError(stderr, $"Session directory path '{fullSessionDir}' is an existing file.");
+                return 2;
+            }
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+        {
+            WriteAsciiError(stderr, $"Invalid --session-dir '{sessionDir}': {ex.Message}");
+            return 2;
+        }
+
+        string resolvedRoot;
+        try
+        {
+            resolvedRoot = root != null ? Path.GetFullPath(root) : AetherDb.FindRoot();
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException || ex is ArgumentException || ex is IOException)
+        {
+            WriteAsciiError(stderr, $"Failed to resolve Aetheria root: {ex.Message}");
+            return 1;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(fullSessionDir);
+            using AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot);
+            using var host = new AetheriaLivingZoneHamrHost(assets, seed);
+            var options = new HamrSessionOptions(fullSessionDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                MaxObservationContacts = 32,
+                EnableVideoEncoding = false,
+                IdleTimeoutSec = idleTimeoutS,
+                DefaultCaptureFps = 10.0
+            };
+
+            var recorder = new FfmpegFrameRecorder(probeOnInit: false);
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, recorder);
+            session.BeginSession();
+
+            double fixedDt = SimClock.GameStep;
             const double idlePollDt = 0.02;
 
             while (!host.ExitRequested && session.Phase != HamrSessionPhase.Done)
@@ -417,9 +539,11 @@ public static class HamrCommand
     {
         WriteAsciiError(
             stderr,
-            "usage: aetherdb hamr --league <duelist-1v1|derelict-scramble|escort-convoy|facility-raid> " +
+            "usage: aetherdb hamr [--mode <arena|sandbox>] " +
+            "(arena: --league <duelist-1v1|derelict-scramble|escort-convoy|facility-raid> " +
             "--opponent <goap|utility|bt|behaviortree|minion|dsl:<path>> --seed <int> --session-dir <dir> " +
-            "[--side <0..N-1>] [--sides <2..6>] [--max-sim-seconds <double>] [--idle-timeout-s <double>]");
+            "[--side <0..N-1>] [--sides <2..6>] [--max-sim-seconds <double>] [--idle-timeout-s <double>] | " +
+            "sandbox: --mode sandbox --seed <int> --session-dir <dir> [--idle-timeout-s <double>])");
     }
 
     private static void WriteAsciiError(TextWriter stderr, string message)
