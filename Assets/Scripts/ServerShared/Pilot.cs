@@ -172,7 +172,11 @@ public static class PilotApplier
         else if (command.ShieldToggles > 0)
             entity.ShieldToggleFailed.OnNext(Unit.Default);
         for (var i = 0; i < command.Pings; i++) entity.Sensor?.Ping();
-        foreach (var hail in command.Hails) entity.SetMessage(hail);
+        foreach (var hail in command.Hails)
+        {
+            entity.SetMessage(hail);
+            entity.Zone?.PilotHailed.OnNext((entity, hail));
+        }
         foreach (var consumable in command.Uses) entity.TryActivateConsumable(consumable);
         if (command.GiveVerb is { } give)
         {

@@ -202,6 +202,10 @@ public class Zone
     public Subject<BlastDetonation> BlastDetonated = new Subject<BlastDetonation>();
     // Published by CargoTransfer when units move or a give order closes cleanly.
     public Subject<(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)> CargoTransferred = new Subject<(Entity, Entity, ItemData, int, GiveEnd?)>();
+    // Published by Entity.RecordInspection after SupplyChainIntel records a completed scan.
+    public Subject<(Entity Observer, Entity Target)> InspectionCompleted = new Subject<(Entity, Entity)>();
+    // Published by PilotApplier.Apply after Entity.SetMessage delivers a pilot-commanded hail.
+    public Subject<(Entity Speaker, string Message)> PilotHailed = new Subject<(Entity, string)>();
     private int _nextShotId;
     public int NextShotId() => ++_nextShotId;
 

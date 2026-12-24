@@ -1374,6 +1374,7 @@ public abstract class Entity
             SupplyChainIntel.RecordStation(this, station, fromScan: true);
         else
             SupplyChainIntel.RecordShip(this, subject);
+        Zone.InspectionCompleted.OnNext((this, subject));
     }
 
     // Records public/workshop/offered knowledge of the station this entity is currently docked at without reading RecentShipments.
