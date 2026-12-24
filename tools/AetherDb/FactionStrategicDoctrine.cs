@@ -183,21 +183,21 @@ public sealed class FactionStrategicProfile
 
         FactionDoctrine doctrine = faction.Doctrine;
         EngageOn engageOn = doctrine != null ? doctrine.EngageOn : EngageOn.Detection;
-        var grace = doctrine != null ? doctrine.Grace : 0.0;
-        var comply = doctrine != null ? doctrine.ComplySpeed : 0.0;
+        int graceBps = doctrine != null ? ToBps(doctrine.Grace / 10.0) : 0;
+        int complyBps = doctrine != null ? ToBps(doctrine.ComplySpeed / 15.0) : 0;
 
         RoleDoctrine combatant = doctrine?.Combatant;
-        var range = combatant != null ? combatant.RangeExponent : 0.25;
-        var minHit = combatant != null ? combatant.MinHitProbability : 0.10;
+        int rangeBps = combatant != null ? ToBps(combatant.RangeExponent / 0.6) : ToBps(0.25 / 0.6);
+        int hitBps = combatant != null ? ToBps(combatant.MinHitProbability / 0.4) : 2500;
 
         AssemblyDistribution assembly = faction.Assembly;
-        var mean = assembly != null ? assembly.Mean : 0.50;
-        var sd = assembly != null ? assembly.StandardDeviation : 0.15;
+        int asmMeanBps = assembly != null ? ToBps(assembly.Mean) : 5000;
+        int asmTightBps = 10000 - (assembly != null ? ToBps(assembly.StandardDeviation / 0.30) : 5000);
 
-        int hostileCount = 0;
         int hostBps = 0;
         if (faction.Relations != null && faction.Relations.Count > 0)
         {
+            int hostileCount = 0;
             foreach (FactionRelationship rel in faction.Relations.Values)
             {
                 if (rel == FactionRelationship.Hated || rel == FactionRelationship.Hostile)
@@ -206,28 +206,22 @@ public sealed class FactionStrategicProfile
                 }
             }
 
-            hostBps = ToBps(hostileCount / (1.0 * faction.Relations.Count));
+            hostBps = (int)(((long)hostileCount * 10000L) / faction.Relations.Count);
         }
 
         int allgBps = 0;
         if (faction.Allegiance != null && faction.Allegiance.Count > 0)
         {
-            var sumAllg = 0.0;
-            foreach (var val in faction.Allegiance.Values)
+            long sumAllgBps = 0L;
+            foreach (var entry in faction.Allegiance.OrderBy(e => e.Key.Key.Value, StringComparer.Ordinal))
             {
-                sumAllg += val;
+                sumAllgBps += ToBps(entry.Value);
             }
 
-            allgBps = ToBps(sumAllg / faction.Allegiance.Count);
+            allgBps = (int)(sumAllgBps / faction.Allegiance.Count);
         }
 
-        int graceBps = ToBps(grace / 10.0);
-        int complyBps = ToBps(comply / 15.0);
-        int rangeBps = ToBps(range / 0.6);
-        int hitBps = ToBps(minHit / 0.4);
         int infBps = ToBps(faction.InfluenceDistance / 6.0);
-        int asmMeanBps = ToBps(mean);
-        int asmTightBps = 10000 - ToBps(sd / 0.30);
 
         int eInd = engageOn switch
         {
@@ -376,6 +370,7 @@ public sealed class SchemeBrainConfig
     public int MaxSettlementRetries { get; }
     public int MaxToolingRetries { get; }
     public bool AllowAssetConcession { get; }
+    public int MaxConcessionsPerOffice { get; }
     public IReadOnlyList<ActorKey> EligibleConcessionRecipients { get; }
     public IReadOnlySet<PlaceKey> ProtectedPlaces { get; }
     public IReadOnlyList<FacilityToolingOption> OwnToolingOptions { get; }
@@ -398,7 +393,8 @@ public sealed class SchemeBrainConfig
         IReadOnlySet<PlaceKey> protectedPlaces = null,
         IReadOnlyList<FacilityToolingOption> ownToolingOptions = null,
         int obligationHorizonMinutes = 60,
-        int maxOrdersPerTick = 8)
+        int maxOrdersPerTick = 8,
+        int maxConcessionsPerOffice = 1)
     {
         if (baseBands == null)
         {
@@ -481,6 +477,11 @@ public sealed class SchemeBrainConfig
             throw new ArgumentOutOfRangeException(nameof(maxOrdersPerTick), maxOrdersPerTick, "MaxOrdersPerTick must be positive.");
         }
 
+        if (maxConcessionsPerOffice < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxConcessionsPerOffice), maxConcessionsPerOffice, "MaxConcessionsPerOffice must be non-negative.");
+        }
+
         var recipients = new SortedSet<ActorKey>();
         if (eligibleConcessionRecipients != null)
         {
@@ -541,6 +542,7 @@ public sealed class SchemeBrainConfig
         MaxSettlementRetries = maxSettlementRetries;
         MaxToolingRetries = maxToolingRetries;
         AllowAssetConcession = allowAssetConcession;
+        MaxConcessionsPerOffice = maxConcessionsPerOffice;
         EligibleConcessionRecipients = Array.AsReadOnly(recipients.ToArray());
         ProtectedPlaces = new ReadOnlySet<PlaceKey>(protectedSet);
         OwnToolingOptions = Array.AsReadOnly(toolingList.ToArray());

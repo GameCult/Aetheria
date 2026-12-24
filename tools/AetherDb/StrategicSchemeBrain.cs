@@ -84,8 +84,15 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         public int ToolingAttempts { get; set; }
         public int CompletedSchemes { get; set; }
         public bool ConcessionEmitted { get; set; }
+        public int ConcessionsEmitted { get; set; }
         public bool MonitorBandAdjusted { get; set; }
+        public bool PrepareOrdersEmitted { get; set; }
+        public bool ObservedFulfillment { get; set; }
+        public ActorKey? FulfilledBy { get; set; }
+        public int NextToolingOptionIndex { get; set; }
         public HashSet<(PlaceKey Place, int SlotOrdinal, ImportKey RecipeKey)> AppliedToolingOptions { get; } =
+            new HashSet<(PlaceKey, int, ImportKey)>();
+        public HashSet<(PlaceKey Place, int SlotOrdinal, ImportKey RecipeKey)> PendingAppliedToolingOptions { get; } =
             new HashSet<(PlaceKey, int, ImportKey)>();
 
         public OfficeSchemeState(OfficeKey office, CellKey cell)
@@ -163,6 +170,9 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         public SortedDictionary<PlaceCommodityKey, ShortageRecord> RivalShortages { get; } =
             new SortedDictionary<PlaceCommodityKey, ShortageRecord>();
         public SortedSet<ActorKey> ObservedPeers { get; } = new SortedSet<ActorKey>();
+        public Dictionary<CommitmentKey, (DeliveryReceiptRecord Receipt, ActorKey? IssuerActor)> FulfilledDeliveries { get; } =
+            new Dictionary<CommitmentKey, (DeliveryReceiptRecord, ActorKey?)>();
+        private readonly HashSet<PlaceKey> _ownShortagePlaces = new HashSet<PlaceKey>();
 
         public SchemeKnowledgeReader(StrategicFactsView facts, int minConfidenceBps, long maxRecordAgeMinutes)
         {
@@ -236,6 +246,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
                         {
                             ownShortageTimes[key] = issuedAt;
                             OwnShortages[key] = sr;
+                            _ownShortagePlaces.Add(issuerPlace);
                         }
                     }
                     else if (record.IssuerActor.HasValue && record.IssuerActor.Value != facts.Actor)
@@ -247,8 +258,17 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
                         }
                     }
                 }
+                else if (record.Payload is DeliveryReceiptRecord dr &&
+                         dr.Commitment.HasValue &&
+                         dr.Succeeded &&
+                         dr.DeliveredUnits > 0L)
+                {
+                    FulfilledDeliveries[dr.Commitment.Value] = (dr, record.IssuerActor);
+                }
             }
         }
+
+        public bool HasOwnShortageAt(PlaceKey place) => _ownShortagePlaces.Contains(place);
 
         public bool HasObservedOwnMarket(PlaceKey place, CommodityKey commodity)
         {
@@ -281,7 +301,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
 
         private static int ToBps(double confidence)
         {
-            if (confidence <= 0.0) return 0;
+            if (double.IsNaN(confidence) || confidence <= 0.0) return 0;
             if (confidence >= 1.0) return 10000;
             return (int)Math.Round(confidence * 10000.0, MidpointRounding.AwayFromZero);
         }
@@ -323,6 +343,10 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
             state = new OfficeSchemeState(facts.Office, facts.Cell);
             _officeStates[facts.Office] = state;
         }
+
+        var delegatedSet = new HashSet<PlaceKey>(facts.DelegatedPlaces);
+        state.AppliedToolingOptions.RemoveWhere(k => !delegatedSet.Contains(k.Place));
+        state.PendingAppliedToolingOptions.RemoveWhere(k => !delegatedSet.Contains(k.Place));
 
         if (facts.DelegatedPlaces.Count == 0)
         {
@@ -371,7 +395,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         }
         else if (state.Phase == SchemePhase.Close)
         {
-            RunClosePhase(state, facts, drafts);
+            RunClosePhase(state, facts, reader, drafts);
         }
 
         return Array.AsReadOnly(drafts.ToArray());
@@ -394,6 +418,11 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         state.ToolingAttempts = 0;
         state.ConcessionEmitted = false;
         state.MonitorBandAdjusted = false;
+        state.PrepareOrdersEmitted = false;
+        state.ObservedFulfillment = false;
+        state.FulfilledBy = null;
+        state.NextToolingOptionIndex = 0;
+        state.PendingAppliedToolingOptions.Clear();
     }
 
     private StrategicSchemeKind SelectScheme(OfficeSchemeState state, SchemeKnowledgeReader reader)
@@ -512,44 +541,65 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         PlaceKey place = ResolveLiveDelegatedPlace(state, facts);
         CommodityKey? commodity = state.TargetCommodity;
         StrategicSchemeKind scheme = state.ActiveScheme ?? StrategicSchemeKind.SupplierLockIn;
+        bool stayInPrepareForTooling = false;
 
         if (scheme == StrategicSchemeKind.QualityToolingProtection)
         {
-            TryEmitToolingOption(state, facts, drafts);
-            TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 1000, targetLiftBps: 1500, drafts);
-        }
-        else if (scheme == StrategicSchemeKind.PredatorySupplySqueeze)
-        {
-            TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 3000, targetLiftBps: 5000, drafts);
-            if (commodity.HasValue &&
-                drafts.Count < Config.MaxOrdersPerTick &&
-                reader.TryFindBestRivalMarket(commodity.Value, out ObservedMarketEntry rival))
+            if (!state.PrepareOrdersEmitted)
             {
-                long qty = Math.Min(Config.MaxOrderQuantity, rival.Report.ReportedStock);
-                if (qty > 0L)
+                TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 1000, targetLiftBps: 1500, drafts);
+                state.PrepareOrdersEmitted = true;
+            }
+
+            stayInPrepareForTooling = TryEmitToolingOption(state, facts, drafts);
+        }
+        else if (!state.PrepareOrdersEmitted)
+        {
+            state.PrepareOrdersEmitted = true;
+            if (scheme == StrategicSchemeKind.PredatorySupplySqueeze)
+            {
+                TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 3000, targetLiftBps: 5000, drafts);
+                if (commodity.HasValue &&
+                    drafts.Count < Config.MaxOrdersPerTick &&
+                    reader.TryFindBestRivalMarket(commodity.Value, out ObservedMarketEntry rival))
                 {
-                    long limitPrice = Math.Max(rival.Report.SellPrice, Config.BaseBands[commodity.Value].MaxPrice);
-                    AddDraft(state, facts, drafts, new TradeOrder(place, TradeSide.Buy, commodity.Value, qty, limitPrice));
+                    long qty = Math.Min(Config.MaxOrderQuantity, rival.Report.ReportedStock);
+                    if (qty > 0L)
+                    {
+                        long limitPrice = Math.Max(rival.Report.SellPrice, Config.BaseBands[commodity.Value].MaxPrice);
+                        AddDraft(state, facts, drafts, new TradeOrder(place, TradeSide.Buy, commodity.Value, qty, limitPrice));
+                    }
                 }
             }
+            else if (scheme == StrategicSchemeKind.SupplierLockIn)
+            {
+                TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 1500, targetLiftBps: 3000, drafts);
+                TryEmitConsolidationHaul(state, facts, reader, place, commodity, drafts);
+            }
+            else if (scheme == StrategicSchemeKind.ReclamationRetaliation)
+            {
+                TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 2000, targetLiftBps: 4000, drafts);
+                TryEmitConsolidationHaul(state, facts, reader, place, commodity, drafts);
+                TryEmitDistressedConcession(state, facts, reader, drafts);
+            }
+            else if (scheme == StrategicSchemeKind.FacilitySabotageContract)
+            {
+                int lift = reader.RivalShortages.Count > 0 ? 1500 : 500;
+                int targetLift = reader.RivalShortages.Count > 0 ? 2000 : 500;
+                TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: lift, targetLiftBps: targetLift, drafts);
+            }
         }
-        else if (scheme == StrategicSchemeKind.SupplierLockIn)
+
+        if (stayInPrepareForTooling && (facts.Tick - state.PhaseEnteredTick + 1L) < Config.PhaseTimeoutTicks)
         {
-            TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 1500, targetLiftBps: 3000, drafts);
-            TryEmitConsolidationHaul(state, facts, reader, place, commodity, drafts);
+            return;
         }
-        else if (scheme == StrategicSchemeKind.ReclamationRetaliation)
+
+        foreach (var appliedKey in state.PendingAppliedToolingOptions)
         {
-            TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: 2000, targetLiftBps: 4000, drafts);
-            TryEmitConsolidationHaul(state, facts, reader, place, commodity, drafts);
-            TryEmitDistressedConcession(state, facts, reader, drafts);
+            state.AppliedToolingOptions.Add(appliedKey);
         }
-        else if (scheme == StrategicSchemeKind.FacilitySabotageContract)
-        {
-            int lift = reader.RivalShortages.Count > 0 ? 1500 : 500;
-            int targetLift = reader.RivalShortages.Count > 0 ? 2000 : 500;
-            TryEmitObservedPriceBand(state, facts, reader, place, commodity, liftBps: lift, targetLiftBps: targetLift, drafts);
-        }
+        state.PendingAppliedToolingOptions.Clear();
 
         state.Phase = SchemePhase.Commit;
         state.PhaseEnteredTick = facts.Tick;
@@ -626,6 +676,16 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
             }
         }
 
+        if (state.ActiveCommitment.HasValue &&
+            reader.FulfilledDeliveries.TryGetValue(state.ActiveCommitment.Value, out var fulfilled))
+        {
+            state.ObservedFulfillment = true;
+            if (fulfilled.IssuerActor.HasValue && fulfilled.IssuerActor.Value != facts.Actor)
+            {
+                state.FulfilledBy = fulfilled.IssuerActor.Value;
+            }
+        }
+
         int monitorDuration = Math.Min(2, Config.PhaseTimeoutTicks);
         if (ticksInPhase >= monitorDuration)
         {
@@ -644,6 +704,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
     private void RunClosePhase(
         OfficeSchemeState state,
         StrategicFactsView facts,
+        SchemeKnowledgeReader reader,
         List<StrategicOrderDraft> drafts)
     {
         if (!state.ActiveCommitment.HasValue)
@@ -658,6 +719,15 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         {
             CompleteSchemeToCooldown(state, facts.Tick);
             return;
+        }
+
+        if (reader.FulfilledDeliveries.TryGetValue(activeKey, out var fulfilled))
+        {
+            state.ObservedFulfillment = true;
+            if (fulfilled.IssuerActor.HasValue && fulfilled.IssuerActor.Value != facts.Actor)
+            {
+                state.FulfilledBy = fulfilled.IssuerActor.Value;
+            }
         }
 
         int retriesUsed = Math.Max(0, state.SettlementAttempts - 1);
@@ -687,21 +757,30 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
             paidAmount = 0L;
             reasonCode = "sabotage-scaffold-cancel";
         }
-        else if (state.TargetCounterparty.HasValue &&
-                 state.TargetCounterparty.Value != facts.Actor &&
-                 state.CommittedEscrowAmount > 0L)
+        else if (state.ObservedFulfillment)
         {
-            finalStatus = CommitmentStatus.Discharged;
-            settledBy = state.TargetCounterparty.Value;
-            paidAmount = Math.Max(1L, state.CommittedEscrowAmount / 2L);
-            reasonCode = "scheme-settled";
+            ActorKey? payee = state.FulfilledBy ?? state.TargetCounterparty;
+            if (payee.HasValue && payee.Value != facts.Actor && state.CommittedEscrowAmount > 0L)
+            {
+                finalStatus = CommitmentStatus.Discharged;
+                settledBy = payee.Value;
+                paidAmount = Math.Max(1L, state.CommittedEscrowAmount / 2L);
+                reasonCode = "scheme-settled";
+            }
+            else
+            {
+                finalStatus = CommitmentStatus.Cancelled;
+                settledBy = null;
+                paidAmount = 0L;
+                reasonCode = "scheme-closed-refund";
+            }
         }
         else
         {
             finalStatus = CommitmentStatus.Cancelled;
             settledBy = null;
             paidAmount = 0L;
-            reasonCode = "scheme-closed-refund";
+            reasonCode = "scheme-expired-unfulfilled";
         }
 
         var settle = new ContractSettlementOrder(place, finalStatus, settledBy, paidAmount, reasonCode);
@@ -734,6 +813,11 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         state.ToolingAttempts = 0;
         state.ConcessionEmitted = false;
         state.MonitorBandAdjusted = false;
+        state.PrepareOrdersEmitted = false;
+        state.ObservedFulfillment = false;
+        state.FulfilledBy = null;
+        state.NextToolingOptionIndex = 0;
+        state.PendingAppliedToolingOptions.Clear();
         state.Phase = SchemePhase.Idle;
         state.PhaseEnteredTick = tick;
     }
@@ -784,41 +868,51 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         return true;
     }
 
-    private void TryEmitToolingOption(
+    private bool TryEmitToolingOption(
         OfficeSchemeState state,
         StrategicFactsView facts,
         List<StrategicOrderDraft> drafts)
     {
         if (state.ToolingAttempts >= Config.MaxToolingRetries || drafts.Count >= Config.MaxOrdersPerTick)
         {
-            return;
+            return false;
         }
 
         var delegated = new HashSet<PlaceKey>(facts.DelegatedPlaces);
+        var eligible = new List<FacilityToolingOption>();
         for (int i = 0; i < Config.OwnToolingOptions.Count; i++)
         {
-            FacilityToolingOption opt = Config.OwnToolingOptions[i];
-            if (!delegated.Contains(opt.Place))
+            FacilityToolingOption candidate = Config.OwnToolingOptions[i];
+            if (!delegated.Contains(candidate.Place))
             {
                 continue;
             }
 
-            var appliedKey = (opt.Place, opt.SlotOrdinal, opt.RecipeKey);
-            if (state.AppliedToolingOptions.Contains(appliedKey))
+            var key = (candidate.Place, candidate.SlotOrdinal, candidate.RecipeKey);
+            if (!state.AppliedToolingOptions.Contains(key))
             {
-                continue;
+                eligible.Add(candidate);
             }
-
-            var order = new FacilitySettingOrder(
-                new FacilitySlot(opt.Place, opt.SlotOrdinal),
-                opt.RecipeKey,
-                opt.Mode,
-                opt.CertifyOutput);
-            AddDraft(state, facts, drafts, order);
-            state.ToolingAttempts++;
-            state.AppliedToolingOptions.Add(appliedKey);
-            return;
         }
+
+        if (eligible.Count == 0)
+        {
+            return false;
+        }
+
+        FacilityToolingOption opt = eligible[state.NextToolingOptionIndex % eligible.Count];
+        state.NextToolingOptionIndex++;
+
+        var order = new FacilitySettingOrder(
+            new FacilitySlot(opt.Place, opt.SlotOrdinal),
+            opt.RecipeKey,
+            opt.Mode,
+            opt.CertifyOutput);
+        AddDraft(state, facts, drafts, order);
+        state.ToolingAttempts++;
+        state.PendingAppliedToolingOptions.Add((opt.Place, opt.SlotOrdinal, opt.RecipeKey));
+
+        return state.ToolingAttempts < Config.MaxToolingRetries;
     }
 
     private void TryEmitConsolidationHaul(
@@ -879,6 +973,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
     {
         if (!Config.AllowAssetConcession ||
             state.ConcessionEmitted ||
+            state.ConcessionsEmitted >= Config.MaxConcessionsPerOffice ||
             facts.DelegatedPlaces.Count <= 1 ||
             drafts.Count >= Config.MaxOrdersPerTick)
         {
@@ -889,7 +984,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         for (int i = 0; i < facts.DelegatedPlaces.Count; i++)
         {
             PlaceKey candidate = facts.DelegatedPlaces[i];
-            if (!Config.ProtectedPlaces.Contains(candidate))
+            if (!Config.ProtectedPlaces.Contains(candidate) && reader.HasOwnShortageAt(candidate))
             {
                 concedePlace = candidate;
                 break;
@@ -919,6 +1014,7 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
 
         AddDraft(state, facts, drafts, new TransferOwnershipOrder(concedePlace.Value, recipient.Value, receivingOffice: null));
         state.ConcessionEmitted = true;
+        state.ConcessionsEmitted++;
 
         if (state.TargetPlace == concedePlace.Value)
         {
