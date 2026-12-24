@@ -1060,7 +1060,7 @@ impl CustodySlotDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum PlaceKeyDto {
     None,
     Installation {
@@ -1115,7 +1115,7 @@ impl ReputationAspectDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum FactKeyDto {
     None,
     EconomyRecord {
@@ -1164,7 +1164,7 @@ impl FactKeyDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AccessKindDto {
     Public,
     Restricted { requires: String },
@@ -1182,7 +1182,7 @@ impl From<AccessKindDto> for AccessKind {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum ChannelReachDto {
     Subjects { members: BTreeSet<SubjectId> },
     Place { place: EntityId },
@@ -1207,7 +1207,7 @@ impl From<Reach> for ChannelReachDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AuthorityTargetDto {
     Subject { id: SubjectId },
     PlaceSubtree { id: EntityId },
@@ -1225,7 +1225,7 @@ impl From<AuthorityTargetDto> for AuthorityTargetRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum DependencyTargetDto {
     Resource { id: EntityId },
     Route { id: EdgeId },
@@ -1243,7 +1243,7 @@ impl From<DependencyTargetDto> for DependencyRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum PressureSourceDto {
     Commitment {
         subject: SubjectId,
@@ -1273,7 +1273,7 @@ impl From<PressureSourceDto> for PressureSourceRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AuthoredSourceDto {
     Witnessed,
     Evidenced,
@@ -1289,7 +1289,7 @@ impl From<AuthoredSourceDto> for AuthoredSource {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AudienceDto {
     Colocated,
     Channel { id: EntityId },
@@ -1305,7 +1305,7 @@ impl From<AudienceDto> for AudienceRef {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum TargetDto {
     Subject { id: SubjectId },
     Entity { id: EntityId },
@@ -1358,7 +1358,7 @@ impl From<&RoleBinding> for RoleBindingDto {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum MagnitudeDto {
     None,
     Quantity { value: u64 },
@@ -1411,7 +1411,7 @@ impl From<&ProposedEffect> for ProposedEffectDto {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum BoundPreconditionDto {
     Present {
         at: EntityId,
@@ -1449,7 +1449,7 @@ enum BoundPreconditionDto {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AudienceViewDto {
     Colocated,
     Channel { id: EntityId },
@@ -1619,7 +1619,7 @@ impl GrammarBindingDto {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum RefDto<Id> {
     Draft { handle: String },
     Existing { id: Id },
@@ -1635,7 +1635,7 @@ impl<Id> From<RefDto<Id>> for Ref<Id> {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisReachDto {
     Subjects { members: BTreeSet<RefDto<SubjectId>> },
     Place { place: RefDto<EntityId> },
@@ -1654,7 +1654,7 @@ impl From<GenesisReachDto> for ReachRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisAuthorityTargetDto {
     Subject { subject: RefDto<SubjectId> },
     PlaceSubtree { place: RefDto<EntityId> },
@@ -1674,7 +1674,7 @@ impl From<GenesisAuthorityTargetDto> for AuthorityTargetRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisDependencyTargetDto {
     Resource { resource: RefDto<EntityId> },
     Route { route: RefDto<EdgeId> },
@@ -1696,7 +1696,7 @@ impl From<GenesisDependencyTargetDto> for DependencyRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisAudienceDto {
     Colocated,
     Channel { channel: RefDto<EntityId> },
@@ -1712,7 +1712,7 @@ impl From<GenesisAudienceDto> for AudienceRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisPreconditionRefDto {
     Present {
         at: RefDto<EntityId>,
@@ -1788,7 +1788,7 @@ impl From<GenesisPreconditionRefDto> for PreconditionRef {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum RefKindDto {
     Subject { kind: Option<SubjectKind> },
     Entity { kind: EntityKind },
@@ -1844,7 +1844,7 @@ impl From<&RoleSpec> for RoleSpecDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum AudienceSpecDto {
     Colocated,
     Channel { role: String },
@@ -1860,7 +1860,7 @@ impl From<AudienceSpecDto> for AudienceSpec {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum PreconditionDto {
     Present { at: String },
     Reachable { to: String, within: u32 },
@@ -1912,7 +1912,7 @@ impl From<PreconditionDto> for Precondition {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum ComponentOpKindDto {
     Relocate,
     OpenRoute,
@@ -2004,7 +2004,7 @@ impl TryFrom<ComponentOpKindDto> for ComponentOpKind {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum BoundsDto {
     None,
     Quantity { max: u64 },
@@ -2060,7 +2060,7 @@ impl From<OutcomeBandDto> for OutcomeBand {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisFactStandingDto {
     Canonical { evidence: String },
     Claimed { by: RefDto<SubjectId> },
@@ -2080,7 +2080,7 @@ impl From<GenesisFactStandingDto> for FactStandingRef {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisDeclarationDto {
     Place {
         handle: String,
@@ -2154,7 +2154,7 @@ fn default_fact_key() -> FactKeyDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum GenesisOpDto {
     Admit {
         holder: RefDto<SubjectId>,
@@ -2375,7 +2375,7 @@ struct SubmitRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum FactBatchStandingDto {
     Canonical { evidence: String },
     Claimed { by: SubjectId },
@@ -2402,7 +2402,7 @@ struct FactBatchItemDto {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum NarrativeCommand {
     AdvanceTime {
         minutes: u32,
@@ -2583,21 +2583,21 @@ enum NarrativeCommand {
 // ---- QueryRequest (Observer vs System) ----
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum QueryRequest {
     Observer(ObserverQuery),
     System(SystemQuery),
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum ObserverQuery {
     Head,
     Knowledge { actor: SubjectId },
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case", deny_unknown_fields)]
 enum SystemQuery {
     PullDeltas {
         from_revision: u64,
