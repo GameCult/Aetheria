@@ -981,6 +981,126 @@ public sealed class AetherlightStoryletWeaverTests
             renderPath: null);
         Assert.Throws<ArgumentException>(() => noOrderAction.ToCommand(creditor, new byte[] { 0x99 }));
         Assert.IsType<NarrativeCommand.ActCommand>(noOrderAction.ToCommand(creditor));
+
+        // Direct ProposedWeaverAction rejects whitespace-only and untrimmed Speech Statements.
+        Assert.Throws<ArgumentException>(() => new ProposedWeaverAction(
+            creditor, "ws", "Speak", action.AffordanceId, action.AffordanceKind,
+            Array.Empty<RoleBinding>(), Array.Empty<ProposedEffect>(),
+            requiresOrderPayload: false, commitment: null, speech: new Statement("   "), renderPath: null));
+        Assert.Throws<ArgumentException>(() => new ProposedWeaverAction(
+            creditor, "untrimmed", "Speak", action.AffordanceId, action.AffordanceKind,
+            Array.Empty<RoleBinding>(), Array.Empty<ProposedEffect>(),
+            requiresOrderPayload: false, commitment: null, speech: new Statement("  hi  "), renderPath: null));
+
+        // Leading/trailing whitespace in caller display names (e.g. "  Vex  ") is trimmed in Speech and commits cleanly on live kernel.
+        var edgeSpeechAction = new StoryletActionSpec(
+            "edge_speech",
+            "Press {debtor}",
+            new AffordanceKindName("press_debtor"),
+            roleMap: new[] { new RoleMapEntry(new Role("target"), SiftRole.Debtor) },
+            proposedEffects: new[] { new ProposedEffect(0, Magnitude.None) },
+            requiresOrderPayload: true,
+            speechTemplate: "{debtor}, settle now {debtor}");
+        var edgeSpeechCatalog = new StoryletCatalog(new[]
+        {
+            new StoryletDefinition(
+                new StoryletId("ap_edge_speech"),
+                1u,
+                StarterPatternIds.FavorCalledOrEvaporating,
+                DeliverySurface.ContractBoard,
+                FactionVoiceTag.Default,
+                SiftRole.Debtor,
+                roles,
+                "Debt due",
+                "{debtor} owes {creditor}.",
+                actions: new[] { edgeSpeechAction }),
+        });
+        var edgeWeaver = new StoryletWeaver(sifter, edgeSpeechCatalog, new SeenBeatLedger());
+        WovenBeat edgeBeat = Assert.Single(edgeWeaver.WeaveFor(
+            bridge.Observer,
+            creditor,
+            DeliverySurface.ContractBoard,
+            new WeaverContext(subjectDisplayNames: new Dictionary<SubjectId, string> { [debtor] = "  Vex  " })));
+        ProposedWeaverAction trimmedAct = Assert.Single(edgeBeat.ProposedActions);
+        Assert.True(trimmedAct.Speech.HasValue);
+        Assert.Equal("Vex  , settle now   Vex", trimmedAct.Speech.Value.Value);
+        ulong rev2 = bridge.Observer.GetHead().Revision;
+        SubmitReceipt trimmedReceipt = bridge.Submit(rev2, trimmedAct.ToCommand(creditor, new byte[] { 0x03 }));
+        Assert.True(trimmedReceipt.EventId.HasValue);
+    }
+
+    [Fact]
+    public void ContractOffer_MissingCommitmentInSnapshot_FailsClosedNull()
+    {
+        var worldId = new WorldId(new Guid("70000000-0000-0000-0000-000000000001"));
+        var obs = new SubjectId(new Guid("70000000-0000-0000-0000-000000000002"));
+        var affId = new AffordanceId(new Guid("70000000-0000-0000-0000-000000000003"));
+        var missingKey = new CommitmentKey(new CommandId(new Guid("70000000-0000-0000-0000-000000000004")), 0u);
+        var patId = new PatternId("missing_ck_probe");
+
+        var bindings = ThreadBindings.Create(
+            new ThreadBindingEntry(SiftRole.Subject, RoleValue.Subject(obs)),
+            new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(missingKey)));
+
+        var sifter = new AetherlightDeltaSifter(new ISiftPattern[]
+        {
+            new DirectArcProbePattern(patId, bindings, new[] { ObservableClause.DirectSubject(obs) }, 1000u),
+        });
+        sifter.Fold(new CommitDelta(0, worldId, "s0", "c0",
+            new CommitEffect.WorldCreatedEffect(new PrincipalId("owner@example.test"), "Probe", new ResolvedPatch(null, null, null, null, null, null, null))));
+        sifter.Fold(new CommitDelta(1, worldId, "s1", "c1",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(null, null, null, null, null, null, null))));
+
+        var catalog = new StoryletCatalog(new[]
+        {
+            new StoryletDefinition(
+                new StoryletId("missing_ck_board"),
+                1u,
+                patId,
+                DeliverySurface.ContractBoard,
+                FactionVoiceTag.Default,
+                SiftRole.Subject,
+                new[]
+                {
+                    new RoleRequirement(SiftRole.Subject, RoleValueKind.Subject),
+                    new RoleRequirement(SiftRole.Commitment, RoleValueKind.Commitment),
+                },
+                "Board Notice",
+                "Check {commitment}",
+                actions: new[]
+                {
+                    new StoryletActionSpec(
+                        "speak_act",
+                        "Speak",
+                        new AffordanceKindName("speak"),
+                        speechTemplate: "Ready."),
+                }),
+        });
+
+        var snap = new ObserverSnapshot(
+            worldId,
+            1UL,
+            new FictionalMinutes(10),
+            "s1",
+            obs,
+            "Obs",
+            SubjectKind.Person,
+            null,
+            false,
+            null,
+            null,
+            affordances: new[]
+            {
+                new ObserverAffordance(affId, new AffordanceKindName("speak"), null, carriesSpeech: true, carriesOrder: false),
+            },
+            null, null, null, null, null, null, null, null, null, null, null, null);
+
+        var weaver = new StoryletWeaver(sifter, catalog, new SeenBeatLedger());
+        WovenBeat beat = Assert.Single(weaver.WeaveFor(snap, DeliverySurface.ContractBoard));
+        Assert.Equal(missingKey, beat.CausalReceipt.TriggeringCommitment);
+        ProposedWeaverAction act = Assert.Single(beat.ProposedActions);
+        Assert.Equal(missingKey, act.Commitment);
+        Assert.Null(beat.ContractOffer);
     }
 
     [Fact]
