@@ -1539,6 +1539,85 @@ public sealed class AetheriaStrategicHostTests
         Assert.Equal(targetData.MaxStack, stack1.Quantity);
     }
 
+    [Fact]
+    public void StrategicHost_KnowledgeCapRetainsTwoConsecutiveTicks_AndQuartermasterLowOrderSpam()
+    {
+        const long Ticks = 60L;
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: Ticks);
+        QuartermasterConfig qmCfg = AetheriaStrategicHost.CreateCatalogQuartermasterConfig(Root);
+        var qm = new QuartermasterBrain(qmCfg);
+
+        var spyQm = new ScriptedBrain(qm.BrainKind, facts =>
+        {
+            if (facts.Tick >= 3)
+            {
+                var ticksByMarket = new Dictionary<(PlaceKey Place, CommodityKey Commodity), HashSet<long>>();
+                foreach (StrategicRecord rec in facts.Knowledge)
+                {
+                    if (rec.IsCarriedCopy || rec.OriginCell != facts.Cell) continue;
+                    if (rec.Payload is MarketReportRecord mr)
+                    {
+                        var key = (rec.Id.IssuerPlace, mr.Commodity);
+                        if (!ticksByMarket.TryGetValue(key, out HashSet<long> seen))
+                        {
+                            seen = new HashSet<long>();
+                            ticksByMarket[key] = seen;
+                        }
+                        seen.Add(rec.OriginalIssuedAt.Value);
+                    }
+                }
+
+                Assert.NotEmpty(ticksByMarket);
+                foreach (KeyValuePair<(PlaceKey Place, CommodityKey Commodity), HashSet<long>> kv in ticksByMarket)
+                {
+                    if (kv.Value.Contains(facts.Tick - 1))
+                    {
+                        Assert.True(
+                            kv.Value.Contains(facts.Tick - 2),
+                            $"Cell {facts.Cell} evicted tick {facts.Tick - 2} MarketReport for {kv.Key.Place}/{kv.Key.Commodity} at tick {facts.Tick}.");
+                    }
+                }
+            }
+
+            return qm.Decide(facts);
+        });
+
+        MatchFixture activeFixture = CreateFixture(2, seed: 200, "qm", "opp");
+        MatchFixtureResult activeResult;
+        using (var activeHost = new AetheriaStrategicHost(Root, cfg, new AetheriaGateConfig(enabled: true, maxUnitsPerTick: 50L)))
+        {
+            activeResult = ValhallaMatchRunner.Run(
+                activeHost,
+                activeFixture,
+                new IStrategicBrain[] { spyQm, new OpportunistBrain(OpportunistConfig.Default) },
+                captureReplay: false);
+        }
+
+        MatchFixture passiveFixture = CreateFixture(2, seed: 200, "passive-a", "passive-b");
+        MatchFixtureResult passiveResult;
+        using (var passiveHost = new AetheriaStrategicHost(Root, cfg, new AetheriaGateConfig(enabled: true, maxUnitsPerTick: 50L)))
+        {
+            passiveResult = ValhallaMatchRunner.Run(
+                passiveHost,
+                passiveFixture,
+                new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance },
+                captureReplay: false);
+        }
+
+        IReadOnlyDictionary<string, double> qmMetrics = activeResult.SideResults[0].Metrics;
+        IReadOnlyDictionary<string, double> passiveMetrics = passiveResult.SideResults[0].Metrics;
+
+        Assert.True(
+            qmMetrics["orders_admitted"] > 0 && qmMetrics["orders_admitted"] < 500,
+            $"Expected transition-only QuartermasterBrain orders_admitted well below saturation, got {qmMetrics["orders_admitted"]}.");
+        Assert.True(
+            qmMetrics["industrial_output"] > passiveMetrics["industrial_output"],
+            $"Expected QuartermasterBrain industrial_output ({qmMetrics["industrial_output"]}) > passive ({passiveMetrics["industrial_output"]}).");
+        Assert.NotEqual(
+            passiveMetrics["economic_power_score"],
+            qmMetrics["economic_power_score"]);
+    }
+
     private static Dictionary<OfficeKey, IStrategicBrain> BuildOfficeBrainMap(
         AetheriaNjordrWorld world,
         LocalAuthorityGate gate,

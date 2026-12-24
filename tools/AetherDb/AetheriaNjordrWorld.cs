@@ -550,7 +550,27 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        _gate = new LocalAuthorityGate(registrations, _placeCells, maxKnowledgeEntriesPerCell: 128);
+        int maxCellMarkets = 0;
+        foreach (List<PlaceKey> cellPlaces in _placesByCell.Values)
+        {
+            int cellMarkets = 0;
+            for (int p = 0; p < cellPlaces.Count; p++)
+            {
+                if (_configuredMarketsByPlace.TryGetValue(cellPlaces[p], out SortedSet<CommodityKey> markets))
+                {
+                    cellMarkets += markets.Count;
+                }
+            }
+            if (cellMarkets > maxCellMarkets)
+            {
+                maxCellMarkets = cellMarkets;
+            }
+        }
+
+        _gate = new LocalAuthorityGate(
+            registrations,
+            _placeCells,
+            maxKnowledgeEntriesPerCell: Math.Max(128, maxCellMarkets * 4 + 16));
         return _gate;
     }
 
