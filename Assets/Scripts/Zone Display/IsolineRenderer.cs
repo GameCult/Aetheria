@@ -141,10 +141,12 @@ public sealed class IsolineRenderer
     /// enableRandomWrite texture in linear colour. Camera-general: orthographic or perspective.
     /// </summary>
     public void Record(CommandBuffer cmd, in GravityLowering.GravityTerms terms, Vector2 worldOrigin, Vector2 worldPerTexel, Vector2Int size,
-        IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, in IsolineLook look, float time)
+        IsolineLevels levels, Matrix4x4 viewProjection, RenderTexture target, in IsolineLook look, float time,
+        float depthScale = 0f, Vector4 fadeParams = default)
     {
         _extractor.Extract(cmd, terms, worldOrigin, worldPerTexel, size, levels);
-        Draw(cmd, _extractor.Segments, _extractor.Count, levels, viewProjection, target, look, time);
+        Draw(cmd, _extractor.Segments, _extractor.Count, levels, viewProjection, target, look, time,
+            depthScale: depthScale, fadeParams: fadeParams);
     }
 
     /// <summary>
@@ -155,7 +157,7 @@ public sealed class IsolineRenderer
     /// </summary>
     public void Draw(CommandBuffer cmd, GraphicsBuffer segments, GraphicsBuffer count, IsolineLevels levels,
         Matrix4x4 viewProjection, RenderTexture target, in IsolineLook look, float time, bool raw = false, int rawFamily = 0,
-        int stopAfter = KernelCount)
+        int stopAfter = KernelCount, float depthScale = 0f, Vector4 fadeParams = default)
     {
         var tilesX = (target.width + 7) / 8;
         var tilesY = (target.height + 7) / 8;
@@ -182,6 +184,8 @@ public sealed class IsolineRenderer
         cmd.SetComputeVectorParam(_shader, "_Shared", new Vector4(look.DangerSteepness, look.DangerSlope, look.RaySlope, look.Exposure));
         cmd.SetComputeVectorParam(_shader, "_Danger", look.Danger);
         cmd.SetComputeVectorParam(_shader, "_Levels", new Vector4(levels.Start, levels.Range, 0f, 0f));
+        cmd.SetComputeFloatParam(_shader, "_DepthScale", depthScale);
+        cmd.SetComputeVectorParam(_shader, "_FadeParams", fadeParams);
 
         var recorded = 0;
         bool More() => ++recorded <= stopAfter;

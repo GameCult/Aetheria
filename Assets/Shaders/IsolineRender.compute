@@ -50,6 +50,8 @@ float4 _Fam[6];
 float4 _Shared;             // DangerSteepness, DangerSlope, RaySlope, Exposure
 float4 _Danger;
 float2 _Levels;             // Start, Range of the contour depth window
+float _DepthScale;          // 0 = flat y=0; 1 = exact downward funnel y = -depth * _DepthScale
+float4 _FadeParams;         // xy = centerXZ, z = fadeStart, w = fadeEnd; disabled when w <= z
 
 StructuredBuffer<IsoSegment> _Segments;
 StructuredBuffer<uint> _Count;
@@ -102,8 +104,8 @@ float2 ToPixel(float4 c)
 ScreenSegment Project(IsoSegment s)
 {
     ScreenSegment q;
-    float4 cA = mul(_ViewProj, float4(s.a.x, 0.0, s.a.y, 1.0));
-    float4 cB = mul(_ViewProj, float4(s.b.x, 0.0, s.b.y, 1.0));
+    float4 cA = mul(_ViewProj, float4(s.a.x, -s.depthA * _DepthScale, s.a.y, 1.0));
+    float4 cB = mul(_ViewProj, float4(s.b.x, -s.depthB * _DepthScale, s.b.y, 1.0));
     float dA = cA.w - _NearW;
     float dB = cB.w - _NearW;
     float t0 = 0.0, t1 = 1.0;
@@ -246,6 +248,7 @@ float Dash(float x, float w, float duty)
 struct Hit
 {
     float s, slope, depth, dir, dsdp;
+    float2 worldXZ;
 };
 
 // The argmin segment's attributes at the nearest point, perspective-correct: u is the pixel-space fraction along the clipped
@@ -261,6 +264,7 @@ Hit Resolve(uint index, float u)
     r.s = lerp(g.sA, g.sB, t);
     r.slope = lerp(g.slopeA, g.slopeB, t);
     r.depth = lerp(g.depthA, g.depthB, t);
+    r.worldXZ = lerp(g.a, g.b, t);
     // motion toward greater depth: the sign of the depth change along +s (isoline-flow-direction-from-depth)
     r.dir = sign((g.sB - g.sA) * (g.depthB - g.depthA));
     float length_ = max(length(q.b - q.a), 1e-3);
@@ -294,6 +298,8 @@ float3 FamilyLight(uint f, float h, float u, uint index, float density)
     float fade = smoothstep(_Levels.x, _Levels.x + _Levels.y / 32.0, hit.depth);
     if (f == ISO_FAMILY_RAY)
         fade *= (1.0 - smoothstep(_Levels.x, _Levels.x + _Levels.y, hit.depth)) * hit.slope / _Shared.z;
+    if (_FadeParams.w > _FadeParams.z)
+        fade *= 1.0 - smoothstep(_FadeParams.z, _FadeParams.w, length(hit.worldXZ - _FadeParams.xy));
     return hue * fade * (coverage * pattern + glow + dash.w * max(density - 1.0, 0.0));
 }
 
