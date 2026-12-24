@@ -95,7 +95,7 @@ Shader "UI/MenuHologram3D"
                     float3 n = IN.worldNormal * rsqrt(normLenSq);
                     float3 viewDir = normalize(_WorldSpaceCameraPos.xyz - IN.worldPos);
                     half ndotv = saturate((half)abs(dot(n, viewDir)));
-                    half fresnel = pow(1.0h - ndotv, max(_FresnelPower, 0.1h));
+                    half fresnel = pow(max(1.0h - ndotv, 1e-4h), max(_FresnelPower, 0.1h));
                     rim = _CoreFill + _FresnelStrength * fresnel;
                 }
 

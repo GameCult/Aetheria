@@ -908,6 +908,130 @@ public class MainMenuDioramaEditorTests
         }
     }
 
+    [Test]
+    public void ProfitsRising_CombatWipeRebuildsOnce_AndFailedShowcaseLatchesUntilDisposed()
+    {
+        RequireGpu();
+        var previousSetup = EditorSceneManager.GetSceneManagerSetup();
+        MainMenuDioramaController ctrl = null;
+        GameSettings brokenSettings = null;
+        try
+        {
+            EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
+            ctrl = FindSceneObject<MainMenuDioramaController>();
+            Assert.IsNotNull(ctrl);
+
+            // submitBelts: false prepares snapshot state without submitting belt instances
+            ctrl.StepProfitsRising(0.016f, submitBelts: false);
+            Assert.AreEqual(0, ctrl.ProfitsBeltInstanceCount, "StepProfitsRising(submitBelts: false) must skip belt submission");
+            ctrl.StepProfitsRising(0f);
+            Assert.Greater(ctrl.ProfitsBeltInstanceCount, 0, "StepProfitsRising(submitBelts: true) must submit belt instances");
+
+            // Ambient combat wipe rebuilds the showcase zone at most once
+            var zone1 = ctrl.RuntimeProfitsZone;
+            Assert.IsNotNull(zone1);
+            var ships1 = zone1.Entities.OfType<Ship>().ToList();
+            Assert.Greater(ships1.Count, 0, "Initial showcase zone must contain ships");
+            foreach (var ship in ships1)
+                zone1.Remove(ship);
+
+            ctrl.StepProfitsRising(5.1f);
+            var zone2 = ctrl.RuntimeProfitsZone;
+            Assert.IsNotNull(zone2);
+            Assert.AreNotSame(zone1, zone2, "First ambient ship wipe must rebuild the showcase zone once");
+            var ships2 = zone2.Entities.OfType<Ship>().ToList();
+            Assert.Greater(ships2.Count, 0, "Rebuilt showcase zone must restore ships");
+
+            foreach (var ship in ships2)
+                zone2.Remove(ship);
+            ctrl.StepProfitsRising(5.1f);
+            ctrl.StepProfitsRising(5.1f);
+            Assert.AreSame(zone2, ctrl.RuntimeProfitsZone, "Second ambient ship wipe must not rebuild again");
+            Assert.AreEqual(0, ctrl.RuntimeProfitsZone.Entities.Count(e => e is Ship));
+
+            // Null BuildShowcaseZone latches _profitsSimulationFailed until DisposeProfitsSimulation()
+            var savedSettings = ctrl.Settings;
+            brokenSettings = ScriptableObject.CreateInstance<GameSettings>();
+            ctrl.DisposeProfitsSimulation();
+            ctrl.Settings = brokenSettings;
+            ctrl.StepProfitsRising(0.016f);
+            Assert.IsNull(ctrl.RuntimeProfitsZone);
+
+            ctrl.Settings = savedSettings;
+            ctrl.StepProfitsRising(0.016f);
+            Assert.IsNull(ctrl.RuntimeProfitsZone, "Failed showcase build must latch until DisposeProfitsSimulation()");
+
+            ctrl.DisposeProfitsSimulation();
+            ctrl.StepProfitsRising(0.016f);
+            Assert.IsNotNull(ctrl.RuntimeProfitsZone, "DisposeProfitsSimulation() must reset failure latch");
+        }
+        finally
+        {
+            if (brokenSettings != null) Object.DestroyImmediate(brokenSettings);
+            if (ctrl != null)
+            {
+                ctrl.EndWipe();
+                ctrl.DisposeProfitsSimulation();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
+            if (previousSetup != null && previousSetup.Length > 0)
+                EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
+            else
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        }
+    }
+
+    [Test]
+    public void ProfitsRising_FlatIconProbe_DetectsIconQuad_AndMenuHologramShaderCompilesCleanly()
+    {
+        RequireGpu();
+        var previousSetup = EditorSceneManager.GetSceneManagerSetup();
+        MainMenuDioramaController ctrl = null;
+        GameObject fakeIcon = null;
+        Material spriteMat = null;
+        try
+        {
+            EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
+            ctrl = FindSceneObject<MainMenuDioramaController>();
+            Assert.IsNotNull(ctrl);
+
+            ctrl.StepProfitsRising(0.016f);
+            Assert.IsFalse(ctrl.ProfitsHasFlatIconQuads);
+
+            var runtimeRoot = ctrl.ProfitsRisingDiorama.transform.Find("ProfitsRisingRuntime");
+            Assert.IsNotNull(runtimeRoot);
+            fakeIcon = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            fakeIcon.name = "FlatIconProbeQuad";
+            fakeIcon.transform.SetParent(runtimeRoot, false);
+            spriteMat = new Material(Shader.Find("Sprites/Default"));
+            fakeIcon.GetComponent<MeshRenderer>().sharedMaterial = spriteMat;
+            Assert.IsTrue(ctrl.ProfitsHasFlatIconQuads, "ProfitsHasFlatIconQuads must detect injected flat Sprites/Default quad");
+
+            Object.DestroyImmediate(fakeIcon);
+            fakeIcon = null;
+            Assert.IsFalse(ctrl.ProfitsHasFlatIconQuads);
+
+            Assert.IsNotNull(ctrl.HologramMaterial);
+            Assert.IsFalse(ShaderUtil.ShaderHasError(ctrl.HologramMaterial.shader),
+                "MenuHologram3D shader must compile with zero errors");
+        }
+        finally
+        {
+            if (fakeIcon != null) Object.DestroyImmediate(fakeIcon);
+            if (spriteMat != null) Object.DestroyImmediate(spriteMat);
+            if (ctrl != null)
+            {
+                ctrl.EndWipe();
+                ctrl.DisposeProfitsSimulation();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
+            if (previousSetup != null && previousSetup.Length > 0)
+                EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
+            else
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        }
+    }
+
     private static Color[] ReadRtPixels(RenderTexture rt)
     {
         var prev = RenderTexture.active;

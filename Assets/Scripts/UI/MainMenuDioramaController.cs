@@ -90,7 +90,47 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     public Vector4 RuntimeProfitsFadeParams => _profitsFadeParams;
     public int ProfitsHoloEntityCount => _holoEntities.Count;
     public int ProfitsBeltInstanceCount { get; private set; }
-    public bool ProfitsHasFlatIconQuads => false;
+    public bool ProfitsHasFlatIconQuads
+    {
+        get
+        {
+            Transform root = _profitsRoot != null
+                ? _profitsRoot
+                : (ProfitsRisingDiorama != null ? ProfitsRisingDiorama.transform.Find("ProfitsRisingRuntime") : null);
+            if (root == null) return false;
+
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r is SpriteRenderer) return true;
+                if (r.gameObject.name == "IsolineBackdropQuad") continue;
+
+                var mats = r.sharedMaterials;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var mat = mats[i];
+                    if (mat == null || mat.shader == null) continue;
+                    string shaderName = mat.shader.name;
+                    if (shaderName == "UI/MenuHologram3D" || shaderName == "UI/MenuIsolineComposite")
+                        continue;
+                    if (shaderName.StartsWith("UI/", StringComparison.Ordinal) ||
+                        shaderName.StartsWith("Sprites/", StringComparison.Ordinal))
+                        return true;
+                }
+
+                var mf = r.GetComponent<MeshFilter>();
+                if (mf != null && mf.sharedMesh != null)
+                {
+                    var mesh = mf.sharedMesh;
+                    if (mesh == _quadMesh ||
+                        string.Equals(mesh.name, "Quad", StringComparison.Ordinal) ||
+                        (mesh.vertexCount == 4 && mesh.bounds.size.z <= 1e-4f &&
+                         r.gameObject.name.IndexOf("Icon", StringComparison.OrdinalIgnoreCase) >= 0))
+                        return true;
+                }
+            }
+            return false;
+        }
+    }
     public string CatalogPathOverride { get; set; }
 
     private IMenuProgressionSource _progression = new DefaultMenuProgressionSource();
@@ -119,6 +159,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     private Galaxy _profitsGalaxy;
     private Zone _profitsZone;
     private bool _catalogMissing;
+    private bool _profitsSimulationFailed;
     private int _initialShowcaseShips;
     private float _respawnTimer;
     private bool _profitsRespawnDone;
@@ -241,7 +282,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         if (ActiveMode == MenuDioramaMode.Terminus)
             EnsureTerminusBuilt();
         else
-            StepProfitsRising(0f);
+            StepProfitsRising(0f, submitBelts: false);
 
         CaptureSnapshot(ActiveMode);
 
@@ -548,7 +589,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         return true;
     }
 
-    public void StepProfitsRising(float dt)
+    public void StepProfitsRising(float dt, bool submitBelts = true)
     {
         EnsureProfitsHierarchy();
         EnsureProfitsGpuResources();
@@ -581,8 +622,8 @@ public sealed class MainMenuDioramaController : MonoBehaviour
                     _respawnTimer = 0f;
                     if (_profitsZone.Entities.Count(e => e is Ship) == 0)
                     {
-                        _profitsRespawnDone = true;
                         DisposeProfitsSimulation();
+                        _profitsRespawnDone = true;
                         EnsureProfitsSimulation();
                         if (_profitsZone == null) return;
                     }
@@ -607,7 +648,8 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
         ApplyProfitsCameraPose(camPose);
         UpdateProfitsHologramScene();
-        SubmitProfitsBeltInstances();
+        if (submitBelts)
+            SubmitProfitsBeltInstances();
         RenderProfitsIsolines(in terms, contourRange);
     }
 
@@ -782,7 +824,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
     private void EnsureProfitsSimulation()
     {
-        if (_profitsZone != null || _catalogMissing) return;
+        if (_profitsZone != null || _catalogMissing || _profitsSimulationFailed) return;
         if (Settings == null) return;
 
         string catalogPath = !string.IsNullOrWhiteSpace(CatalogPathOverride)
@@ -810,6 +852,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
         if (_profitsZone == null)
         {
+            _profitsSimulationFailed = true;
             _catalogCache.Dispose();
             _catalogCache = null;
             return;
@@ -845,6 +888,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         _catalogCache?.Dispose();
         _catalogCache = null;
         _catalogMissing = false;
+        _profitsSimulationFailed = false;
         _initialShowcaseShips = 0;
         _respawnTimer = 0f;
         _profitsRespawnDone = false;
