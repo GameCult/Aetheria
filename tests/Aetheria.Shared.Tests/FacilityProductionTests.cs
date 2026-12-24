@@ -249,7 +249,7 @@ public sealed class FacilityProductionTests : IDisposable
         Assert.Equal(Iron, recipe.Output.Key);
         Assert.Equal(new[] { Iron }, StationWants.Makes(world.Station));
         Assert.Equal(Production.Draws(_cache, recipe).OrderBy(good => good.Value, StringComparer.Ordinal), StationWants.Consumed(world.Station).OrderBy(good => good.Value, StringComparer.Ordinal));
-        Assert.Equal(19, RefineryRuns.Count);
+        Assert.Equal(24, RefineryRuns.Count);
     }
 
     // The book is what a design can be tooled for: another design's recipe, a rig, and a unit mid-cycle all refuse.
@@ -310,8 +310,8 @@ public sealed class FacilityProductionTests : IDisposable
     [Fact]
     public void RunListIsTheRule()
     {
-        var expected = new Dictionary<string, int> { ["Refinery"] = 19, ["Munitions Line"] = 10, ["Algae Vats"] = 1,
-            ["Fabrication Line"] = 21, ["Extraction Rig"] = 20, ["Volatiles Skimmer"] = 3 };
+        var expected = new Dictionary<string, int> { ["Refinery"] = 24, ["Munitions Line"] = 10, ["Algae Vats"] = 1,
+            ["Fabrication Line"] = 109, ["Extraction Rig"] = 20, ["Volatiles Skimmer"] = 3 };
         foreach (var design in _cache.GetAll<GearData>().Where(StationKinds.IsRecipeFacility))
         {
             var key = _cache.RefOf(design).Key;
