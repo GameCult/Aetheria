@@ -17,7 +17,6 @@ using static CultMath.math;
 public class MainMenu : MonoBehaviour
 {
     public VolumeCloudRenderer CloudRenderer;
-    public MainMenuDioramaController DioramaController;
     public GameSettings Settings;
     public ConfirmationDialog Dialog;
     public Prototype PanelPrototype;
@@ -49,7 +48,6 @@ public class MainMenu : MonoBehaviour
 
     private void OnDisable()
     {
-        DioramaController?.EndWipe();
     }
 
     private void EnsureInitialized()
@@ -116,8 +114,6 @@ public class MainMenu : MonoBehaviour
     public void Fade(bool fromRight, MenuDioramaMode? targetMode = null)
     {
         EnsureInitialized();
-        if (targetMode.HasValue)
-            DioramaController?.RequestMode(targetMode.Value, fromRight, FadeTime, FadePositionExponent);
         _currentMenu.group.interactable = false;
         _nextMenu.group.interactable = true;
         _nextMenu.panel.gameObject.SetActive(true);
@@ -130,8 +126,6 @@ public class MainMenu : MonoBehaviour
 
     public void SetDioramaMode(MenuDioramaMode mode, bool fromRight)
     {
-        if (DioramaController != null && DioramaController.ActiveMode != mode)
-            DioramaController.RequestMode(mode, fromRight, FadeTime, FadePositionExponent);
     }
 
     public void ShowHome(bool fromRight)
@@ -526,7 +520,6 @@ public class MainMenu : MonoBehaviour
                 Simulation = simulation,
                 Scenario = scenario
             };
-            DioramaController?.EndWipe();
             SceneManager.LoadScene("ARPG");
             handedOff = true;
         }
@@ -605,7 +598,6 @@ public class MainMenu : MonoBehaviour
                 ItemManager = itemManager,
                 Saved = saved
             };
-            DioramaController?.EndWipe();
             SceneManager.LoadScene("ARPG");
             handedOff = true;
         }
