@@ -194,27 +194,31 @@ public class MainMenuDioramaEditorTests
             ctrl.RequestMode(MenuDioramaMode.ProfitsRising, true, 0.5f, 2f);
             ctrl.StepProfitsRising(0.016f);
             Assert.AreEqual(1, CountMaterialsNamed("MenuWipeOpaque_Fallback"));
-            Assert.GreaterOrEqual(CountMaterialsEndingWith("_Runtime"), 1);
-            Assert.AreEqual(1, CountMaterialsNamed("ProfitsRisingOverlay"));
+            Assert.AreEqual(1, CountMaterialsNamed("MenuIsolineComposite_Runtime"));
+            Assert.AreEqual(1, CountMaterialsNamed("MenuHologram3D_Runtime"));
             Assert.AreEqual(1, CountMeshesNamed("DioramaQuad"));
+            Assert.AreEqual(1, CountMeshesNamed("DioramaSphere"));
+            Assert.AreEqual(1, CountMeshesNamed("DioramaRock"));
             Assert.AreEqual(1, CountMeshesNamed("DioramaRing"));
-            Assert.AreEqual(1, CountMeshesNamed("ProfitsRisingOrders"));
+            Assert.AreEqual(1, CountMeshesNamed("ProfitsRisingLines"));
             ctrl.WipeOpaqueMaterial = savedWipeMat;
 
             Object.DestroyImmediate(ctrl.gameObject);
 
+            Assert.IsNull(ctrl.RuntimeProfitsZone);
             Assert.AreEqual(0, CountRenderTexturesNamed("MenuDioramaWipeSnapshot"));
             Assert.AreEqual(0, CountRenderTexturesNamed("ProfitsRisingIsolineTarget"));
             Assert.AreEqual(0, CountRenderTexturesStartingWith("PlanetAlbedo_"));
             Assert.AreEqual(0, CountRenderTexturesStartingWith("PlanetDisp_"));
             Assert.AreEqual(0, CountMaterialsNamed("MenuIsolineComposite_Runtime"));
-            Assert.AreEqual(0, CountMaterialsNamed("ProfitsRisingOverlay"));
-            Assert.AreEqual(0, CountMaterialsNamed("StationRing_Runtime"));
+            Assert.AreEqual(0, CountMaterialsNamed("MenuHologram3D_Runtime"));
             Assert.AreEqual(0, CountMaterialsNamed("MenuWipeOpaque_Fallback"));
             Assert.AreEqual(0, CountMaterialsEndingWith("_Runtime"));
             Assert.AreEqual(0, CountMeshesNamed("DioramaQuad"));
+            Assert.AreEqual(0, CountMeshesNamed("DioramaSphere"));
+            Assert.AreEqual(0, CountMeshesNamed("DioramaRock"));
             Assert.AreEqual(0, CountMeshesNamed("DioramaRing"));
-            Assert.AreEqual(0, CountMeshesNamed("ProfitsRisingOrders"));
+            Assert.AreEqual(0, CountMeshesNamed("ProfitsRisingLines"));
         }
         finally
         {
@@ -565,10 +569,11 @@ public class MainMenuDioramaEditorTests
         var previousSetup = EditorSceneManager.GetSceneManagerSetup();
         Texture2D transparentSrc = null;
         RenderTexture dst = null;
+        MainMenuDioramaController ctrl = null;
         try
         {
             EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
-            var ctrl = FindSceneObject<MainMenuDioramaController>();
+            ctrl = FindSceneObject<MainMenuDioramaController>();
             Assert.IsNotNull(ctrl);
 
             ctrl.RequestMode(MenuDioramaMode.ProfitsRising, true, 0.5f, 2f);
@@ -606,6 +611,35 @@ public class MainMenuDioramaEditorTests
             ctrl.StepProfitsRising(0.016f);
             Assert.IsNotNull(ctrl.RuntimeIsolineMaterial);
             Assert.AreEqual(2990, ctrl.RuntimeIsolineMaterial.renderQueue);
+
+            // Verify live primed showcase Zone, Layer 14 entities, and finite kinematics on dt=0
+            Assert.IsNotNull(ctrl.RuntimeProfitsZone, "MenuDioramaZoneBuilder must build a live Zone");
+            Assert.Greater(ctrl.RuntimeProfitsZone.Wells.Terms.Count, 0);
+            Assert.Greater(ctrl.RuntimeProfitsZone.Entities.Count, 0);
+            Assert.IsFalse(ctrl.ProfitsHasFlatIconQuads);
+            Assert.Greater(ctrl.ProfitsHoloEntityCount, 0);
+
+            ctrl.StepProfitsRising(0f);
+            foreach (var orbit in ctrl.RuntimeProfitsZone.Orbits.Values)
+            {
+                Assert.IsTrue(float.IsFinite(orbit.Velocity.x) && float.IsFinite(orbit.Velocity.y),
+                    "Orbit.Velocity must remain finite after StepProfitsRising(0f)");
+            }
+            foreach (var entity in ctrl.RuntimeProfitsZone.Entities)
+            {
+                if (entity is Ship ship)
+                {
+                    Assert.IsTrue(
+                        float.IsFinite(ship.Rotation.x) && float.IsFinite(ship.Rotation.y) &&
+                        float.IsFinite(ship.Rotation.z) && float.IsFinite(ship.Rotation.w),
+                        "Ship.Rotation must remain finite");
+                }
+            }
+
+            var profitsRuntime = ctrl.ProfitsRisingDiorama.transform.Find("ProfitsRisingRuntime");
+            Assert.IsNotNull(profitsRuntime);
+            foreach (var t in profitsRuntime.GetComponentsInChildren<Transform>(true))
+                Assert.AreEqual(14, t.gameObject.layer, $"ProfitsRising child '{t.name}' must be on Layer 14");
 
             // Verify IsolineRenderer GPU extraction/rasterization stats and non-zero contour pixels
             Assert.IsNotNull(ctrl.RuntimeIsolineRenderer);
@@ -651,12 +685,245 @@ public class MainMenuDioramaEditorTests
         }
         finally
         {
+            if (ctrl != null)
+            {
+                if (ctrl.MainCamera != null) ctrl.MainCamera.ResetAspect();
+                ctrl.EndWipe();
+                ctrl.DisposeProfitsSimulation();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
             if (transparentSrc != null) Object.DestroyImmediate(transparentSrc);
             if (dst != null) { dst.Release(); Object.DestroyImmediate(dst); }
             if (previousSetup != null && previousSetup.Length > 0)
                 EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
             else
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        }
+    }
+
+    [Test]
+    public void ProfitsRising_DepthDisplacementAndHorizonFade_Gpu()
+    {
+        RequireGpu();
+        var previousSetup = EditorSceneManager.GetSceneManagerSetup();
+        MainMenuDioramaController ctrl = null;
+        RenderTexture camRt = null;
+        RenderTexture flatRt = null;
+        ComputeBuffer wellBuffer = null;
+        try
+        {
+            EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
+            ctrl = FindSceneObject<MainMenuDioramaController>();
+            Assert.IsNotNull(ctrl);
+
+            ctrl.RequestMode(MenuDioramaMode.ProfitsRising, true, 0.5f, 2f);
+            ctrl.EndWipe();
+            ctrl.StepProfitsRising(0.016f);
+
+            var zone = ctrl.RuntimeProfitsZone;
+            var isoRenderer = ctrl.RuntimeIsolineRenderer;
+            var isoTarget = ctrl.IsolineTargetRT;
+            Assert.IsNotNull(zone);
+            Assert.IsNotNull(isoRenderer);
+            Assert.IsNotNull(isoTarget);
+
+            // Compare displaced 3D isolines (_DepthScale=1) vs flat (_DepthScale=0)
+            flatRt = new RenderTexture(isoTarget.width, isoTarget.height, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+            {
+                enableRandomWrite = true,
+                name = "ProfitsRisingFlatCompareRT"
+            };
+            flatRt.Create();
+
+            var terms = GravityLowering.Lower(zone, 0f, ref wellBuffer);
+            float maxDepth = 0f;
+            foreach (var kv in zone.PlanetInstances)
+            {
+                var p = DrawAhead.Orbit(zone, kv.Value.BodyData.Orbit.Key, 0f);
+                maxDepth = Mathf.Max(maxDepth, -DrawAhead.Height(zone, p, 0f));
+            }
+            float contourRange = Mathf.Max(maxDepth, 1f);
+            Vector4 fadeParams = ctrl.RuntimeProfitsFadeParams;
+            float halfSpan = Mathf.Max(fadeParams.w, 200f);
+            float step = (halfSpan * 2f) / 256f;
+            var origin = new Vector2(fadeParams.x - halfSpan, fadeParams.y - halfSpan);
+            var perTexel = new Vector2(step, step);
+            var gridSize = new Vector2Int(257, 257);
+            var levels = new IsolineExtractor.IsolineLevels(0f, contourRange, 1e-3f);
+            var look = ctrl.Settings != null ? ctrl.Settings.MapIsolines.Look : IsolineLook.Default;
+            Matrix4x4 viewProj = GL.GetGPUProjectionMatrix(ctrl.ProfitsRisingCamera.projectionMatrix, true) * ctrl.ProfitsRisingCamera.worldToCameraMatrix;
+
+            using (var cmd = new CommandBuffer { name = "FlatCompare" })
+            {
+                isoRenderer.Record(cmd, in terms, origin, perTexel, gridSize, levels, viewProj, flatRt, in look, 0.016f, 0f, fadeParams);
+                Graphics.ExecuteCommandBuffer(cmd);
+            }
+
+            Color[] displacedPx = ReadRtPixels(isoTarget);
+            Color[] flatPx = ReadRtPixels(flatRt);
+            int diffPixels = 0;
+            for (int i = 0; i < displacedPx.Length; i++)
+            {
+                float delta = Mathf.Abs(displacedPx[i].r - flatPx[i].r)
+                    + Mathf.Abs(displacedPx[i].g - flatPx[i].g)
+                    + Mathf.Abs(displacedPx[i].b - flatPx[i].b);
+                if (delta > 0.02f) diffPixels++;
+            }
+            Assert.Greater(diffPixels, 50, $"3D depth displacement must differ from flat render (diffPixels={diffPixels})");
+
+            // Render ProfitsRisingCamera into an offscreen ARGBHalf RT and verify horizon band stays dark
+            camRt = new RenderTexture(640, 360, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+            {
+                name = "ProfitsRisingCamReadbackRT"
+            };
+            camRt.Create();
+
+            var prevTarget = ctrl.ProfitsRisingCamera.targetTexture;
+            try
+            {
+                ctrl.ProfitsRisingCamera.targetTexture = camRt;
+                ctrl.SubmitProfitsBeltInstances();
+                ctrl.ProfitsRisingCamera.Render();
+            }
+            finally
+            {
+                ctrl.ProfitsRisingCamera.targetTexture = prevTarget;
+            }
+
+            Color[] camPx = ReadRtPixels(camRt);
+            float horizonVy = MenuDioramaRules.HorizonViewportY(14f, 38f);
+            int upperStartY = Mathf.Clamp(Mathf.CeilToInt((horizonVy - 0.05f) * camRt.height), 0, camRt.height - 1);
+            int midMinY = Mathf.Clamp(Mathf.FloorToInt(0.10f * camRt.height), 0, camRt.height - 1);
+            int midMaxY = Mathf.Clamp(Mathf.FloorToInt(0.72f * camRt.height), 0, camRt.height - 1);
+
+            float upperMaxLum = 0f;
+            int midNonZeroPixels = 0;
+            Color bg = ctrl.ProfitsRisingCamera.backgroundColor.linear;
+            float bgLum = bg.r * 0.2126f + bg.g * 0.7152f + bg.b * 0.0722f;
+
+            for (int y = 0; y < camRt.height; y++)
+            {
+                for (int x = 0; x < camRt.width; x++)
+                {
+                    Color p = camPx[y * camRt.width + x];
+                    float lum = p.r * 0.2126f + p.g * 0.7152f + p.b * 0.0722f;
+                    if (y >= upperStartY)
+                    {
+                        upperMaxLum = Mathf.Max(upperMaxLum, lum);
+                    }
+                    else if (y >= midMinY && y <= midMaxY)
+                    {
+                        if (Mathf.Abs(lum - bgLum) > 0.015f)
+                            midNonZeroPixels++;
+                    }
+                }
+            }
+
+            Debug.Log($"[MainMenuDioramaEditorTests] 3D_GPU_Stats: diffPixels={diffPixels}, upperMaxLum={upperMaxLum:F4}, midNonZeroPixels={midNonZeroPixels}, beltInstances={ctrl.ProfitsBeltInstanceCount}");
+            Assert.Less(upperMaxLum, 0.08f, $"Upper band above horizon must fade to dark space (upperMaxLum={upperMaxLum})");
+            Assert.Greater(midNonZeroPixels, 100, "Mid-screen must contain rendered isolines and 3D holograms");
+
+            // Chunked belt render handles >1023 rocks cleanly
+            var manyRocks = new Matrix4x4[1500];
+            for (int i = 0; i < manyRocks.Length; i++)
+                manyRocks[i] = Matrix4x4.TRS(new Vector3((i % 40) * 10f, -2f, (i / 40) * 10f), Quaternion.identity, Vector3.one * 2f);
+            Assert.DoesNotThrow(() => ctrl.SubmitBeltMatrixChunks(manyRocks));
+
+            // Missing catalog degrades cleanly without throwing
+            ctrl.CatalogPathOverride = "nonexistent/missing/Aetheria.cc";
+            ctrl.DisposeProfitsSimulation();
+            Assert.DoesNotThrow(() => ctrl.StepProfitsRising(0.016f));
+            Assert.IsNull(ctrl.RuntimeProfitsZone);
+        }
+        finally
+        {
+            wellBuffer?.Release();
+            if (flatRt != null) { flatRt.Release(); Object.DestroyImmediate(flatRt); }
+            if (camRt != null) { camRt.Release(); Object.DestroyImmediate(camRt); }
+            if (ctrl != null)
+            {
+                ctrl.EndWipe();
+                ctrl.DisposeProfitsSimulation();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
+            if (previousSetup != null && previousSetup.Length > 0)
+                EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
+            else
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        }
+    }
+
+    [Test]
+    public void TerminusRig_LiveShipForwardAlignedAndSunClearsMenuPanel()
+    {
+        RequireGpu();
+        var previousSetup = EditorSceneManager.GetSceneManagerSetup();
+        MainMenuDioramaController ctrl = null;
+        try
+        {
+            EditorSceneManager.OpenScene(MainMenuScenePath, OpenSceneMode.Single);
+            ctrl = FindSceneObject<MainMenuDioramaController>();
+            Assert.IsNotNull(ctrl);
+            Assert.IsNotNull(ctrl.MainCamera);
+
+            ctrl.MainCamera.aspect = 16f / 9f;
+            ctrl.RequestMode(MenuDioramaMode.ProfitsRising, true, 0.5f, 2f);
+            ctrl.RequestMode(MenuDioramaMode.Terminus, false, 0.5f, 2f);
+            ctrl.EndWipe();
+
+            Assert.AreEqual(MenuDioramaMode.Terminus, ctrl.ActiveMode);
+            Assert.IsNotNull(ctrl.ShipPivot);
+            Assert.IsNotNull(ctrl.SunTransform);
+
+            // At orbitAngle=0, CCW orbital tangent is (-sin(0), 0, cos(0)) = (0, 0, 1)
+            float forwardDot = Vector3.Dot(ctrl.ShipPivot.forward.normalized, Vector3.forward);
+            Assert.Greater(forwardDot, 0.99f, $"Live ShipPivot.forward must align with orbital velocity tangent (dot={forwardDot})");
+
+            Vector3 sunVp = ctrl.MainCamera.WorldToViewportPoint(ctrl.SunTransform.position);
+            float tanHalfY = Mathf.Tan(ctrl.MainCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float aspect = ctrl.MainCamera.aspect > 0.1f ? ctrl.MainCamera.aspect : (16f / 9f);
+            float tanHalfX = tanHalfY * aspect;
+            float sunRadius = MenuDioramaRules.DefaultSunRadius;
+            float sunLeftEdge = sunVp.x - sunRadius / (2f * sunVp.z * tanHalfX);
+            float sunDiamY = (2f * sunRadius) / (2f * sunVp.z * tanHalfY);
+
+            Assert.Greater(sunLeftEdge, 0.3625f, $"Sun leftEdge must clear Properties panel (sunLeftEdge={sunLeftEdge})");
+            Assert.GreaterOrEqual(sunVp.y, 0.45f, $"Sun vy={sunVp.y}");
+            Assert.LessOrEqual(sunVp.y, 0.54f, $"Sun vy={sunVp.y}");
+            Assert.Less(sunDiamY, 0.08f, $"Sun height must be compact (sunDiamY={sunDiamY})");
+        }
+        finally
+        {
+            if (ctrl != null)
+            {
+                if (ctrl.MainCamera != null) ctrl.MainCamera.ResetAspect();
+                ctrl.EndWipe();
+                ctrl.DisposeProfitsSimulation();
+                Object.DestroyImmediate(ctrl.gameObject);
+            }
+            if (previousSetup != null && previousSetup.Length > 0)
+                EditorSceneManager.RestoreSceneManagerSetup(previousSetup);
+            else
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+        }
+    }
+
+    private static Color[] ReadRtPixels(RenderTexture rt)
+    {
+        var prev = RenderTexture.active;
+        Texture2D tex = null;
+        try
+        {
+            RenderTexture.active = rt;
+            tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAHalf, false, true);
+            tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+            tex.Apply(false, false);
+            return tex.GetPixels();
+        }
+        finally
+        {
+            RenderTexture.active = prev;
+            if (tex != null) Object.DestroyImmediate(tex);
         }
     }
 }
