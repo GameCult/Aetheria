@@ -4,8 +4,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using CultMath;
 using CultMath.UnityBridge;
+using GameCult.Caching;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.PostProcessing;
@@ -27,17 +30,20 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 {
     private const int MinimapLayer = 14;
     private const int IsolineRenderQueue = 2990;
-    private const int WellCount = 3;
-    private const int FreighterCount = 2;
-    private const int EscortCount = 3;
-    private const int RaiderCount = 3;
-    private const int LatticeSamples = 144;
+    private const int HologramRenderQueue = 3000;
+    private const int LatticeSamples = 256;
+    private const int InstancingBatchSize = 1023;
     private const float SlopeEpsilon = 1e-3f;
-    private const float StarContourRange = 270f;
-    private const float ArenaGroundSize = 1800f;
+    private const float ProfitsDepthScale = 1f;
+    private const float ProfitsSimTimeScale = 0.25f;
+    private const float ProfitsFovDegrees = 38f;
+    private const float ProfitsPitchDegrees = 14f;
+    private const float ProfitsFarClip = 8000f;
+    private const float IdleRespawnCheckSeconds = 5f;
 
     private static readonly int DetailTexId = Shader.PropertyToID("_DetailTex");
     private static readonly int ColorId = Shader.PropertyToID("_Color");
+    private static readonly int FadeParamsId = Shader.PropertyToID("_FadeParams");
 
     [Header("Terminus Diorama")]
     public GameObject TerminusDiorama;
@@ -52,7 +58,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     public GameObject TutorialShipPrefab;
     public GameObject NibuShipPrefab;
     public float OrbitSpeed = 0.08f;
-    public float SunKeyIntensity = 4.5f;
+    public float SunKeyIntensity = 2.4f;
 
     [Header("Profits Rising Diorama")]
     public GameObject ProfitsRisingDiorama;
@@ -61,10 +67,12 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     public ComputeShader IsolineExtract;
     public ComputeShader IsolineRender;
     public Material IsolineCompositeMaterial;
-    public Material SunIconMaterial;
-    public Material PlanetIconMaterial;
-    public Material OrbitalIconMaterial;
-    public Material ShipIconMaterial;
+    public Material HologramMaterial;
+    public GameObject AlternateShipPrefab;
+    public GameObject StationZenithPrefab;
+    public GameObject StationPlanetOutpostPrefab;
+    public GameObject StationAsteroidOutpostPrefab;
+    public GameObject TurretPrefab;
 
     [Header("Opaque Wipe Overlay")]
     public RawImage WipeOverlay;
@@ -78,6 +86,12 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     public RenderTexture IsolineTargetRT => _isolineTarget;
     public Material RuntimeIsolineMaterial => _isolineMaterialInstance;
     public IsolineRenderer RuntimeIsolineRenderer => _isolineRenderer;
+    public Zone RuntimeProfitsZone => _profitsZone;
+    public Vector4 RuntimeProfitsFadeParams => _profitsFadeParams;
+    public int ProfitsHoloEntityCount => _holoEntities.Count;
+    public int ProfitsBeltInstanceCount { get; private set; }
+    public bool ProfitsHasFlatIconQuads => false;
+    public string CatalogPathOverride { get; set; }
 
     private IMenuProgressionSource _progression = new DefaultMenuProgressionSource();
     private DioramaPlanetBaker _planetBaker;
@@ -98,30 +112,40 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     private IsolineRenderer _isolineRenderer;
     private RenderTexture _isolineTarget;
     private CommandBuffer _isolineCmd;
-    private ComputeBuffer _wellsBuffer;
-    private readonly GravityLowering.TermRecord[] _terms = new GravityLowering.TermRecord[WellCount];
+    private ComputeBuffer _profitsWellBuffer;
+
+    private CultCache _catalogCache;
+    private ItemManager _profitsItemManager;
+    private Galaxy _profitsGalaxy;
+    private Zone _profitsZone;
+    private bool _catalogMissing;
+    private int _initialShowcaseShips;
+    private float _respawnTimer;
+    private bool _profitsRespawnDone;
+    private Vector4 _profitsFadeParams;
 
     private bool _profitsHierarchyBuilt;
     private Material _isolineMaterialInstance;
-    private readonly List<Material> _ownedMaterials = new List<Material>();
+    private Material _hologramMaterialInstance;
+    private MaterialPropertyBlock _holoPropBlock;
+    private MaterialPropertyBlock _beltPropBlock;
     private Mesh _quadMesh;
+    private Mesh _sphereMesh;
+    private Mesh _rockMesh;
     private Mesh _ringMesh;
-    private Mesh _orderMesh;
-    private Material _overlayMaterial;
+    private Mesh _lineMesh;
     private Transform _profitsRoot;
     private Transform _isolineQuad;
-    private Transform _starIcon;
-    private readonly Transform[] _planetIcons = new Transform[2];
-    private Transform _stationIcon;
-    private Transform _stationRing;
-    private readonly Transform[] _freighters = new Transform[FreighterCount];
-    private readonly Transform[] _escorts = new Transform[EscortCount];
-    private readonly Transform[] _raiders = new Transform[RaiderCount];
 
-    private readonly List<Vector3> _orderVerts = new List<Vector3>(128);
-    private readonly List<Color> _orderColors = new List<Color>(128);
-    private readonly List<int> _orderIndices = new List<int>(128);
-    private readonly Vector3[] _frustumCorners = new Vector3[4];
+    private readonly Dictionary<CultRecordKey, (GameObject Body, GameObject Ring)> _holoBodies = new Dictionary<CultRecordKey, (GameObject, GameObject)>();
+    private readonly Dictionary<Entity, (GameObject Root, MeshRenderer[] Renderers)> _holoEntities = new Dictionary<Entity, (GameObject, MeshRenderer[])>();
+    private readonly Dictionary<CultRecordKey, float4[]> _beltPoses = new Dictionary<CultRecordKey, float4[]>();
+    private readonly List<Matrix4x4> _allBeltMatrices = new List<Matrix4x4>(2048);
+    private readonly Matrix4x4[] _beltBatchMatrices = new Matrix4x4[InstancingBatchSize];
+
+    private readonly List<Vector3> _lineVerts = new List<Vector3>(512);
+    private readonly List<Color> _lineColors = new List<Color>(512);
+    private readonly List<int> _lineIndices = new List<int>(512);
 
     public void SetProgressionSource(IMenuProgressionSource source)
     {
@@ -175,6 +199,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     {
         EndWipe();
         ReleaseProfitsRisingGpuResources();
+        DisposeProfitsSimulation();
         DestroyProfitsHierarchy();
         DestroyShipVisual();
         _planetBaker?.Dispose();
@@ -343,6 +368,9 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         var prevEnabled = sourceCamera.enabled;
         try
         {
+            if (sourceMode == MenuDioramaMode.ProfitsRising)
+                SubmitProfitsBeltInstances();
+
             sourceCamera.targetTexture = _wipeSnapshotRT;
             sourceCamera.enabled = true;
             sourceCamera.Render();
@@ -442,7 +470,7 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         }
     }
 
-    public static GameObject BuildVisualHull(GameObject prefab, Transform parent = null)
+    public static GameObject BuildVisualHull(GameObject prefab, Transform parent = null, int layer = 0, Material overrideMaterial = null)
     {
         if (prefab == null) return null;
 
@@ -452,24 +480,24 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         root.transform.localPosition = Vector3.zero;
         root.transform.localRotation = Quaternion.identity;
         root.transform.localScale = Vector3.one;
-        root.layer = 0;
+        root.layer = layer;
 
         int minimapLayer = LayerMask.NameToLayer("Minimap");
         int shieldLayer = LayerMask.NameToLayer("Shield");
 
         foreach (Transform child in prefab.transform)
-            CopyVisualSubtree(child, root.transform, minimapLayer, shieldLayer);
+            CopyVisualSubtree(child, root.transform, minimapLayer, shieldLayer, layer, overrideMaterial);
 
         return root;
     }
 
-    private static bool CopyVisualSubtree(Transform source, Transform targetParent, int minimapLayer, int shieldLayer)
+    private static bool CopyVisualSubtree(Transform source, Transform targetParent, int minimapLayer, int shieldLayer, int targetLayer, Material overrideMaterial)
     {
         if (source == null || !source.gameObject.activeSelf) return false;
         if (string.Equals(source.name, "Icon", StringComparison.OrdinalIgnoreCase)) return false;
         if (string.Equals(source.name, "Shield", StringComparison.OrdinalIgnoreCase)) return false;
-        int layer = source.gameObject.layer;
-        if ((minimapLayer >= 0 && layer == minimapLayer) || (shieldLayer >= 0 && layer == shieldLayer))
+        int sourceLayer = source.gameObject.layer;
+        if ((minimapLayer >= 0 && sourceLayer == minimapLayer) || (shieldLayer >= 0 && sourceLayer == shieldLayer))
             return false;
 
         var mf = source.GetComponent<MeshFilter>();
@@ -481,22 +509,34 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         node.transform.localPosition = source.localPosition;
         node.transform.localRotation = source.localRotation;
         node.transform.localScale = source.localScale;
-        node.layer = 0;
+        node.layer = targetLayer;
 
         if (hasVisualMesh)
         {
             var copyFilter = node.AddComponent<MeshFilter>();
             copyFilter.sharedMesh = mf.sharedMesh;
             var copyRenderer = node.AddComponent<MeshRenderer>();
-            copyRenderer.sharedMaterials = mr.sharedMaterials;
-            copyRenderer.shadowCastingMode = mr.shadowCastingMode;
-            copyRenderer.receiveShadows = mr.receiveShadows;
+            if (overrideMaterial != null)
+            {
+                int matCount = Mathf.Max(mr.sharedMaterials.Length, 1);
+                var mats = new Material[matCount];
+                for (int i = 0; i < matCount; i++) mats[i] = overrideMaterial;
+                copyRenderer.sharedMaterials = mats;
+                copyRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                copyRenderer.receiveShadows = false;
+            }
+            else
+            {
+                copyRenderer.sharedMaterials = mr.sharedMaterials;
+                copyRenderer.shadowCastingMode = mr.shadowCastingMode;
+                copyRenderer.receiveShadows = mr.receiveShadows;
+            }
         }
 
         bool anyChildVisual = false;
         foreach (Transform child in source)
         {
-            if (CopyVisualSubtree(child, node.transform, minimapLayer, shieldLayer))
+            if (CopyVisualSubtree(child, node.transform, minimapLayer, shieldLayer, targetLayer, overrideMaterial))
                 anyChildVisual = true;
         }
 
@@ -515,9 +555,60 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         if (ProfitsRisingCamera == null) return;
 
         ConfigureProfitsCamera();
-        UpdateProfitsCameraPose();
-        UpdateProfitsSimulationAndIcons();
-        RenderProfitsIsolines();
+        EnsureProfitsSimulation();
+
+        float aspect = ProfitsRisingCamera.aspect > 0.1f ? ProfitsRisingCamera.aspect : MenuDioramaRules.DefaultTerminusAspect;
+        if (_profitsZone == null)
+        {
+            var fallbackPose = MenuDioramaRules.ComputeProfitsRisingCamera(
+                1200f, 50f, _dioramaTime, ProfitsFovDegrees, aspect, ProfitsPitchDegrees);
+            _profitsFadeParams = new Vector4(fallbackPose.FadeCenter.x, fallbackPose.FadeCenter.y, fallbackPose.FadeStart, fallbackPose.FadeEnd);
+            if (_hologramMaterialInstance != null)
+                _hologramMaterialInstance.SetVector(FadeParamsId, _profitsFadeParams);
+            ApplyProfitsCameraPose(fallbackPose);
+            ClearIsolineTarget();
+            return;
+        }
+
+        if (dt > 0f)
+        {
+            _profitsZone.Update(Mathf.Min(dt, 0.05f) * ProfitsSimTimeScale);
+            if (_initialShowcaseShips > 0 && !_profitsRespawnDone)
+            {
+                _respawnTimer += dt;
+                if (_respawnTimer >= IdleRespawnCheckSeconds)
+                {
+                    _respawnTimer = 0f;
+                    if (_profitsZone.Entities.Count(e => e is Ship) == 0)
+                    {
+                        _profitsRespawnDone = true;
+                        DisposeProfitsSimulation();
+                        EnsureProfitsSimulation();
+                        if (_profitsZone == null) return;
+                    }
+                }
+            }
+        }
+
+        var terms = GravityLowering.Lower(_profitsZone, 0f, ref _profitsWellBuffer);
+        float maxDepth = 0f;
+        foreach (var kv in _profitsZone.PlanetInstances)
+        {
+            float2 p = DrawAhead.Orbit(_profitsZone, kv.Value.BodyData.Orbit.Key, 0f);
+            maxDepth = Mathf.Max(maxDepth, -DrawAhead.Height(_profitsZone, p, 0f));
+        }
+        float contourRange = Mathf.Max(maxDepth, 1f);
+
+        var camPose = MenuDioramaRules.ComputeProfitsRisingCamera(
+            _profitsZone.PopulatedRadius, maxDepth, _dioramaTime, ProfitsFovDegrees, aspect, ProfitsPitchDegrees);
+        _profitsFadeParams = new Vector4(camPose.FadeCenter.x, camPose.FadeCenter.y, camPose.FadeStart, camPose.FadeEnd);
+        if (_hologramMaterialInstance != null)
+            _hologramMaterialInstance.SetVector(FadeParamsId, _profitsFadeParams);
+
+        ApplyProfitsCameraPose(camPose);
+        UpdateProfitsHologramScene();
+        SubmitProfitsBeltInstances();
+        RenderProfitsIsolines(in terms, contourRange);
     }
 
     private void ConfigureProfitsCamera()
@@ -531,28 +622,34 @@ public sealed class MainMenuDioramaController : MonoBehaviour
             ? Settings.TacticalBackground
             : new Color(0.02f, 0.03f, 0.05f, 1f);
         ProfitsRisingCamera.nearClipPlane = 1f;
-        ProfitsRisingCamera.farClipPlane = 5000f;
-        ProfitsRisingCamera.fieldOfView = 38f;
+        ProfitsRisingCamera.farClipPlane = ProfitsFarClip;
+        ProfitsRisingCamera.fieldOfView = ProfitsFovDegrees;
     }
 
-    private void UpdateProfitsCameraPose()
+    private void ApplyProfitsCameraPose(in ProfitsRisingCameraPose pose)
     {
-        float pitch = Settings != null ? Settings.TacticalPitch : 55f;
-        float yaw = -18f + Mathf.Sin(_dioramaTime * 0.04f) * 8f;
-        Quaternion rot = Quaternion.Euler(pitch, yaw, 0f);
-        Vector3 focus = new Vector3(-40f, 0f, 20f);
-        Vector3 camPos = focus - (rot * Vector3.forward) * 980f;
-        ProfitsRisingCamera.transform.SetPositionAndRotation(camPos, rot);
+        ProfitsRisingCamera.transform.SetPositionAndRotation(
+            pose.CameraPosition.ToUnity(),
+            Quaternion.LookRotation(pose.CameraForward.ToUnity(), pose.CameraUp.ToUnity()));
 
         if (_isolineQuad != null)
         {
             float dist = Mathf.Max(ProfitsRisingCamera.farClipPlane - 200f, 100f);
             float halfH = Mathf.Tan(ProfitsRisingCamera.fieldOfView * 0.5f * Mathf.Deg2Rad) * dist * 1.1f;
-            float aspect = ProfitsRisingCamera.aspect > 0.1f ? ProfitsRisingCamera.aspect : 16f / 9f;
+            float aspect = ProfitsRisingCamera.aspect > 0.1f ? ProfitsRisingCamera.aspect : MenuDioramaRules.DefaultTerminusAspect;
             _isolineQuad.localPosition = new Vector3(0f, 0f, dist);
             _isolineQuad.localRotation = Quaternion.identity;
             _isolineQuad.localScale = new Vector3(halfH * 2f * aspect, halfH * 2f, 1f);
         }
+    }
+
+    private void ClearIsolineTarget()
+    {
+        if (_isolineTarget == null || !_isolineTarget.IsCreated()) return;
+        var prev = RenderTexture.active;
+        RenderTexture.active = _isolineTarget;
+        GL.Clear(false, true, Color.clear);
+        RenderTexture.active = prev;
     }
 
     private void EnsureProfitsHierarchy()
@@ -561,8 +658,12 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         _profitsHierarchyBuilt = true;
 
         _quadMesh = CreateQuadMesh();
-        _ringMesh = CreateRingMesh(36);
-        _orderMesh = new Mesh { name = "ProfitsRisingOrders" };
+        _sphereMesh = CreateSphereMesh(16, 12);
+        _rockMesh = CreateRockMesh();
+        _ringMesh = CreateRingMesh(48);
+        _lineMesh = new Mesh { name = "ProfitsRisingLines" };
+        _holoPropBlock ??= new MaterialPropertyBlock();
+        _beltPropBlock ??= new MaterialPropertyBlock();
 
         var parent = ProfitsRisingDiorama != null ? ProfitsRisingDiorama.transform : transform;
         var rootGo = new GameObject("ProfitsRisingRuntime");
@@ -590,6 +691,8 @@ public sealed class MainMenuDioramaController : MonoBehaviour
                 };
             }
         }
+        if (_isolineMaterialInstance != null && _isolineMaterialInstance.HasProperty(ColorId))
+            _isolineMaterialInstance.SetColor(ColorId, new Color(1f, 1f, 1f, 0.85f));
 
         var quadGo = new GameObject("IsolineBackdropQuad");
         quadGo.layer = MinimapLayer;
@@ -604,70 +707,40 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         quadMr.receiveShadows = false;
         _isolineQuad = quadGo.transform;
 
-        var overlayShader = Shader.Find("Sprites/Default");
-        if (overlayShader != null)
+        if (HologramMaterial != null)
         {
-            _overlayMaterial = new Material(overlayShader) { name = "ProfitsRisingOverlay" };
-            _overlayMaterial.renderQueue = 3010;
+            _hologramMaterialInstance = new Material(HologramMaterial)
+            {
+                name = "MenuHologram3D_Runtime",
+                renderQueue = HologramRenderQueue,
+                enableInstancing = true
+            };
+        }
+        else
+        {
+            var holoShader = Shader.Find("UI/MenuHologram3D");
+            if (holoShader != null)
+            {
+                _hologramMaterialInstance = new Material(holoShader)
+                {
+                    name = "MenuHologram3D_Runtime",
+                    renderQueue = HologramRenderQueue,
+                    enableInstancing = true
+                };
+            }
         }
 
-        _starIcon = CreateIcon("SunIcon", SunIconMaterial, new Color(1f, 0.92f, 0.72f, 1f), 64f, _profitsRoot);
-        _planetIcons[0] = CreateIcon("PlanetIcon_0", PlanetIconMaterial, new Color(0.55f, 0.80f, 1f, 1f), 34f, _profitsRoot);
-        _planetIcons[1] = CreateIcon("PlanetIcon_1", PlanetIconMaterial, new Color(0.85f, 0.65f, 0.45f, 1f), 28f, _profitsRoot);
-        _stationIcon = CreateIcon("StationIcon", OrbitalIconMaterial, new Color(0.25f, 0.95f, 0.92f, 1f), 32f, _profitsRoot);
-
-        var ringGo = new GameObject("StationRing");
-        ringGo.layer = MinimapLayer;
-        ringGo.transform.SetParent(_profitsRoot, false);
-        ringGo.AddComponent<MeshFilter>().sharedMesh = _ringMesh;
-        var ringMr = ringGo.AddComponent<MeshRenderer>();
-        if (_overlayMaterial != null)
-        {
-            var ringMat = new Material(_overlayMaterial) { name = "StationRing_Runtime" };
-            ringMat.SetColor(ColorId, new Color(0.20f, 0.95f, 1f, 0.85f));
-            _ownedMaterials.Add(ringMat);
-            ringMr.sharedMaterial = ringMat;
-        }
-        ringMr.shadowCastingMode = ShadowCastingMode.Off;
-        ringMr.receiveShadows = false;
-        _stationRing = ringGo.transform;
-
-        for (int i = 0; i < FreighterCount; i++)
-            _freighters[i] = CreateIcon("Freighter_" + i, ShipIconMaterial, new Color(0.30f, 0.85f, 0.95f, 1f), 18f, _profitsRoot);
-        for (int i = 0; i < EscortCount; i++)
-            _escorts[i] = CreateIcon("Escort_" + i, ShipIconMaterial, new Color(0.25f, 0.95f, 0.45f, 1f), 20f, _profitsRoot);
-        for (int i = 0; i < RaiderCount; i++)
-            _raiders[i] = CreateIcon("Raider_" + i, ShipIconMaterial, new Color(1f, 0.28f, 0.24f, 1f), 20f, _profitsRoot);
-
-        var ordersGo = new GameObject("TacticalOrders");
-        ordersGo.layer = MinimapLayer;
-        ordersGo.transform.SetParent(_profitsRoot, false);
-        ordersGo.AddComponent<MeshFilter>().sharedMesh = _orderMesh;
-        var ordersMr = ordersGo.AddComponent<MeshRenderer>();
-        ordersMr.sharedMaterial = _overlayMaterial;
-        ordersMr.shadowCastingMode = ShadowCastingMode.Off;
-        ordersMr.receiveShadows = false;
-    }
-
-    private Transform CreateIcon(string name, Material template, Color tint, float scale, Transform parent)
-    {
-        var go = new GameObject(name);
-        go.layer = MinimapLayer;
-        go.transform.SetParent(parent, false);
-        go.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
-        go.transform.localScale = Vector3.one * scale;
-        go.AddComponent<MeshFilter>().sharedMesh = _quadMesh;
-        var mr = go.AddComponent<MeshRenderer>();
-        if (template != null)
-        {
-            var mat = new Material(template) { name = name + "_Runtime" };
-            if (mat.HasProperty(ColorId)) mat.SetColor(ColorId, tint);
-            _ownedMaterials.Add(mat);
-            mr.sharedMaterial = mat;
-        }
-        mr.shadowCastingMode = ShadowCastingMode.Off;
-        mr.receiveShadows = false;
-        return go.transform;
+        var linesGo = new GameObject("ProfitsRisingLines");
+        linesGo.layer = MinimapLayer;
+        linesGo.transform.SetParent(_profitsRoot, false);
+        linesGo.AddComponent<MeshFilter>().sharedMesh = _lineMesh;
+        var linesMr = linesGo.AddComponent<MeshRenderer>();
+        linesMr.sharedMaterial = _hologramMaterialInstance;
+        linesMr.shadowCastingMode = ShadowCastingMode.Off;
+        linesMr.receiveShadows = false;
+        _holoPropBlock.Clear();
+        _holoPropBlock.SetColor(ColorId, Color.white);
+        linesMr.SetPropertyBlock(_holoPropBlock);
     }
 
     private void EnsureProfitsGpuResources()
@@ -677,19 +750,16 @@ public sealed class MainMenuDioramaController : MonoBehaviour
 
         int segCap = Settings != null && Settings.MapIsolines.SegmentCapacity > 0
             ? Settings.MapIsolines.SegmentCapacity
-            : 16384;
+            : 65536;
         int poolCap = Settings != null && Settings.MapIsolines.PoolCapacity > 0
             ? Settings.MapIsolines.PoolCapacity
-            : 65536;
+            : 262144;
 
         if (_isolineRenderer == null)
         {
             _isolineRenderer = new IsolineRenderer(IsolineExtract, IsolineRender, segCap, poolCap);
             _isolineCmd = new CommandBuffer { name = "ProfitsRisingIsolines" };
         }
-
-        if (_wellsBuffer == null)
-            _wellsBuffer = new ComputeBuffer(WellCount, System.Runtime.InteropServices.Marshal.SizeOf<GravityLowering.TermRecord>());
 
         int w = Mathf.Max(ProfitsRisingCamera != null && ProfitsRisingCamera.pixelWidth > 0 ? ProfitsRisingCamera.pixelWidth : Screen.width, 64);
         int h = Mathf.Max(ProfitsRisingCamera != null && ProfitsRisingCamera.pixelHeight > 0 ? ProfitsRisingCamera.pixelHeight : Screen.height, 64);
@@ -710,219 +780,449 @@ public sealed class MainMenuDioramaController : MonoBehaviour
             _isolineMaterialInstance.SetTexture(DetailTexId, _isolineTarget);
     }
 
-    private void UpdateProfitsSimulationAndIcons()
+    private void EnsureProfitsSimulation()
     {
-        float t = _dioramaTime;
-        Vector2 starPos = new Vector2(-120f, 30f);
-        float p1Angle = t * 0.09f + 0.6f;
-        float p2Angle = -t * 0.055f + 2.5f;
-        Vector2 p1Pos = starPos + new Vector2(Mathf.Cos(p1Angle), Mathf.Sin(p1Angle)) * 270f;
-        Vector2 p2Pos = starPos + new Vector2(Mathf.Cos(p2Angle), Mathf.Sin(p2Angle)) * 460f;
+        if (_profitsZone != null || _catalogMissing) return;
+        if (Settings == null) return;
 
-        _terms[0] = new GravityLowering.TermRecord
-        {
-            Position = starPos,
-            Strength = 80f,
-            Softening = 42f,
-            Inner = 0f,
-            Outer = float.PositiveInfinity,
-            Reference = 80f * 0.5f * Mathf.Log(1200f * 1200f + 42f * 42f)
-        };
-        _terms[1] = new GravityLowering.TermRecord
-        {
-            Position = p1Pos,
-            Strength = 42f,
-            Softening = 20f,
-            Inner = 0f,
-            Outer = 260f,
-            Reference = 0f
-        };
-        _terms[2] = new GravityLowering.TermRecord
-        {
-            Position = p2Pos,
-            Strength = 30f,
-            Softening = 18f,
-            Inner = 0f,
-            Outer = 220f,
-            Reference = 0f
-        };
+        string catalogPath = !string.IsNullOrWhiteSpace(CatalogPathOverride)
+            ? CatalogPathOverride
+            : ResolveDefaultCatalogPath();
 
-        if (_wellsBuffer != null)
-            _wellsBuffer.SetData(_terms);
-
-        if (_starIcon != null)
-            _starIcon.position = new Vector3(starPos.x, 0f, starPos.y);
-        if (_planetIcons[0] != null)
-            _planetIcons[0].position = new Vector3(p1Pos.x, 0f, p1Pos.y);
-        if (_planetIcons[1] != null)
-            _planetIcons[1].position = new Vector3(p2Pos.x, 0f, p2Pos.y);
-
-        float stAngle = t * 0.22f + 1.1f;
-        Vector2 stationPos = p1Pos + new Vector2(Mathf.Cos(stAngle), Mathf.Sin(stAngle)) * 74f;
-        if (_stationIcon != null)
-            _stationIcon.position = new Vector3(stationPos.x, 0.1f, stationPos.y);
-        if (_stationRing != null)
+        _catalogCache = MenuDioramaZoneBuilder.OpenInMemoryCatalog(catalogPath);
+        if (_catalogCache == null)
         {
-            _stationRing.position = new Vector3(stationPos.x, 0.12f, stationPos.y);
-            _stationRing.localScale = Vector3.one * 46f;
+            _catalogMissing = true;
+            return;
         }
 
-        _orderVerts.Clear();
-        _orderColors.Clear();
-        _orderIndices.Clear();
+        _profitsZone = MenuDioramaZoneBuilder.BuildShowcaseZone(
+            _catalogCache,
+            Settings.SectorGenerationSettings,
+            Settings.SectorBackgroundSettings,
+            Settings.CastBackgroundSettings,
+            Settings.ZoneSettings,
+            Settings.PlanetSettings,
+            Settings.GameplaySettings,
+            out _profitsItemManager,
+            out _profitsGalaxy,
+            Debug.Log);
 
-        Color moveColor = new Color(0.15f, 0.9f, 0.85f, 0.85f);
-        Color focusColor = new Color(1f, 0.25f, 0.25f, 0.9f);
-        const float orderY = 0.21f;
-
-        for (int i = 0; i < FreighterCount; i++)
+        if (_profitsZone == null)
         {
-            float phase = Mathf.PingPong(t * 0.12f + i * 0.5f, 1f);
-            float arc = Mathf.Sin(phase * Mathf.PI) * 35f * (i == 0 ? 1f : -1f);
-            Vector2 dir = (p2Pos - stationPos).normalized;
-            Vector2 perp = new Vector2(-dir.y, dir.x);
-            Vector2 pos = Vector2.Lerp(stationPos, p2Pos, phase) + perp * arc;
-            float heading = Mathf.Atan2(dir.x, dir.y) * Mathf.Rad2Deg + (Mathf.FloorToInt(t * 0.12f + i * 0.5f) % 2 == 1 ? 180f : 0f);
-            if (_freighters[i] != null)
-            {
-                _freighters[i].SetPositionAndRotation(
-                    new Vector3(pos.x, 0.2f, pos.y),
-                    Quaternion.Euler(90f, heading, 0f));
-            }
-            Vector2 dest = (Mathf.FloorToInt(t * 0.12f + i * 0.5f) % 2 == 0) ? p2Pos : stationPos;
-            AddOrderLine(pos, dest, orderY, moveColor);
+            _catalogCache.Dispose();
+            _catalogCache = null;
+            return;
         }
 
-        for (int i = 0; i < RaiderCount; i++)
+        _initialShowcaseShips = _profitsZone.Entities.Count(e => e is Ship);
+        _respawnTimer = 0f;
+    }
+
+    public void DisposeProfitsSimulation()
+    {
+        foreach (var kv in _holoBodies.Values)
         {
-            float rAngle = t * 0.14f + i * (Mathf.PI * 2f / RaiderCount) + 0.4f;
-            float rDist = 330f + Mathf.Sin(t * 0.45f + i) * 55f;
-            Vector2 rPos = starPos + new Vector2(Mathf.Cos(rAngle), Mathf.Sin(rAngle)) * rDist;
-            Vector2 toStation = (stationPos - rPos).normalized;
-            float rHeading = Mathf.Atan2(toStation.x, toStation.y) * Mathf.Rad2Deg;
-            if (_raiders[i] != null)
+            if (kv.Body != null) Discard(kv.Body);
+            if (kv.Ring != null) Discard(kv.Ring);
+        }
+        _holoBodies.Clear();
+
+        foreach (var kv in _holoEntities.Values)
+        {
+            if (kv.Root != null) Discard(kv.Root);
+        }
+        _holoEntities.Clear();
+        _beltPoses.Clear();
+        _allBeltMatrices.Clear();
+        ProfitsBeltInstanceCount = 0;
+
+        if (_lineMesh != null) _lineMesh.Clear();
+
+        _profitsZone = null;
+        _profitsGalaxy = null;
+        _profitsItemManager = null;
+        _catalogCache?.Dispose();
+        _catalogCache = null;
+        _catalogMissing = false;
+        _initialShowcaseShips = 0;
+        _respawnTimer = 0f;
+        _profitsRespawnDone = false;
+    }
+
+    private static string ResolveDefaultCatalogPath()
+    {
+        string parentPath = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "GameData", "Aetheria.cc"));
+        if (File.Exists(parentPath)) return parentPath;
+        return Path.GetFullPath(Path.Combine(Application.dataPath, "GameData", "Aetheria.cc"));
+    }
+
+    private void UpdateProfitsHologramScene()
+    {
+        if (_profitsZone == null || _profitsRoot == null) return;
+
+        _lineVerts.Clear();
+        _lineColors.Clear();
+        _lineIndices.Clear();
+
+        double simTime = _profitsZone.ExactTime;
+
+        foreach (var kv in _profitsZone.PlanetInstances)
+        {
+            var key = kv.Key;
+            var planet = kv.Value;
+            float2 orbit = DrawAhead.Orbit(_profitsZone, planet.BodyData.Orbit.Key, 0f);
+            float groundY = _profitsZone.GetHeight(orbit, simTime) * ProfitsDepthScale;
+            float y = groundY + planet.BodyRadius;
+
+            if (!_holoBodies.TryGetValue(key, out var pair) || pair.Body == null)
             {
-                _raiders[i].SetPositionAndRotation(
-                    new Vector3(rPos.x, 0.2f, rPos.y),
-                    Quaternion.Euler(90f, rHeading, 0f));
+                var bodyGo = new GameObject("HoloBody_" + planet.BodyData.Name);
+                bodyGo.layer = MinimapLayer;
+                bodyGo.transform.SetParent(_profitsRoot, false);
+                bodyGo.AddComponent<MeshFilter>().sharedMesh = _sphereMesh;
+                var bodyMr = bodyGo.AddComponent<MeshRenderer>();
+                bodyMr.sharedMaterial = _hologramMaterialInstance;
+                bodyMr.shadowCastingMode = ShadowCastingMode.Off;
+                bodyMr.receiveShadows = false;
+
+                var ringGo = new GameObject("HoloBodyRing_" + planet.BodyData.Name);
+                ringGo.layer = MinimapLayer;
+                ringGo.transform.SetParent(_profitsRoot, false);
+                ringGo.AddComponent<MeshFilter>().sharedMesh = _ringMesh;
+                var ringMr = ringGo.AddComponent<MeshRenderer>();
+                ringMr.sharedMaterial = _hologramMaterialInstance;
+                ringMr.shadowCastingMode = ShadowCastingMode.Off;
+                ringMr.receiveShadows = false;
+
+                pair = (bodyGo, ringGo);
+                _holoBodies[key] = pair;
             }
 
-            if (i < EscortCount && _escorts[i] != null)
+            Color bodyColor = planet is Sun
+                ? new Color(2.2f, 1.45f, 0.45f, 0.92f)
+                : planet is GasGiant
+                    ? new Color(0.35f, 1.0f, 1.45f, 0.85f)
+                    : new Color(0.45f, 0.85f, 1.35f, 0.85f);
+
+            pair.Body.transform.position = new Vector3(orbit.x, y, orbit.y);
+            pair.Body.transform.localScale = Vector3.one * Mathf.Max(planet.BodyRadius, 6f);
+            var bMr = pair.Body.GetComponent<MeshRenderer>();
+            if (bMr != null)
             {
-                float ePhase = Mathf.Sin(t * 0.6f + i * 1.3f) * 0.5f + 0.5f;
-                Vector2 escortOrbit = Vector2.Lerp(stationPos, rPos, 0.35f + 0.25f * ePhase);
-                Vector2 eDir = (rPos - escortOrbit).normalized;
-                float eHeading = Mathf.Atan2(eDir.x, eDir.y) * Mathf.Rad2Deg;
-                _escorts[i].SetPositionAndRotation(
-                    new Vector3(escortOrbit.x, 0.2f, escortOrbit.y),
-                    Quaternion.Euler(90f, eHeading, 0f));
-                AddOrderLine(escortOrbit, rPos, orderY, focusColor);
-                AddFocusReticle(rPos, orderY, 14f, focusColor);
+                _holoPropBlock.Clear();
+                _holoPropBlock.SetColor(ColorId, bodyColor);
+                bMr.SetPropertyBlock(_holoPropBlock);
+            }
+
+            if (pair.Ring != null)
+            {
+                pair.Ring.transform.position = new Vector3(orbit.x, groundY, orbit.y);
+                pair.Ring.transform.localScale = Vector3.one * Mathf.Max(planet.BodyRadius * 1.85f, 14f);
+                var rMr = pair.Ring.GetComponent<MeshRenderer>();
+                if (rMr != null)
+                {
+                    _holoPropBlock.Clear();
+                    _holoPropBlock.SetColor(ColorId, new Color(bodyColor.r, bodyColor.g, bodyColor.b, 0.6f));
+                    rMr.SetPropertyBlock(_holoPropBlock);
+                }
+            }
+
+            AddLine3D(
+                new Vector3(orbit.x, 0f, orbit.y),
+                new Vector3(orbit.x, y, orbit.y),
+                new Color(bodyColor.r * 0.7f, bodyColor.g * 0.7f, bodyColor.b * 0.7f, 0.55f));
+        }
+
+        // Remove stale entities
+        var stale = new List<Entity>();
+        foreach (var existing in _holoEntities.Keys)
+        {
+            if (!_profitsZone.Entities.Contains(existing))
+                stale.Add(existing);
+        }
+        for (int i = 0; i < stale.Count; i++)
+        {
+            if (_holoEntities.TryGetValue(stale[i], out var removed))
+            {
+                if (removed.Root != null) Discard(removed.Root);
+                _holoEntities.Remove(stale[i]);
             }
         }
 
-        if (_orderMesh != null)
+        foreach (var entity in _profitsZone.Entities)
         {
-            _orderMesh.Clear();
-            if (_orderVerts.Count > 0)
+            if (entity == null || entity.Parent != null) continue;
+
+            if (!_holoEntities.TryGetValue(entity, out var vis) || vis.Root == null)
             {
-                _orderMesh.SetVertices(_orderVerts);
-                _orderMesh.SetColors(_orderColors);
-                _orderMesh.SetIndices(_orderIndices, MeshTopology.Lines, 0);
-                _orderMesh.RecalculateBounds();
+                var prefab = SelectEntityPrefab(entity);
+                GameObject root;
+                if (prefab != null)
+                {
+                    root = BuildVisualHull(prefab, _profitsRoot, MinimapLayer, _hologramMaterialInstance);
+                }
+                else
+                {
+                    root = new GameObject("HoloFallback_" + entity.Name);
+                    root.layer = MinimapLayer;
+                    root.transform.SetParent(_profitsRoot, false);
+                    root.AddComponent<MeshFilter>().sharedMesh = _sphereMesh;
+                    var mr = root.AddComponent<MeshRenderer>();
+                    mr.sharedMaterial = _hologramMaterialInstance;
+                    mr.shadowCastingMode = ShadowCastingMode.Off;
+                    mr.receiveShadows = false;
+                }
+                var renderers = root.GetComponentsInChildren<MeshRenderer>(true);
+                vis = (root, renderers);
+                _holoEntities[entity] = vis;
+            }
+
+            float2 xz = entity.Position.xz;
+            float groundY = _profitsZone.GetHeight(xz, simTime) * ProfitsDepthScale;
+            float y = groundY + entity.LayerHeight * ProfitsDepthScale;
+            vis.Root.transform.position = new Vector3(xz.x, y, xz.y);
+
+            if (entity is Ship ship)
+            {
+                var q = DrawAhead.Rotation(ship, 0f);
+                vis.Root.transform.rotation = IsFinite(q) ? q.ToUnity() : LookRotationXZ(ship.Direction);
+                vis.Root.transform.localScale = Vector3.one * 1.6f;
+            }
+            else if (entity.HullData != null && entity.HullData.HullType == HullType.Turret)
+            {
+                vis.Root.transform.rotation = LookRotationXZ(entity.Direction);
+                vis.Root.transform.localScale = Vector3.one * 1.3f;
+            }
+            else
+            {
+                vis.Root.transform.rotation = Quaternion.identity;
+                vis.Root.transform.localScale = Vector3.one * 1.25f;
+            }
+
+            Color entityColor = ResolveEntityColor(entity);
+            _holoPropBlock.Clear();
+            _holoPropBlock.SetColor(ColorId, entityColor);
+            for (int r = 0; r < vis.Renderers.Length; r++)
+            {
+                if (vis.Renderers[r] != null)
+                    vis.Renderers[r].SetPropertyBlock(_holoPropBlock);
+            }
+
+            AddLine3D(
+                new Vector3(xz.x, 0f, xz.y),
+                new Vector3(xz.x, y, xz.y),
+                new Color(entityColor.r * 0.65f, entityColor.g * 0.65f, entityColor.b * 0.65f, 0.5f));
+
+            if (entity is Ship activeShip)
+            {
+                if (math.lengthsq(activeShip.Velocity) > 0.1f)
+                {
+                    float2 endXZ = xz + activeShip.Velocity * 1.5f;
+                    float endY = _profitsZone.GetHeight(endXZ, simTime) * ProfitsDepthScale + activeShip.LayerHeight * ProfitsDepthScale;
+                    AddLine3D(
+                        new Vector3(xz.x, y, xz.y),
+                        new Vector3(endXZ.x, endY, endXZ.y),
+                        new Color(entityColor.r, entityColor.g, entityColor.b, 0.6f));
+                }
+
+                var maybeOrder = _profitsZone.OrderOf(activeShip);
+                if (maybeOrder.HasValue && maybeOrder.Value.Kind != FleetOrderKind.None)
+                {
+                    var order = maybeOrder.Value;
+                    float2 destXZ = order.Point;
+                    bool hasDest = order.Kind == FleetOrderKind.MoveTo || order.Kind == FleetOrderKind.Retreat;
+                    if (!hasDest && order.Kind == FleetOrderKind.FocusFire &&
+                        TacticalCommander.TryGetContactPosition(_profitsZone, activeShip, order.Target, out destXZ))
+                    {
+                        hasDest = true;
+                    }
+
+                    if (hasDest)
+                    {
+                        float destY = _profitsZone.GetHeight(destXZ, simTime) * ProfitsDepthScale + activeShip.LayerHeight * ProfitsDepthScale;
+                        Color orderColor = order.Kind == FleetOrderKind.FocusFire
+                            ? new Color(1.4f, 0.3f, 0.25f, 0.85f)
+                            : new Color(0.25f, 1.2f, 1.25f, 0.8f);
+                        AddLine3D(new Vector3(xz.x, y, xz.y), new Vector3(destXZ.x, destY, destXZ.y), orderColor);
+                    }
+                }
+            }
+        }
+
+        if (_lineMesh != null)
+        {
+            _lineMesh.Clear();
+            if (_lineVerts.Count > 0)
+            {
+                _lineMesh.SetVertices(_lineVerts);
+                _lineMesh.SetColors(_lineColors);
+                _lineMesh.SetIndices(_lineIndices, MeshTopology.Lines, 0);
+                _lineMesh.RecalculateBounds();
             }
         }
     }
 
-    private void AddOrderLine(Vector2 a, Vector2 b, float y, Color color)
+    public void SubmitProfitsBeltInstances()
     {
-        int idx = _orderVerts.Count;
-        _orderVerts.Add(new Vector3(a.x, y, a.y));
-        _orderVerts.Add(new Vector3(b.x, y, b.y));
-        _orderColors.Add(color);
-        _orderColors.Add(color);
-        _orderIndices.Add(idx);
-        _orderIndices.Add(idx + 1);
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) return;
+        if (_profitsZone == null || ProfitsRisingCamera == null || _rockMesh == null || _hologramMaterialInstance == null)
+        {
+            ProfitsBeltInstanceCount = 0;
+            return;
+        }
+
+        _allBeltMatrices.Clear();
+        double simTime = _profitsZone.ExactTime;
+        float floaterHeight = _profitsItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+
+        foreach (var kv in _profitsZone.AsteroidBelts)
+        {
+            var belt = kv.Value;
+            int count = belt.Data.Asteroids?.Length ?? 0;
+            if (count == 0) continue;
+
+            if (!_beltPoses.TryGetValue(kv.Key, out var poses) || poses.Length != count)
+            {
+                poses = new float4[count];
+                _beltPoses[kv.Key] = poses;
+            }
+
+            _profitsZone.EvaluateBelt(kv.Key, poses, simTime);
+            for (int i = 0; i < count; i++)
+            {
+                float4 pose = poses[i];
+                float groundY = _profitsZone.GetHeight(pose.xy, simTime) * ProfitsDepthScale;
+                float y = groundY + floaterHeight * ProfitsDepthScale;
+                var pos = new Vector3(pose.x, y, pose.y);
+                var rot = Quaternion.Euler(Mathf.Cos(pose.z) * 45f, pose.z * Mathf.Rad2Deg, Mathf.Sin(pose.z) * 45f);
+                var scale = Vector3.one * Mathf.Max(pose.w, 1.5f);
+                _allBeltMatrices.Add(Matrix4x4.TRS(pos, rot, scale));
+            }
+        }
+
+        ProfitsBeltInstanceCount = _allBeltMatrices.Count;
+        SubmitBeltMatrixChunks(_allBeltMatrices);
     }
 
-    private void AddFocusReticle(Vector2 center, float y, float radius, Color color)
+    public void SubmitBeltMatrixChunks(IReadOnlyList<Matrix4x4> matrices)
     {
-        Vector3 n = new Vector3(center.x, y, center.y + radius);
-        Vector3 e = new Vector3(center.x + radius, y, center.y);
-        Vector3 s = new Vector3(center.x, y, center.y - radius);
-        Vector3 w = new Vector3(center.x - radius, y, center.y);
-        int idx = _orderVerts.Count;
-        _orderVerts.Add(n);
-        _orderVerts.Add(e);
-        _orderVerts.Add(s);
-        _orderVerts.Add(w);
-        _orderColors.Add(color);
-        _orderColors.Add(color);
-        _orderColors.Add(color);
-        _orderColors.Add(color);
-        _orderIndices.Add(idx); _orderIndices.Add(idx + 1);
-        _orderIndices.Add(idx + 1); _orderIndices.Add(idx + 2);
-        _orderIndices.Add(idx + 2); _orderIndices.Add(idx + 3);
-        _orderIndices.Add(idx + 3); _orderIndices.Add(idx);
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) return;
+        if (matrices == null || matrices.Count == 0 || ProfitsRisingCamera == null || _rockMesh == null || _hologramMaterialInstance == null)
+            return;
+
+        _beltPropBlock ??= new MaterialPropertyBlock();
+        _beltPropBlock.Clear();
+        _beltPropBlock.SetColor(ColorId, new Color(0.55f, 0.85f, 1.05f, 0.78f));
+
+        float extent = Mathf.Max(_profitsFadeParams.w * 2.5f, 1000f);
+        var rp = new RenderParams(_hologramMaterialInstance)
+        {
+            camera = ProfitsRisingCamera,
+            layer = MinimapLayer,
+            matProps = _beltPropBlock,
+            shadowCastingMode = ShadowCastingMode.Off,
+            receiveShadows = false,
+            worldBounds = new Bounds(new Vector3(_profitsFadeParams.x, 0f, _profitsFadeParams.y), Vector3.one * extent)
+        };
+
+        int total = matrices.Count;
+        for (int offset = 0; offset < total; offset += InstancingBatchSize)
+        {
+            int batchCount = Mathf.Min(InstancingBatchSize, total - offset);
+            for (int i = 0; i < batchCount; i++)
+                _beltBatchMatrices[i] = matrices[offset + i];
+            Graphics.RenderMeshInstanced(rp, _rockMesh, 0, _beltBatchMatrices, batchCount);
+        }
     }
 
-    private void RenderProfitsIsolines()
+    private void RenderProfitsIsolines(in GravityLowering.GravityTerms terms, float contourRange)
     {
-        if (_isolineRenderer == null || _isolineTarget == null || _wellsBuffer == null || _isolineCmd == null) return;
+        if (_isolineRenderer == null || _isolineTarget == null || _isolineCmd == null) return;
 
-        ComputeGroundLattice(out Vector2 origin, out Vector2 perTexel, out Vector2Int gridSize);
-        var terms = new GravityLowering.GravityTerms(_wellsBuffer, WellCount, 1f);
-        var levels = new IsolineExtractor.IsolineLevels(0f, StarContourRange, SlopeEpsilon);
+        float halfSpan = Mathf.Max(_profitsFadeParams.w, 200f);
+        float step = (halfSpan * 2f) / LatticeSamples;
+        var origin = new Vector2(_profitsFadeParams.x - halfSpan, _profitsFadeParams.y - halfSpan);
+        var perTexel = new Vector2(step, step);
+        var gridSize = new Vector2Int(LatticeSamples + 1, LatticeSamples + 1);
+
+        var levels = new IsolineExtractor.IsolineLevels(0f, contourRange, SlopeEpsilon);
         var look = Settings != null ? Settings.MapIsolines.Look : IsolineLook.Default;
         Matrix4x4 viewProj = GL.GetGPUProjectionMatrix(ProfitsRisingCamera.projectionMatrix, true) * ProfitsRisingCamera.worldToCameraMatrix;
 
         _isolineCmd.Clear();
-        _isolineRenderer.Record(_isolineCmd, in terms, origin, perTexel, gridSize, levels, viewProj, _isolineTarget, in look, _dioramaTime);
+        _isolineRenderer.Record(_isolineCmd, in terms, origin, perTexel, gridSize, levels, viewProj, _isolineTarget, in look, _dioramaTime, ProfitsDepthScale, _profitsFadeParams);
         Graphics.ExecuteCommandBuffer(_isolineCmd);
     }
 
-    private void ComputeGroundLattice(out Vector2 origin, out Vector2 perTexel, out Vector2Int size)
+    private GameObject SelectEntityPrefab(Entity entity)
     {
-        Vector3 camPos = ProfitsRisingCamera.transform.position;
-        Vector3 camFwd = ProfitsRisingCamera.transform.forward;
-        float centerT = camFwd.y < -0.05f ? -camPos.y / camFwd.y : 900f;
-        Vector3 groundCenter = camPos + camFwd * Mathf.Clamp(centerT, 100f, 1500f);
+        var hull = entity.HullData;
+        if (hull == null)
+            return entity is Ship ? TutorialShipPrefab : StationZenithPrefab;
 
-        ProfitsRisingCamera.CalculateFrustumCorners(new Rect(0f, 0f, 1f, 1f), 1f, Camera.MonoOrStereoscopicEye.Mono, _frustumCorners);
-        float minX = float.MaxValue, maxX = float.MinValue;
-        float minZ = float.MaxValue, maxZ = float.MinValue;
-        for (int i = 0; i < 4; i++)
+        if (hull.HullType == HullType.Turret)
+            return TurretPrefab;
+
+        if (hull.HullType == HullType.Station)
         {
-            Vector3 dir = ProfitsRisingCamera.transform.TransformVector(_frustumCorners[i]).normalized;
-            float t = dir.y < -0.08f ? -camPos.y / dir.y : ArenaGroundSize;
-            t = Mathf.Clamp(t, 10f, ArenaGroundSize);
-            Vector3 hit = camPos + dir * t;
-            hit.x = Mathf.Clamp(hit.x, groundCenter.x - ArenaGroundSize, groundCenter.x + ArenaGroundSize);
-            hit.z = Mathf.Clamp(hit.z, groundCenter.z - ArenaGroundSize, groundCenter.z + ArenaGroundSize);
-            minX = Mathf.Min(minX, hit.x);
-            maxX = Mathf.Max(maxX, hit.x);
-            minZ = Mathf.Min(minZ, hit.z);
-            maxZ = Mathf.Max(maxZ, hit.z);
+            if (ContainsIgnoreCase(hull.Name, "Asteroid") || ContainsIgnoreCase(hull.Prefab, "58aebcc0cc6525c48bbeaecd37bb63ca"))
+                return StationAsteroidOutpostPrefab != null ? StationAsteroidOutpostPrefab : StationZenithPrefab;
+            if (ContainsIgnoreCase(hull.Name, "Planet") || ContainsIgnoreCase(hull.Prefab, "684819e6ade014e448c4e2524f6a9026"))
+                return StationPlanetOutpostPrefab != null ? StationPlanetOutpostPrefab : StationZenithPrefab;
+            return StationZenithPrefab;
         }
 
-        float spanX = Mathf.Max(maxX - minX, 200f);
-        float spanZ = Mathf.Max(maxZ - minZ, 200f);
-        float step = Mathf.Max(spanX / LatticeSamples, spanZ / LatticeSamples);
-        origin = new Vector2(Mathf.Floor(minX / step) * step, Mathf.Floor(minZ / step) * step);
-        perTexel = new Vector2(step, step);
-        int nx = Mathf.Clamp(Mathf.CeilToInt(spanX / step) + 2, 16, 192);
-        int ny = Mathf.Clamp(Mathf.CeilToInt(spanZ / step) + 2, 16, 192);
-        size = new Vector2Int(nx, ny);
+        if (ContainsIgnoreCase(hull.Name, "Djinni") || ContainsIgnoreCase(hull.Prefab, "79024f635e46f5546b670b58b07fa037"))
+            return AlternateShipPrefab != null ? AlternateShipPrefab : TutorialShipPrefab;
+
+        return TutorialShipPrefab;
+    }
+
+    private Color ResolveEntityColor(Entity entity)
+    {
+        if (_profitsGalaxy != null && entity.Faction != null &&
+            _profitsGalaxy.FactionRelationships.TryGetValue(entity.Faction, out var rel))
+        {
+            if (rel == FactionRelationship.Hated || rel == FactionRelationship.Hostile)
+                return new Color(1.55f, 0.35f, 0.30f, 0.92f);
+            if (rel == FactionRelationship.Friendly || rel == FactionRelationship.Beloved)
+                return new Color(0.30f, 1.45f, 0.72f, 0.92f);
+        }
+        return entity is OrbitalEntity
+            ? new Color(0.35f, 1.25f, 1.50f, 0.90f)
+            : new Color(0.45f, 1.05f, 1.45f, 0.88f);
+    }
+
+    private void AddLine3D(Vector3 a, Vector3 b, Color color)
+    {
+        int idx = _lineVerts.Count;
+        _lineVerts.Add(a);
+        _lineVerts.Add(b);
+        _lineColors.Add(color);
+        _lineColors.Add(color);
+        _lineIndices.Add(idx);
+        _lineIndices.Add(idx + 1);
+    }
+
+    private static bool ContainsIgnoreCase(string text, string value) =>
+        !string.IsNullOrEmpty(text) && !string.IsNullOrEmpty(value) &&
+        text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0;
+
+    private static bool IsFinite(quaternion q) =>
+        float.IsFinite(q.x) && float.IsFinite(q.y) && float.IsFinite(q.z) && float.IsFinite(q.w) &&
+        (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) > 1e-6f;
+
+    private static Quaternion LookRotationXZ(float2 dir)
+    {
+        var d = new Vector3(dir.x, 0f, dir.y);
+        return d.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(d.normalized, Vector3.up) : Quaternion.identity;
     }
 
     private void ReleaseProfitsRisingGpuResources()
     {
-        if (_isolineQuad != null)
-        {
-            var mr = _isolineQuad.GetComponent<MeshRenderer>();
-            if (mr != null && _isolineMaterialInstance != null)
-                _isolineMaterialInstance.SetTexture(DetailTexId, null);
-        }
+        if (_isolineQuad != null && _isolineMaterialInstance != null)
+            _isolineMaterialInstance.SetTexture(DetailTexId, null);
 
         _isolineRenderer?.Release();
         _isolineRenderer = null;
@@ -930,8 +1230,8 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         _isolineCmd?.Release();
         _isolineCmd = null;
 
-        _wellsBuffer?.Release();
-        _wellsBuffer = null;
+        _profitsWellBuffer?.Release();
+        _profitsWellBuffer = null;
 
         ReleaseRenderTexture(ref _isolineTarget);
     }
@@ -943,21 +1243,16 @@ public sealed class MainMenuDioramaController : MonoBehaviour
             Discard(_isolineMaterialInstance);
             _isolineMaterialInstance = null;
         }
-        for (int i = 0; i < _ownedMaterials.Count; i++)
+        if (_hologramMaterialInstance != null)
         {
-            if (_ownedMaterials[i] != null)
-                Discard(_ownedMaterials[i]);
-        }
-        _ownedMaterials.Clear();
-
-        if (_overlayMaterial != null)
-        {
-            Discard(_overlayMaterial);
-            _overlayMaterial = null;
+            Discard(_hologramMaterialInstance);
+            _hologramMaterialInstance = null;
         }
         if (_quadMesh != null) { Discard(_quadMesh); _quadMesh = null; }
+        if (_sphereMesh != null) { Discard(_sphereMesh); _sphereMesh = null; }
+        if (_rockMesh != null) { Discard(_rockMesh); _rockMesh = null; }
         if (_ringMesh != null) { Discard(_ringMesh); _ringMesh = null; }
-        if (_orderMesh != null) { Discard(_orderMesh); _orderMesh = null; }
+        if (_lineMesh != null) { Discard(_lineMesh); _lineMesh = null; }
 
         if (_isolineQuad != null) { Discard(_isolineQuad.gameObject); _isolineQuad = null; }
         if (_profitsRoot != null) { Discard(_profitsRoot.gameObject); _profitsRoot = null; }
@@ -986,6 +1281,86 @@ public sealed class MainMenuDioramaController : MonoBehaviour
         return mesh;
     }
 
+    private static Mesh CreateSphereMesh(int lonSegments, int latSegments)
+    {
+        var verts = new List<Vector3>((latSegments + 1) * (lonSegments + 1));
+        var normals = new List<Vector3>((latSegments + 1) * (lonSegments + 1));
+        var indices = new List<int>(latSegments * lonSegments * 6);
+
+        for (int lat = 0; lat <= latSegments; lat++)
+        {
+            float v = (float)lat / latSegments;
+            float phi = v * Mathf.PI;
+            float sinPhi = Mathf.Sin(phi);
+            float cosPhi = Mathf.Cos(phi);
+
+            for (int lon = 0; lon <= lonSegments; lon++)
+            {
+                float u = (float)lon / lonSegments;
+                float theta = u * Mathf.PI * 2f;
+                var n = new Vector3(sinPhi * Mathf.Cos(theta), cosPhi, sinPhi * Mathf.Sin(theta));
+                verts.Add(n);
+                normals.Add(n);
+            }
+        }
+
+        int stride = lonSegments + 1;
+        for (int lat = 0; lat < latSegments; lat++)
+        {
+            for (int lon = 0; lon < lonSegments; lon++)
+            {
+                int a = lat * stride + lon;
+                int b = a + stride;
+                int c = a + 1;
+                int d = b + 1;
+                indices.Add(a); indices.Add(c); indices.Add(b);
+                indices.Add(c); indices.Add(d); indices.Add(b);
+            }
+        }
+
+        var mesh = new Mesh { name = "DioramaSphere" };
+        mesh.SetVertices(verts);
+        mesh.SetNormals(normals);
+        mesh.SetTriangles(indices, 0);
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    private static Mesh CreateRockMesh()
+    {
+        float t = (1f + Mathf.Sqrt(5f)) * 0.5f;
+        var baseVerts = new[]
+        {
+            new Vector3(-1f,  t,  0f), new Vector3( 1f,  t,  0f), new Vector3(-1f, -t,  0f), new Vector3( 1f, -t,  0f),
+            new Vector3( 0f, -1f,  t), new Vector3( 0f,  1f,  t), new Vector3( 0f, -1f, -t), new Vector3( 0f,  1f, -t),
+            new Vector3( t,  0f, -1f), new Vector3( t,  0f,  1f), new Vector3(-t,  0f, -1f), new Vector3(-t,  0f,  1f)
+        };
+        int[] tris =
+        {
+            0, 11, 5,  0, 5, 1,   0, 1, 7,   0, 7, 10,  0, 10, 11,
+            1, 5, 9,   5, 11, 4,  11, 10, 2, 10, 7, 6,  7, 1, 8,
+            3, 9, 4,   3, 4, 2,   3, 2, 6,   3, 6, 8,   3, 8, 9,
+            4, 9, 5,   2, 4, 11,  6, 2, 10,  8, 6, 7,   9, 8, 1
+        };
+
+        var verts = new Vector3[tris.Length];
+        var indices = new int[tris.Length];
+        for (int i = 0; i < tris.Length; i++)
+        {
+            Vector3 p = baseVerts[tris[i]].normalized;
+            float crag = 0.85f + 0.25f * Mathf.Sin(p.x * 5.1f + p.y * 3.7f) * Mathf.Cos(p.z * 4.3f);
+            verts[i] = p * crag;
+            indices[i] = i;
+        }
+
+        var mesh = new Mesh { name = "DioramaRock" };
+        mesh.SetVertices(verts);
+        mesh.SetTriangles(indices, 0);
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
     private static Mesh CreateRingMesh(int segments)
     {
         var verts = new Vector3[segments];
@@ -1007,17 +1382,19 @@ public sealed class MainMenuDioramaController : MonoBehaviour
     private static void ReleaseRenderTexture(ref RenderTexture rt)
     {
         if (rt == null) return;
-        if (rt.IsCreated()) rt.Release();
+        if (RenderTexture.active == rt)
+            RenderTexture.active = null;
+        rt.Release();
         Discard(rt);
         rt = null;
     }
 
-    private static void Discard(Object obj)
+    private static void Discard(Object doomed)
     {
-        if (obj == null) return;
+        if (doomed == null) return;
         if (Application.isPlaying)
-            Object.Destroy(obj);
+            Destroy(doomed);
         else
-            Object.DestroyImmediate(obj);
+            DestroyImmediate(doomed);
     }
 }

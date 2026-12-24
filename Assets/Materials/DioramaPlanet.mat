@@ -29,13 +29,13 @@ Material:
         m_Offset: {x: 0, y: 0}
     m_Floats:
     - _DisplacementStrength: 0.12
-    - _NebulaLightStrength: 10
+    - _NebulaLightStrength: 1.2
     - _NormalSampleStep: 0.006
     - _NormalStrength: 2.2
     - _OceanDepthRange: 0.18
     - _OceanPresence: 1
     - _OceanSmoothness: 0.84
-    - _RimIntensity: 0.42
+    - _RimIntensity: 0.25
     - _RimPower: 3.2
     - _SeaLevel: 0.42
     - _TessEdgeLength: 16

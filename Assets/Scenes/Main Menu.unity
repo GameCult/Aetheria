@@ -1062,12 +1062,12 @@ PrefabInstance:
     - target: {fileID: 7852221720816817928, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
       propertyPath: m_LocalScale.x
-      value: 256
+      value: 64
       objectReference: {fileID: 0}
     - target: {fileID: 7852221720816817928, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
       propertyPath: m_LocalScale.y
-      value: 256
+      value: 64
       objectReference: {fileID: 0}
     - target: {fileID: 7852221720816817929, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
@@ -1087,17 +1087,17 @@ PrefabInstance:
     - target: {fileID: 7852221720971737233, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
       propertyPath: m_LocalScale.x
-      value: 35
+      value: 12
       objectReference: {fileID: 0}
     - target: {fileID: 7852221720971737233, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
       propertyPath: m_LocalScale.y
-      value: 35
+      value: 12
       objectReference: {fileID: 0}
     - target: {fileID: 7852221720971737233, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
       propertyPath: m_LocalScale.z
-      value: 35
+      value: 12
       objectReference: {fileID: 0}
     - target: {fileID: 7852221720971737233, guid: 046dde0f4600bce41ad33c476f99b309,
         type: 3}
@@ -2760,17 +2760,17 @@ PrefabInstance:
     - target: {fileID: 8859079005270853336, guid: 88ace6073e3db1a46bd3aaf4f971acb9,
         type: 3}
       propertyPath: m_LocalScale.x
-      value: 12
+      value: 7
       objectReference: {fileID: 0}
     - target: {fileID: 8859079005270853336, guid: 88ace6073e3db1a46bd3aaf4f971acb9,
         type: 3}
       propertyPath: m_LocalScale.y
-      value: 12
+      value: 7
       objectReference: {fileID: 0}
     - target: {fileID: 8859079005270853336, guid: 88ace6073e3db1a46bd3aaf4f971acb9,
         type: 3}
       propertyPath: m_LocalScale.z
-      value: 12
+      value: 7
       objectReference: {fileID: 0}
     - target: {fileID: 8859079003226229096, guid: 88ace6073e3db1a46bd3aaf4f971acb9,
         type: 3}
@@ -3101,7 +3101,7 @@ MonoBehaviour:
   NibuShipPrefab: {fileID: 105552333169325610, guid: 4a3db6090789ca24cb57c43666754017,
     type: 3}
   OrbitSpeed: 0.08
-  SunKeyIntensity: 4.5
+  SunKeyIntensity: 2.4
   ProfitsRisingDiorama: {fileID: 1900000110}
   ProfitsRisingCamera: {fileID: 1900000114}
   Settings: {fileID: 11400000, guid: cd2344e2001a37544aab0960c164d4ff, type: 2}
@@ -3109,9 +3109,16 @@ MonoBehaviour:
   IsolineRender: {fileID: 7200000, guid: 2ee6aee2e7c44b04596a297e59623668, type: 3}
   IsolineCompositeMaterial: {fileID: 2100000, guid: 71f2c2f2e0bf44a9892d36822eafce10,
     type: 2}
-  SunIconMaterial: {fileID: 2100000, guid: 500a9213de99289478677535cace747e, type: 2}
-  PlanetIconMaterial: {fileID: 2100000, guid: 00bc4c26c82be9147932b788e7cecb1f, type: 2}
-  OrbitalIconMaterial: {fileID: 2100000, guid: 20cdf802f7c277841b78ce86e5d1323b, type: 2}
-  ShipIconMaterial: {fileID: 2100000, guid: 658219dea0cf83049b6ab46c2f3436ed, type: 2}
+  HologramMaterial: {fileID: 2100000, guid: 5b43c928e71a43f1a85d3c612b09e745, type: 2}
+  AlternateShipPrefab: {fileID: 8442521443025013260, guid: 79024f635e46f5546b670b58b07fa037,
+    type: 3}
+  StationZenithPrefab: {fileID: 5347824108838409208, guid: cc23690c99435cc4db51e05d523d273d,
+    type: 3}
+  StationPlanetOutpostPrefab: {fileID: 7783244518521719139, guid: 684819e6ade014e448c4e2524f6a9026,
+    type: 3}
+  StationAsteroidOutpostPrefab: {fileID: 1985000349819398207, guid: 58aebcc0cc6525c48bbeaecd37bb63ca,
+    type: 3}
+  TurretPrefab: {fileID: 6782280586133632288, guid: 8ffa1560728d1e848b6553d85057a511,
+    type: 3}
   WipeOverlay: {fileID: 1900000126}
   WipeOpaqueMaterial: {fileID: 2100000, guid: 30e4df8172bc47e3a519621510a2ea8e, type: 2}
