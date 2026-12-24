@@ -676,27 +676,26 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             }
         }
 
+        bool hasOrderPayloadProp = root.TryGetProperty("order_payload_base64", out var payloadEl) && payloadEl.ValueKind != JsonValueKind.Null;
         byte[] orderPayload = null;
-        if (root.TryGetProperty("order_payload_base64", out var payloadEl) && payloadEl.ValueKind != JsonValueKind.Null)
+        if (hasOrderPayloadProp)
         {
             if (payloadEl.ValueKind != JsonValueKind.String)
                 return "narrative_act:invalid_order_payload";
             string b64 = payloadEl.GetString();
-            if (!string.IsNullOrEmpty(b64))
+            if (string.IsNullOrWhiteSpace(b64))
+                return "narrative_act:invalid_order_payload";
+            try
             {
-                try
-                {
-                    orderPayload = Convert.FromBase64String(b64);
-                }
-                catch (FormatException)
-                {
-                    return "narrative_act:invalid_order_payload";
-                }
+                orderPayload = Convert.FromBase64String(b64);
             }
-            else
+            catch (FormatException)
             {
-                orderPayload = Array.Empty<byte>();
+                return "narrative_act:invalid_order_payload";
             }
+
+            if (orderPayload.Length == 0)
+                return "narrative_act:invalid_order_payload";
         }
 
         string targetThreadId = threadIdRaw.Trim();
@@ -734,7 +733,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         }
         else
         {
-            if (orderPayload != null && orderPayload.Length > 0)
+            if (hasOrderPayloadProp)
                 return "narrative_act:invalid_order_payload";
         }
 
