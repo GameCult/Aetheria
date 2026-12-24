@@ -588,7 +588,7 @@ public sealed class StrategicSchemeBrainTests
         int? foundSeed = null;
         CellKey contestedSharedCell = default;
         PlaceKey capitalPlace = default;
-        PlaceKey nonCapitalPlace = default;
+        PlaceKey seedTransferPlace = default;
 
         using (var scanner = new AetheriaStrategicHost(Root, cfg))
         {
@@ -597,7 +597,6 @@ public sealed class StrategicSchemeBrainTests
                 scanner.InitializeForFixture(CreateFixture(2, seed), new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
                 AetheriaNjordrWorld w = scanner.World;
                 ActorKey s0 = w.GetSideActor(0);
-                ActorKey s1 = w.GetSideActor(1);
                 PlaceKey? cap0 = w.GetSideCapital(0);
                 if (!cap0.HasValue) continue;
 
@@ -605,14 +604,13 @@ public sealed class StrategicSchemeBrainTests
                 {
                     IReadOnlyList<PlaceKey> places = w.GetPlacesInCell(cell);
                     var s0Places = places.Where(p => w.GetStationOwner(p) == s0).ToList();
-                    var s1Places = places.Where(p => w.GetStationOwner(p) == s1).ToList();
-                    PlaceKey nonCap = s0Places.FirstOrDefault(p => p != cap0.Value);
-                    if (s0Places.Count >= 2 && !nonCap.IsEmpty && s1Places.Count >= 1)
+                    var s0NonCap = s0Places.Where(p => p != cap0.Value).ToList();
+                    if (s0Places.Count >= 3 && s0NonCap.Count >= 2)
                     {
                         foundSeed = seed;
                         contestedSharedCell = cell;
                         capitalPlace = cap0.Value;
-                        nonCapitalPlace = nonCap;
+                        seedTransferPlace = s0NonCap[0];
                         break;
                     }
                 }
@@ -621,7 +619,7 @@ public sealed class StrategicSchemeBrainTests
             }
         }
 
-        Assert.True(foundSeed.HasValue, "Expected a DemoTerminus seed in 1..32 with >=2 side-0 stations (1 non-capital) and >=1 side-1 station.");
+        Assert.True(foundSeed.HasValue, "Expected a DemoTerminus seed in 1..32 with >=3 side-0 stations (>=2 non-capital) in one contested cell.");
 
         var militantProfile = FactionStrategicProfile.FromWeights(
             new SchemeDoctrineWeights(commercialBps: 2000, industrialMilitantBps: 8500, artisanalBps: 2000, covertBps: 2000),
@@ -630,6 +628,7 @@ public sealed class StrategicSchemeBrainTests
 
         RecordingSchemeBrain side0Spy = null;
         RecordingSchemeBrain side1Spy = null;
+        IStrategicBrain side0GateBrain = null;
 
         using var host = new AetheriaStrategicHost(Root, cfg);
         host.InitializeForFixture(CreateFixture(2, foundSeed.Value), (sideId, faction, eligiblePeers, protectedPlaces) =>
@@ -649,12 +648,32 @@ public sealed class StrategicSchemeBrainTests
                     allowAssetConcession: true,
                     eligibleConcessionRecipients: eligiblePeers,
                     protectedPlaces: protectedPlaces);
-                return side0Spy = new RecordingSchemeBrain(new StrategicSchemeBrain(militantProfile, schemeCfg));
+                side0Spy = new RecordingSchemeBrain(new StrategicSchemeBrain(militantProfile, schemeCfg));
+                ActorKey recipientSide1 = eligiblePeers[0];
+                // StationDeck deals non-entrance zones to a single faction, so seed side 1 into the cell on tick 1
+                // via a normal TransferOwnershipOrder before StrategicSchemeBrain starts deciding on tick 2+.
+                return side0GateBrain = new ScriptedBrain("seed-then-scheme", facts =>
+                {
+                    if (facts.Tick == 1 && facts.Cell == contestedSharedCell)
+                    {
+                        return new[]
+                        {
+                            new StrategicOrderDraft(
+                                new OrderId(facts.Office, "seed-shared-t1", 0),
+                                new CommitmentKey(facts.Actor, "seed-shared-c-t1", 0),
+                                new TransferOwnershipOrder(seedTransferPlace, recipientSide1))
+                        };
+                    }
+
+                    return facts.Tick >= 2 ? side0Spy.Decide(facts) : Array.Empty<StrategicOrderDraft>();
+                });
             }
 
             var p1 = FactionStrategicProfile.FromFaction(faction);
             var cfg1 = new SchemeBrainConfig(
                 baseBands: baseBands,
+                minEscrowReward: 0L,
+                maxEscrowReward: 0L,
                 eligibleConcessionRecipients: eligiblePeers,
                 protectedPlaces: protectedPlaces);
             return side1Spy = new RecordingSchemeBrain(new StrategicSchemeBrain(p1, cfg1));
@@ -665,6 +684,7 @@ public sealed class StrategicSchemeBrainTests
         ActorKey side1 = world.GetSideActor(1);
         OfficeKey side0Office = AetheriaNjordrWorld.OfficeKeyFor(side0, contestedSharedCell);
         OfficeKey side1Office = AetheriaNjordrWorld.OfficeKeyFor(side1, contestedSharedCell);
+        Assert.NotNull(side0GateBrain);
 
         for (long t = 1; t <= 8L; t++)
         {
@@ -675,13 +695,14 @@ public sealed class StrategicSchemeBrainTests
         // ProtectedPlaces kept capital safe
         Assert.Equal(side0, world.GetStationOwner(capitalPlace));
 
-        // TransferOwnershipOrder emitted and real OwnershipChangedRecord observed
+        // TransferOwnershipOrder emitted by StrategicSchemeBrain itself (distinct from tick-1 setup transfer)
         var transferOrder = side0Spy.EmittedDrafts
             .Where(d => d.Office == side0Office && d.Draft.Payload is TransferOwnershipOrder)
             .Select(d => (TransferOwnershipOrder)d.Draft.Payload)
             .FirstOrDefault();
         Assert.NotNull(transferOrder);
         Assert.NotEqual(capitalPlace, transferOrder.Place);
+        Assert.NotEqual(seedTransferPlace, transferOrder.Place);
         Assert.Equal(side1, transferOrder.NewOwner);
 
         PlaceKey concededPlace = transferOrder.Place;
@@ -702,7 +723,7 @@ public sealed class StrategicSchemeBrainTests
         Assert.DoesNotContain(concededPlace, latestSide0Facts.DelegatedPlaces);
         Assert.Contains(concededPlace, latestSide1Facts.DelegatedPlaces);
 
-        Assert.True(host.ReadMetrics(1)["transfers_applied"] >= 1.0);
+        Assert.True(host.ReadMetrics(1)["transfers_applied"] >= 2.0);
         Assert.Equal(0.0, host.ReadMetrics(0)["orders_denied"]);
     }
 
