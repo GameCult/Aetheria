@@ -280,6 +280,20 @@ public sealed class StrategicSchemeBrainTests
         Assert.Equal(4025, pMeg.Weights.ArtisanalBps);
         Assert.Equal(2658, pMeg.Weights.CovertBps);
 
+        // NaN inside Allegiance converts to 0 per entry without poisoning valid entries
+        var megiddoWithNaN = new Faction
+        {
+            InfluenceDistance = 4,
+            Allegiance = new Dictionary<CultRecordRef<Faction>, float>
+            {
+                [new CultRecordRef<Faction>(k1)] = 0.9f,
+                [new CultRecordRef<Faction>(k2)] = float.NaN,
+                [new CultRecordRef<Faction>(k3)] = 0.0f
+            }
+        };
+        FactionStrategicProfile pMegNaN = FactionStrategicProfile.FromFaction(megiddoWithNaN);
+        Assert.Equal(3000, pMegNaN.AllegianceBps);
+
         // Null Combatant inside non-null Doctrine
         var nullCombatant = new Faction
         {
@@ -361,7 +375,8 @@ public sealed class StrategicSchemeBrainTests
 
         world.PriceQuoteChanged += (_, _, _) => quoteChanges++;
 
-        bool sawLockedEscrow = false;
+        bool sawLockedEscrowSide0 = false;
+        bool sawLockedEscrowSide1 = false;
         long maxRunTicks = 24L;
         for (long t = 1; t <= maxRunTicks; t++)
         {
@@ -376,7 +391,18 @@ public sealed class StrategicSchemeBrainTests
                     hold != null &&
                     hold.Amount > 0L)
                 {
-                    sawLockedEscrow = true;
+                    sawLockedEscrowSide0 = true;
+                }
+            }
+
+            foreach (var emitted in spies[1].EmittedDrafts)
+            {
+                if (emitted.Draft.Payload is PostObligationOrder &&
+                    world.Ledger.TryGetEscrow(emitted.Draft.Commitment, out EscrowHold hold) &&
+                    hold != null &&
+                    hold.Amount > 0L)
+                {
+                    sawLockedEscrowSide1 = true;
                 }
             }
 
@@ -389,7 +415,8 @@ public sealed class StrategicSchemeBrainTests
             }
         }
 
-        Assert.True(sawLockedEscrow, "Expected real Sol escrow to lock during scheme Commit/Monitor phases.");
+        Assert.True(sawLockedEscrowSide0, "Expected real Sol escrow to lock for side 0 during scheme Commit/Monitor phases.");
+        Assert.True(sawLockedEscrowSide1, "Expected real Sol escrow to lock for side 1 during scheme Commit/Monitor phases.");
         Assert.True(quoteChanges > 0, "Expected PriceBandOrder to move real PriceQuote bids/asks.");
 
         // Zero leaked escrow at end of completed cycles
@@ -425,6 +452,20 @@ public sealed class StrategicSchemeBrainTests
             .Where(d => d.Draft.Payload is ContractSettlementOrder cs && cs.ReasonCode == "sabotage-scaffold-cancel")
             .ToList();
         Assert.NotEmpty(sabotageSettlements);
+
+        // Zero fake payouts on unfulfilled commitments (both sabotage and unfulfilled non-sabotage cancel with PaidAmount=0)
+        var allSettlementOrders = spies[0].EmittedDrafts
+            .Concat(spies[1].EmittedDrafts)
+            .Where(d => d.Draft.Payload is ContractSettlementOrder)
+            .Select(d => (ContractSettlementOrder)d.Draft.Payload)
+            .ToList();
+        Assert.NotEmpty(allSettlementOrders);
+        Assert.All(allSettlementOrders, cs =>
+        {
+            Assert.Equal(CommitmentStatus.Cancelled, cs.FinalStatus);
+            Assert.Null(cs.SettledBy);
+            Assert.Equal(0L, cs.PaidAmount);
+        });
         foreach (var item in sabotageSettlements)
         {
             var cs = (ContractSettlementOrder)item.Draft.Payload;
@@ -572,10 +613,105 @@ public sealed class StrategicSchemeBrainTests
         Assert.True(artBand.MaxPrice * squeezeBase.MaxPrice < squeezeBand.MaxPrice * artBase.MaxPrice);
         Assert.True(artBand.TargetStock * squeezeBase.TargetStock < squeezeBand.TargetStock * artBase.TargetStock);
 
-        // Verify escrowed replenishment posted and settled
+        // Verify unfulfilled escrowed replenishment cancelled with PaidAmount=0 refund (no fake payout)
         Assert.Contains(artisanalSpy.EmittedDrafts, d => d.Office == targetOffice && d.Draft.Payload is PostObligationOrder);
+        var artSettlement = artisanalSpy.EmittedDrafts
+            .Where(d => d.Office == targetOffice && d.Draft.Payload is ContractSettlementOrder)
+            .Select(d => (ContractSettlementOrder)d.Draft.Payload)
+            .FirstOrDefault();
+        Assert.NotNull(artSettlement);
+        Assert.Equal(CommitmentStatus.Cancelled, artSettlement.FinalStatus);
+        Assert.Null(artSettlement.SettledBy);
+        Assert.Equal(0L, artSettlement.PaidAmount);
+        Assert.Equal("scheme-expired-unfulfilled", artSettlement.ReasonCode);
         Assert.NotEmpty(artisanalSpy.ObservedReceipts);
         Assert.Equal(0.0, host.ReadMetrics(0)["orders_denied"]);
+
+        // Verify MaxToolingRetries = 2 retries across 2 Prepare ticks, lost-and-recovered place clears AppliedToolingOptions,
+        // and ContractSettlementOrder only pays PaidAmount > 0 when a real DeliveryReceiptRecord (DeliveredUnits > 0) is observed.
+        var unitActor = new ActorKey(new ImportKey("test.actor", "art-unit"));
+        var peerActor = new ActorKey(new ImportKey("test.actor", "supplier"));
+        var unitCell = new CellKey("art-cell");
+        var unitOffice = new OfficeKey(unitActor, "office-art-cell");
+        CommodityKey unitComm = baseBands.Keys.First();
+
+        var retryCfg = new SchemeBrainConfig(
+            baseBands: baseBands,
+            minEscrowReward: 100L,
+            maxEscrowReward: 100L,
+            phaseTimeoutTicks: 8,
+            cooldownTicks: 1,
+            maxToolingRetries: 2,
+            ownToolingOptions: new[]
+            {
+                new FacilityToolingOption(targetPlace, targetOrdinal, AetheriaNjordrWorld.ToRecipeImportKey(altRecipeKey))
+            });
+        var unitBrain = new StrategicSchemeBrain(artisanalProfile, retryCfg);
+
+        var mrOwn = StrategicRecord.CreateOrigin(
+            new RecordId(targetPlace, new FictionalMinutes(1), 0),
+            unitActor,
+            unitCell,
+            1.0,
+            KnowledgeSource.Witnessed(),
+            new MarketReportRecord(unitComm, 10L, 80L, 100L, 0L));
+        var mrPeer = StrategicRecord.CreateOrigin(
+            new RecordId(new PlaceKey("peer-place"), new FictionalMinutes(1), 0),
+            peerActor,
+            unitCell,
+            1.0,
+            KnowledgeSource.Seen(unitActor),
+            new MarketReportRecord(unitComm, 10L, 80L, 100L, 0L));
+
+        // Tick 1 & 2: Prepare stays active across 2 ticks for MaxToolingRetries = 2
+        IReadOnlyList<StrategicOrderDraft> t1Drafts = unitBrain.Decide(new StrategicFactsView(
+            1, new FictionalMinutes(1), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer }, Array.Empty<CommitmentRecord>()));
+        Assert.Contains(t1Drafts, d => d.Payload is FacilitySettingOrder);
+        Assert.True(unitBrain.TryGetOfficeSnapshot(unitOffice, out OfficeSchemeSnapshot snapT1));
+        Assert.Equal(SchemePhase.Prepare, snapT1.Phase);
+
+        IReadOnlyList<StrategicOrderDraft> t2Drafts = unitBrain.Decide(new StrategicFactsView(
+            2, new FictionalMinutes(2), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer }, Array.Empty<CommitmentRecord>()));
+        Assert.Single(t2Drafts);
+        Assert.IsType<FacilitySettingOrder>(t2Drafts[0].Payload);
+        Assert.True(unitBrain.TryGetOfficeSnapshot(unitOffice, out OfficeSchemeSnapshot snapT2));
+        Assert.Equal(SchemePhase.Commit, snapT2.Phase);
+        Assert.Equal(2, snapT2.ToolingAttempts);
+
+        // Tick 3: Commit posts escrowed obligation
+        IReadOnlyList<StrategicOrderDraft> t3Drafts = unitBrain.Decide(new StrategicFactsView(
+            3, new FictionalMinutes(3), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer }, Array.Empty<CommitmentRecord>()));
+        CommitmentKey postedCk = Assert.Single(t3Drafts, d => d.Payload is PostObligationOrder).Commitment;
+        var activeCommitment = new CommitmentRecord(
+            postedCk, CommitmentKind.Obligation, peerActor, new FictionalMinutes(60), null, DormancyPolicy.SettleFromEscrow, null, 100L, unitCell, CommitmentStatus.Active);
+
+        // Tick 4..5: Monitor observes real DeliveryReceiptRecord with DeliveredUnits > 0 -> Tick 6 Close pays PaidAmount > 0!
+        var fulfillmentReceipt = StrategicRecord.CreateOrigin(
+            new RecordId(new PlaceKey("peer-place"), new FictionalMinutes(4), 1),
+            peerActor,
+            unitCell,
+            1.0,
+            KnowledgeSource.Evidenced(),
+            new DeliveryReceiptRecord(new OrderId(unitOffice, "ext-fill", 0), postedCk, unitComm, 5L, 0L, succeeded: true, "delivered"));
+        unitBrain.Decide(new StrategicFactsView(
+            4, new FictionalMinutes(4), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer, fulfillmentReceipt }, new[] { activeCommitment }));
+        unitBrain.Decide(new StrategicFactsView(
+            5, new FictionalMinutes(5), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer, fulfillmentReceipt }, new[] { activeCommitment }));
+        IReadOnlyList<StrategicOrderDraft> t6Drafts = unitBrain.Decide(new StrategicFactsView(
+            6, new FictionalMinutes(6), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer, fulfillmentReceipt }, new[] { activeCommitment }));
+        var paidSettle = (ContractSettlementOrder)Assert.Single(t6Drafts, d => d.Payload is ContractSettlementOrder).Payload;
+        Assert.Equal(CommitmentStatus.Discharged, paidSettle.FinalStatus);
+        Assert.Equal(peerActor, paidSettle.SettledBy);
+        Assert.True(paidSettle.PaidAmount > 0L);
+
+        // Tick 7: Commitment leaves ActiveCommitments -> Cooldown; Tick 8: lose place -> clears AppliedToolingOptions
+        unitBrain.Decide(new StrategicFactsView(
+            7, new FictionalMinutes(7), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer }, Array.Empty<CommitmentRecord>()));
+        unitBrain.Decide(new StrategicFactsView(
+            8, new FictionalMinutes(8), unitActor, unitOffice, unitCell, Array.Empty<PlaceKey>(), Array.Empty<StrategicRecord>(), Array.Empty<CommitmentRecord>()));
+        IReadOnlyList<StrategicOrderDraft> recoveredDrafts = unitBrain.Decide(new StrategicFactsView(
+            9, new FictionalMinutes(9), unitActor, unitOffice, unitCell, new[] { targetPlace }, new[] { mrOwn, mrPeer }, Array.Empty<CommitmentRecord>()));
+        Assert.Contains(recoveredDrafts, d => d.Payload is FacilitySettingOrder);
     }
 
     [Fact]
@@ -589,6 +725,7 @@ public sealed class StrategicSchemeBrainTests
         CellKey contestedSharedCell = default;
         PlaceKey capitalPlace = default;
         PlaceKey seedTransferPlace = default;
+        PlaceKey distressedCandidatePlace = default;
 
         using (var scanner = new AetheriaStrategicHost(Root, cfg))
         {
@@ -607,10 +744,20 @@ public sealed class StrategicSchemeBrainTests
                     var s0NonCap = s0Places.Where(p => p != cap0.Value).ToList();
                     if (s0Places.Count >= 3 && s0NonCap.Count >= 2)
                     {
+                        PlaceKey withDemand = s0NonCap.FirstOrDefault(p =>
+                        {
+                            OrbitalEntity ent = w.GetStationEntity(p);
+                            return ent.Equipment.Any(eq =>
+                                eq.Behaviors.Any(b => b is Habitation) ||
+                                (!Tooling.IsRawDesign(w.Cache, eq.EquippableItem.Data.Key) && eq.Behaviors.Any(b => b is Facility)));
+                        });
+                        if (withDemand.IsEmpty) continue;
+
                         foundSeed = seed;
                         contestedSharedCell = cell;
                         capitalPlace = cap0.Value;
-                        seedTransferPlace = s0NonCap[0];
+                        distressedCandidatePlace = withDemand;
+                        seedTransferPlace = s0NonCap.First(p => p != withDemand);
                         break;
                     }
                 }
@@ -619,12 +766,37 @@ public sealed class StrategicSchemeBrainTests
             }
         }
 
-        Assert.True(foundSeed.HasValue, "Expected a DemoTerminus seed in 1..32 with >=3 side-0 stations (>=2 non-capital) in one contested cell.");
+        Assert.True(foundSeed.HasValue, "Expected a DemoTerminus seed in 1..32 with >=3 side-0 stations (>=2 non-capital, one with Facility/Habitation) in one contested cell.");
 
         var militantProfile = FactionStrategicProfile.FromWeights(
             new SchemeDoctrineWeights(commercialBps: 2000, industrialMilitantBps: 8500, artisanalBps: 2000, covertBps: 2000),
             influenceDistance: 3,
             engageOn: EngageOn.Trespass);
+
+        // Negative check: healthy stations (zero ShortageRecords) must NOT be conceded even with AllowAssetConcession = true
+        {
+            var actor = new ActorKey(new ImportKey("test.actor", "healthy"));
+            var peer = new ActorKey(new ImportKey("test.actor", "peer"));
+            var cell = new CellKey("healthy-cell");
+            var office = new OfficeKey(actor, "office-healthy-cell");
+            var cap = new PlaceKey("cap-place");
+            var outpost = new PlaceKey("healthy-outpost");
+            CommodityKey comm = baseBands.Keys.First();
+
+            var healthyBrain = new StrategicSchemeBrain(militantProfile, new SchemeBrainConfig(
+                baseBands: baseBands,
+                allowAssetConcession: true,
+                eligibleConcessionRecipients: new[] { peer },
+                protectedPlaces: new HashSet<PlaceKey> { cap }));
+
+            var rCap = StrategicRecord.CreateOrigin(new RecordId(cap, new FictionalMinutes(1), 0), actor, cell, 1.0, KnowledgeSource.Witnessed(), new MarketReportRecord(comm, 10L, 90L, 110L, 0L));
+            var rOut = StrategicRecord.CreateOrigin(new RecordId(outpost, new FictionalMinutes(1), 0), actor, cell, 1.0, KnowledgeSource.Witnessed(), new MarketReportRecord(comm, 10L, 90L, 110L, 0L));
+            var rPeer = StrategicRecord.CreateOrigin(new RecordId(new PlaceKey("peer-p"), new FictionalMinutes(1), 0), peer, cell, 1.0, KnowledgeSource.Seen(actor), new MarketReportRecord(comm, 10L, 90L, 110L, 0L));
+
+            IReadOnlyList<StrategicOrderDraft> healthyDrafts = healthyBrain.Decide(new StrategicFactsView(
+                1, new FictionalMinutes(1), actor, office, cell, new[] { cap, outpost }, new[] { rCap, rOut, rPeer }, Array.Empty<CommitmentRecord>()));
+            Assert.DoesNotContain(healthyDrafts, d => d.Payload is TransferOwnershipOrder);
+        }
 
         RecordingSchemeBrain side0Spy = null;
         RecordingSchemeBrain side1Spy = null;
@@ -686,7 +858,31 @@ public sealed class StrategicSchemeBrainTests
         OfficeKey side1Office = AetheriaNjordrWorld.OfficeKeyFor(side1, contestedSharedCell);
         Assert.NotNull(side0GateBrain);
 
-        for (long t = 1; t <= 8L; t++)
+        // Drain stock on distressedCandidatePlace (preserving bay/ledger parity) so Phase 2/3 emits a genuine ShortageRecord
+        OrbitalEntity distressedEntity = world.GetStationEntity(distressedCandidatePlace);
+        foreach (EquippedCargoBay bay in distressedEntity.CargoBays)
+        {
+            foreach (ItemInstance item in bay.Cargo.Keys.ToList())
+            {
+                if (item is ICommodityStack)
+                {
+                    bay.Remove(item);
+                }
+            }
+        }
+        foreach (CommodityKey ck in baseBands.Keys)
+        {
+            long stockBal = world.Ledger.GetStock(distressedCandidatePlace, ck);
+            if (stockBal > 0L)
+            {
+                Assert.True(world.Ledger.TryCommit(new LedgerCommit("distress-clear", new LedgerOp[]
+                {
+                    new ConsumeStockOp(distressedCandidatePlace, ck, stockBal, StockSinkKind.Destruction, "distress-clear")
+                })).Succeeded);
+            }
+        }
+
+        for (long t = 1; t <= 12L; t++)
         {
             host.Step(RegionClock.Span, decisionMeter: null);
             Assert.Empty(world.LastTickRejections);
@@ -695,12 +891,13 @@ public sealed class StrategicSchemeBrainTests
         // ProtectedPlaces kept capital safe
         Assert.Equal(side0, world.GetStationOwner(capitalPlace));
 
-        // TransferOwnershipOrder emitted by StrategicSchemeBrain itself (distinct from tick-1 setup transfer)
-        var transferOrder = side0Spy.EmittedDrafts
+        // TransferOwnershipOrder emitted by StrategicSchemeBrain itself ONLY for the distressed non-capital station
+        var transferOrders = side0Spy.EmittedDrafts
             .Where(d => d.Office == side0Office && d.Draft.Payload is TransferOwnershipOrder)
             .Select(d => (TransferOwnershipOrder)d.Draft.Payload)
-            .FirstOrDefault();
-        Assert.NotNull(transferOrder);
+            .ToList();
+        TransferOwnershipOrder transferOrder = Assert.Single(transferOrders);
+        Assert.Equal(distressedCandidatePlace, transferOrder.Place);
         Assert.NotEqual(capitalPlace, transferOrder.Place);
         Assert.NotEqual(seedTransferPlace, transferOrder.Place);
         Assert.Equal(side1, transferOrder.NewOwner);
@@ -725,6 +922,7 @@ public sealed class StrategicSchemeBrainTests
 
         Assert.True(host.ReadMetrics(1)["transfers_applied"] >= 2.0);
         Assert.Equal(0.0, host.ReadMetrics(0)["orders_denied"]);
+        Assert.Equal(0.0, host.ReadMetrics(1)["orders_denied"]);
     }
 
     [Fact]
@@ -753,6 +951,11 @@ public sealed class StrategicSchemeBrainTests
                 digestsRun1.Add(host1.ComputeStateDigest());
                 digestsRun2.Add(host2.ComputeStateDigest());
             }
+
+            Assert.Equal(0.0, host1.ReadMetrics(0)["orders_denied"]);
+            Assert.Equal(0.0, host1.ReadMetrics(1)["orders_denied"]);
+            Assert.Equal(0.0, host2.ReadMetrics(0)["orders_denied"]);
+            Assert.Equal(0.0, host2.ReadMetrics(1)["orders_denied"]);
         }
 
         Assert.Equal(digestsRun1, digestsRun2);
@@ -853,9 +1056,17 @@ public sealed class StrategicSchemeBrainTests
         IReadOnlyDictionary<CommodityKey, PriceBand> baseBands =
             AetheriaStrategicHost.CreateCatalogQuartermasterConfig(Root).BaseBands;
 
-        // 1. Factory throw leaves host cleanly reset (no leaked _world or _gate)
+        // 1. Factory throw leaves host cleanly reset (no leaked _world, _gate, or scratch run dir) and cleanly re-initializable
+        var beforeDirs = new HashSet<string>(
+            Directory.GetDirectories(Path.GetTempPath(), "aetheria-strategic-host-*"),
+            StringComparer.OrdinalIgnoreCase);
         using (var leakHost = new AetheriaStrategicHost(Root, cfg))
         {
+            var newDirs = Directory.GetDirectories(Path.GetTempPath(), "aetheria-strategic-host-*")
+                .Where(d => !beforeDirs.Contains(d))
+                .ToList();
+            string hostScratch = Assert.Single(newDirs);
+
             Assert.Throws<InvalidOperationException>(() =>
                 leakHost.InitializeForFixture(fixture, (sideId, _, _, _) =>
                 {
@@ -864,6 +1075,12 @@ public sealed class StrategicSchemeBrainTests
                 }));
             Assert.Throws<InvalidOperationException>(() => leakHost.World);
             Assert.Throws<InvalidOperationException>(() => leakHost.Gate);
+            Assert.Empty(Directory.GetDirectories(hostScratch, "run-*"));
+
+            // Host can be cleanly re-initialized after factory failure
+            leakHost.InitializeForFixture(fixture, new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+            leakHost.Step(RegionClock.Span, null);
+            Assert.Empty(leakHost.World.LastTickRejections);
         }
 
         // 2. ExecutePostObligationOrder & ExecuteContractSettlementOrder negative guards
@@ -998,7 +1215,8 @@ public sealed class StrategicSchemeBrainTests
             deadStation.Hull.Durability = 0f;
             Assert.False(deadHost.World.IsStationLive(deadPlace));
             deadHost.Step(RegionClock.Span, null); // tick 2: rejects dead IssuingPlace
-            Assert.Contains(deadHost.World.LastTickRejections, r => r.OrderKind == OrderKind.PostObligation && r.PlaceKey == deadPlace);
+            var deadRejection = Assert.Single(deadHost.World.LastTickRejections, r => r.OrderKind == OrderKind.PostObligation && r.PlaceKey == deadPlace);
+            Assert.Equal(StationCommandRefusal.UnsupportedTarget, deadRejection.Refusal);
         }
 
         // 3. StrategicSchemeBrain caps settlement retries at MaxSettlementRetries when missing-escrow persists
@@ -1098,10 +1316,12 @@ public sealed class StrategicSchemeBrainTests
         // Zero float/double/Random/DateTime/Guid.NewGuid outside single ToBps/ToSignedBps conversion helpers
         var numericHygieneRegex = new Regex(@"\b(float|double|Random|DateTime|Guid\.NewGuid)\b");
         string[] brainMatches = numericHygieneRegex.Matches(brainText).Select(m => m.Value).ToArray();
-        Assert.Single(brainMatches); // single ToBps(double confidence) inside SchemeKnowledgeReader
+        Assert.Equal(2, brainMatches.Length); // ToBps(double confidence) and double.IsNaN inside SchemeKnowledgeReader
 
         string[] doctrineMatches = numericHygieneRegex.Matches(doctrineText).Select(m => m.Value).ToArray();
         Assert.Equal(4, doctrineMatches.Length); // ToBps(double), double.IsNaN, ToSignedBps(double), double.IsNaN
+        Assert.DoesNotContain("1.0 *", doctrineText, StringComparison.Ordinal);
+        Assert.DoesNotContain("sumAllg +=", doctrineText, StringComparison.Ordinal);
     }
 
     private static bool AllOfficesSettled(AetheriaNjordrWorld world, RecordingSchemeBrain spy, int sideId)
