@@ -74,6 +74,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
     private bool _actorDestroyedEmitted;
     private bool _isPaused;
     private bool _stateDirty = true;
+    private bool _windowRanTicks;
     private string _lastActionResult = "ready";
     private bool _disposed;
 
@@ -142,6 +143,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
         SubscribeHostEvents();
         _stateDirty = true;
+        _windowRanTicks = false;
         _lastActionResult = "ready";
     }
 
@@ -199,8 +201,11 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         if (!string.IsNullOrEmpty(outPath))
         {
             var file = Path.GetFileName(outPath);
-            if (!string.IsNullOrEmpty(file) && file.StartsWith("frame_", StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(file) && file.StartsWith("frame_", StringComparison.Ordinal) && _windowRanTicks)
+            {
+                _windowRanTicks = false;
                 _stateDirty = true;
+            }
         }
         return null;
     }
@@ -1256,6 +1261,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
             if (_host._player.Parent is OrbitalEntity)
             {
+                _host._windowRanTicks = true;
                 _host._zone.Update((float)_host._fixedDt);
                 _host._tickCount++;
                 _host._frozenTick = (uint)Math.Max(0L, _host._tickCount);
@@ -1273,6 +1279,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             }
 
             var fb = liveAdapter.Execute(in intent);
+            _host._windowRanTicks = true;
             _host._zone.Update((float)_host._fixedDt);
             _host._tickCount++;
             _host._frozenTick = (uint)Math.Max(0L, _host._tickCount);
