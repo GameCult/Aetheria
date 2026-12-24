@@ -20,6 +20,8 @@ using float2 = CultMath.float2;
 /// </summary>
 public static class ShowcaseCommand
 {
+    private const float OffStageMaxDistance = 1800f;
+
     public static int Run(string[] args, TextWriter output)
     {
         var root = AetherDb.FindRoot();
@@ -66,10 +68,10 @@ public static class ShowcaseCommand
                     foreach (var body in pack.Planets) probeCache.Remove(body.Key);
                     foreach (var orbit in pack.Orbits) probeCache.Remove(orbit.Key);
 
-                    if (suns < 1 || gasGiants < 1 || rocky < 2 || belts < 1) continue;
+                    if (suns != 1 || gasGiants < 1 || rocky < 2 || belts < 1) continue;
                     if (z.PopulatedRadius < 700f || z.PopulatedRadius > 2600f) continue;
 
-                    int score = suns * 20 + Math.Min(gasGiants, 3) * 25 + Math.Min(rocky, 6) * 10 + Math.Min(belts, 3) * 20;
+                    int score = Math.Min(gasGiants, 3) * 25 + Math.Min(rocky, 6) * 10 + Math.Min(belts, 3) * 20;
                     candidates.Add((seed, zi, gz.Name, score));
                 }
             }
@@ -103,6 +105,7 @@ public static class ShowcaseCommand
                 float chosenOrbitSpeed = 0f;
                 float verifiedMinDotVel = 0f;
                 float verifiedMinDotTan = 0f;
+                PruneStats chosenPrune = default;
                 int probeCount = 0;
 
                 float[] candidateAngles =
@@ -126,9 +129,18 @@ public static class ShowcaseCommand
                     var gz = galaxy.Zones[cand.zi];
                     var basePack = ZoneGenerator.GenerateZone(zoneItems, zoneSettings, planetSettings, galaxy, gz, ambient: true);
 
+                    var prePruneItems = new ItemManager(cand.seed * 0x9E3779B1u + 1u, cache, EntitySerializer.Copy(zoneLedger), gameplaySettings, _ => { });
+                    var prePruneZone = new Zone(prePruneItems, planetSettings, EntitySerializer.Copy(basePack), gz, galaxy);
+                    var pruneStats = PruneOffStageCluster(basePack, cache, prePruneZone, OffStageMaxDistance);
+
                     var inspectItems = new ItemManager(cand.seed * 0x9E3779B1u + 1u, cache, EntitySerializer.Copy(zoneLedger), gameplaySettings, _ => { });
                     var inspectZone = new Zone(inspectItems, planetSettings, EntitySerializer.Copy(basePack), gz, galaxy);
-                    if (inspectZone.Entities.OfType<OrbitalEntity>().Count() < 1 || inspectZone.Entities.OfType<Ship>().Count() < 1)
+                    if (inspectZone.Suns().Count != 1 ||
+                        inspectZone.PlanetInstances.Values.Count(p => p is GasGiant && !(p is Sun)) < 1 ||
+                        inspectZone.PlanetInstances.Values.Count(p => !(p is GasGiant)) < 2 ||
+                        inspectZone.AsteroidBelts.Count < 1 ||
+                        inspectZone.Entities.OfType<OrbitalEntity>().Count() < 1 ||
+                        inspectZone.Entities.OfType<Ship>().Count() < 1)
                     {
                         foreach (var body in basePack.Planets) cache.Remove(body.Key);
                         foreach (var orbit in basePack.Orbits) cache.Remove(orbit.Key);
@@ -196,6 +208,7 @@ public static class ShowcaseCommand
                             chosenOrbitSpeed = orbitSpeed;
                             verifiedMinDotVel = minDotVel;
                             verifiedMinDotTan = minDotTan;
+                            chosenPrune = pruneStats;
                             break;
                         }
                         if (zone != null) break;
@@ -255,6 +268,7 @@ public static class ShowcaseCommand
                 RunSave.Commit(cache, savedGame, new[] { savedZone }, ledger);
                 cache.FlushAsync().GetAwaiter().GetResult();
 
+                var (maxBodyDist, maxEntityDist) = MaxRemainingDistances(zone);
                 output.WriteLine(
                     $"Generated showcase.cc: seed={chosenSeed}, zone={targetZone.Name}, radius={zone.PopulatedRadius:F0}, " +
                     $"heroOrbit={orbitRadius:F0}, angle={chosenAngle:F2}, orbitSpeed={chosenOrbitSpeed:F2}, " +
@@ -262,7 +276,8 @@ public static class ShowcaseCommand
                     $"suns={zone.Suns().Count}, gasGiants={zone.PlanetInstances.Values.Count(p => p is GasGiant && !(p is Sun))}, " +
                     $"planets={zone.PlanetInstances.Values.Count(p => !(p is GasGiant))}, belts={zone.AsteroidBelts.Count}, " +
                     $"stations={zone.Entities.OfType<OrbitalEntity>().Count()}, ships={zone.Entities.OfType<Ship>().Count()}, " +
-                    $"heroIdx={savedGame.CurrentZoneEntity}");
+                    $"pruned=(orbits={chosenPrune.OrbitsRemoved},bodies={chosenPrune.BodiesRemoved},stations={chosenPrune.OrbitalEntitiesRemoved},ships={chosenPrune.ShipsRemoved}), " +
+                    $"maxDist=(body={maxBodyDist:F1},entity={maxEntityDist:F1}), heroIdx={savedGame.CurrentZoneEntity}");
             }
 
             if (File.Exists(showcasePath)) File.Delete(showcasePath);
@@ -373,5 +388,162 @@ public static class ShowcaseCommand
         }
 
         return ranked.OrderByDescending(x => x.score).Select(x => x.r).ToList();
+    }
+
+    private readonly struct PruneStats
+    {
+        public PruneStats(int orbitsRemoved, int bodiesRemoved, int orbitalEntitiesRemoved, int shipsRemoved)
+        {
+            OrbitsRemoved = orbitsRemoved;
+            BodiesRemoved = bodiesRemoved;
+            OrbitalEntitiesRemoved = orbitalEntitiesRemoved;
+            ShipsRemoved = shipsRemoved;
+        }
+
+        public int OrbitsRemoved { get; }
+        public int BodiesRemoved { get; }
+        public int OrbitalEntitiesRemoved { get; }
+        public int ShipsRemoved { get; }
+    }
+
+    private static PruneStats PruneOffStageCluster(ZonePack basePack, CultCache cache, Zone inspectZone, float maxDistance)
+    {
+        var primarySun = inspectZone.Suns().OrderByDescending(s => s.BodyData.Mass).FirstOrDefault();
+        if (primarySun == null)
+            return default;
+
+        var primaryOrbitKey = primarySun.BodyData.Orbit.Key;
+        var primarySunPos = inspectZone.GetOrbitPosition(primaryOrbitKey);
+        var secondarySunOrbits = new HashSet<CultRecordKey>(
+            inspectZone.Suns()
+                .Where(s => s != primarySun)
+                .Select(s => s.BodyData.Orbit.Key));
+
+        var childrenByParent = new Dictionary<CultRecordKey, List<CultRecordKey>>();
+        foreach (var orbitRef in basePack.Orbits)
+        {
+            if (!inspectZone.Orbits.TryGetValue(orbitRef.Key, out var orbit)) continue;
+            var parentKey = orbit.Data.Parent.Key;
+            if (!parentKey.IsSet()) continue;
+            if (!childrenByParent.TryGetValue(parentKey, out var list))
+                childrenByParent[parentKey] = list = new List<CultRecordKey>();
+            list.Add(orbitRef.Key);
+        }
+
+        var keptOrbits = new HashSet<CultRecordKey> { primaryOrbitKey };
+        var queue = new Queue<CultRecordKey>();
+        queue.Enqueue(primaryOrbitKey);
+        while (queue.Count > 0)
+        {
+            var parent = queue.Dequeue();
+            if (!childrenByParent.TryGetValue(parent, out var children)) continue;
+            foreach (var childKey in children)
+            {
+                if (secondarySunOrbits.Contains(childKey)) continue;
+                if (length(inspectZone.GetOrbitPosition(childKey) - primarySunPos) > maxDistance) continue;
+                if (keptOrbits.Add(childKey))
+                    queue.Enqueue(childKey);
+            }
+        }
+
+        int orbitsRemoved = 0;
+        for (int i = basePack.Orbits.Count - 1; i >= 0; i--)
+        {
+            var key = basePack.Orbits[i].Key;
+            if (keptOrbits.Contains(key)) continue;
+            basePack.Orbits.RemoveAt(i);
+            cache.Remove(key);
+            orbitsRemoved++;
+        }
+
+        var keptBodies = new HashSet<CultRecordKey>();
+        int bodiesRemoved = 0;
+        for (int i = basePack.Planets.Count - 1; i >= 0; i--)
+        {
+            var bodyRef = basePack.Planets[i];
+            if (inspectZone.Planets.TryGetValue(bodyRef.Key, out var bodyData) && keptOrbits.Contains(bodyData.Orbit.Key))
+            {
+                keptBodies.Add(bodyRef.Key);
+                continue;
+            }
+            basePack.Planets.RemoveAt(i);
+            cache.Remove(bodyRef.Key);
+            bodiesRemoved++;
+        }
+        if (basePack.ChunkWear != null)
+            basePack.ChunkWear.RemoveAll(wear => !keptBodies.Contains(wear.Field));
+
+        int orbitalEntitiesRemoved = 0;
+        int shipsRemoved = 0;
+        for (int i = basePack.Entities.Count - 1; i >= 0; i--)
+        {
+            var entityPack = basePack.Entities[i];
+            if (entityPack is OrbitalEntityPack orbitalPack)
+            {
+                if (!keptOrbits.Contains(orbitalPack.Orbit.Key))
+                {
+                    basePack.Entities.RemoveAt(i);
+                    orbitalEntitiesRemoved++;
+                }
+                continue;
+            }
+
+            if (entityPack is ShipPack shipPack)
+            {
+                var inspectShip = i < inspectZone.Entities.Count ? inspectZone.Entities[i] as Ship : null;
+                var pos = inspectShip != null ? inspectShip.Position : shipPack.Position;
+                if (length(pos.xz - primarySunPos) > maxDistance)
+                {
+                    basePack.Entities.RemoveAt(i);
+                    shipsRemoved++;
+                }
+                else if (inspectShip != null && lengthsq(shipPack.Position) < 1f)
+                {
+                    // Bake inspectZone's deterministic scatter position so pruning earlier entities
+                    // does not shift ordinal and re-scatter this ship beyond maxDistance.
+                    shipPack.Position = inspectShip.Position;
+                }
+                continue;
+            }
+
+            basePack.Entities.RemoveAt(i);
+        }
+
+        foreach (var order in cache.GetAll<HaulOrderData>().ToArray())
+        {
+            if (!keptOrbits.Contains(order.From.Key) || !keptOrbits.Contains(order.To.Key))
+            {
+                var orderKey = cache.RefOf(order).Key;
+                foreach (var entityPack in basePack.Entities)
+                    if (entityPack.Haul.Key.Equals(orderKey))
+                        entityPack.Haul = default;
+                cache.Remove(orderKey);
+            }
+        }
+
+        return new PruneStats(orbitsRemoved, bodiesRemoved, orbitalEntitiesRemoved, shipsRemoved);
+    }
+
+    private static (float maxBodyDist, float maxEntityDist) MaxRemainingDistances(Zone zone)
+    {
+        var primarySun = zone.Suns().FirstOrDefault();
+        if (primarySun == null) return (0f, 0f);
+        var sunPos = zone.GetOrbitPosition(primarySun.BodyData.Orbit.Key);
+
+        float maxBodyDist = 0f;
+        foreach (var body in zone.PlanetInstances.Values)
+            maxBodyDist = max(maxBodyDist, length(zone.GetOrbitPosition(body.BodyData.Orbit.Key) - sunPos));
+        foreach (var beltKey in zone.AsteroidBelts.Keys)
+            maxBodyDist = max(maxBodyDist, length(zone.GetOrbitPosition(zone.Planets[beltKey].Orbit.Key) - sunPos));
+
+        float maxEntityDist = 0f;
+        foreach (var entity in zone.Entities)
+        {
+            float d = entity is OrbitalEntity orbital
+                ? length(zone.GetOrbitPosition(orbital.OrbitData) - sunPos)
+                : length(entity.Position.xz - sunPos);
+            maxEntityDist = max(maxEntityDist, d);
+        }
+        return (maxBodyDist, maxEntityDist);
     }
 }

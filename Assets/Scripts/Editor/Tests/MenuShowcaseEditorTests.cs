@@ -158,10 +158,10 @@ public class MenuShowcaseEditorTests
         Assert.AreEqual(0, showcase.StrategicCamera.GetCommandBuffers(CameraEvent.BeforeForwardOpaque).Length,
             "StrategicCamera CommandBuffer must detach when leaving ProfitsRising");
 
-        // Terminus camera clearance and sun/ship framing across a full 360-degree orbit on Open Courtyard.
+        // Terminus camera clearance and sun/ship framing across a full 360-degree orbit on the showcase zone.
         var mainCam = showcase.MainCamera;
         var primarySun = zoneRef.PlanetInstances.Values.OfType<Sun>().FirstOrDefault();
-        Assert.IsNotNull(primarySun, "Open Courtyard showcase must have a primary sun");
+        Assert.IsNotNull(primarySun, "Showcase zone must have a primary sun");
         float prevSimScale = showcase.SimTimeScale;
         mainCam.aspect = 16f / 9f;
         showcase.SimTimeScale = 6f;
@@ -178,7 +178,7 @@ public class MenuShowcaseEditorTests
             var sunObj = showcase.ZoneRenderer.Planets.Values.OfType<SunObject>().FirstOrDefault();
             var sunRenderer = sunObj != null && sunObj.Body != null ? sunObj.Body.GetComponent<Renderer>() : null;
             float sunWorldRadius = sunRenderer != null ? Mathf.Max(sunRenderer.bounds.extents.x, sunRenderer.bounds.extents.y, sunRenderer.bounds.extents.z) : primarySun.BodyRadius;
-            for (int step = 0; step < 1000; step++)
+            for (int step = 0; step < 2000; step++)
             {
                 showcase.StepShowcase(0.1f);
                 float lead = ActionGameManager.Clock.Lead;
@@ -215,7 +215,7 @@ public class MenuShowcaseEditorTests
 
                 Assert.Greater(sunVp.z, 0f, "Primary sun must remain in front of Terminus camera");
                 Assert.That(sunVp.x, Is.InRange(0.22f, 0.34f), $"Sun X framing drifted at step {step}: {sunVp}");
-                Assert.That(sunVp.y, Is.InRange(0.30f, 0.88f), $"Sun Y framing drifted at step {step}: {sunVp}");
+                Assert.That(sunVp.y, Is.InRange(0.28f, 0.88f), $"Sun Y framing drifted at step {step}: {sunVp}");
                 Assert.Greater(sunLeftVp.x, 0f, $"Sun disc left edge clipped at step {step}: {sunLeftVp}");
                 Assert.Less(sunRightVp.x, 1f, $"Sun disc right edge clipped at step {step}: {sunRightVp}");
                 Assert.Greater(sunBotVp.y, 0f, $"Sun disc bottom edge clipped at step {step}: {sunBotVp}");
@@ -302,22 +302,52 @@ public class MenuShowcaseEditorTests
             float heroHeight = showcase.ShowcaseZone.GetHeight(showcase.HeroShip.Position.xz);
             Assert.Less(heroHeight, -250f, $"Showcase funnel depth at hero ship should match Zone.GetHeight (got {heroHeight:F1})");
 
-            int belts = showcase.ShowcaseZone.AsteroidBelts.Count;
+            var zone = showcase.ShowcaseZone;
+            int belts = zone.AsteroidBelts.Count;
             int suns = 0, gasGiants = 0, rocky = 0;
-            foreach (var p in showcase.ShowcaseZone.PlanetInstances.Values)
+            foreach (var p in zone.PlanetInstances.Values)
             {
                 if (p is Sun) suns++;
                 else if (p is GasGiant) gasGiants++;
                 else rocky++;
             }
-            int ships = 0;
-            foreach (var e in showcase.ShowcaseZone.Entities)
-                if (e is Ship) ships++;
-            Assert.Greater(suns, 0, "Showcase needs a sun");
+            int stations = 0, ships = 0;
+            foreach (var e in zone.Entities)
+            {
+                if (e is OrbitalEntity) stations++;
+                else if (e is Ship) ships++;
+            }
+            Assert.AreEqual(1, suns, "Showcase must have exactly one sun");
             Assert.Greater(gasGiants, 0, "Showcase needs a gas giant");
             Assert.Greater(rocky, 0, "Showcase needs rocky planets");
             Assert.Greater(belts, 0, "Showcase needs an asteroid belt");
+            Assert.Greater(stations, 0, "Showcase needs a station");
             Assert.GreaterOrEqual(ships, 2, "Showcase needs multiple ships");
+
+            const float maxShowcaseClusterDist = 1800f;
+            var primarySun = zone.PlanetInstances.Values.OfType<Sun>().First();
+            var primarySunPos = zone.GetOrbitPosition(primarySun.BodyData.Orbit.Key);
+            foreach (var p in zone.PlanetInstances.Values)
+            {
+                float dist = length(zone.GetOrbitPosition(p.BodyData.Orbit.Key) - primarySunPos);
+                Assert.LessOrEqual(dist, maxShowcaseClusterDist,
+                    $"Showcase planet '{p.BodyData.Name}' at {dist:F1}u exceeds {maxShowcaseClusterDist:F0}u off-stage prune cutoff");
+            }
+            foreach (var beltKey in zone.AsteroidBelts.Keys)
+            {
+                var beltData = zone.Planets[beltKey];
+                float dist = length(zone.GetOrbitPosition(beltData.Orbit.Key) - primarySunPos);
+                Assert.LessOrEqual(dist, maxShowcaseClusterDist,
+                    $"Showcase asteroid belt '{beltData.Name}' at {dist:F1}u exceeds {maxShowcaseClusterDist:F0}u off-stage prune cutoff");
+            }
+            foreach (var e in zone.Entities)
+            {
+                float dist = e is OrbitalEntity orbital
+                    ? length(zone.GetOrbitPosition(orbital.OrbitData) - primarySunPos)
+                    : length(e.Position.xz - primarySunPos);
+                Assert.LessOrEqual(dist, maxShowcaseClusterDist,
+                    $"Showcase entity {e.GetType().Name} '{e.Name}' at {dist:F1}u exceeds {maxShowcaseClusterDist:F0}u off-stage prune cutoff");
+            }
 
             // Layer-0 particles stay absent during strategic pass.
             int activeLayer0Particles = 0;
