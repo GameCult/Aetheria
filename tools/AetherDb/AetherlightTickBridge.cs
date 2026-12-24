@@ -932,6 +932,15 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         }
     }
 
+    public Al.AetherlightObserverView Observer
+    {
+        get
+        {
+            EnsureNotDisposed();
+            return _system.Observer;
+        }
+    }
+
     public IReadOnlyList<AdmittedOrderProof> AdmittedProofs => _admittedProofs;
 
     private AetherlightTickBridge(Al.AetherlightSystemBridge system, long logicalTick, Nj.FictionalMinutes now)
