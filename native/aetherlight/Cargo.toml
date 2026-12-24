@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 # Its own workspace: the crate builds on its own, outside any parent manifest.
 [workspace]
 

@@ -175,11 +175,6 @@ impl GrammarBinding {
         }
     }
 
-    /// Every verb, in kind order.
-    pub(crate) fn verbs(&self) -> impl Iterator<Item = (&str, &GrammarVerb)> {
-        self.verbs.iter().map(|(kind, verb)| (kind.as_str(), verb))
-    }
-
     pub(crate) fn verb(&self, kind: &str) -> Option<&GrammarVerb> {
         self.verbs.get(kind)
     }

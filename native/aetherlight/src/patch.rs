@@ -2263,6 +2263,7 @@ pub(super) const KERNEL_SPEAK_HANDLE: &str = "ghostlight.affordance.speak";
 /// The grant every genesis subject carries: a draft reference to the
 /// kernel-built entry, resolved by the ordinary handle index. World ingress and
 /// every fixture name this rather than repeating the handle literal.
+#[cfg(test)]
 pub(super) fn kernel_speak_grant() -> BTreeSet<Ref<AffordanceId>> {
     BTreeSet::from([Ref::Draft(DraftHandle::new(KERNEL_SPEAK_HANDLE))])
 }

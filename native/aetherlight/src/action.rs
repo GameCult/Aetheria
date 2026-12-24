@@ -311,6 +311,16 @@ fn bind_roles(
     invocation: &DecisionInvocation,
     rejections: &mut Vec<ActionMismatch>,
 ) -> BTreeMap<Role, Target> {
+    bind_roles_slice(state, actor, entry, &invocation.bindings, rejections)
+}
+
+fn bind_roles_slice(
+    state: &WorldState,
+    actor: SubjectId,
+    entry: &Affordance,
+    raw_bindings: &[super::RoleBinding],
+    rejections: &mut Vec<ActionMismatch>,
+) -> BTreeMap<Role, Target> {
     let declared: BTreeMap<&Role, RefKind> = entry
         .roles
         .iter()
@@ -318,7 +328,7 @@ fn bind_roles(
         .collect();
     let mut bound: BTreeMap<Role, Target> = BTreeMap::new();
     let mut seen: BTreeSet<&Role> = BTreeSet::new();
-    for binding in &invocation.bindings {
+    for binding in raw_bindings {
         if binding.role.0 == patch::ACTOR_ROLE {
             rejections.push(ActionMismatch::ActorRoleBound);
             continue;
@@ -462,6 +472,29 @@ fn bind_precondition(
             kind: *kind,
         },
     })
+}
+
+pub(super) fn check_affordance_gates(
+    state: &WorldState,
+    actor: SubjectId,
+    granted: &GrantedAffordance<'_>,
+    raw_bindings: &[super::RoleBinding],
+) -> Vec<ActionMismatch> {
+    let mut rejections = Vec::new();
+    let bindings = bind_roles_slice(state, actor, granted.entry, raw_bindings, &mut rejections);
+    if !rejections.is_empty() {
+        rejections.sort();
+        return rejections;
+    }
+    let bound: Vec<BoundPrecondition> = granted
+        .entry
+        .preconditions
+        .iter()
+        .filter_map(|precondition| bind_precondition(precondition, &bindings))
+        .collect();
+    let mut failures = preconditions_hold(state, actor, &bound);
+    failures.sort();
+    failures
 }
 
 /// The one precondition reader, over referents that are already canonical.

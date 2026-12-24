@@ -8,10 +8,12 @@
 //! model controllers and no ports. A decision arrives as an invocation the caller
 //! built, a player or a brain; nothing in this crate composes one.
 //!
-//! The crate has no entry point yet: the ABI that creates, opens and drives a
-//! world arrives in AL4. Until then the kernel itself is sealed: there is no
-//! mutable state, no canonical ID allocator, no reducer entry, no journal writer,
-//! and no authenticated-caller constructor on the public surface, under every
+//! The crate exposes an in-process C ABI (`aetherlight.abi.v1`) via `cdylib`
+//! and `rlib` with 8 `extern "C"` exports (`al_abi_version`, `al_create`,
+//! `al_open`, `al_free_world`, `al_free_buffer`, `al_submit`, `al_export`,
+//! `al_query`). The kernel itself remains sealed: there is no mutable state,
+//! no canonical ID allocator, no reducer entry, no journal writer, and no
+//! authenticated-caller constructor on the public Rust surface, under every
 //! configuration. This crate declares no cargo features, so no build can lift
 //! the seal.
 //!
@@ -52,10 +54,7 @@
 //! use aetherlight::DecisionEvent;
 //! ```
 
-// The kernel has no entry point until AL4 adds the ABI, so most of it is unreachable
-// from the public surface. AL4 removes this attribute.
-#![allow(dead_code)]
-
+mod abi;
 mod action;
 mod clock;
 mod digest;
@@ -68,6 +67,11 @@ mod import_key_tests;
 mod journal;
 mod patch;
 mod views;
+
+pub use abi::{
+    AlBuffer, AlStatus, AlWorld, al_abi_version, al_create, al_export, al_free_buffer,
+    al_free_world, al_open, al_query, al_submit,
+};
 
 pub(crate) use action::ActionMismatch;
 pub(crate) use clock::Motion;
@@ -159,10 +163,6 @@ opaque_uuid!(AffordanceId, pub);
 opaque_uuid!(EventId);
 
 impl CommandId {
-    fn key(self) -> String {
-        self.0.to_string()
-    }
-
     /// A named random id for tests that need a command id and no command.
     #[cfg(test)]
     fn issue() -> Self {
@@ -171,11 +171,6 @@ impl CommandId {
 }
 
 impl WorldId {
-    /// Canonical text, for the key derivations that hash a world identity.
-    pub(crate) fn text(self) -> String {
-        self.0.to_string()
-    }
-
     /// A named zero for tests that need a world identity and no world.
     #[cfg(test)]
     pub(crate) fn nil_for_test() -> Self {
@@ -342,78 +337,6 @@ pub struct ProposedEffect {
     pub(crate) magnitude: Magnitude,
 }
 
-pub(crate) mod opt_bin_bytes {
-    use serde::de::{Error as _, Visitor};
-    use serde::{Deserializer, Serializer};
-    use std::fmt;
-
-    pub(crate) fn serialize<S: Serializer>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(bytes) => serializer.serialize_bytes(bytes),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    struct BinVisitor;
-
-    impl<'de> Visitor<'de> for BinVisitor {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("MessagePack bin bytes")
-        }
-
-        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-            Ok(v.to_vec())
-        }
-
-        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-            Ok(v)
-        }
-    }
-
-    struct OptBinVisitor;
-
-    impl<'de> Visitor<'de> for OptBinVisitor {
-        type Value = Option<Vec<u8>>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("optional MessagePack bin bytes")
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_byte_buf(BinVisitor).map(Some)
-        }
-
-        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-            Ok(Some(v.to_vec()))
-        }
-
-        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        deserializer.deserialize_option(OptBinVisitor).map_err(|err| {
-            D::Error::custom(err)
-        })
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionInvocation {
@@ -429,7 +352,7 @@ pub struct DecisionInvocation {
     /// it is doing. Its audience is the actor's place, never the entry's.
     pub display: Option<Statement>,
     /// Optional binary order payload when the affordance sets `carries_order`.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bin_bytes")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "abi::opt_bin_bytes")]
     pub order_payload: Option<Vec<u8>>,
 }
 
@@ -975,6 +898,7 @@ pub(crate) enum FactStandingView {
     /// fact from an ordinarily canonical one); produced only for the
     /// omniscient `WorldSnapshot::facts` row the play table's own `table_view`
     /// reads.
+    #[cfg(test)]
     Ruled,
 }
 
@@ -1282,6 +1206,7 @@ impl WorldKernel {
         self.journal.export()
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Result<WorldSnapshot, KernelError> {
         snapshot(&self.state, &self.journal)
     }
@@ -3677,6 +3602,7 @@ pub(crate) fn subject_snapshot(
     subject_snapshot_with_history(state, subject_id, subject, &minted_at, last_acted_at).map(Some)
 }
 
+#[cfg(test)]
 fn snapshot(
     state: &WorldState,
     journal: &journal::WorldJournal,
