@@ -553,7 +553,8 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             }
         }
         Assert.True(scanDone, "Expected Hamr scan of neutral hauler to complete.");
-        Assert.Equal(revBeforeScan + 1UL, narrativeHost.HeadRevision);
+        // Bound clean recon emits both the Claimed scan observation (+1) and Discretion reputation (+1, Cut S5).
+        Assert.Equal(revBeforeScan + 2UL, narrativeHost.HeadRevision);
 
         ObserverSnapshot einheriSnap = narrativeHost.Observer.GetKnowledge(einheriId);
         Assert.Contains(einheriSnap.Knowledge, k =>
