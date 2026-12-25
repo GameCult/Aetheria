@@ -550,20 +550,7 @@ namespace Aetheria.Aetherlight.Weaver
         {
             PatternId pattern = StarterPatternIds.DiscretionOrCapabilityStreak;
 
-            // General fallback across all 4 surfaces.
-            list.Add(new StoryletDefinition(
-                new StoryletId("rep_board_default"),
-                1u,
-                pattern,
-                DeliverySurface.ContractBoard,
-                FactionVoiceTag.Default,
-                SiftRole.Subject,
-                ReputationBaseRoles,
-                "Proven {aspect}: {subject}",
-                "{subject} built a streak in {aspect} (anchored by {evidence_fact_1}).",
-                cooldownMinutes: 120UL,
-                repeatability: StoryletRepeatability.OncePerThread));
-
+            // General fallback across radio, dock, and hail surfaces.
             list.Add(new StoryletDefinition(
                 new StoryletId("rep_radio_default"),
                 1u,

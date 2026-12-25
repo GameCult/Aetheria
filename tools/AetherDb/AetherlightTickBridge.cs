@@ -6,6 +6,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Al = Aetheria.Aetherlight;
+using Als = Aetheria.Aetherlight.Sifter;
+using Alw = Aetheria.Aetherlight.Weaver;
 using Nj = GameCult.Njordr;
 
 public sealed class AetherlightDecodedOrder
@@ -760,14 +762,16 @@ public static class AetherlightOrderCodec
 
 public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
 {
+    public const uint MaxStrategicSqueezePressure = 4u;
     private const int MaxFactsBatchSize = 64;
+    private const int MaxFactsBatchOps = 128;
+    private const int MaxFactsBatchEvidence = 64;
     private const string RecordFactSchema = "aetheria.record";
     private const string OfficeInstitutionSchema = "aetheria.office_institution";
     private const string OfficeIncumbentSchema = "aetheria.office_incumbent";
     private const string InstallationSchema = "aetheria.installation";
     private const string FactionActorSchema = "aetheria.faction";
     private const string NpcActorSchema = "aetheria.npc";
-    private const string ObligationStatementPrefix = "obligation:";
 
     private static readonly Al.Role PlaceRole = new Al.Role("place");
     private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -889,6 +893,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     }
 
     private Al.AetherlightSystemBridge _system;
+    private Al.AetherlightRunHost _attachedHost;
     private long _logicalTick;
     private Nj.FictionalMinutes _now;
     private bool _inAdmit;
@@ -928,7 +933,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         get
         {
             EnsureNotDisposed();
-            return _system.Observer.GetHead();
+            return Observer.GetHead();
         }
     }
 
@@ -937,7 +942,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         get
         {
             EnsureNotDisposed();
-            return _system.Observer;
+            return _attachedHost != null ? _attachedHost.Observer : _system.Observer;
         }
     }
 
@@ -946,8 +951,165 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     private AetherlightTickBridge(Al.AetherlightSystemBridge system, long logicalTick, Nj.FictionalMinutes now)
     {
         _system = system ?? throw new ArgumentNullException(nameof(system));
+        _attachedHost = null;
         _logicalTick = logicalTick;
         _now = now;
+    }
+
+    private AetherlightTickBridge(Al.AetherlightRunHost attachedHost, long logicalTick, Nj.FictionalMinutes now)
+    {
+        _system = null;
+        _attachedHost = attachedHost ?? throw new ArgumentNullException(nameof(attachedHost));
+        _logicalTick = logicalTick;
+        _now = now;
+    }
+
+    public static IReadOnlyList<Al.GenesisDeclaration> CreateOrderAffordanceDeclarations()
+    {
+        var decls = new Al.GenesisDeclaration[WiredOrderSpecs.Length];
+        for (int i = 0; i < WiredOrderSpecs.Length; i++)
+        {
+            string civicName = WiredOrderSpecs[i].CivicName;
+            decls[i] = Al.GenesisDeclaration.Affordance(
+                handle: new Al.DraftHandle(civicName),
+                kind: new Al.AffordanceKindName(civicName),
+                roles: new[] { new Al.RoleSpec(PlaceRole, Al.RefKindSpec.Entity(Al.EntityKind.Place)) },
+                preconditions: new[] { Al.Precondition.Authorized(PlaceRole, new Al.AuthorityKindName(civicName)) },
+                effectSlots: null,
+                outcomeBands: new[] { new Al.OutcomeBand(1) },
+                carriesSpeech: false,
+                carriesOrder: true);
+        }
+
+        return decls;
+    }
+
+    public static AetherlightTickBridge AttachToRunHost(
+        Al.AetherlightRunHost runHost,
+        AetheriaNjordrWorld world,
+        Func<Faction, Alw.FactionVoiceTag> voiceForFaction = null)
+    {
+        if (runHost == null) throw new ArgumentNullException(nameof(runHost));
+        if (world == null) throw new ArgumentNullException(nameof(world));
+        if (runHost.IsClockExternallyOwned)
+        {
+            throw new InvalidOperationException("RunHost already has an attached external strategic clock.");
+        }
+
+        Al.HeadSnapshot head = runHost.Observer.GetHead();
+        if (head.Now.Value != 0UL)
+        {
+            throw new InvalidOperationException(
+                $"AttachToRunHost requires RunHost clock at 0m, got {head.Now.Value}m.");
+        }
+
+        var bridge = new AetherlightTickBridge(runHost, logicalTick: 0L, Nj.FictionalMinutes.Zero);
+        bool boundClock = false;
+        try
+        {
+            // Resolve all 8 wired order affordances from RunHost journal.
+            ulong fromRev = 0UL;
+            bool hasMore = true;
+            while (hasMore)
+            {
+                Al.DeltaBatch batch = runHost.PullDeltas(fromRev, 256u);
+                for (int c = 0; c < batch.Commits.Count; c++)
+                {
+                    Al.ResolvedPatch patch = null;
+                    if (batch.Commits[c].Effect is Al.CommitEffect.WorldCreatedEffect created)
+                    {
+                        patch = created.Resolved;
+                    }
+                    else if (batch.Commits[c].Effect is Al.CommitEffect.PatchAdmittedEffect admitted)
+                    {
+                        patch = admitted.Resolved;
+                    }
+
+                    if (patch == null) continue;
+                    for (int a = 0; a < patch.Affordances.Count; a++)
+                    {
+                        Al.ResolvedAffordance aff = patch.Affordances[a];
+                        for (int k = 0; k < WiredOrderSpecs.Length; k++)
+                        {
+                            if (string.Equals(aff.Kind.Value, WiredOrderSpecs[k].CivicName, StringComparison.Ordinal))
+                            {
+                                bridge._affordancesByKind[WiredOrderSpecs[k].Kind] = aff.AffordanceId;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                fromRev = batch.NextRevision;
+                hasMore = batch.HasMore;
+            }
+
+            for (int k = 0; k < WiredOrderSpecs.Length; k++)
+            {
+                if (!bridge._affordancesByKind.ContainsKey(WiredOrderSpecs[k].Kind))
+                {
+                    throw new InvalidOperationException(
+                        $"RunHost is missing order affordance '{WiredOrderSpecs[k].CivicName}'. Pass AetherlightTickBridge.CreateOrderAffordanceDeclarations() to CreateForRun.");
+                }
+            }
+
+            // Map and validate actors against world factions in RunHost.
+            IReadOnlyList<Nj.ActorKey> actors = world.GetAllActors();
+            for (int i = 0; i < actors.Count; i++)
+            {
+                Nj.ActorKey actor = actors[i];
+                Faction faction = world.GetActorFaction(actor);
+                Al.SubjectId subjId = runHost.LookupFaction(world.Cache, faction);
+                bridge._actorSubjects[actor] = subjId;
+                if (voiceForFaction != null)
+                {
+                    string factionKey = world.Cache.RefOf(faction).Key.Value;
+                    runHost.SetDefaultVoice(new Al.ImportKey(FactionActorSchema, factionKey), voiceForFaction(faction));
+                }
+            }
+
+            // Map and validate zone container places.
+            IReadOnlyList<Nj.CellKey> allCells = world.AllCells;
+            for (int c = 0; c < allCells.Count; c++)
+            {
+                Nj.CellKey cell = allCells[c];
+                int zoneIndex = world.GetCellZoneIndex(cell);
+                Al.EntityId zonePlace = runHost.LookupZonePlace(zoneIndex);
+                bridge._cellPlaces[cell] = zonePlace;
+                bridge._entityToCell[zonePlace] = cell;
+                bridge._cellIncumbentCounts[zonePlace] = 0;
+            }
+
+            // Map and validate station places.
+            IReadOnlyList<Nj.PlaceKey> allPlaces = world.GetAllPlaces();
+            for (int p = 0; p < allPlaces.Count; p++)
+            {
+                Nj.PlaceKey place = allPlaces[p];
+                Nj.CellKey cell = world.GetPlaceCell(place);
+                string orbitKey = world.GetStationOrbitKey(place);
+                Al.EntityId stationPlace = runHost.LookupStationPlace(orbitKey);
+                bridge._placeEntities[place] = stationPlace;
+                bridge._entityToPlace[stationPlace] = place;
+                bridge._placeCells[place] = cell;
+            }
+
+            runHost.BindExternalClock();
+            boundClock = true;
+
+            bridge.RegisterOfficesAndGrants(world, voiceForFaction);
+            world.AttachCommitmentEscrowLookup(bridge.TryGetCommitmentEscrow);
+            return bridge;
+        }
+        catch
+        {
+            if (boundClock)
+            {
+                runHost.ReleaseExternalClock();
+            }
+            bridge._attachedHost = null;
+            bridge.Dispose();
+            throw;
+        }
     }
 
     public static AetherlightTickBridge Create(
@@ -987,7 +1149,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             Al.ImportKey ik = ActorImportKey(actor);
             genesisDecls.Add(Al.GenesisDeclaration.Subject(
                 handle: new Al.DraftHandle($"faction_{i}"),
-                label: $"Faction {actor}",
+                label: world.GetActorDisplayName(actor),
                 kind: Al.SubjectKind.Institution,
                 importKey: ik));
         }
@@ -1027,18 +1189,12 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                 {
                     bridge.SubmitCommand(Al.NarrativeCommand.RegisterSubject(
                         new Al.DraftHandle($"faction_{i}"),
-                        $"Faction {actor}",
+                        world.GetActorDisplayName(actor),
                         Al.SubjectKind.Institution,
                         importKey: ik));
                     var found = (Al.ImportKeyTarget.SubjectTarget)system.LookupImportKey(ik).Found;
                     bridge._actorSubjects[actor] = found.Id;
                 }
-            }
-
-            Al.AffordanceId[] wiredAffordanceIds = new Al.AffordanceId[WiredOrderSpecs.Length];
-            for (int i = 0; i < WiredOrderSpecs.Length; i++)
-            {
-                wiredAffordanceIds[i] = bridge._affordancesByKind[WiredOrderSpecs[i].Kind];
             }
 
             // Register all zone container places
@@ -1077,81 +1233,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                 bridge._placeCells[place] = cell;
             }
 
-            // Per (side, contestedCell): separate office Institution + OpenOffice BEFORE InstallIncumbent + Person incumbent
-            IReadOnlyList<Nj.CellKey> contestedCells = world.ContestedCells;
-            for (int s = 0; s < world.SideCount; s++)
-            {
-                Nj.ActorKey sideActor = world.GetSideActor(s);
-                for (int c = 0; c < contestedCells.Count; c++)
-                {
-                    Nj.CellKey cell = contestedCells[c];
-                    Al.EntityId cellPlaceId = bridge._cellPlaces[cell];
-                    Nj.OfficeKey officeKey = AetheriaNjordrWorld.OfficeKeyFor(sideActor, cell);
-                    string officeIkRecord = EncodeOfficeImportRecord(officeKey);
-                    string civicOfficeName = NormalizeCivicOfficeName(officeKey.OfficeName);
-
-                    var officeInstIk = new Al.ImportKey(OfficeInstitutionSchema, officeIkRecord);
-                    bridge.SubmitCommand(Al.NarrativeCommand.RegisterSubject(
-                        new Al.DraftHandle($"office_inst_s{s}_c{c}"),
-                        $"Office Inst {officeKey}",
-                        Al.SubjectKind.Institution,
-                        importKey: officeInstIk));
-                    Al.SubjectId officeInstId = ((Al.ImportKeyTarget.SubjectTarget)system.LookupImportKey(officeInstIk).Found).Id;
-
-                    bridge.SubmitCommand(Al.NarrativeCommand.OpenOffice(
-                        officeInstId,
-                        new Al.OfficeName(civicOfficeName),
-                        WiredAuthorityKinds));
-
-                    var incumbentIk = new Al.ImportKey(OfficeIncumbentSchema, officeIkRecord);
-                    bridge.SubmitCommand(Al.NarrativeCommand.RegisterSubject(
-                        new Al.DraftHandle($"incumbent_s{s}_c{c}"),
-                        $"Officer {officeKey}",
-                        Al.SubjectKind.Person,
-                        affordances: wiredAffordanceIds,
-                        position: cellPlaceId,
-                        importKey: incumbentIk));
-                    Al.SubjectId incumbentId = ((Al.ImportKeyTarget.SubjectTarget)system.LookupImportKey(incumbentIk).Found).Id;
-
-                    bridge.SubmitCommand(Al.NarrativeCommand.InstallIncumbent(
-                        officeInstId,
-                        new Al.OfficeName(civicOfficeName),
-                        incumbentId));
-
-                    bridge._officeInstitutions[officeKey] = officeInstId;
-                    bridge._officeIncumbents[officeKey] = incumbentId;
-                    bridge._officeInstToOfficeKey[officeInstId] = officeKey;
-                    bridge._officeCivicNames[officeKey] = civicOfficeName;
-                    bridge._officeCells[officeKey] = cell;
-                    bridge._cellIncumbentCounts[cellPlaceId] = bridge._cellIncumbentCounts[cellPlaceId] + 1;
-                }
-            }
-
-            // Grant 8 AuthorityKinds on PlaceSubtree(stationPlace) to that cell's office Institution ONLY for side-owned stations
-            for (int p = 0; p < allPlaces.Count; p++)
-            {
-                Nj.PlaceKey place = allPlaces[p];
-                Nj.ActorKey ownerActor = world.GetStationOwner(place);
-                Nj.CellKey cell = bridge._placeCells[place];
-                Nj.OfficeKey officeKey = AetheriaNjordrWorld.OfficeKeyFor(ownerActor, cell);
-                if (!bridge._officeInstitutions.TryGetValue(officeKey, out Al.SubjectId officeInstId))
-                {
-                    continue; // NPC-owned station: zero authority grants
-                }
-
-                Al.EntityId stationPlaceId = bridge._placeEntities[place];
-                for (int k = 0; k < WiredAuthorityKinds.Length; k++)
-                {
-                    bridge.SubmitCommand(Al.NarrativeCommand.GrantAuthority(
-                        officeInstId,
-                        WiredAuthorityKinds[k],
-                        Al.AuthorityTarget.PlaceSubtree(stationPlaceId)));
-                }
-
-                bridge._stationAuthorityHolders[stationPlaceId] = officeInstId;
-                bridge._placeOwners[place] = ownerActor;
-            }
-
+            bridge.RegisterOfficesAndGrants(world, voiceForFaction: null);
             world.AttachCommitmentEscrowLookup(bridge.TryGetCommitmentEscrow);
             return bridge;
         }
@@ -1159,6 +1241,108 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         {
             bridge.Dispose();
             throw;
+        }
+    }
+
+    private void RegisterOfficesAndGrants(
+        AetheriaNjordrWorld world,
+        Func<Faction, Alw.FactionVoiceTag> voiceForFaction)
+    {
+        Al.AffordanceId[] wiredAffordanceIds = new Al.AffordanceId[WiredOrderSpecs.Length];
+        for (int i = 0; i < WiredOrderSpecs.Length; i++)
+        {
+            wiredAffordanceIds[i] = _affordancesByKind[WiredOrderSpecs[i].Kind];
+        }
+
+        // Per (side, contestedCell): separate office Institution + OpenOffice BEFORE InstallIncumbent + Person incumbent
+        IReadOnlyList<Nj.CellKey> contestedCells = world.ContestedCells;
+        for (int s = 0; s < world.SideCount; s++)
+        {
+            Nj.ActorKey sideActor = world.GetSideActor(s);
+            Faction sideFaction = world.GetSideFaction(s);
+            string factionName = world.GetActorDisplayName(sideActor);
+            Alw.FactionVoiceTag? factionVoice = voiceForFaction != null ? voiceForFaction(sideFaction) : (Alw.FactionVoiceTag?)null;
+
+            for (int c = 0; c < contestedCells.Count; c++)
+            {
+                Nj.CellKey cell = contestedCells[c];
+                Al.EntityId cellPlaceId = _cellPlaces[cell];
+                int zoneIdx = world.GetCellZoneIndex(cell);
+                string zoneLabel = !string.IsNullOrWhiteSpace(world.Galaxy.Zones[zoneIdx]?.Name)
+                    ? world.Galaxy.Zones[zoneIdx].Name.Trim()
+                    : $"Zone {zoneIdx}";
+                Nj.OfficeKey officeKey = AetheriaNjordrWorld.OfficeKeyFor(sideActor, cell);
+                string officeIkRecord = EncodeOfficeImportRecord(officeKey);
+                string civicOfficeName = NormalizeCivicOfficeName(officeKey.OfficeName);
+
+                var officeInstIk = new Al.ImportKey(OfficeInstitutionSchema, officeIkRecord);
+                SubmitCommand(Al.NarrativeCommand.RegisterSubject(
+                    new Al.DraftHandle($"office_inst_s{s}_c{c}"),
+                    $"{factionName} {zoneLabel} Desk",
+                    Al.SubjectKind.Institution,
+                    position: cellPlaceId,
+                    importKey: officeInstIk));
+                Al.SubjectId officeInstId = ((Al.ImportKeyTarget.SubjectTarget)LookupImportKeyInternal(officeInstIk).Found).Id;
+
+                SubmitCommand(Al.NarrativeCommand.OpenOffice(
+                    officeInstId,
+                    new Al.OfficeName(civicOfficeName),
+                    WiredAuthorityKinds));
+
+                var incumbentIk = new Al.ImportKey(OfficeIncumbentSchema, officeIkRecord);
+                SubmitCommand(Al.NarrativeCommand.RegisterSubject(
+                    new Al.DraftHandle($"incumbent_s{s}_c{c}"),
+                    $"{factionName} {zoneLabel} Factor",
+                    Al.SubjectKind.Person,
+                    affordances: wiredAffordanceIds,
+                    position: cellPlaceId,
+                    importKey: incumbentIk));
+                Al.SubjectId incumbentId = ((Al.ImportKeyTarget.SubjectTarget)LookupImportKeyInternal(incumbentIk).Found).Id;
+
+                SubmitCommand(Al.NarrativeCommand.InstallIncumbent(
+                    officeInstId,
+                    new Al.OfficeName(civicOfficeName),
+                    incumbentId));
+
+                if (_attachedHost != null && factionVoice.HasValue)
+                {
+                    _attachedHost.SetDefaultVoice(officeInstIk, factionVoice.Value);
+                    _attachedHost.SetDefaultVoice(incumbentIk, factionVoice.Value);
+                }
+
+                _officeInstitutions[officeKey] = officeInstId;
+                _officeIncumbents[officeKey] = incumbentId;
+                _officeInstToOfficeKey[officeInstId] = officeKey;
+                _officeCivicNames[officeKey] = civicOfficeName;
+                _officeCells[officeKey] = cell;
+                _cellIncumbentCounts[cellPlaceId] = _cellIncumbentCounts[cellPlaceId] + 1;
+            }
+        }
+
+        // Grant 8 AuthorityKinds on PlaceSubtree(stationPlace) to that cell's office Institution ONLY for side-owned stations
+        IReadOnlyList<Nj.PlaceKey> allPlaces = world.GetAllPlaces();
+        for (int p = 0; p < allPlaces.Count; p++)
+        {
+            Nj.PlaceKey place = allPlaces[p];
+            Nj.ActorKey ownerActor = world.GetStationOwner(place);
+            Nj.CellKey cell = _placeCells[place];
+            Nj.OfficeKey officeKey = AetheriaNjordrWorld.OfficeKeyFor(ownerActor, cell);
+            if (!_officeInstitutions.TryGetValue(officeKey, out Al.SubjectId officeInstId))
+            {
+                continue; // NPC-owned station: zero authority grants
+            }
+
+            Al.EntityId stationPlaceId = _placeEntities[place];
+            for (int k = 0; k < WiredAuthorityKinds.Length; k++)
+            {
+                SubmitCommand(Al.NarrativeCommand.GrantAuthority(
+                    officeInstId,
+                    WiredAuthorityKinds[k],
+                    Al.AuthorityTarget.PlaceSubtree(stationPlaceId)));
+            }
+
+            _stationAuthorityHolders[stationPlaceId] = officeInstId;
+            _placeOwners[place] = ownerActor;
         }
     }
 
@@ -1202,6 +1386,10 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     {
         EnsureNotDisposed();
         EnsureNotInAdmit();
+        if (_attachedHost != null)
+        {
+            throw new InvalidOperationException("Cannot call ReopenSession when attached to AetherlightRunHost; use ReattachRunHost instead.");
+        }
         if (journalBytes == null) throw new ArgumentNullException(nameof(journalBytes));
         if (carriedRecords == null) throw new ArgumentNullException(nameof(carriedRecords));
 
@@ -1216,6 +1404,105 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         }
         finally
         {
+            staged.Dispose();
+        }
+    }
+
+    public Al.HeadSnapshot ReattachRunHost(
+        Al.AetherlightRunHost reloadedHost,
+        AetheriaNjordrWorld world,
+        IReadOnlyDictionary<Nj.RecordId, Nj.StrategicRecord> carriedRecords,
+        Func<Faction, Alw.FactionVoiceTag> voiceForFaction = null)
+    {
+        EnsureNotDisposed();
+        EnsureNotInAdmit();
+        if (_attachedHost == null)
+        {
+            throw new InvalidOperationException("ReattachRunHost requires an already attached AetherlightTickBridge.");
+        }
+        if (reloadedHost == null) throw new ArgumentNullException(nameof(reloadedHost));
+        if (world == null) throw new ArgumentNullException(nameof(world));
+        if (carriedRecords == null) throw new ArgumentNullException(nameof(carriedRecords));
+        if (ReferenceEquals(reloadedHost, _attachedHost))
+        {
+            throw new ArgumentException("reloadedHost must be a distinct instance from the currently attached host.", nameof(reloadedHost));
+        }
+        if (reloadedHost.IsClockExternallyOwned)
+        {
+            throw new InvalidOperationException("reloadedHost already has an external strategic clock bound.");
+        }
+
+        Al.HeadSnapshot head = reloadedHost.Observer.GetHead();
+        if (head.Now.Value != (ulong)_now.Value)
+        {
+            throw new InvalidOperationException(
+                $"Reloaded RunHost head.Now ({head.Now.Value}) does not match bridge Now ({_now.Value}).");
+        }
+
+        var staged = new AetherlightTickBridge(reloadedHost, _logicalTick, _now);
+        try
+        {
+            staged.RebuildFromKernel(carriedRecords, world);
+
+            if (staged._cellPlaces.Count != world.AllCells.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Journal cell count ({staged._cellPlaces.Count}) does not match world cells ({world.AllCells.Count}).");
+            }
+            if (staged._placeEntities.Count != world.GetAllPlaces().Count)
+            {
+                throw new InvalidOperationException(
+                    $"Journal station count ({staged._placeEntities.Count}) does not match world stations ({world.GetAllPlaces().Count}).");
+            }
+            if (staged._actorSubjects.Count != world.GetAllActors().Count)
+            {
+                throw new InvalidOperationException(
+                    $"Journal actor count ({staged._actorSubjects.Count}) does not match world actors ({world.GetAllActors().Count}).");
+            }
+
+            for (int k = 0; k < WiredOrderSpecs.Length; k++)
+            {
+                if (!staged._affordancesByKind.ContainsKey(WiredOrderSpecs[k].Kind))
+                {
+                    throw new InvalidOperationException(
+                        $"Reloaded RunHost is missing order affordance '{WiredOrderSpecs[k].CivicName}'. Pass AetherlightTickBridge.CreateOrderAffordanceDeclarations() to CreateForRun.");
+                }
+            }
+
+            // Atomic swap after all staging checks pass.
+            Al.AetherlightRunHost oldHost = _attachedHost;
+            reloadedHost.BindExternalClock();
+            oldHost.ReleaseExternalClock();
+            _attachedHost = reloadedHost;
+            AdoptStateFrom(staged);
+
+            if (voiceForFaction != null)
+            {
+                IReadOnlyList<Nj.ActorKey> actors = world.GetAllActors();
+                for (int i = 0; i < actors.Count; i++)
+                {
+                    Faction faction = world.GetActorFaction(actors[i]);
+                    string factionKey = world.Cache.RefOf(faction).Key.Value;
+                    reloadedHost.SetDefaultVoice(new Al.ImportKey(FactionActorSchema, factionKey), voiceForFaction(faction));
+                }
+
+                foreach (Nj.OfficeKey ok in _officeInstitutions.Keys)
+                {
+                    Faction sideFaction = world.GetActorFaction(ok.Institution);
+                    Alw.FactionVoiceTag voice = voiceForFaction(sideFaction);
+                    string officeIkRecord = EncodeOfficeImportRecord(ok);
+                    reloadedHost.SetDefaultVoice(new Al.ImportKey(OfficeInstitutionSchema, officeIkRecord), voice);
+                    reloadedHost.SetDefaultVoice(new Al.ImportKey(OfficeIncumbentSchema, officeIkRecord), voice);
+                }
+            }
+
+            world.AttachCommitmentEscrowLookup(TryGetCommitmentEscrow);
+            return head;
+        }
+        finally
+        {
+            // Prevent Dispose from releasing reloadedHost's clock lock if staged did not win ownership.
+            staged._attachedHost = null;
             staged.Dispose();
         }
     }
@@ -1298,21 +1585,21 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     {
         EnsureNotDisposed();
         EnsureNotInAdmit();
-        return _system.Export();
+        return _attachedHost != null ? _attachedHost.ExportJournal() : _system.Export();
     }
 
     public Al.DeltaBatch PullDeltas(ulong fromRevision, uint maxCommits = 512)
     {
         EnsureNotDisposed();
         EnsureNotInAdmit();
-        return _system.PullDeltas(fromRevision, maxCommits);
+        return PullDeltasInternal(fromRevision, maxCommits);
     }
 
     public ulong ComputeStateDigest()
     {
         EnsureNotDisposed();
         EnsureNotInAdmit();
-        return FoldHeadStateDigest(_system.Observer.GetHead().StateDigest);
+        return FoldHeadStateDigest(Observer.GetHead().StateDigest);
     }
 
     public Nj.AuthorityTickResult Admit(
@@ -1382,8 +1669,8 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                 Al.SubjectId incumbentId = _officeIncumbents[office];
                 Al.SubjectId factionInstId = _actorSubjects[office.Institution];
 
-                Al.ObserverSnapshot incumbentSnap = _system.Observer.GetKnowledge(incumbentId);
-                Al.ObserverSnapshot factionSnap = _system.Observer.GetKnowledge(factionInstId);
+                Al.ObserverSnapshot incumbentSnap = Observer.GetKnowledge(incumbentId);
+                Al.ObserverSnapshot factionSnap = Observer.GetKnowledge(factionInstId);
 
                 var delegatedSet = new SortedSet<Nj.PlaceKey>();
                 for (int i = 0; i < incumbentSnap.OfficesHeld.Count; i++)
@@ -1413,6 +1700,11 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     Al.KnowledgeView kv = incumbentSnap.Knowledge[i];
                     if (!kv.ImportKey.HasValue ||
                         !string.Equals(kv.ImportKey.Value.Schema, RecordFactSchema, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (Al.AetherlightRunHost.IsTacticalEconomyRecordKey(kv.ImportKey.Value.RecordKey))
                     {
                         continue;
                     }
@@ -1542,60 +1834,65 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         List<Nj.OwnershipTransferApplied> appliedTransfers,
         List<Nj.CommitmentTransitionApplied> appliedTransitions)
     {
-        if (factsOut.Count == 0)
+        var shortageOfficesThisTick = new HashSet<Nj.OfficeKey>();
+        if (factsOut.Count > 0)
         {
-            return;
-        }
-
-        var sorted = new List<Nj.StrategicRecord>(factsOut.Count);
-        var batchIds = new HashSet<Nj.RecordId>(factsOut.Count);
-        for (int i = 0; i < factsOut.Count; i++)
-        {
-            Nj.StrategicRecord record = factsOut[i];
-            if (record == null)
+            var sorted = new List<Nj.StrategicRecord>(factsOut.Count);
+            var batchIds = new HashSet<Nj.RecordId>(factsOut.Count);
+            for (int i = 0; i < factsOut.Count; i++)
             {
-                throw new ArgumentException($"factsOut cannot contain null elements (index {i}).", nameof(factsOut));
+                Nj.StrategicRecord record = factsOut[i];
+                if (record == null)
+                {
+                    throw new ArgumentException($"factsOut cannot contain null elements (index {i}).", nameof(factsOut));
+                }
+
+                if (record.Id.IsEmpty)
+                {
+                    throw new ArgumentException($"factsOut[{i}] has an empty RecordId.", nameof(factsOut));
+                }
+
+                string recordIdTextCheck = record.Id.ToString();
+                if (Al.AetherlightRunHost.IsTacticalEconomyRecordKey(recordIdTextCheck))
+                {
+                    throw new ArgumentException(
+                        $"RecordId '{recordIdTextCheck}' collides with tactical economy record key prefixes.",
+                        nameof(factsOut));
+                }
+
+                if (!batchIds.Add(record.Id))
+                {
+                    throw new ArgumentException($"Duplicate RecordId '{record.Id}' in factsOut.", nameof(factsOut));
+                }
+
+                if (_seenRecordIds.Contains(record.Id))
+                {
+                    throw new ArgumentException($"RecordId '{record.Id}' has already been ingested.", nameof(factsOut));
+                }
+
+                if (record.Id.IssuedAt > nextNow || record.OriginalIssuedAt > record.Id.IssuedAt)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(factsOut), $"Record '{record.Id}' timestamp exceeds nextNow ({nextNow}).");
+                }
+
+                if (!_placeEntities.ContainsKey(record.Id.IssuerPlace) || !_cellPlaces.ContainsKey(record.Cell))
+                {
+                    throw new ArgumentException($"Record '{record.Id}' references unknown IssuerPlace '{record.Id.IssuerPlace}' or Cell '{record.Cell}'.", nameof(factsOut));
+                }
+
+                sorted.Add(record);
             }
 
-            if (record.Id.IsEmpty)
+            sorted.Sort((a, b) => a.Id.CompareTo(b.Id));
+
+            // Chunk DeclareFactsBatch by ALL 3 kernel caps: decls<=64, ops<=128, evidence<=64.
+            var batchItems = new List<Al.FactBatchItem>(MaxFactsBatchSize);
+            int batchOps = 0;
+            int batchEvidence = 0;
+
+            for (int i = 0; i < sorted.Count; i++)
             {
-                throw new ArgumentException($"factsOut[{i}] has an empty RecordId.", nameof(factsOut));
-            }
-
-            if (!batchIds.Add(record.Id))
-            {
-                throw new ArgumentException($"Duplicate RecordId '{record.Id}' in factsOut.", nameof(factsOut));
-            }
-
-            if (_seenRecordIds.Contains(record.Id))
-            {
-                throw new ArgumentException($"RecordId '{record.Id}' has already been ingested.", nameof(factsOut));
-            }
-
-            if (record.Id.IssuedAt > nextNow || record.OriginalIssuedAt > record.Id.IssuedAt)
-            {
-                throw new ArgumentOutOfRangeException(nameof(factsOut), $"Record '{record.Id}' timestamp exceeds nextNow ({nextNow}).");
-            }
-
-            if (!_placeEntities.ContainsKey(record.Id.IssuerPlace) || !_cellPlaces.ContainsKey(record.Cell))
-            {
-                throw new ArgumentException($"Record '{record.Id}' references unknown IssuerPlace '{record.Id.IssuerPlace}' or Cell '{record.Cell}'.", nameof(factsOut));
-            }
-
-            sorted.Add(record);
-        }
-
-        sorted.Sort((a, b) => a.Id.CompareTo(b.Id));
-
-        // Chunk <= 64 records per DeclareFactsBatch
-        for (int start = 0; start < sorted.Count; start += MaxFactsBatchSize)
-        {
-            int count = Math.Min(MaxFactsBatchSize, sorted.Count - start);
-            var batchItems = new List<Al.FactBatchItem>(count);
-
-            for (int i = 0; i < count; i++)
-            {
-                Nj.StrategicRecord record = sorted[start + i];
+                Nj.StrategicRecord record = sorted[i];
                 string recordIdText = record.Id.ToString();
                 var factKey = Al.FactKey.EconomyRecord(recordIdText);
                 var importKey = new Al.ImportKey(RecordFactSchema, recordIdText);
@@ -1624,41 +1921,115 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     ? cellPlaceId
                     : (Al.EntityId?)null;
 
+                int itemOps = witnessAt.HasValue ? 1 : 0;
+                int itemEvidence = evidence != null ? evidence.Count : 0;
+
+                if (batchItems.Count > 0 &&
+                    (batchItems.Count + 1 > MaxFactsBatchSize ||
+                     batchOps + itemOps > MaxFactsBatchOps ||
+                     batchEvidence + itemEvidence > MaxFactsBatchEvidence))
+                {
+                    SubmitCommand(Al.NarrativeCommand.DeclareFactsBatch(batchItems));
+                    batchItems.Clear();
+                    batchOps = 0;
+                    batchEvidence = 0;
+                }
+
+                bool isOwnShortage = !record.IsCarriedCopy &&
+                    record.Payload is Nj.ShortageRecord &&
+                    _placeOwners.TryGetValue(record.Id.IssuerPlace, out Nj.ActorKey ownerActor);
+
+                Al.SubjectId? shortageIncumbentId = null;
+                if (isOwnShortage)
+                {
+                    Nj.OfficeKey ownerOffice = AetheriaNjordrWorld.OfficeKeyFor(ownerActor, record.Cell);
+                    if (_officeInstitutions.ContainsKey(ownerOffice))
+                    {
+                        shortageOfficesThisTick.Add(ownerOffice);
+                        if (_officeIncumbents.TryGetValue(ownerOffice, out Al.SubjectId incId))
+                        {
+                            shortageIncumbentId = incId;
+                        }
+                    }
+                }
+
+                string factLabel = shortageIncumbentId.HasValue
+                    ? $"econ-Shortage:{shortageIncumbentId.Value.Value:D}"
+                    : $"econ-{record.Payload.Kind}";
+
                 batchItems.Add(new Al.FactBatchItem(
-                    label: $"econ-{record.Payload.Kind}",
+                    label: factLabel,
                     statement: new Al.Statement(DescribeRecordNonNumeric(record.Payload.Kind)),
                     standing: standing,
                     confidence: MapConfidence(record.Confidence),
-                    handle: new Al.DraftHandle($"rec_{start + i}"),
+                    handle: new Al.DraftHandle($"rec_{i}"),
                     key: factKey,
                     evidence: evidence,
                     witnessAt: witnessAt));
+                batchOps += itemOps;
+                batchEvidence += itemEvidence;
 
                 _seenRecordIds.Add(record.Id);
                 _recordsByFactImportKey[importKey] = record;
             }
 
-            SubmitCommand(Al.NarrativeCommand.DeclareFactsBatch(batchItems));
+            if (batchItems.Count > 0)
+            {
+                SubmitCommand(Al.NarrativeCommand.DeclareFactsBatch(batchItems));
+            }
+
+            // Process OwnershipChanged and DeliveryReceipt records in sorted RecordId order
+            HashSet<Nj.OrderId> consumedSettlementOrders = null;
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                Nj.StrategicRecord record = sorted[i];
+                if (record.IsCarriedCopy)
+                {
+                    continue;
+                }
+
+                if (record.Payload is Nj.OwnershipChangedRecord ownership)
+                {
+                    ReconcileOwnershipChanged(record, ownership, appliedTransfers);
+                }
+                else if (record.Payload is Nj.DeliveryReceiptRecord receipt)
+                {
+                    consumedSettlementOrders ??= new HashSet<Nj.OrderId>();
+                    ReconcileDeliveryReceipt(record, receipt, consumedSettlementOrders, appliedTransitions);
+                }
+            }
         }
 
-        // Process OwnershipChanged and DeliveryReceipt records in sorted RecordId order
-        HashSet<Nj.OrderId> consumedSettlementOrders = null;
-        for (int i = 0; i < sorted.Count; i++)
+        // Update strategic squeeze pressure per affected side office (bounded 0..4u, no unpersisted mirrors).
+        foreach (KeyValuePair<Nj.OfficeKey, Al.SubjectId> kvp in _officeInstitutions)
         {
-            Nj.StrategicRecord record = sorted[i];
-            if (record.IsCarriedCopy)
-            {
-                continue;
-            }
+            Nj.OfficeKey officeKey = kvp.Key;
+            Al.SubjectId officeInstId = kvp.Value;
+            Al.SubjectId incumbentId = _officeIncumbents[officeKey];
+            Al.DependencyTarget depTarget = Al.DependencyTarget.Subject(officeInstId);
+            Al.PressureSource pressureSource = Al.PressureSource.Dependency(depTarget);
 
-            if (record.Payload is Nj.OwnershipChangedRecord ownership)
+            if (shortageOfficesThisTick.Contains(officeKey))
             {
-                ReconcileOwnershipChanged(record, ownership, appliedTransfers);
+                if (!HasDependencyInternal(incumbentId, depTarget))
+                {
+                    SubmitCommand(Al.NarrativeCommand.BindDependency(incumbentId, depTarget));
+                }
+
+                uint curPressure = GetPressureInternal(incumbentId, pressureSource);
+                if (curPressure < MaxStrategicSqueezePressure)
+                {
+                    uint delta = Math.Min(1u, MaxStrategicSqueezePressure - curPressure);
+                    SubmitCommand(Al.NarrativeCommand.AdvancePressure(pressureSource, incumbentId, delta));
+                }
             }
-            else if (record.Payload is Nj.DeliveryReceiptRecord receipt)
+            else
             {
-                consumedSettlementOrders ??= new HashSet<Nj.OrderId>();
-                ReconcileDeliveryReceipt(record, receipt, consumedSettlementOrders, appliedTransitions);
+                uint curPressure = GetPressureInternal(incumbentId, pressureSource);
+                if (curPressure > 0u)
+                {
+                    SubmitCommand(Al.NarrativeCommand.ReducePressure(pressureSource, incumbentId, 1u));
+                }
             }
         }
     }
@@ -1717,6 +2088,24 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         // Revoke 8 kinds from old holder ONLY if present in _stationAuthorityHolders (no NPC NoOperationEffect)
         if (_stationAuthorityHolders.TryGetValue(stationPlaceId, out Al.SubjectId oldOfficeInst))
         {
+            if (ownership.PreviousOwner.Value != ownership.NewOwner &&
+                _actorSubjects.TryGetValue(ownership.NewOwner, out Al.SubjectId newOwnerSubj))
+            {
+                Nj.OfficeKey oldOffice = AetheriaNjordrWorld.OfficeKeyFor(ownership.PreviousOwner.Value, placeCell);
+                if (_officeIncumbents.TryGetValue(oldOffice, out Al.SubjectId oldIncumbent))
+                {
+                    Al.PressureSource aggressorSource = Al.PressureSource.Subject(newOwnerSubj);
+                    uint cur = GetPressureInternal(oldIncumbent, aggressorSource);
+                    uint actualBy = cur >= MaxStrategicSqueezePressure
+                        ? 0u
+                        : Math.Min(2u, MaxStrategicSqueezePressure - cur);
+                    if (actualBy > 0u)
+                    {
+                        SubmitCommand(Al.NarrativeCommand.AdvancePressure(aggressorSource, oldIncumbent, actualBy));
+                    }
+                }
+            }
+
             for (int k = 0; k < WiredAuthorityKinds.Length; k++)
             {
                 SubmitCommand(Al.NarrativeCommand.RevokeAuthority(
@@ -2248,7 +2637,9 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         }
     }
 
-    private void RebuildFromKernel(IReadOnlyDictionary<Nj.RecordId, Nj.StrategicRecord> carriedRecords)
+    private void RebuildFromKernel(
+        IReadOnlyDictionary<Nj.RecordId, Nj.StrategicRecord> carriedRecords,
+        AetheriaNjordrWorld world = null)
     {
         var carriedByImportKey = new Dictionary<Al.ImportKey, Nj.StrategicRecord>(carriedRecords.Count);
         foreach (KeyValuePair<Nj.RecordId, Nj.StrategicRecord> kvp in carriedRecords)
@@ -2261,6 +2652,58 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             carriedByImportKey[new Al.ImportKey(RecordFactSchema, kvp.Key.ToString())] = kvp.Value;
         }
 
+        Dictionary<string, Nj.PlaceKey> worldStationsByOrbit = null;
+        Dictionary<string, int> galaxyStationZoneByOrbit = null;
+        Dictionary<string, Nj.ActorKey> worldActorsByFactionKey = null;
+        if (world != null)
+        {
+            IReadOnlyList<Nj.PlaceKey> allPlaces = world.GetAllPlaces();
+            worldStationsByOrbit = new Dictionary<string, Nj.PlaceKey>(allPlaces.Count, StringComparer.Ordinal);
+            for (int i = 0; i < allPlaces.Count; i++)
+            {
+                Nj.PlaceKey pk = allPlaces[i];
+                worldStationsByOrbit[world.GetStationOrbitKey(pk)] = pk;
+            }
+
+            galaxyStationZoneByOrbit = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (world.Galaxy?.Zones != null)
+            {
+                for (int z = 0; z < world.Galaxy.Zones.Length; z++)
+                {
+                    GalaxyZone gz = world.Galaxy.Zones[z];
+                    if (gz?.Contents != null)
+                    {
+                        foreach (Entity e in gz.Contents.Entities)
+                        {
+                            if (e is OrbitalEntity st && st.OrbitData.IsSet() && !galaxyStationZoneByOrbit.ContainsKey(st.OrbitData.Value))
+                            {
+                                galaxyStationZoneByOrbit[st.OrbitData.Value] = z;
+                            }
+                        }
+                    }
+                    else if (gz?.PackedContents?.Entities != null)
+                    {
+                        for (int e = 0; e < gz.PackedContents.Entities.Count; e++)
+                        {
+                            if (gz.PackedContents.Entities[e] is OrbitalEntityPack stp && stp.Orbit.IsSet() && !galaxyStationZoneByOrbit.ContainsKey(stp.Orbit.Key.Value))
+                            {
+                                galaxyStationZoneByOrbit[stp.Orbit.Key.Value] = z;
+                            }
+                        }
+                    }
+                }
+            }
+
+            IReadOnlyList<Nj.ActorKey> allActors = world.GetAllActors();
+            worldActorsByFactionKey = new Dictionary<string, Nj.ActorKey>(allActors.Count, StringComparer.Ordinal);
+            for (int i = 0; i < allActors.Count; i++)
+            {
+                Nj.ActorKey ak = allActors[i];
+                string fKey = world.Cache.RefOf(world.GetActorFaction(ak)).Key.Value;
+                worldActorsByFactionKey[fKey] = ak;
+            }
+        }
+
         var pendingObligationsByStmt = new Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)>(StringComparer.Ordinal);
         var lastSettlementStatus = new Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus>();
         long replayTick = 0L;
@@ -2269,7 +2712,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         bool hasMore = true;
         while (hasMore)
         {
-            Al.DeltaBatch batch = _system.PullDeltas(fromRev, 512);
+            Al.DeltaBatch batch = PullDeltasInternal(fromRev, 512);
             for (int c = 0; c < batch.Commits.Count; c++)
             {
                 Al.CommitDelta delta = batch.Commits[c];
@@ -2280,7 +2723,11 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                             created.Resolved,
                             carriedByImportKey,
                             pendingObligationsByStmt,
-                            lastSettlementStatus);
+                            lastSettlementStatus,
+                            world,
+                            worldStationsByOrbit,
+                            galaxyStationZoneByOrbit,
+                            worldActorsByFactionKey);
                         break;
 
                     case Al.CommitEffect.PatchAdmittedEffect admitted:
@@ -2288,7 +2735,11 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                             admitted.Resolved,
                             carriedByImportKey,
                             pendingObligationsByStmt,
-                            lastSettlementStatus);
+                            lastSettlementStatus,
+                            world,
+                            worldStationsByOrbit,
+                            galaxyStationZoneByOrbit,
+                            worldActorsByFactionKey);
                         break;
 
                     case Al.CommitEffect.ActedEffect acted:
@@ -2358,8 +2809,8 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                         break;
                     }
 
-                    case Al.CommitEffect.TimeAdvancedEffect:
-                        replayTick = checked(replayTick + 1L);
+                    case Al.CommitEffect.TimeAdvancedEffect timeAdv:
+                        replayTick = checked((long)timeAdv.To.Value);
                         ExpireUnconsumedPendingEntries(replayTick);
                         break;
                 }
@@ -2373,18 +2824,19 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         foreach (KeyValuePair<Nj.OfficeKey, Al.SubjectId> kvp in _officeIncumbents)
         {
             Al.ImportKey ik = new Al.ImportKey(OfficeIncumbentSchema, EncodeOfficeImportRecord(kvp.Key));
-            Al.LookupImportKeyResult lookup = _system.LookupImportKey(ik);
+            Al.LookupImportKeyResult lookup = LookupImportKeyInternal(ik);
             if (!(lookup.Found is Al.ImportKeyTarget.SubjectTarget st) || st.Id != kvp.Value)
             {
                 throw new InvalidOperationException($"ImportKey lookup mismatch for office incumbent '{kvp.Key}'.");
             }
 
-            Al.ObserverSnapshot snap = _system.Observer.GetKnowledge(kvp.Value);
+            Al.ObserverSnapshot snap = Observer.GetKnowledge(kvp.Value);
             for (int i = 0; i < snap.Knowledge.Count; i++)
             {
                 Al.KnowledgeView kv = snap.Knowledge[i];
                 if (kv.ImportKey.HasValue &&
                     string.Equals(kv.ImportKey.Value.Schema, RecordFactSchema, StringComparison.Ordinal) &&
+                    !Al.AetherlightRunHost.IsTacticalEconomyRecordKey(kv.ImportKey.Value.RecordKey) &&
                     !_recordsByFactImportKey.ContainsKey(kv.ImportKey.Value))
                 {
                     throw new InvalidOperationException(
@@ -2398,7 +2850,11 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         Al.ResolvedPatch resolved,
         Dictionary<Al.ImportKey, Nj.StrategicRecord> carriedByImportKey,
         Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)> pendingObligationsByStmt,
-        Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus> lastSettlementStatus)
+        Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus> lastSettlementStatus,
+        AetheriaNjordrWorld world,
+        Dictionary<string, Nj.PlaceKey> worldStationsByOrbit,
+        Dictionary<string, int> galaxyStationZoneByOrbit,
+        Dictionary<string, Nj.ActorKey> worldActorsByFactionKey)
     {
         for (int i = 0; i < resolved.Affordances.Count; i++)
         {
@@ -2429,7 +2885,20 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
 
             if (ik.RecordKey.StartsWith("zone:", StringComparison.Ordinal))
             {
-                var cell = new Nj.CellKey(ik.RecordKey.Substring(5));
+                Nj.CellKey cell;
+                if (world != null)
+                {
+                    if (!int.TryParse(ik.RecordKey.Substring(5), out int zIdx) || zIdx < 0 || zIdx >= world.AllCells.Count)
+                    {
+                        throw new InvalidOperationException($"Journal zone installation '{ik.RecordKey}' does not match world.");
+                    }
+                    cell = world.AllCells[zIdx];
+                }
+                else
+                {
+                    cell = new Nj.CellKey(ik.RecordKey.Substring(5));
+                }
+
                 _cellPlaces[cell] = ent.EntityId;
                 _entityToCell[ent.EntityId] = cell;
                 if (!_cellIncumbentCounts.ContainsKey(ent.EntityId))
@@ -2439,12 +2908,45 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             }
             else if (ik.RecordKey.StartsWith("station:", StringComparison.Ordinal))
             {
-                Nj.PlaceKey place = ParseStationPlaceKey(ik.RecordKey);
-                _placeEntities[place] = ent.EntityId;
-                _entityToPlace[ent.EntityId] = place;
-                if (ent.Container.HasValue && _entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey cell))
+                if (world != null)
                 {
-                    _placeCells[place] = cell;
+                    string orbitKey = ik.RecordKey.Substring("station:".Length);
+                    if (worldStationsByOrbit.TryGetValue(orbitKey, out Nj.PlaceKey place))
+                    {
+                        if (!ent.Container.HasValue ||
+                            !_entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey containerCell) ||
+                            containerCell != world.GetPlaceCell(place))
+                        {
+                            throw new InvalidOperationException($"Journal station '{ik.RecordKey}' container cell disagrees with world.");
+                        }
+
+                        _placeEntities[place] = ent.EntityId;
+                        _entityToPlace[ent.EntityId] = place;
+                        _placeCells[place] = containerCell;
+                    }
+                    else if (galaxyStationZoneByOrbit != null && galaxyStationZoneByOrbit.TryGetValue(orbitKey, out int galaxyZoneIdx))
+                    {
+                        if (!ent.Container.HasValue ||
+                            !_entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey containerCell) ||
+                            containerCell != world.AllCells[galaxyZoneIdx])
+                        {
+                            throw new InvalidOperationException($"Journal galaxy orbital '{ik.RecordKey}' container cell disagrees with world.");
+                        }
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException($"Journal station installation '{ik.RecordKey}' does not exist in world.");
+                    }
+                }
+                else
+                {
+                    Nj.PlaceKey place = ParseStationPlaceKey(ik.RecordKey);
+                    _placeEntities[place] = ent.EntityId;
+                    _entityToPlace[ent.EntityId] = place;
+                    if (ent.Container.HasValue && _entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey cell))
+                    {
+                        _placeCells[place] = cell;
+                    }
                 }
             }
         }
@@ -2461,7 +2963,18 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             if (string.Equals(ik.Schema, FactionActorSchema, StringComparison.Ordinal) ||
                 string.Equals(ik.Schema, NpcActorSchema, StringComparison.Ordinal))
             {
-                _actorSubjects[new Nj.ActorKey(new Nj.ImportKey(ik.Schema, ik.RecordKey))] = subj.SubjectId;
+                if (world != null)
+                {
+                    if (!worldActorsByFactionKey.TryGetValue(ik.RecordKey, out Nj.ActorKey worldActor))
+                    {
+                        throw new InvalidOperationException($"Journal faction '{ik}' does not match world.");
+                    }
+                    _actorSubjects[worldActor] = subj.SubjectId;
+                }
+                else
+                {
+                    _actorSubjects[new Nj.ActorKey(new Nj.ImportKey(ik.Schema, ik.RecordKey))] = subj.SubjectId;
+                }
             }
             else if (string.Equals(ik.Schema, OfficeInstitutionSchema, StringComparison.Ordinal))
             {
@@ -2629,8 +3142,72 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
 
     private Al.SubmitReceipt SubmitCommand(Al.NarrativeCommand command)
     {
+        if (_attachedHost != null)
+        {
+            if (command is Al.NarrativeCommand.AdvanceTimeCommand adv)
+            {
+                return _attachedHost.AdvanceExternalClock(adv.Minutes);
+            }
+
+            return _attachedHost.SubmitPlay(command);
+        }
+
         ulong rev = _system.Observer.GetHead().Revision;
         return _system.Submit(rev, command);
+    }
+
+    private Al.DeltaBatch PullDeltasInternal(ulong fromRevision, uint maxCommits)
+    {
+        return _attachedHost != null
+            ? _attachedHost.PullDeltas(fromRevision, maxCommits)
+            : _system.PullDeltas(fromRevision, maxCommits);
+    }
+
+    private Al.LookupImportKeyResult LookupImportKeyInternal(Al.ImportKey key)
+    {
+        return _attachedHost != null
+            ? _attachedHost.LookupImportKey(key)
+            : _system.LookupImportKey(key);
+    }
+
+    private bool HasDependencyInternal(Al.SubjectId subject, Al.DependencyTarget target)
+    {
+        if (_attachedHost != null)
+        {
+            return _attachedHost.HasDependency(subject, Als.DependencyTargetKey.FromWire(target));
+        }
+
+        Als.DependencyTargetKey targetKey = Als.DependencyTargetKey.FromWire(target);
+        Al.ObserverSnapshot snap = _system.Observer.GetKnowledge(subject);
+        for (int i = 0; i < snap.Dependencies.Count; i++)
+        {
+            if (Als.DependencyTargetKey.FromWire(snap.Dependencies[i]).Equals(targetKey))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private uint GetPressureInternal(Al.SubjectId target, Al.PressureSource source)
+    {
+        if (_attachedHost != null)
+        {
+            return _attachedHost.GetPressure(target, Als.PressureSourceKey.FromWire(source));
+        }
+
+        Als.PressureSourceKey sourceKey = Als.PressureSourceKey.FromWire(source);
+        Al.ObserverSnapshot snap = _system.Observer.GetKnowledge(target);
+        for (int i = 0; i < snap.Pressures.Count; i++)
+        {
+            if (Als.PressureSourceKey.FromWire(snap.Pressures[i].Source).Equals(sourceKey))
+            {
+                return snap.Pressures[i].Magnitude.Value;
+            }
+        }
+
+        return 0u;
     }
 
     private bool HasRegisteredInstitutionalOffice(Nj.ActorKey institution)
@@ -2773,7 +3350,49 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         return new Nj.ActorKey(text);
     }
 
-    private static string FormatCommitmentStatement(Nj.CommitmentKey ck) => $"{ObligationStatementPrefix}{ck}";
+    private static readonly string[] CharterRegions =
+    {
+        "north", "south", "east", "west", "inner", "outer", "high", "low",
+        "far", "near", "mid", "deep", "open", "upper", "lower", "free",
+    };
+
+    private static readonly string[] CharterRoutes =
+    {
+        "berth", "quay", "beacon", "channel", "transit", "harbor", "lock", "lane",
+        "convoy", "wharf", "basin", "shoal", "point", "reach", "strait", "gate",
+    };
+
+    private static readonly string[] CharterMaterials =
+    {
+        "ore", "hull", "iron", "amber", "silver", "copper", "steel", "timber",
+        "alloy", "grain", "fuel", "water", "cobalt", "carbon", "nickel", "resin",
+    };
+
+    private static readonly string[] CharterKinds =
+    {
+        "charter", "covenant", "accord", "guarantee", "pledge", "compact", "indenture", "retainer",
+        "settlement", "dispatch", "voucher", "warrant", "lease", "bond", "stipend", "trust",
+    };
+
+    private static string FormatCommitmentStatement(Nj.CommitmentKey ck)
+    {
+        byte[] utf8 = Utf8NoBom.GetBytes(ck.ToString());
+        Span<byte> hash = stackalloc byte[32];
+        using (SHA256 sha = SHA256.Create())
+        {
+            if (!sha.TryComputeHash(utf8, hash, out int written) || written != 32)
+            {
+                throw new InvalidOperationException("SHA256 computation failed.");
+            }
+        }
+
+        string region = CharterRegions[hash[0] & 0x0F];
+        string route = CharterRoutes[hash[1] & 0x0F];
+        string mat = CharterMaterials[hash[2] & 0x0F];
+        string kind = CharterKinds[hash[3] & 0x0F];
+        string clause = ck.Index == 0 ? string.Empty : $" clause {ck.Index + 1}";
+        return $"{region} {route} {mat} {kind}{clause}";
+    }
 
     private static string NormalizeCivicOfficeName(string rawOfficeName)
     {
@@ -2880,7 +3499,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
     {
         EnsureNotDisposed();
         EnsureNotInAdmit();
-        return _system.LookupImportKey(key).Found;
+        return LookupImportKeyInternal(key).Found;
     }
 
     internal bool TryGetOfficeIncumbent(Nj.OfficeKey office, out Al.SubjectId incumbent) =>
@@ -2920,6 +3539,11 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         }
 
         _disposed = true;
+        if (_attachedHost != null)
+        {
+            _attachedHost.ReleaseExternalClock();
+            _attachedHost = null;
+        }
         _system?.Dispose();
     }
 }

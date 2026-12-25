@@ -1177,7 +1177,10 @@ namespace Aetheria.Aetherlight.Sifter
 
                 bool matchesInstallation = installation == placeSubtreeRoot
                     || context.Projection.CoversPlace(placeSubtreeRoot, installation)
-                    || (context.Projection.TryResolveInstallation(placeSubtreeRoot, out EntityId subInst) && subInst == installation);
+                    || (context.Projection.TryResolveInstallation(placeSubtreeRoot, out EntityId subInst) && subInst == installation)
+                    || (context.Projection.CoversPlace(installation, placeSubtreeRoot)
+                        && !includeHolderAsAggressor
+                        && TargetHoldsOfficeAt(target, actor, context));
                 if (!matchesInstallation)
                 {
                     continue;
@@ -1309,40 +1312,78 @@ namespace Aetheria.Aetherlight.Sifter
             return false;
         }
 
+        private static bool TargetHoldsOfficeAt(SubjectId target, SubjectId institution, SiftPatternContext context)
+        {
+            if (!context.Projection.TryGetOfficesHeld(target, out IReadOnlyCollection<OfficeSeat> seats))
+            {
+                return false;
+            }
+
+            foreach (OfficeSeat seat in seats)
+            {
+                if (seat.Institution == institution)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static FactEntry FindLinkedEconomyRecordFact(SubjectId target, SiftPatternContext context)
         {
-            if (!context.Projection.TryGetLinkedFacts(target, out IReadOnlyCollection<EntityId> facts))
+            FactEntry best = null;
+            if (context.Projection.TryGetLinkedFacts(target, out IReadOnlyCollection<EntityId> facts))
+            {
+                foreach (EntityId factId in facts)
+                {
+                    if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
+                        || !(entry.Key is ParsedFactKey.EconomyRecordKey))
+                    {
+                        continue;
+                    }
+
+                    if (best == null || IsNewerFact(entry, best))
+                    {
+                        best = entry;
+                    }
+                }
+            }
+
+            if (best != null)
+            {
+                return best;
+            }
+
+            if (!context.Projection.TryGetKnownFacts(target, out IReadOnlyCollection<EntityId> knownFacts))
             {
                 return null;
             }
 
-            FactEntry best = null;
-            foreach (EntityId factId in facts)
+            string expectedShortageTag = $"econ-Shortage:{target.Value:D}";
+            foreach (EntityId factId in knownFacts)
             {
-                if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry))
+                if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
+                    || !(entry.Key is ParsedFactKey.EconomyRecordKey)
+                    || !(entry.Standing is FactStandingView.CanonicalStanding)
+                    || !string.Equals(entry.Label, expectedShortageTag, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                if (!(entry.Key is ParsedFactKey.EconomyRecordKey))
-                {
-                    continue;
-                }
-
-                if (best == null)
-                {
-                    best = entry;
-                    continue;
-                }
-
-                int revCmp = entry.DeclaredAtRevision.CompareTo(best.DeclaredAtRevision);
-                if (revCmp > 0 || (revCmp == 0 && entry.Id.CompareTo(best.Id) < 0))
+                if (best == null || IsNewerFact(entry, best))
                 {
                     best = entry;
                 }
             }
 
             return best;
+        }
+
+        private static bool IsNewerFact(FactEntry candidate, FactEntry currentBest)
+        {
+            int revCmp = candidate.DeclaredAtRevision.CompareTo(currentBest.DeclaredAtRevision);
+            return revCmp > 0 || (revCmp == 0 && candidate.Id.CompareTo(currentBest.Id) < 0);
         }
 
         private static SubjectId? FindSubjectPressureAggressor(SubjectId target, SiftPatternContext context)

@@ -53,7 +53,7 @@ public sealed class AetherlightNarrativeCiTests
     }
 
     [Fact]
-    public void CoverageSuite_HitsAllPatternsSurfacesVoices_FlagsOnlyShadowedRepBoardDefault()
+    public void CoverageSuite_HitsAllPatternsSurfacesVoices_ReachesAll50StoryletsWithZeroDead()
     {
         var options = new NarrativeCiOptions(
             seeds: new[] { 1, 2 },
@@ -64,7 +64,7 @@ public sealed class AetherlightNarrativeCiTests
         NarrativeCiReport report = NarrativeCiCommand.RunSuite(options, RepoRoot);
 
         Assert.True(report.Passed, string.Join("; ", report.FailureReasons));
-        Assert.Equal(51, report.TotalStorylets);
+        Assert.Equal(50, report.TotalStorylets);
         Assert.Equal(50, report.ReachedStorylets);
         Assert.Equal(0, report.EpistemicViolations);
         Assert.Empty(report.EpistemicViolationDetails);
@@ -84,11 +84,7 @@ public sealed class AetherlightNarrativeCiTests
         Assert.Equal(5, report.VoiceDistribution.Count);
         Assert.All(report.VoiceDistribution.Values, count => Assert.True(count > 0u));
 
-        DeadStoryletEntry dead = Assert.Single(report.DeadStorylets);
-        Assert.Equal("rep_board_default", dead.StoryletId);
-        Assert.Contains("shadowed", dead.Reason, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Capability", dead.Reason, StringComparison.Ordinal);
-        Assert.Contains("Discretion", dead.Reason, StringComparison.Ordinal);
+        Assert.Empty(report.DeadStorylets);
     }
 
     [Fact]
@@ -145,7 +141,7 @@ public sealed class AetherlightNarrativeCiTests
     }
 
     [Fact]
-    public void Cli_InvalidFlagsReturn2_AndStrictStoryletsReturns1OnShadowedDefault()
+    public void Cli_InvalidFlagsReturn2_AndStrictStoryletsReturns0WithAllStoryletsReached()
     {
         string[][] invalidArgSets =
         {
@@ -194,10 +190,11 @@ public sealed class AetherlightNarrativeCiTests
             RepoRoot,
             registerResolver: false);
 
-        Assert.Equal(1, strictCode);
-        Assert.Contains("rep_board_default", strictOut.ToString(), StringComparison.Ordinal);
+        Assert.Equal(0, strictCode);
+        Assert.DoesNotContain("rep_board_default", strictOut.ToString(), StringComparison.Ordinal);
         using JsonDocument doc = JsonDocument.Parse(strictOut.ToString());
-        Assert.False(doc.RootElement.GetProperty("passed").GetBoolean());
+        Assert.True(doc.RootElement.GetProperty("passed").GetBoolean());
+        Assert.Equal(0, doc.RootElement.GetProperty("dead_storylets").GetArrayLength());
     }
 
     [Fact]

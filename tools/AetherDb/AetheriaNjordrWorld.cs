@@ -206,6 +206,54 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return actors;
     }
 
+    internal int GetCellZoneIndex(CellKey cell)
+    {
+        int idx = _allCells.IndexOf(cell);
+        if (idx < 0)
+        {
+            throw new KeyNotFoundException($"Cell '{cell}' is not in this world.");
+        }
+
+        return idx;
+    }
+
+    internal string GetStationOrbitKey(PlaceKey place)
+    {
+        OrbitalEntity station = _stationEntities[place];
+        if (!station.OrbitData.IsSet())
+        {
+            throw new InvalidOperationException($"Station '{place}' has unset OrbitData.");
+        }
+
+        return station.OrbitData.Value;
+    }
+
+    internal Faction GetActorFaction(ActorKey actor)
+    {
+        return _actorToFaction[actor];
+    }
+
+    internal bool IsSideActor(ActorKey actor)
+    {
+        return _actorToSide.ContainsKey(actor);
+    }
+
+    internal string GetActorDisplayName(ActorKey actor)
+    {
+        Faction faction = _actorToFaction[actor];
+        if (!string.IsNullOrWhiteSpace(faction.ShortName))
+        {
+            return faction.ShortName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(faction.Name))
+        {
+            return faction.Name.Trim();
+        }
+
+        return actor.ToString();
+    }
+
     internal void AttachCommitmentEscrowLookup(Func<CommitmentKey, long?> lookup)
     {
         _commitmentEscrowLookup = lookup;

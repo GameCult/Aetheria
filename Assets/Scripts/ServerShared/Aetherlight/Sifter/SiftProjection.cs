@@ -246,14 +246,21 @@ namespace Aetheria.Aetherlight.Sifter
         public ParsedFactKey Key { get; }
         public FactStandingView Standing { get; }
         public ulong DeclaredAtRevision { get; }
+        public string Label { get; }
         public IReadOnlyCollection<ulong> AcquiredRevisions => _acquiredRevisions;
 
-        public FactEntry(EntityId id, ParsedFactKey key, FactStandingView standing, ulong declaredAtRevision)
+        public FactEntry(
+            EntityId id,
+            ParsedFactKey key,
+            FactStandingView standing,
+            ulong declaredAtRevision,
+            string label = null)
         {
             Id = id;
             Key = key ?? ParsedFactKey.None;
             Standing = standing ?? throw new ArgumentNullException(nameof(standing));
             DeclaredAtRevision = declaredAtRevision;
+            Label = label ?? string.Empty;
         }
 
         internal void RecordAcquisition(ulong revision)
@@ -381,6 +388,8 @@ namespace Aetheria.Aetherlight.Sifter
             new Dictionary<EntityId, HashSet<SubjectId>>();
         private readonly Dictionary<(SubjectId Subject, EntityId Fact), KnowledgeEntry> _knowledge =
             new Dictionary<(SubjectId, EntityId), KnowledgeEntry>();
+        private readonly Dictionary<SubjectId, HashSet<EntityId>> _subjectKnownFacts =
+            new Dictionary<SubjectId, HashSet<EntityId>>();
         private readonly Dictionary<OfficeSeat, SubjectId> _currentIncumbents =
             new Dictionary<OfficeSeat, SubjectId>();
         private readonly Dictionary<SubjectId, SortedSet<OfficeSeat>> _officeByIncumbent =
@@ -425,6 +434,7 @@ namespace Aetheria.Aetherlight.Sifter
             _subjectLinkedFacts.Clear();
             _actedLinkedFactSubjects.Clear();
             _knowledge.Clear();
+            _subjectKnownFacts.Clear();
             _currentIncumbents.Clear();
             _officeByIncumbent.Clear();
             _commitments.Clear();
@@ -524,6 +534,34 @@ namespace Aetheria.Aetherlight.Sifter
             }
 
             pressures = null;
+            return false;
+        }
+
+        public uint GetPressure(SubjectId target, PressureSourceKey source)
+        {
+            return _pressureTotals.TryGetValue((target, source), out uint value) ? value : 0u;
+        }
+
+        public bool HasDependency(SubjectId subject, DependencyTargetKey target)
+        {
+            return _dependencies.TryGetValue(subject, out HashSet<DependencyTargetKey> targets)
+                && targets.Contains(target);
+        }
+
+        public bool HasKnowledge(SubjectId subject, EntityId fact)
+        {
+            return _knowledge.ContainsKey((subject, fact));
+        }
+
+        public bool TryGetKnownFacts(SubjectId subject, out IReadOnlyCollection<EntityId> facts)
+        {
+            if (_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> set) && set.Count > 0)
+            {
+                facts = set;
+                return true;
+            }
+
+            facts = Array.Empty<EntityId>();
             return false;
         }
 
@@ -773,7 +811,7 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 ResolvedFact f = patch.Facts[i];
                 ParsedFactKey parsedKey = ParsedFactKey.ParseOrNone(f.ImportKey);
-                var entry = new FactEntry(f.EntityId, parsedKey, f.Standing, revision);
+                var entry = new FactEntry(f.EntityId, parsedKey, f.Standing, revision, f.Label);
                 _facts[f.EntityId] = entry;
 
                 if (f.Standing is FactStandingView.ClaimedStanding claimed)
@@ -785,6 +823,11 @@ namespace Aetheria.Aetherlight.Sifter
                 {
                     LinkFactSubject(f.EntityId, rep.Subject, fromActedEffect: false);
                     RecordReputationEvent(rep.Subject, rep.Aspect, rep.EventRef, f.EntityId, revision);
+                }
+                else if (parsedKey is ParsedFactKey.EconomyRecordKey econ
+                    && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
+                {
+                    LinkFactSubject(f.EntityId, aboutSubject, fromActedEffect: false);
                 }
             }
 
@@ -967,7 +1010,7 @@ namespace Aetheria.Aetherlight.Sifter
             }
             else if (op is ResolvedOp.AcquireKnowledgeOp acquire)
             {
-                _knowledge[(acquire.Subject, acquire.Fact)] = new KnowledgeEntry(acquire.Confidence, revision);
+                RecordSubjectKnowledge(acquire.Subject, acquire.Fact, acquire.Confidence, revision);
                 RecordFactAcquisition(acquire.Fact, revision);
                 recipients = new[] { acquire.Subject };
             }
@@ -976,7 +1019,7 @@ namespace Aetheria.Aetherlight.Sifter
                 List<SubjectId> listeners = FanOut(comm.Speaker, comm.Fact, comm.To);
                 for (int i = 0; i < listeners.Count; i++)
                 {
-                    _knowledge[(listeners[i], comm.Fact)] = new KnowledgeEntry(Confidence.Believed, revision);
+                    RecordSubjectKnowledge(listeners[i], comm.Fact, Confidence.Believed, revision);
                 }
                 if (listeners.Count > 0)
                 {
@@ -989,7 +1032,7 @@ namespace Aetheria.Aetherlight.Sifter
                 List<SubjectId> viewers = FanOut(display.Actor, display.Fact, Audience.Colocated);
                 for (int i = 0; i < viewers.Count; i++)
                 {
-                    _knowledge[(viewers[i], display.Fact)] = new KnowledgeEntry(Confidence.Believed, revision);
+                    RecordSubjectKnowledge(viewers[i], display.Fact, Confidence.Believed, revision);
                 }
                 if (viewers.Count > 0)
                 {
@@ -1002,7 +1045,7 @@ namespace Aetheria.Aetherlight.Sifter
                 List<SubjectId> witnesses = Unheld(witness.Fact, UnderPlace(witness.Place));
                 for (int i = 0; i < witnesses.Count; i++)
                 {
-                    _knowledge[(witnesses[i], witness.Fact)] = new KnowledgeEntry(witness.Confidence, revision);
+                    RecordSubjectKnowledge(witnesses[i], witness.Fact, witness.Confidence, revision);
                 }
                 if (witnesses.Count > 0)
                 {
@@ -1012,7 +1055,7 @@ namespace Aetheria.Aetherlight.Sifter
             }
             else if (op is ResolvedOp.ForgetOp forget)
             {
-                _knowledge.Remove((forget.Subject, forget.Fact));
+                RemoveSubjectKnowledge(forget.Subject, forget.Fact);
             }
             else if (op is ResolvedOp.CreateCommitmentOp createCommitment)
             {
@@ -1101,6 +1144,30 @@ namespace Aetheria.Aetherlight.Sifter
             if (_facts.TryGetValue(fact, out FactEntry entry))
             {
                 entry.RecordAcquisition(revision);
+            }
+        }
+
+        private void RecordSubjectKnowledge(SubjectId subject, EntityId fact, Confidence confidence, ulong revision)
+        {
+            _knowledge[(subject, fact)] = new KnowledgeEntry(confidence, revision);
+            if (!_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> known))
+            {
+                known = new HashSet<EntityId>();
+                _subjectKnownFacts[subject] = known;
+            }
+            known.Add(fact);
+        }
+
+        private void RemoveSubjectKnowledge(SubjectId subject, EntityId fact)
+        {
+            _knowledge.Remove((subject, fact));
+            if (_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> known))
+            {
+                known.Remove(fact);
+                if (known.Count == 0)
+                {
+                    _subjectKnownFacts.Remove(subject);
+                }
             }
         }
 

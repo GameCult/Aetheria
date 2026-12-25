@@ -52,6 +52,18 @@ namespace Aetheria.Aetherlight.Weaver
 
     internal static class StoryletTemplateFormatter
     {
+        private static readonly string[] CommitmentAdjectives =
+        {
+            "amber", "iron", "north", "harbor", "silver", "beacon", "cobalt", "berth",
+            "keel", "foundry", "copper", "transit", "anchor", "quayside", "relay", "timber",
+        };
+
+        private static readonly string[] CommitmentNouns =
+        {
+            "charter", "docket", "tally", "ledger", "voucher", "manifest", "covenant", "bond",
+            "draft", "note", "bill", "dispatch", "warrant", "scroll", "folio", "clearance",
+        };
+
         private static readonly IReadOnlyDictionary<string, SiftRole> TokenToRole =
             new Dictionary<string, SiftRole>(StringComparer.Ordinal)
             {
@@ -252,7 +264,7 @@ namespace Aetheria.Aetherlight.Weaver
                             return false;
                         }
 
-                        sb.Append(factText);
+                        sb.Append(NormalizeInterpolatedSentence(factText, segments, i));
                         break;
 
                     case TemplateSegmentKind.CommitmentStatement:
@@ -262,7 +274,7 @@ namespace Aetheria.Aetherlight.Weaver
                             return false;
                         }
 
-                        sb.Append(commitText);
+                        sb.Append(NormalizeInterpolatedSentence(commitText, segments, i));
                         break;
 
                     default:
@@ -312,12 +324,12 @@ namespace Aetheria.Aetherlight.Weaver
 
             if (rv.TryGetOffice(out OfficeName office))
             {
-                return string.IsNullOrEmpty(office.Value) ? "office:unknown" : "office:" + office.Value;
+                return string.IsNullOrEmpty(office.Value) ? "unknown office" : office.Value.Replace('_', ' ');
             }
 
             if (rv.TryGetCommitment(out CommitmentKey ck))
             {
-                return $"commit:{ck.Command.Value.ToString("N").Substring(0, 8)}:{ck.Index}";
+                return FormatReadableCommitment(ck);
             }
 
             if (rv.TryGetAspect(out ReputationAspect aspect))
@@ -326,6 +338,33 @@ namespace Aetheria.Aetherlight.Weaver
             }
 
             return string.Empty;
+        }
+
+        private static string FormatReadableCommitment(CommitmentKey ck)
+        {
+            byte[] guidBytes = ck.Command.Value.ToByteArray();
+            uint adjIdx = (uint)(guidBytes[0] ^ guidBytes[2] ^ guidBytes[4] ^ guidBytes[6]) & 0x0Fu;
+            uint nounIdx = (uint)(guidBytes[1] ^ guidBytes[3] ^ guidBytes[5] ^ guidBytes[7] ^ (int)ck.Index) & 0x0Fu;
+            string phrase = $"{CommitmentAdjectives[adjIdx]} {CommitmentNouns[nounIdx]}";
+            return ck.Index == 0u ? phrase : $"{phrase} #{ck.Index + 1}";
+        }
+
+        private static string NormalizeInterpolatedSentence(
+            string text,
+            IReadOnlyList<TemplateSegment> segments,
+            int index)
+        {
+            if (index + 1 < segments.Count && segments[index + 1].Kind == TemplateSegmentKind.Literal)
+            {
+                string next = segments[index + 1].Literal;
+                if (!string.IsNullOrEmpty(next) &&
+                    (next[0] == '.' || next.StartsWith(").", StringComparison.Ordinal)))
+                {
+                    return text.TrimEnd('.');
+                }
+            }
+
+            return text;
         }
 
         private static bool TryLookupFactStatement(
