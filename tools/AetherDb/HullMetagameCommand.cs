@@ -823,6 +823,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Flicker"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Precision Sensor Pod", "Windvane"),
                 new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(2, 5, ItemRotation.None, "Targeting Computer", "Cold Logic"),
             },
             WeaponGroups: new[] { new[] { 9, 10 } }
         ),
@@ -884,6 +885,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Flicker"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Silent Listening Sensor", "Gossamer Ear"),
                 new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(2, 5, ItemRotation.None, "Targeting Computer", "Cold Logic"),
             },
             WeaponGroups: new[] { new[] { 9, 10 } }
         ),
@@ -944,6 +946,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Quickwall"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Precision Sensor Pod", "Windvane"),
                 new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(2, 5, ItemRotation.None, "Targeting Computer", "Panopticon"),
             },
             WeaponGroups: new[] { new[] { 9, 10 } }
         ),
@@ -1006,6 +1009,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Quickwall"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Silent Listening Sensor", "Nightjar"),
                 new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(2, 5, ItemRotation.None, "Targeting Computer", "LockOn"),
             },
             WeaponGroups: new[] { new[] { 9, 10 }, new[] { 11 } }
         ),
@@ -1075,6 +1079,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(3, 8, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(3, 3, ItemRotation.None, "Cargo Bay", "SafeStuff"),
                 new LoadoutSlotSpec(3, 5, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(3, 7, ItemRotation.None, "Fire Control Array", "Panopticon Prime"),
             },
             WeaponGroups: new[] { new[] { 10, 11, 12, 13 }, new[] { 14 } }
         ),
@@ -1145,6 +1150,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(5, 1, ItemRotation.None, "Long-Range Search Array", "Highwatch"),
                 new LoadoutSlotSpec(3, 8, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(3, 4, ItemRotation.None, "Cargo Bay", "SafeStuff"),
+                new LoadoutSlotSpec(3, 6, ItemRotation.None, "Fire Control Array", "Panopticon Prime"),
             },
             WeaponGroups: new[] { new[] { 10, 11 }, new[] { 12, 13, 14, 15 } }
         ),
@@ -1212,6 +1218,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(1, 9, ItemRotation.None, "Long-Range Search Array", "Overwatch"),
                 new LoadoutSlotSpec(3, 9, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(3, 4, ItemRotation.None, "Cargo Bay", "SafeStuff"),
+                new LoadoutSlotSpec(3, 7, ItemRotation.None, "Fire Control Array", "ClapBack Ultra"),
             },
             WeaponGroups: new[] { new[] { 10, 11, 12 }, new[] { 13 } }
         ),
@@ -1279,6 +1286,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(3, 10, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(2, 4, ItemRotation.None, "Cargo Bay", "SafeStuff"),
                 new LoadoutSlotSpec(4, 4, ItemRotation.None, "Cargo Bay", "Pithos"),
+                new LoadoutSlotSpec(3, 8, ItemRotation.None, "Targeting Computer", "Panopticon"),
             },
             WeaponGroups: new[] { new[] { 10, 11 }, new[] { 12, 13 } }
         ),
