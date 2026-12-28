@@ -69,6 +69,13 @@ public static class HamrCommand
         HamrSeatTimeoutPolicy seatTimeoutPolicy = HamrSeatTimeoutPolicy.HoldOnce;
         HamrSeatQuitPolicy seatQuitPolicy = HamrSeatQuitPolicy.SeatDisconnect;
         double maxWindowS = 0.0;
+        int? prTeams = null;
+        var rawStrategicSeats = new List<RawSeatArg>();
+        var rawTacticalSeats = new List<RawSeatArg>();
+        string prAiStrategic = null;
+        double? prWarmTtlS = null;
+        int? prMaxWarmZones = null;
+        string prScenario = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -126,6 +133,32 @@ public static class HamrCommand
                 case "--max-window-s":
                     if (!TryReadNonNegativeDouble(args, ref i, flag, stderr, out maxWindowS)) return 2;
                     break;
+                case "--teams":
+                    if (!TryReadInt(args, ref i, flag, stderr, out int parsedTeams)) return 2;
+                    prTeams = parsedTeams;
+                    break;
+                case "--strategic-seat":
+                    if (!TryReadSeatArg(args, ref i, flag, stderr, out RawSeatArg stratSeatArg)) return 2;
+                    rawStrategicSeats.Add(stratSeatArg);
+                    break;
+                case "--tactical-seat":
+                    if (!TryReadSeatArg(args, ref i, flag, stderr, out RawSeatArg tactSeatArg)) return 2;
+                    rawTacticalSeats.Add(tactSeatArg);
+                    break;
+                case "--ai-strategic":
+                    if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out prAiStrategic)) return 2;
+                    break;
+                case "--warm-ttl-s":
+                    if (!TryReadNonNegativeDouble(args, ref i, flag, stderr, out double parsedWarmTtl)) return 2;
+                    prWarmTtlS = parsedWarmTtl;
+                    break;
+                case "--max-warm-zones":
+                    if (!TryReadInt(args, ref i, flag, stderr, out int parsedMaxWarm)) return 2;
+                    prMaxWarmZones = parsedMaxWarm;
+                    break;
+                case "--scenario":
+                    if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out prScenario)) return 2;
+                    break;
                 default:
                     WriteAsciiError(stderr, $"Unknown flag or unexpected argument '{flag}'.");
                     return 2;
@@ -133,9 +166,141 @@ public static class HamrCommand
         }
 
         if (!string.Equals(mode, "arena", StringComparison.Ordinal) &&
-            !string.Equals(mode, "sandbox", StringComparison.Ordinal))
+            !string.Equals(mode, "sandbox", StringComparison.Ordinal) &&
+            !string.Equals(mode, "profits-rising", StringComparison.Ordinal))
         {
-            WriteAsciiError(stderr, $"Unsupported --mode '{mode}'. Expected 'arena' or 'sandbox'.");
+            WriteAsciiError(stderr, $"Unsupported --mode '{mode}'. Expected 'arena', 'sandbox', or 'profits-rising'.");
+            return 2;
+        }
+
+        bool hasPrOnlyFlags = prTeams.HasValue || rawStrategicSeats.Count > 0 || rawTacticalSeats.Count > 0 ||
+                              prAiStrategic != null || prWarmTtlS.HasValue || prMaxWarmZones.HasValue || prScenario != null;
+
+        if (string.Equals(mode, "profits-rising", StringComparison.Ordinal))
+        {
+            if (leagueId != null || opponentSpec != null || sideProvided || sides.HasValue || rawSeats.Count > 0 || players.HasValue)
+            {
+                WriteAsciiError(stderr, "Flags --league, --opponent, --side, --sides, --seat, and --players are forbidden in --mode profits-rising.");
+                return 2;
+            }
+            if (!seed.HasValue)
+            {
+                WriteAsciiError(stderr, "Missing required --seed <int> flag.");
+                return 2;
+            }
+            if (sessionDir == null)
+            {
+                WriteAsciiError(stderr, "Missing required --session-dir <dir> flag.");
+                return 2;
+            }
+
+            int effectiveTeams = prTeams ?? ProfitsRisingHostOptions.DefaultTeamCount;
+            if (effectiveTeams < 1 || effectiveTeams > 6)
+            {
+                WriteAsciiError(stderr, $"Flag '--teams' must be in [1, 6], got {effectiveTeams}.");
+                return 2;
+            }
+            if (prMaxWarmZones.HasValue && prMaxWarmZones.Value < 0)
+            {
+                WriteAsciiError(stderr, $"Flag '--max-warm-zones' must be >= 0, got {prMaxWarmZones.Value}.");
+                return 2;
+            }
+
+            string effectiveAi = prAiStrategic ?? ProfitsRisingHostOptions.DefaultAiStrategicKind;
+            string normalizedAi = effectiveAi.Trim().ToLowerInvariant();
+            if (normalizedAi != "passive" && normalizedAi != "quartermaster" && normalizedAi != "scheme")
+            {
+                WriteAsciiError(stderr, $"Unsupported --ai-strategic '{effectiveAi}'. Expected 'passive', 'quartermaster', or 'scheme'.");
+                return 2;
+            }
+
+            var prSeatSpecs = new List<ProfitsRisingSeatSpec>();
+            if (rawStrategicSeats.Count == 0 && rawTacticalSeats.Count == 0)
+            {
+                prSeatSpecs.Add(new ProfitsRisingSeatSpec("team0-strategic", 0, ProfitsRisingSeatRole.Strategic, 0));
+                prSeatSpecs.Add(new ProfitsRisingSeatSpec("team0-tactical-0", 0, ProfitsRisingSeatRole.Tactical, 0));
+            }
+            else
+            {
+                var strategicTeamSeen = new HashSet<int>();
+                var tacticalUnitsByTeam = new int[effectiveTeams];
+                try
+                {
+                    for (int s = 0; s < rawStrategicSeats.Count; s++)
+                    {
+                        RawSeatArg raw = rawStrategicSeats[s];
+                        if (raw.SideId < 0 || raw.SideId >= effectiveTeams)
+                        {
+                            WriteAsciiError(stderr, $"Flag '--strategic-seat' teamId must be in [0, {effectiveTeams - 1}], got {raw.SideId}.");
+                            return 2;
+                        }
+                        if (!strategicTeamSeen.Add(raw.SideId))
+                        {
+                            WriteAsciiError(stderr, $"Duplicate --strategic-seat for team {raw.SideId}.");
+                            return 2;
+                        }
+                        string seatId = raw.ExplicitSeatId ?? $"team{raw.SideId}-strategic";
+                        prSeatSpecs.Add(new ProfitsRisingSeatSpec(seatId, raw.SideId, ProfitsRisingSeatRole.Strategic, 0));
+                    }
+
+                    for (int t = 0; t < rawTacticalSeats.Count; t++)
+                    {
+                        RawSeatArg raw = rawTacticalSeats[t];
+                        if (raw.SideId < 0 || raw.SideId >= effectiveTeams)
+                        {
+                            WriteAsciiError(stderr, $"Flag '--tactical-seat' teamId must be in [0, {effectiveTeams - 1}], got {raw.SideId}.");
+                            return 2;
+                        }
+                        int unitIdx = tacticalUnitsByTeam[raw.SideId]++;
+                        string seatId = raw.ExplicitSeatId ?? $"team{raw.SideId}-tactical-{unitIdx}";
+                        prSeatSpecs.Add(new ProfitsRisingSeatSpec(seatId, raw.SideId, ProfitsRisingSeatRole.Tactical, unitIdx));
+                    }
+                }
+                catch (ArgumentException ex)
+                {
+                    WriteAsciiError(stderr, ex.Message);
+                    return 2;
+                }
+            }
+
+            var warmPolicy = new WarmZonePolicy(
+                warmTtlSec: prWarmTtlS ?? WarmZonePolicy.Default.WarmTtlSec,
+                maxWarmZones: prMaxWarmZones ?? WarmZonePolicy.Default.MaxWarmZones,
+                deferCooldownDuringActiveCombatOrJump: true);
+
+            ProfitsRisingHostOptions prHostOptions;
+            try
+            {
+                prHostOptions = new ProfitsRisingHostOptions(
+                    seed: seed.Value,
+                    seatSpecs: prSeatSpecs,
+                    scenarioId: prScenario ?? ProfitsRisingHostOptions.DefaultScenarioId,
+                    teamCount: effectiveTeams,
+                    aiStrategicKind: normalizedAi,
+                    warmZonePolicy: warmPolicy,
+                    maxSimSeconds: maxSimSeconds ?? ProfitsRisingHostOptions.DefaultMaxSimSeconds);
+            }
+            catch (ArgumentException ex)
+            {
+                WriteAsciiError(stderr, ex.Message);
+                return 2;
+            }
+
+            return RunProfitsRising(
+                prHostOptions,
+                sessionDir,
+                idleTimeoutS,
+                seatTimeoutS,
+                seatTimeoutPolicy,
+                seatQuitPolicy,
+                maxWindowS,
+                stderr,
+                root);
+        }
+
+        if (hasPrOnlyFlags)
+        {
+            WriteAsciiError(stderr, "Flags --teams, --strategic-seat, --tactical-seat, --ai-strategic, --warm-ttl-s, --max-warm-zones, and --scenario are only valid in --mode profits-rising.");
             return 2;
         }
 
@@ -427,6 +592,73 @@ public static class HamrCommand
         }
     }
 
+    private static int RunProfitsRising(
+        ProfitsRisingHostOptions hostOptions,
+        string sessionDir,
+        double idleTimeoutS,
+        double seatTimeoutS,
+        HamrSeatTimeoutPolicy seatTimeoutPolicy,
+        HamrSeatQuitPolicy seatQuitPolicy,
+        double maxWindowS,
+        TextWriter stderr,
+        string root)
+    {
+        string fullSessionDir;
+        try
+        {
+            fullSessionDir = Path.GetFullPath(sessionDir);
+            if (File.Exists(fullSessionDir))
+            {
+                WriteAsciiError(stderr, $"Session directory path '{fullSessionDir}' is an existing file.");
+                return 2;
+            }
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+        {
+            WriteAsciiError(stderr, $"Invalid --session-dir '{sessionDir}': {ex.Message}");
+            return 2;
+        }
+
+        string resolvedRoot;
+        try
+        {
+            resolvedRoot = root != null ? Path.GetFullPath(root) : AetherDb.FindRoot();
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException || ex is ArgumentException || ex is IOException)
+        {
+            WriteAsciiError(stderr, $"Failed to resolve Aetheria root: {ex.Message}");
+            return 1;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(fullSessionDir);
+            using var host = new AetheriaProfitsRisingHamrHost(resolvedRoot, hostOptions);
+            var options = new HamrSessionOptions(fullSessionDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                MaxObservationContacts = 32,
+                EnableVideoEncoding = false,
+                IdleTimeoutSec = idleTimeoutS,
+                DefaultCaptureFps = 10.0,
+                SeatCommandTimeoutSec = seatTimeoutS,
+                SeatTimeoutPolicy = seatTimeoutPolicy,
+                SeatQuitPolicy = seatQuitPolicy,
+                MaxWindowDurationSec = maxWindowS
+            };
+
+            var recorder = new FfmpegFrameRecorder(probeOnInit: false);
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, recorder);
+            return RunSessionLoop(session, () => host.ExitRequested, () => host.ExitCode, SimClock.GameStep);
+        }
+        catch (Exception ex)
+        {
+            WriteAsciiError(stderr, $"Internal error in hamr command: {ex.Message}");
+            return 1;
+        }
+    }
+
     private static int RunSandbox(
         int seed,
         string sessionDir,
@@ -705,7 +937,7 @@ public static class HamrCommand
     {
         WriteAsciiError(
             stderr,
-            "usage: aetherdb hamr [--mode <arena|sandbox>] " +
+            "usage: aetherdb hamr [--mode <arena|sandbox|profits-rising>] " +
             "(arena: --league <duelist-1v1|derelict-scramble|escort-convoy|facility-raid> " +
             "[--opponent <goap|utility|bt|behaviortree|minion|dsl:<path>>] --seed <int> --session-dir <dir> " +
             "[--side <0..N-1> | --seat <sideId>[:<seatId>] ...] [--sides <2..6>] [--max-sim-seconds <double>] " +
@@ -713,6 +945,12 @@ public static class HamrCommand
             "[--seat-quit-policy <disconnect|terminate>] [--max-window-s <double>] | " +
             "sandbox: --mode sandbox --seed <int> --session-dir <dir> [--players <1..4>] " +
             "[--idle-timeout-s <double>] [--seat-timeout-s <double>] [--seat-timeout-policy <hold-once|forfeit>] " +
+            "[--seat-quit-policy <disconnect|terminate>] [--max-window-s <double>] | " +
+            "profits-rising: --mode profits-rising --seed <int> --session-dir <dir> [--teams <1..6>] " +
+            "[--strategic-seat <teamId>[:<seatId>] ...] [--tactical-seat <teamId>[:<seatId>] ...] " +
+            "[--ai-strategic <passive|quartermaster|scheme>] [--warm-ttl-s <double>] [--max-warm-zones <int>] " +
+            "[--scenario <id>] [--max-sim-seconds <double>] [--idle-timeout-s <double>] " +
+            "[--seat-timeout-s <double>] [--seat-timeout-policy <hold-once|forfeit>] " +
             "[--seat-quit-policy <disconnect|terminate>] [--max-window-s <double>])");
     }
 
