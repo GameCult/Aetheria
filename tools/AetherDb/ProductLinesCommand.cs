@@ -139,6 +139,20 @@ public static class ProductLinesCommand
         new("Compact Reactor", "Ironworks Spec", "Forge", "Sturdy, over-built yard reactor with drawings stamped inside the casing."),
     };
 
+    private static readonly Row[] HullMetagame =
+    {
+        new("Skirmish Shield Projector", "Flicker", "Alakrita", "Quick-cycling interceptor field that snaps back online before the next pass."),
+        new("Skirmish Shield Projector", "Quickwall", "Finch", "Light, twitchy barrier tuned for scouts that never sit still long enough to need a heavy one."),
+        new("Bastion Shield Projector", "Citadel Wall", "Megiddo", "Deep fleet-grade barrier built to hold the line while escorts clear the lane."),
+        new("Bastion Shield Projector", "Anvil Ward", "AU", "Heavy-duty dual-aperture shield projector that takes a beating without complaining."),
+        new("Silent Listening Sensor", "Nightjar", "Finch", "Listens in the dark and rarely speaks; when it pings, only the target hears."),
+        new("Silent Listening Sensor", "Gossamer Ear", "Alakrita", "Featherweight passive receiver tuned for recon pickets riding the edge of sensor range."),
+        new("Silent Listening Sensor", "Cold Listener", "Adrasteia", "Cryo-quieted passive receiver assembly built to separate faint hulls from background noise."),
+        new("Long-Range Search Array", "Highwatch", "Megiddo", "Sector-wide active radar built to put every hull in the corridor on the plot."),
+        new("Long-Range Search Array", "Overwatch", "AU", "Broad-beam active search array that trades subtlety for reach across an entire belt."),
+        new("Long-Range Search Array", "Klaxon", "Lucent", "Loudest active array on the market: everybody sees you coming, and you see them first."),
+    };
+
     // Every line the command knows, by the word that follows "product-lines".
     private static readonly Dictionary<string, Row[]> Lines = new()
     {
@@ -146,6 +160,7 @@ public static class ProductLinesCommand
         ["minor-powers"] = MinorPowers,
         ["gear"] = Gear,
         ["world-expansion"] = WorldExpansion,
+        ["hull-metagame"] = HullMetagame,
     };
 
     // A line's rows, for the catalog tests that check the shipped records against the table the command authors from.
