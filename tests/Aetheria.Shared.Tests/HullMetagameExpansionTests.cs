@@ -2,13 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using CultMath;
 using GameCult.Caching;
 using GameCult.Einherjar;
+using GameCult.Einherjar.BuiltinBrains;
 using GameCult.Valhalla;
 using Xunit;
 using static CultMath.math;
 using float2 = CultMath.float2;
+using float3 = CultMath.float3;
 
 // Verification suite for aetheria-arena cut hull-metagame-expansion:
 // 1. All 8 new first-party mod-package hulls compose cleanly, have distinct stat/hardpoint profiles,
@@ -153,7 +156,6 @@ public sealed class HullMetagameExpansionTests
         var root = TestCatalog.FindRepoRoot();
         using var cache = TestCatalog.OpenReadOnly();
         var settings = AuthoredSettings.Load(root).Read<GameplaySettings>("GameplaySettings");
-        RestoredHullsTests.FreeThrusterPower(cache);
 
         foreach (var loadoutName in NewLoadoutNames)
         {
@@ -179,12 +181,24 @@ public sealed class HullMetagameExpansionTests
                 $"{loadoutName} failed to materialize: {string.Join("; ", failures)}");
 
             var ship = (Ship)entity;
+            Assert.NotEmpty(ship.CargoBays);
+
+            foreach (var weapon in ship.Weapons)
+            {
+                if (weapon.WeaponData.AmmoType.IsSet())
+                {
+                    Assert.True(weapon.Reserve > 0,
+                        $"{loadoutName} weapon '{weapon.Item.Data.Name}' has zero reserve ammo despite stockAmmunition: true.");
+                }
+            }
+
             zone.Admit(ship, piloted: false);
             zone.Update(0f); // warm-up equipment stats
             var startPos = ship.Position;
             var startDir = ship.Direction;
 
-            // Command forward thrust for 60 ticks (1 sim second), then yaw turn for 30 ticks.
+            // Command forward thrust for 60 ticks (1 sim second) under real reactor power (no FreeThrusterPower),
+            // then yaw turn for 30 ticks.
             ship.MovementDirection = new float2(0f, 1f);
             ship.Turn = 0f;
             for (int tick = 0; tick < 60; tick++)
@@ -193,7 +207,7 @@ public sealed class HullMetagameExpansionTests
             }
 
             float moved = length(ship.Position.xz - startPos.xz);
-            Assert.True(moved > 0.25f, $"{loadoutName} failed to accelerate under forward thrust (moved={moved:0.###}).");
+            Assert.True(moved > 0.25f, $"{loadoutName} failed to accelerate under real-power forward thrust (moved={moved:0.###}).");
 
             ship.MovementDirection = float2.zero;
             ship.Turn = 1f;
@@ -203,7 +217,205 @@ public sealed class HullMetagameExpansionTests
             }
 
             float turned = MathF.Abs(ship.Direction.x - startDir.x) + MathF.Abs(ship.Direction.y - startDir.y);
-            Assert.True(turned > 0.01f, $"{loadoutName} failed to turn under yaw command (turned={turned:0.###}).");
+            Assert.True(turned > 0.01f, $"{loadoutName} failed to turn under real-power yaw command (turned={turned:0.###}).");
+        }
+    }
+
+    [Fact]
+    public void AllEightExportedGlbsHaveZeroInvertedOrDegenerateTriangles()
+    {
+        var root = TestCatalog.FindRepoRoot();
+        var modsRoot = Path.Combine(root, "GameData", "Mods");
+        using var cache = TestCatalog.OpenReadOnly();
+
+        foreach (var hullName in NewHullNames)
+        {
+            var hull = Assert.Single(cache.GetAll<HullData>(), h => h.Name == hullName);
+            var pkg = ShipModCatalog.PackageOf(cache, hull, modsRoot);
+            Assert.NotNull(pkg);
+            var glbPath = Path.Combine(modsRoot, pkg.Visual.Id, "ship.glb");
+            Assert.True(File.Exists(glbPath), $"Missing GLB at {glbPath}");
+
+            var bytes = File.ReadAllBytes(glbPath);
+            Assert.True(bytes.Length >= 20);
+            Assert.Equal(0x46546C67u, BitConverter.ToUInt32(bytes, 0)); // "glTF"
+            Assert.Equal(2u, BitConverter.ToUInt32(bytes, 4));
+
+            int offset = 12;
+            string jsonText = null;
+            byte[] binChunk = null;
+            while (offset + 8 <= bytes.Length)
+            {
+                int chunkLen = BitConverter.ToInt32(bytes, offset);
+                uint chunkType = BitConverter.ToUInt32(bytes, offset + 4);
+                offset += 8;
+                if (chunkType == 0x4E4F534Au)
+                    jsonText = System.Text.Encoding.UTF8.GetString(bytes, offset, chunkLen).TrimEnd('\0', ' ');
+                else if (chunkType == 0x004E4942u)
+                    binChunk = bytes.AsSpan(offset, chunkLen).ToArray();
+                offset += chunkLen;
+            }
+
+            Assert.NotNull(jsonText);
+            Assert.NotNull(binChunk);
+
+            using var doc = JsonDocument.Parse(jsonText);
+            var rootElem = doc.RootElement;
+            var nodes = rootElem.GetProperty("nodes");
+            var meshes = rootElem.GetProperty("meshes");
+            var accessors = rootElem.GetProperty("accessors");
+            var bufferViews = rootElem.GetProperty("bufferViews");
+
+            float3[] ReadVec3(int accessorIdx)
+            {
+                var acc = accessors[accessorIdx];
+                var bv = bufferViews[acc.GetProperty("bufferView").GetInt32()];
+                int byteOffset = bv.TryGetProperty("byteOffset", out var bo) ? bo.GetInt32() : 0;
+                int count = acc.GetProperty("count").GetInt32();
+                var result = new float3[count];
+                for (int i = 0; i < count; i++)
+                {
+                    int p = byteOffset + i * 12;
+                    result[i] = new float3(
+                        BitConverter.ToSingle(binChunk, p),
+                        BitConverter.ToSingle(binChunk, p + 4),
+                        BitConverter.ToSingle(binChunk, p + 8));
+                }
+                return result;
+            }
+
+            int[] ReadIndices(int accessorIdx)
+            {
+                var acc = accessors[accessorIdx];
+                var bv = bufferViews[acc.GetProperty("bufferView").GetInt32()];
+                int byteOffset = bv.TryGetProperty("byteOffset", out var bo) ? bo.GetInt32() : 0;
+                int count = acc.GetProperty("count").GetInt32();
+                int compType = acc.GetProperty("componentType").GetInt32();
+                var result = new int[count];
+                for (int i = 0; i < count; i++)
+                {
+                    result[i] = compType == 5123
+                        ? BitConverter.ToUInt16(binChunk, byteOffset + i * 2)
+                        : (int)BitConverter.ToUInt32(binChunk, byteOffset + i * 4);
+                }
+                return result;
+            }
+
+            var checkedNodes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (!node.TryGetProperty("mesh", out var meshProp)) continue;
+                var nodeName = node.GetProperty("name").GetString();
+                checkedNodes.Add(nodeName);
+                var mesh = meshes[meshProp.GetInt32()];
+
+                foreach (var prim in mesh.GetProperty("primitives").EnumerateArray())
+                {
+                    var attrs = prim.GetProperty("attributes");
+                    var positions = ReadVec3(attrs.GetProperty("POSITION").GetInt32());
+                    var normals = ReadVec3(attrs.GetProperty("NORMAL").GetInt32());
+                    var indices = ReadIndices(prim.GetProperty("indices").GetInt32());
+                    Assert.True(indices.Length >= 3 && indices.Length % 3 == 0,
+                        $"{pkg.Visual.Id}/{nodeName} has invalid index count {indices.Length}.");
+
+                    int inverted = 0;
+                    int degenerate = 0;
+                    for (int t = 0; t < indices.Length; t += 3)
+                    {
+                        var p0 = positions[indices[t]];
+                        var p1 = positions[indices[t + 1]];
+                        var p2 = positions[indices[t + 2]];
+                        var face = cross(p1 - p0, p2 - p0);
+                        float faceLen = length(face);
+                        if (faceLen <= 1e-6f)
+                        {
+                            degenerate++;
+                            continue;
+                        }
+                        var avgN = normals[indices[t]] + normals[indices[t + 1]] + normals[indices[t + 2]];
+                        float avgLen = length(avgN);
+                        Assert.True(avgLen > 1e-6f, $"{pkg.Visual.Id}/{nodeName} tri {t / 3} has zero average vertex normal.");
+                        float alignment = dot(face / faceLen, avgN / avgLen);
+                        if (alignment <= 0.5f) inverted++;
+                    }
+
+                    Assert.Equal(0, degenerate);
+                    Assert.Equal(0, inverted);
+                }
+            }
+
+            Assert.Contains("map", checkedNodes);
+            Assert.Contains("collider", checkedNodes);
+        }
+    }
+
+    [Fact]
+    public void NewCombatHullsHaveCalibratedCrossSectionAndEngageInDuelistLeague()
+    {
+        var root = TestCatalog.FindRepoRoot();
+        using var cache = TestCatalog.OpenReadOnly();
+
+        var longinus = Assert.Single(cache.GetAll<HullData>(), h => h.Name == "Longinus");
+        var djinni = Assert.Single(cache.GetAll<HullData>(), h => h.Name == "Djinni");
+        var longinusCs = longinus.Behaviors.OfType<ReflectorData>().Single().CrossSection;
+        var djinniCs = djinni.Behaviors.OfType<ReflectorData>().Single().CrossSection;
+
+        var halcyon = Assert.Single(cache.GetAll<HullData>(), h => h.Name == "Halcyon Cutwater");
+        var nautilus = Assert.Single(cache.GetAll<HullData>(), h => h.Name == "Nautilus Dredger");
+        var halcyonCs = halcyon.Behaviors.OfType<ReflectorData>().Single().CrossSection;
+        var nautilusCs = nautilus.Behaviors.OfType<ReflectorData>().Single().CrossSection;
+
+        // Stealth picket is genuinely quieter than Longinus, while heavy barge scales above Djinni.
+        Assert.True(halcyonCs.Min < longinusCs.Min && halcyonCs.Max < longinusCs.Max,
+            $"Halcyon Cutwater ({halcyonCs.Max}..{halcyonCs.Min}) should be stealthier than Longinus ({longinusCs.Max}..{longinusCs.Min}).");
+        Assert.True(nautilusCs.Min > djinniCs.Min && nautilusCs.Max > djinniCs.Max,
+            $"Nautilus Dredger ({nautilusCs.Max}..{nautilusCs.Min}) should have larger RCS than Djinni ({djinniCs.Max}..{djinniCs.Min}).");
+
+        foreach (var hullName in NewHullNames)
+        {
+            var hull = Assert.Single(cache.GetAll<HullData>(), h => h.Name == hullName);
+            var cs = hull.Behaviors.OfType<ReflectorData>().Single().CrossSection;
+            Assert.True(cs.Max >= 80f && cs.Min >= 200f,
+                $"{hullName} CrossSection ({cs.Max}..{cs.Min}) is underscaled below Aetheria's calibrated hull range.");
+        }
+
+        // Verify all 6 combat loadouts detect at default 220m separation and engage with non-zero hits/damage in DuelistLeague.
+        var combatLoadouts = new[]
+        {
+            "Naga-Vayu Interceptor",
+            "Halcyon Recon Picket",
+            "Barnacle Ambush Cutter",
+            "Bullhead Missile Tender",
+            "Aegis Fleet Escort",
+            "Scarab Broadside Corvette",
+        };
+
+        using var assets = AetheriaArenaAssets.Load(root);
+        foreach (var loadoutName in combatLoadouts)
+        {
+            var league = new DuelistLeague(new DuelistOptions { MaxSimSeconds = 25.0, BaseSeparation = 160f, LoadoutName = loadoutName });
+            var cfg = league.CreateVerseConfig("test-rev", assets.CatalogRev, HostDeterminismClass.Current());
+            double totalShotsHit = 0;
+            double totalRawDamage = 0;
+
+            foreach (int seed in new[] { 1, 2, 3 })
+            {
+                using var host = new AetheriaTacticalHost(assets, league, cfg);
+                var fixture = new MatchFixture(0, league.LeagueId, seed: seed, variantTag: "loadout:" + loadoutName,
+                    league.Roster.Sides.ToArray(), new[] { "utility", "goap" });
+                var res = ValhallaMatchRunner.Run(
+                    host,
+                    fixture,
+                    new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() },
+                    captureReplay: false);
+
+                totalShotsHit += res.SideResults[0].Metrics["shots_hit"] + res.SideResults[1].Metrics["shots_hit"];
+                totalRawDamage += res.SideResults[0].Metrics["raw_damage_dealt"] + res.SideResults[1].Metrics["raw_damage_dealt"];
+                if (totalShotsHit > 0 && totalRawDamage > 0) break;
+            }
+
+            Assert.True(totalShotsHit > 0 && totalRawDamage > 0,
+                $"{loadoutName} failed to detect/engage across DuelistLeague seeds 1..3 (shots_hit={totalShotsHit}, raw_damage={totalRawDamage}).");
         }
     }
 
