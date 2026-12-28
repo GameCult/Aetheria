@@ -176,14 +176,25 @@ public sealed class RestoredHullsTests
     }
 
     // The dock intro dereferences the ship's VelocityLimit unguarded (ActionGameManager), so every ship hull the catalog
-    // sells (LoadoutGenerator.SoldHulls) carries exactly one, with a top speed that is a finite positive number. After the retirement
-    // (ruling retire-longinusx) the shipped ship hulls are the Longinus and the Djinni.
+    // sells (LoadoutGenerator.SoldHulls) carries exactly one, with a top speed that is a finite positive number.
     [Fact]
     public void EveryShippedShipHullHasATopSpeed()
     {
         using var cache = TestCatalog.OpenReadOnly();
         var ships = LoadoutGenerator.SoldHulls(cache).Where(h => h.HullType == HullType.Ship).OrderBy(h => h.Name, StringComparer.Ordinal).ToArray();
-        Assert.Equal(new[] { "Djinni", "Longinus" }, ships.Select(h => h.Name));
+        Assert.Equal(new[]
+        {
+            "Aegis Escort",
+            "Barnacle Leech",
+            "Bullhead Ordnance Tender",
+            "Conch Relay",
+            "Djinni",
+            "Halcyon Cutwater",
+            "Longinus",
+            "Naga-Vayu",
+            "Nautilus Dredger",
+            "Scarab Heavy Corvette",
+        }, ships.Select(h => h.Name));
         foreach (var hull in ships)
         {
             Assert.Single(hull.Behaviors.OfType<VelocityLimitData>());
