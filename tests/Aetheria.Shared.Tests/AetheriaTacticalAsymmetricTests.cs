@@ -364,18 +364,23 @@ policy ""asymmetric_tourney_v3b"":
     [Fact]
     public void Escort_MultiUnitAndMultiConvoy_Hold5Seconds_ZeroFriendlyCollisions()
     {
-        var cases = new (int Defenders, int Raiders, int Convoys, int Seed)[]
+        var cases = new (int Defenders, int Raiders, int Convoys, int Seed, string ScenarioOverride)[]
         {
-            (1, 1, 1, 42),
-            (1, 1, 1, 777),
-            (2, 2, 1, 1009),
-            (3, 3, 1, 1009),
-            (2, 2, 2, 1009),
-            (2, 2, 2, 42),
-            (3, 3, 3, 1009),
+            (1, 1, 1, 42, null),
+            (1, 1, 1, 777, null),
+            (2, 2, 1, 1009, null),
+            (3, 3, 1, 1009, null),
+            (2, 2, 2, 1009, null),
+            (2, 2, 2, 42, null),
+            (2, 2, 2, 6, null),
+            (3, 3, 3, 1009, null),
+            (3, 3, 3, 8, null),
+            (4, 4, 3, 7, null),
+            (4, 4, 3, 7, "s2-4v4-c3-s7"),
+            (4, 4, 3, 15, null),
         };
 
-        foreach (var (defCount, raidCount, convoyCount, seed) in cases)
+        foreach (var (defCount, raidCount, convoyCount, seed, scenarioOverride) in cases)
         {
             var options = new EscortOptions
             {
@@ -387,9 +392,10 @@ policy ""asymmetric_tourney_v3b"":
             };
             var league = new EscortLeague(options);
             var config = CreateConfig(league);
+            string scenarioId = scenarioOverride ?? $"escort-clear-{defCount}v{raidCount}-c{convoyCount}-s{seed}";
             var fixture = new MatchFixture(
                 0,
-                $"escort-clear-{defCount}v{raidCount}-c{convoyCount}-s{seed}",
+                scenarioId,
                 seed: seed,
                 variantTag: "",
                 league.Roster.Sides.ToArray(),
@@ -416,7 +422,7 @@ policy ""asymmetric_tourney_v3b"":
 
             Assert.True(
                 friendlyCollisions == 0,
-                $"Expected 0 friendly ship_contact collisions over 5.0s for {defCount}v{raidCount} c={convoyCount} seed={seed}, got {friendlyCollisions}.");
+                $"Expected 0 friendly ship_contact collisions over 5.0s for {defCount}v{raidCount} c={convoyCount} seed={seed} ({scenarioId}), got {friendlyCollisions}.");
         }
     }
 
