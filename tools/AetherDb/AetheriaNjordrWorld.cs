@@ -62,6 +62,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private const long InitialCreditsPerCell = 100_000L;
     private const int DefaultSpreadBps = 500;
     private const long DefaultTargetStock = 20L;
+    private const long MaxPriceBandTargetStock = 100_000L;
 
     private static readonly OrderKind[] AllPermittedOrderKinds =
     {
@@ -118,13 +119,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         public PlaceKey IssuingPlace { get; }
         public CommodityKey? Commodity { get; }
         public long Quantity { get; }
+        public long BaselineStock { get; }
 
-        public TrackedObligation(CommitmentKey key, PlaceKey issuingPlace, CommodityKey? commodity, long quantity)
+        public TrackedObligation(CommitmentKey key, PlaceKey issuingPlace, CommodityKey? commodity, long quantity, long baselineStock)
         {
             Key = key;
             IssuingPlace = issuingPlace;
             Commodity = commodity;
             Quantity = quantity;
+            BaselineStock = baselineStock;
         }
     }
 
@@ -158,6 +161,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private readonly long[] _industrialOutputBySide;
     private readonly double[] _welfareSumBySide;
+    private readonly int[] _genesisWelfareUnitsBySide;
+    private readonly Dictionary<PlaceKey, int> _stationGenesisWelfareUnits = new Dictionary<PlaceKey, int>();
     private readonly long[] _ordersAdmittedBySide;
     private readonly long[] _ordersDeniedBySide;
     private readonly long[] _tradesSettledBySide;
@@ -312,6 +317,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         _industrialOutputBySide = new long[_sideCount];
         _welfareSumBySide = new double[_sideCount];
+        _genesisWelfareUnitsBySide = new int[_sideCount];
         _ordersAdmittedBySide = new long[_sideCount];
         _ordersDeniedBySide = new long[_sideCount];
         _tradesSettledBySide = new long[_sideCount];
@@ -459,8 +465,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     _stationOwners[placeKey] = ownerActor;
                     cellPlaces.Add(placeKey);
 
+                    int welfareUnits = CountStationWelfareUnits(station);
+                    _stationGenesisWelfareUnits[placeKey] = welfareUnits;
+
                     if (_actorToSide.TryGetValue(ownerActor, out int ownerSide))
                     {
+                        _genesisWelfareUnitsBySide[ownerSide] += welfareUnits;
                         contestedCellSet.Add(cellKey);
                         int facilityCount = CountStationFacilities(station);
                         var candidateRank = (FacilityCount: facilityCount, NegZone: -z, NegEntity: -stationOrdinal);
@@ -631,26 +641,46 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         int maxCellMarkets = 0;
+        int maxCellFacilities = 0;
         foreach (List<PlaceKey> cellPlaces in _placesByCell.Values)
         {
             int cellMarkets = 0;
+            int cellFacilities = 0;
             for (int p = 0; p < cellPlaces.Count; p++)
             {
-                if (_configuredMarketsByPlace.TryGetValue(cellPlaces[p], out SortedSet<CommodityKey> markets))
+                PlaceKey place = cellPlaces[p];
+                if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> markets))
                 {
                     cellMarkets += markets.Count;
+                }
+                if (IsStationLive(place) && _stationEntities.TryGetValue(place, out OrbitalEntity station))
+                {
+                    foreach (EquippedItem unit in station.Equipment)
+                    {
+                        foreach (Behavior behavior in unit.Behaviors)
+                        {
+                            if (behavior is Facility)
+                            {
+                                cellFacilities++;
+                            }
+                        }
+                    }
                 }
             }
             if (cellMarkets > maxCellMarkets)
             {
                 maxCellMarkets = cellMarkets;
             }
+            if (cellFacilities > maxCellFacilities)
+            {
+                maxCellFacilities = cellFacilities;
+            }
         }
 
         _gate = new LocalAuthorityGate(
             registrations,
             _placeCells,
-            maxKnowledgeEntriesPerCell: Math.Max(128, maxCellMarkets * 4 + 16));
+            maxKnowledgeEntriesPerCell: Math.Max(128, (maxCellMarkets + maxCellFacilities) * 6 + 32));
         return _gate;
     }
 
@@ -710,11 +740,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     break;
 
                 case HaulOrder haul:
-                    ExecuteHaulOrder(commitPrefix, order, haul);
+                    ExecuteHaulOrder(commitPrefix, now, order, haul, factsOut);
                     break;
 
                 case TradeOrder trade:
-                    ExecuteTradeOrder(commitPrefix, order, trade, tickSettledVolume);
+                    ExecuteTradeOrder(commitPrefix, now, order, trade, tickSettledVolume, factsOut);
                     break;
 
                 case PostObligationOrder post:
@@ -788,7 +818,16 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 continue;
             }
 
-            bool ready = !ob.Commodity.HasValue || _ledger.GetStock(ob.IssuingPlace, ob.Commodity.Value) >= ob.Quantity;
+            bool ready;
+            if (!ob.Commodity.HasValue)
+            {
+                ready = true;
+            }
+            else
+            {
+                long currentStock = _ledger.GetStock(ob.IssuingPlace, ob.Commodity.Value);
+                ready = currentStock >= ob.BaselineStock && (currentStock - ob.BaselineStock) >= ob.Quantity;
+            }
             if (ready)
             {
                 fulfilled.Add(key);
@@ -1446,6 +1485,20 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
+        if (bandOrder.MinPrice <= 0L ||
+            bandOrder.MaxPrice < bandOrder.MinPrice ||
+            bandOrder.TargetStock < 0L ||
+            bandOrder.TargetStock > MaxPriceBandTargetStock)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"Invalid price band (MinPrice={bandOrder.MinPrice}, MaxPrice={bandOrder.MaxPrice}, TargetStock={bandOrder.TargetStock}, MaxTargetStock={MaxPriceBandTargetStock})."));
+            return;
+        }
+
         LedgerCommitResult commit = _ledger.TryCommit(new LedgerCommit(commitPrefix, new LedgerOp[]
         {
             new SetPriceBandOp(bandOrder.Place, bandOrder.Commodity, PriceBand.FromOrder(bandOrder), "order-price-band")
@@ -1456,7 +1509,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
     }
 
-    private void ExecuteHaulOrder(string commitPrefix, StrategicOrder order, HaulOrder haul)
+    private void ExecuteHaulOrder(
+        string commitPrefix,
+        FictionalMinutes now,
+        StrategicOrder order,
+        HaulOrder haul,
+        List<StrategicRecord> factsOut)
     {
         if (!haul.Commodity.HasValue || haul.Quantity <= 0L)
         {
@@ -1468,7 +1526,51 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
-        if (!IsStationLive(haul.Origin) || !IsStationLive(haul.Destination))
+        bool originLive = IsStationLive(haul.Origin);
+        if (haul.Origin == haul.Destination)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Origin,
+                StationCommandRefusal.InvalidOrder,
+                $"Haul origin and destination are identical ({haul.Origin})."));
+            if (originLive && _placeCells.TryGetValue(haul.Origin, out CellKey sameCell))
+            {
+                factsOut.Add(CreateOriginRecord(
+                    haul.Origin,
+                    now,
+                    order.Actor,
+                    sameCell,
+                    new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "same-place-haul")));
+            }
+            return;
+        }
+
+        if (!_placeCells.TryGetValue(haul.Origin, out CellKey originCell) ||
+            !_placeCells.TryGetValue(haul.Destination, out CellKey destCell) ||
+            originCell != order.Cell ||
+            originCell != destCell)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Origin,
+                StationCommandRefusal.InvalidOrder,
+                $"Cross-cell haul rejected (orderCell={order.Cell}, origin={haul.Origin}, dest={haul.Destination})."));
+            if (originLive && _placeCells.TryGetValue(haul.Origin, out CellKey receiptCell))
+            {
+                factsOut.Add(CreateOriginRecord(
+                    haul.Origin,
+                    now,
+                    order.Actor,
+                    receiptCell,
+                    new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "cross-cell-haul")));
+            }
+            return;
+        }
+
+        if (!originLive || !IsStationLive(haul.Destination))
         {
             return;
         }
@@ -1485,6 +1587,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         long maxSend = Math.Min(haul.Quantity, Math.Min(prodAvail, ledgerAvail));
         if (maxSend <= 0L)
         {
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "no-products-stock")));
             return;
         }
 
@@ -1494,6 +1602,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         long moveQty = Math.Min(maxSend, fitQty);
         if (moveQty <= 0L)
         {
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "destination-full")));
             return;
         }
 
@@ -1504,6 +1618,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         if (!commit.Succeeded)
         {
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "ledger-commit-failed")));
             return;
         }
 
@@ -1531,9 +1651,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private void ExecuteTradeOrder(
         string commitPrefix,
+        FictionalMinutes now,
         StrategicOrder order,
         TradeOrder trade,
-        Dictionary<PlaceCommodityKey, long> tickSettledVolume)
+        Dictionary<PlaceCommodityKey, long> tickSettledVolume,
+        List<StrategicRecord> factsOut)
     {
         if (!_stationOwners.TryGetValue(trade.Place, out ActorKey placeOwner) || placeOwner != order.Actor)
         {
@@ -1571,6 +1693,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
+                if (qQuote.AskPrice <= 0L) continue;
                 if (qQuote.AskPrice > trade.LimitPrice) continue;
 
                 OrbitalEntity qStation = _stationEntities[q];
@@ -1579,9 +1702,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 long qAvail = Math.Min(qProd, qLedger);
                 if (qAvail <= 0L) continue;
 
-                long affordCap = qQuote.AskPrice > 0L
-                    ? Math.Min(buyerSol / qQuote.AskPrice, long.MaxValue / qQuote.AskPrice)
-                    : trade.Quantity;
+                long affordCap = Math.Min(buyerSol / qQuote.AskPrice, long.MaxValue / qQuote.AskPrice);
                 if (affordCap <= 0L) continue;
 
                 int wantCap = (int)Math.Min(int.MaxValue, Math.Min(trade.Quantity, Math.Min(qAvail, affordCap)));
@@ -1607,6 +1728,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             long srcAvail = Math.Min(srcProd, srcLedger);
             if (srcAvail <= 0L)
             {
+                factsOut.Add(CreateOriginRecord(
+                    trade.Place,
+                    now,
+                    order.Actor,
+                    placeCell,
+                    new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "no-products-stock")));
                 return;
             }
 
@@ -1618,12 +1745,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
+                if (qQuote.BidPrice <= 0L) continue;
                 if (qQuote.BidPrice < trade.LimitPrice) continue;
 
                 long qOwnerSol = _ledger.GetBalance(placeCell, qConfig.Operator, SolCurrency);
-                long affordCap = qQuote.BidPrice > 0L
-                    ? Math.Min(qOwnerSol / qQuote.BidPrice, long.MaxValue / qQuote.BidPrice)
-                    : trade.Quantity;
+                long affordCap = Math.Min(qOwnerSol / qQuote.BidPrice, long.MaxValue / qQuote.BidPrice);
                 if (affordCap <= 0L) continue;
 
                 int wantCap = (int)Math.Min(int.MaxValue, Math.Min(trade.Quantity, Math.Min(srcAvail, affordCap)));
@@ -1646,6 +1772,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         if (!found || bestFillQty <= 0L)
         {
+            factsOut.Add(CreateOriginRecord(
+                trade.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "no-matching-peer")));
             return;
         }
 
@@ -1664,6 +1796,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         if (!commit.Succeeded)
         {
+            factsOut.Add(CreateOriginRecord(
+                trade.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "ledger-commit-failed")));
             return;
         }
 
@@ -1762,7 +1900,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        _openObligations[order.Commitment] = new TrackedObligation(order.Commitment, post.IssuingPlace, post.Commodity, post.Quantity);
+        long baselineStock = post.Commodity.HasValue
+            ? _ledger.GetStock(post.IssuingPlace, post.Commodity.Value)
+            : 0L;
+        _openObligations[order.Commitment] = new TrackedObligation(
+            order.Commitment,
+            post.IssuingPlace,
+            post.Commodity,
+            post.Quantity,
+            baselineStock);
     }
 
     private void ExecuteContractSettlementOrder(
@@ -2220,10 +2366,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 long stock = _ledger.GetStock(place, commodity);
                 if (stock >= cfg.Band.TargetStock) continue;
 
+                long gateFloorPrice = Math.Max(1L, cfg.CatalogAnchorPrice);
+                if (quote.BidPrice < gateFloorPrice) continue;
+
                 CommodityEntry entry = _commodityByNjordr[commodity];
                 long deficit = Math.Min(remaining, cfg.Band.TargetStock - stock);
                 long ownerSol = _ledger.GetBalance(cell, owner, SolCurrency);
-                long afford = quote.BidPrice > 0L ? Math.Min(deficit, ownerSol / quote.BidPrice) : deficit;
+                long afford = Math.Min(deficit, ownerSol / quote.BidPrice);
                 if (afford <= 0L) continue;
 
                 int fit = TryDeliverToLanding(station, entry, (int)Math.Min(int.MaxValue, afford), allowUnorderedProductsFallback: false, commit: false);
@@ -2233,7 +2382,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     $"t{tick}-gate-{opIndex++}",
                     new LedgerOp[]
                     {
-                        new SettleBandTradeOp(place, null, null, TradeSide.Sell, commodity, fit, quote.BidPrice, "gate-import")
+                        new SettleBandTradeOp(place, null, null, TradeSide.Sell, commodity, fit, gateFloorPrice, "gate-import")
                     }));
                 if (!res.Succeeded) continue;
 
@@ -2266,13 +2415,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             if (!_actorToSide.TryGetValue(kvp.Value, out int sideId)) continue;
             OrbitalEntity station = _stationEntities[kvp.Key];
 
+            int stationTotal = 0;
             foreach (EquippedItem unit in station.Equipment)
             {
                 foreach (Behavior behavior in unit.Behaviors)
                 {
                     if (behavior is Facility facility)
                     {
-                        total[sideId]++;
+                        stationTotal++;
                         if (facility.Stall != Stall.Inputs && facility.Stall != Stall.Room)
                         {
                             nonStalled[sideId]++;
@@ -2280,7 +2430,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     }
                     else if (behavior is Habitation habitation)
                     {
-                        total[sideId]++;
+                        stationTotal++;
                         if (habitation.BasicShortfall.Count == 0)
                         {
                             nonStalled[sideId]++;
@@ -2288,11 +2438,17 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     }
                 }
             }
+
+            int stationFloor = _stationGenesisWelfareUnits.TryGetValue(kvp.Key, out int genesisUnits)
+                ? genesisUnits
+                : 0;
+            total[sideId] += Math.Max(stationTotal, stationFloor);
         }
 
         for (int s = 0; s < _sideCount; s++)
         {
-            double ratio = total[s] == 0 ? 1.0 : (double)nonStalled[s] / total[s];
+            int effectiveDenominator = Math.Max(total[s], _genesisWelfareUnitsBySide[s]);
+            double ratio = effectiveDenominator == 0 ? 0.0 : (double)nonStalled[s] / effectiveDenominator;
             _welfareSumBySide[s] += ratio;
         }
     }
@@ -2315,12 +2471,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (_ledger.TryQuoteBand(place, commodity, out PriceQuote quote))
                 {
                     tickSettledVolume.TryGetValue(new PlaceCommodityKey(place, commodity), out long settledVol);
+                    long withdrawableStock = Math.Min(
+                        quote.CommittedStock,
+                        CountProductsStock(station, _commodityByNjordr[commodity].RecordKey));
                     factsOut.Add(CreateOriginRecord(
                         place,
                         now,
                         owner,
                         cell,
-                        new MarketReportRecord(commodity, quote.CommittedStock, quote.BidPrice, quote.AskPrice, settledVol)));
+                        new MarketReportRecord(commodity, withdrawableStock, quote.BidPrice, quote.AskPrice, settledVol)));
                 }
             }
 
@@ -2389,6 +2548,43 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                                 }
                             }
                         }
+                    }
+                    else if (facility.Stall == Stall.Room)
+                    {
+                        IReadOnlyList<RecipeData> runList = Tooling.RunList(station, unit.EquippableItem);
+                        long totalCap = 0L;
+                        for (int r = 0; r < runList.Count; r++)
+                        {
+                            RecipeData recipe = runList[r];
+                            if (!StationWants.CanStart(station, recipe))
+                            {
+                                int? alloc = StationWants.Allocation(station, recipe.Output.Key);
+                                if (alloc.HasValue && alloc.Value > totalCap)
+                                {
+                                    totalCap = alloc.Value;
+                                }
+                            }
+                        }
+
+                        if (totalCap == 0L)
+                        {
+                            for (int r = 0; r < runList.Count; r++)
+                            {
+                                int? alloc = StationWants.Allocation(station, runList[r].Output.Key);
+                                if (alloc.HasValue && alloc.Value > totalCap)
+                                {
+                                    totalCap = alloc.Value;
+                                }
+                            }
+                        }
+
+                        totalCap = Math.Max(0L, totalCap);
+                        factsOut.Add(CreateOriginRecord(
+                            place,
+                            now,
+                            owner,
+                            cell,
+                            new CapacityChangedRecord(new FacilitySlot(place, facilityOrdinal), totalCap, totalCap)));
                     }
 
                     facilityOrdinal++;
@@ -2611,6 +2807,22 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             if (StationKinds.IsRecipeFacility(station.ItemManager.GetData(unit.EquippableItem)))
             {
                 count++;
+            }
+        }
+        return count;
+    }
+
+    private static int CountStationWelfareUnits(OrbitalEntity station)
+    {
+        int count = 0;
+        foreach (EquippedItem unit in station.Equipment)
+        {
+            foreach (Behavior behavior in unit.Behaviors)
+            {
+                if (behavior is Facility || behavior is Habitation)
+                {
+                    count++;
+                }
             }
         }
         return count;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -18,7 +19,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
     public const double DefaultFixedDt = RegionClock.Span; // 60s
     public const long DefaultMaxTicks = 2880L;
 
-    public const string OntologyDomainTag = "aetheria.strategic.ontology.v1";
+    public const string OntologyDomainTag = "aetheria.strategic.ontology.v2";
     public const string CmdWireTag = "aetheria.strategic.cmd.v1";
     public const string EvtWireTag = "aetheria.strategic.evt.v1";
 
@@ -77,6 +78,78 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
     private readonly List<RecordedSideCommand> _recordedCommands = new List<RecordedSideCommand>();
     private readonly List<RecordedSystemEvent> _systemEvents = new List<RecordedSystemEvent>();
 
+    private readonly struct PassiveBaselineKey : IEquatable<PassiveBaselineKey>
+    {
+        public string CatalogRev { get; }
+        public string ScenarioId { get; }
+        public int Seed { get; }
+        public string VariantTag { get; }
+        public int SideCount { get; }
+        public bool GateEnabled { get; }
+        public long GateMaxUnitsPerTick { get; }
+        public long TickCount { get; }
+        public long MaxTicks { get; }
+        public string StartingHull { get; }
+
+        public PassiveBaselineKey(
+            string catalogRev,
+            string scenarioId,
+            int seed,
+            string variantTag,
+            int sideCount,
+            bool gateEnabled,
+            long gateMaxUnitsPerTick,
+            long tickCount,
+            long maxTicks,
+            string startingHull)
+        {
+            CatalogRev = catalogRev ?? string.Empty;
+            ScenarioId = scenarioId ?? string.Empty;
+            Seed = seed;
+            VariantTag = variantTag ?? string.Empty;
+            SideCount = sideCount;
+            GateEnabled = gateEnabled;
+            GateMaxUnitsPerTick = gateMaxUnitsPerTick;
+            TickCount = tickCount;
+            MaxTicks = maxTicks;
+            StartingHull = startingHull ?? string.Empty;
+        }
+
+        public bool Equals(PassiveBaselineKey other) =>
+            Seed == other.Seed &&
+            SideCount == other.SideCount &&
+            GateEnabled == other.GateEnabled &&
+            GateMaxUnitsPerTick == other.GateMaxUnitsPerTick &&
+            TickCount == other.TickCount &&
+            MaxTicks == other.MaxTicks &&
+            string.Equals(CatalogRev, other.CatalogRev, StringComparison.Ordinal) &&
+            string.Equals(ScenarioId, other.ScenarioId, StringComparison.Ordinal) &&
+            string.Equals(VariantTag, other.VariantTag, StringComparison.Ordinal) &&
+            string.Equals(StartingHull, other.StartingHull, StringComparison.Ordinal);
+
+        public override bool Equals(object obj) => obj is PassiveBaselineKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(CatalogRev, StringComparer.Ordinal);
+            hc.Add(ScenarioId, StringComparer.Ordinal);
+            hc.Add(Seed);
+            hc.Add(VariantTag, StringComparer.Ordinal);
+            hc.Add(SideCount);
+            hc.Add(GateEnabled);
+            hc.Add(GateMaxUnitsPerTick);
+            hc.Add(TickCount);
+            hc.Add(MaxTicks);
+            hc.Add(StartingHull, StringComparer.Ordinal);
+            return hc.ToHashCode();
+        }
+    }
+
+    private static readonly ConcurrentDictionary<PassiveBaselineKey, double[]> s_passiveBaselineCache =
+        new ConcurrentDictionary<PassiveBaselineKey, double[]>();
+
+    private MatchFixture _currentFixture;
     private string _currentRunDir;
     private int _fixtureCounter;
     private int? _dominator;
@@ -151,6 +224,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
         digest.WriteInt32(sideCount);
         digest.WriteString(scenarioId);
         digest.WriteString(gateMode);
+        digest.WriteString("passive-delta");
         return $"{digest.Finish():x16}";
     }
 
@@ -292,6 +366,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
     {
         int sideCount = _config.Roster.SideCount;
         ResetCurrentWorld();
+        _currentFixture = fixture;
 
         try
         {
@@ -523,6 +598,101 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
         }
     }
 
+    private double[] GetOrComputePassiveBaselineScores()
+    {
+        int sideCount = _config.Roster.SideCount;
+        var currentScores = new double[sideCount];
+        bool allPassive = !_dominator.HasValue;
+        for (int s = 0; s < sideCount; s++)
+        {
+            IReadOnlyDictionary<string, double> metrics = _world.GetSideMetrics(s);
+            currentScores[s] = metrics["economic_power_score"];
+            if (_forfeited[s] ||
+                metrics["orders_admitted"] > 0.0 ||
+                metrics["orders_denied"] > 0.0)
+            {
+                allPassive = false;
+            }
+        }
+
+        if (_tickCount == 0L || allPassive)
+        {
+            return currentScores;
+        }
+
+        var key = new PassiveBaselineKey(
+            _config.CatalogRev ?? string.Empty,
+            _currentFixture.ScenarioId ?? string.Empty,
+            _currentFixture.Seed,
+            _currentFixture.VariantTag ?? string.Empty,
+            sideCount,
+            _gateConfig.Enabled,
+            _gateConfig.MaxUnitsPerTick,
+            _tickCount,
+            _config.MaxTicks,
+            _startingHull ?? string.Empty);
+
+        return s_passiveBaselineCache.GetOrAdd(key, ComputePassiveBaselineScores);
+    }
+
+    private double[] ComputePassiveBaselineScores(PassiveBaselineKey key)
+    {
+        string baselineDir = Directory.CreateDirectory(
+            Path.Combine(_hostScratchDir, "baseline-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            string runCcPath = Path.Combine(baselineDir, "run.cc");
+            ulong rootSeed = DeriveRootSeed(_currentFixture);
+            var matchRules = new NjordrMatchRules(_config.MaxTicks, 0.75);
+
+            using var baselineWorld = new AetheriaNjordrWorld(
+                _root,
+                _composedCatalogPath,
+                runCcPath,
+                _currentFixture,
+                rootSeed,
+                _authored,
+                _startingHull,
+                matchRules,
+                _gateConfig);
+
+            LocalAuthorityGate baselineGate = baselineWorld.CreateInitialGate();
+            var baselineDriver = new NjordrTickDriver(
+                baselineWorld,
+                baselineGate,
+                rootSeed,
+                TickMinutes.OneMinute,
+                matchRules);
+
+            var brainsByOffice = new Dictionary<OfficeKey, IStrategicBrain>();
+            for (int s = 0; s < key.SideCount; s++)
+            {
+                ActorKey actor = baselineWorld.GetSideActor(s);
+                for (int c = 0; c < baselineWorld.ContestedCells.Count; c++)
+                {
+                    OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(actor, baselineWorld.ContestedCells[c]);
+                    brainsByOffice[office] = PassiveBaselineBrain.Instance;
+                }
+            }
+
+            for (long t = 0L; t < key.TickCount; t++)
+            {
+                baselineDriver.Step(brainsByOffice);
+            }
+
+            var scores = new double[key.SideCount];
+            for (int s = 0; s < key.SideCount; s++)
+            {
+                scores[s] = baselineWorld.GetSideMetrics(s)["economic_power_score"];
+            }
+            return scores;
+        }
+        finally
+        {
+            try { Directory.Delete(baselineDir, recursive: true); } catch (IOException) { }
+        }
+    }
+
     public IReadOnlyList<int> GetPlacements()
     {
         if (_world == null)
@@ -537,9 +707,16 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
             scores[s] = _world.GetSideMetrics(s)["economic_power_score"];
         }
 
+        double[] passiveScores = GetOrComputePassiveBaselineScores();
+        var deltas = new double[sideCount];
+        for (int s = 0; s < sideCount; s++)
+        {
+            deltas[s] = scores[s] - passiveScores[s];
+        }
+
         var order = Enumerable.Range(0, sideCount)
             .OrderByDescending(s => _dominator.HasValue && _dominator.Value == s ? 1 : 0)
-            .ThenByDescending(s => scores[s])
+            .ThenByDescending(s => deltas[s])
             .ThenBy(s => s)
             .ToArray();
 
@@ -561,7 +738,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
             {
                 int prevSide = order[i - 1];
                 bool prevIsDom = _dominator.HasValue && prevSide == _dominator.Value;
-                if (!prevIsDom && scores[side] == scores[prevSide])
+                if (!prevIsDom && deltas[side] == deltas[prevSide])
                 {
                     placements[side] = placements[prevSide];
                 }
@@ -608,7 +785,19 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
             throw new InvalidOperationException("Host must be initialized before ReadMetrics.");
         }
 
-        return _world.GetSideMetrics(sideId);
+        IReadOnlyDictionary<string, double> raw = _world.GetSideMetrics(sideId);
+        double[] passiveScores = GetOrComputePassiveBaselineScores();
+        double score = raw["economic_power_score"];
+        double passiveScore = passiveScores[sideId];
+
+        var merged = new Dictionary<string, double>(raw.Count + 2, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, double> kvp in raw)
+        {
+            merged[kvp.Key] = kvp.Value;
+        }
+        merged["passive_baseline_score"] = passiveScore;
+        merged["economic_power_delta"] = score - passiveScore;
+        return merged;
     }
 
     public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands()
@@ -645,6 +834,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
 
     private void ResetCurrentWorld()
     {
+        _currentFixture = null;
         _driver = null;
         _gate = null;
         if (_world != null)
