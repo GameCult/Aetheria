@@ -250,7 +250,12 @@ public sealed class EscortLeague : ITacticalLeague
                 float2 defAnchorLeft = origin + axis * _options.DefenderEscortOffset - perpAxis * rank1FlankOffset;
                 float2 raidAnchor = origin + axis * _options.RaiderInterceptDistance;
 
-                if (TacticalArenaClearance.IsClear(ctx.Zone, origin, _options.MinObstacleClearance, scratch) &&
+                bool outerConvoysClear = _convoyCount <= 1 ||
+                    (TacticalArenaClearance.IsClear(ctx.Zone, origin + perpAxis * convoyHalfSpan, _options.MinObstacleClearance, scratch) &&
+                     TacticalArenaClearance.IsClear(ctx.Zone, origin - perpAxis * convoyHalfSpan, _options.MinObstacleClearance, scratch));
+
+                if (outerConvoysClear &&
+                    TacticalArenaClearance.IsClear(ctx.Zone, origin, _options.MinObstacleClearance, scratch) &&
                     TacticalArenaClearance.IsClear(ctx.Zone, exit, _options.MinObstacleClearance, scratch) &&
                     TacticalArenaClearance.IsClear(ctx.Zone, defAnchorRight, _options.MinObstacleClearance, scratch) &&
                     TacticalArenaClearance.IsClear(ctx.Zone, defAnchorLeft, _options.MinObstacleClearance, scratch) &&
@@ -347,6 +352,15 @@ public sealed class EscortLeague : ITacticalLeague
                 }
             }
 
+            float placedConvoyMaxLat = float.NegativeInfinity;
+            float placedConvoyMinLat = float.PositiveInfinity;
+            for (int i = 0; i < _convoyCount; i++)
+            {
+                float lat = dot(_convoys[i].Position.xz - _originXz, perp);
+                if (lat > placedConvoyMaxLat) placedConvoyMaxLat = lat;
+                if (lat < placedConvoyMinLat) placedConvoyMinLat = lat;
+            }
+
             var defenders = new Ship[_options.DefenderShipCount];
             float2 defenderBase = _originXz + bestAxis * _options.DefenderEscortOffset;
             for (int i = 0; i < _options.DefenderShipCount; i++)
@@ -355,19 +369,25 @@ public sealed class EscortLeague : ITacticalLeague
                 float defenderClearance = convoyRadius + Contacts.Radius(ship) + ShipClearanceMargin;
                 int rank = (i / 2) + 1;
                 float sign = (i % 2 == 0) ? 1f : -1f;
-                float lateralOffset = sign * (convoyHalfSpan + rank * defenderClearance);
+                float flankBaseLat = sign > 0f ? placedConvoyMaxLat : placedConvoyMinLat;
+                float lateralOffset = flankBaseLat + sign * (rank * defenderClearance);
                 float2 pos = defenderBase + perp * lateralOffset;
-                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, defenderClearance))
+                bool isClear =
+                    TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, defenderClearance) &&
+                    IsClearOfConvoyCorridors(pos, normalizedAxis, defenderClearance);
+                if (!isClear)
                 {
-                    pos = TacticalArenaClearance.SampleClearedPosition(
+                    pos = SampleClearedDefenderPosition(
                         ctx.Zone,
                         ref rng,
-                        maxRadius: max(30f, defenderClearance),
+                        center: pos,
+                        baseRadius: max(30f, defenderClearance),
                         obstacleClearance: _options.MinObstacleClearance,
                         scratch: scratch,
-                        avoidA: occupied,
-                        avoidAClearance: defenderClearance,
-                        center: pos);
+                        occupied: occupied,
+                        defenderClearance: defenderClearance,
+                        normalizedAxis: normalizedAxis,
+                        outwardPerp: perp * sign);
                 }
 
                 occupied.Add(pos);
@@ -429,6 +449,87 @@ public sealed class EscortLeague : ITacticalLeague
                     _convoys[c].SetIff(raiders[r], true);
                 }
             }
+        }
+
+        private bool IsClearOfConvoyCorridors(float2 pos, float2 normalizedAxis, float clearance)
+        {
+            float corridorLength = max(_options.RouteLength, _options.DefenderEscortOffset + clearance * 4f);
+            for (int c = 0; c < _convoyCount; c++)
+            {
+                float2 start = _convoys[c].Position.xz;
+                float2 axisEnd = start + normalizedAxis * corridorLength;
+                if (DistanceToSegment(pos, start, axisEnd) < clearance)
+                    return false;
+                if (DistanceToSegment(pos, start, _extractionXz) < clearance)
+                    return false;
+            }
+            return true;
+        }
+
+        private float2 SampleClearedDefenderPosition(
+            Zone zone,
+            ref CultMath.Random rng,
+            float2 center,
+            float baseRadius,
+            float obstacleClearance,
+            List<TargetCandidate> scratch,
+            IReadOnlyList<float2> occupied,
+            float defenderClearance,
+            float2 normalizedAxis,
+            float2 outwardPerp)
+        {
+            float2 safeFallback = IsClearOfConvoyCorridors(center, normalizedAxis, defenderClearance)
+                ? center
+                : center + outwardPerp * defenderClearance;
+            bool hasCorridorAndShipSafeFallback = false;
+
+            const int retriesPerRing = 64;
+            for (int ring = 0; ring < 2; ring++)
+            {
+                float2 ringCenter = ring == 0 ? center : center + outwardPerp * baseRadius;
+                float maxRadius = ring == 0 ? baseRadius : baseRadius * 2.5f;
+
+                for (int attempt = 0; attempt < retriesPerRing; attempt++)
+                {
+                    float angle = rng.NextFloat(0f, 2f * PI);
+                    float r = sqrt(rng.NextFloat(0.02f, 1f)) * maxRadius;
+                    float2 candidate = ringCenter + float2(cos(angle), sin(angle)) * r;
+
+                    if (!IsClearOfConvoyCorridors(candidate, normalizedAxis, defenderClearance))
+                        continue;
+
+                    if (TacticalArenaClearance.IsClear(zone, candidate, obstacleClearance, scratch, occupied, defenderClearance))
+                        return candidate;
+
+                    if (!hasCorridorAndShipSafeFallback && IsClearOfOccupied(candidate, occupied, defenderClearance))
+                    {
+                        safeFallback = candidate;
+                        hasCorridorAndShipSafeFallback = true;
+                    }
+                }
+            }
+
+            return safeFallback;
+        }
+
+        private static bool IsClearOfOccupied(float2 pos, IReadOnlyList<float2> occupied, float clearance)
+        {
+            for (int i = 0; i < occupied.Count; i++)
+            {
+                if (length(pos - occupied[i]) < clearance)
+                    return false;
+            }
+            return true;
+        }
+
+        private static float DistanceToSegment(float2 p, float2 a, float2 b)
+        {
+            float2 ab = b - a;
+            float lenSq = lengthsq(ab);
+            if (lenSq <= 1e-8f)
+                return length(p - a);
+            float t = clamp(dot(p - a, ab) / lenSq, 0f, 1f);
+            return length(p - (a + ab * t));
         }
 
         public void AfterStep(TacticalLeagueContext ctx, float dt)
