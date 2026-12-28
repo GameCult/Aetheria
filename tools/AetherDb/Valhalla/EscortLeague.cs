@@ -35,6 +35,10 @@ public sealed class EscortOptions
     public double MaxSimSeconds { get; set; } = 120.0;
     public double FixedDt { get; set; } = SimClock.GameStep;
     public float? ConvoyHullDurabilityOverride { get; set; } = null;
+    public string LoadoutName { get; set; } = null;
+    public string DefenderLoadoutName { get; set; } = null;
+    public string RaiderLoadoutName { get; set; } = null;
+    public string ConvoyLoadoutName { get; set; } = null;
 }
 
 public sealed class ConvoyAutopilotDriver : IZoneSideDriver
@@ -282,7 +286,7 @@ public sealed class EscortLeague : ITacticalLeague
                 }
 
                 occupied.Add(candidate);
-                var convoy = ctx.SpawnStarterShip(candidate, bestAxis);
+                var convoy = ctx.SpawnShip(_options.ConvoyLoadoutName, candidate, bestAxis);
                 if (_options.ConvoyHullDurabilityOverride.HasValue && convoy.Hull != null)
                     convoy.Hull.Durability = _options.ConvoyHullDurabilityOverride.Value;
 
@@ -342,7 +346,7 @@ public sealed class EscortLeague : ITacticalLeague
                 }
 
                 occupied.Add(pos);
-                var ship = ctx.SpawnStarterShip(pos, bestAxis);
+                var ship = ctx.SpawnShip(_options.DefenderLoadoutName ?? _options.LoadoutName, pos, bestAxis);
                 ctx.RegisterSideShip(0, ship);
                 defenders[i] = ship;
             }
@@ -370,7 +374,7 @@ public sealed class EscortLeague : ITacticalLeague
 
                 occupied.Add(pos);
                 float2 toConvoy = lengthsq(_originXz - pos) > 1e-6f ? normalize(_originXz - pos) : -bestAxis;
-                var ship = ctx.SpawnStarterShip(pos, toConvoy);
+                var ship = ctx.SpawnShip(_options.RaiderLoadoutName ?? _options.LoadoutName, pos, toConvoy);
                 ctx.RegisterSideShip(1, ship);
                 raiders[i] = ship;
             }

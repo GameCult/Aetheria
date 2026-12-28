@@ -30,6 +30,8 @@ public sealed class BattleRoyaleOptions
     public DamageType MineDamageType { get; set; } = DamageType.Thermal;
     public float MinObstacleClearance { get; set; } = 40f;
     public float StormBaseTempRateKPerSec { get; set; } = 35f;
+    public string LoadoutName { get; set; } = null;
+    public string[] SideLoadouts { get; set; } = null;
 }
 
 public sealed class BattleRoyaleStormRing
@@ -246,7 +248,8 @@ public sealed class BattleRoyaleLeague : ITacticalLeague
 
                 shipPositions.Add(spawnPos);
                 float2 facing = lengthsq(spawnPos) > 1e-6f ? normalize(-spawnPos) : new float2(0f, 1f);
-                var ship = ctx.SpawnStarterShip(spawnPos, facing);
+                string sideLoadout = (_options.SideLoadouts != null && s < _options.SideLoadouts.Length ? _options.SideLoadouts[s] : null) ?? _options.LoadoutName;
+                var ship = ctx.SpawnShip(sideLoadout, spawnPos, facing);
                 ships[s] = ship;
                 ctx.RegisterSideShip(s, ship);
             }
