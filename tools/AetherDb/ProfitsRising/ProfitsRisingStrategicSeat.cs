@@ -439,8 +439,8 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             !TryReadLong(root, "limit_price", out long limitPrice))
             return "trade:missing_args";
 
-        if (!_host.World.TryGetPlaceById(stationId, out PlaceKey place))
-            return "trade:unknown_station";
+        if (!TryResolveOwnedPlace(stationId, out PlaceKey place, out _))
+            return "trade:refused:unauthorized_or_unknown_station";
         if (!TryResolveCommodity(commodityRaw, out CommodityKey commodity))
             return "trade:invalid_commodity";
         if (quantity <= 0 || limitPrice < 0)
@@ -666,15 +666,37 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         return null;
     }
 
+    private static bool TryNormalizeHaulOrderId(string raw, out string normalizedId, out CultRecordKey orderKey)
+    {
+        normalizedId = null;
+        orderKey = default;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string trimmed = raw.Trim();
+        const string prefix = "haul-order:";
+        if (trimmed.StartsWith(prefix, StringComparison.Ordinal))
+            trimmed = trimmed.Substring(prefix.Length);
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return false;
+
+        normalizedId = trimmed;
+        orderKey = HaulOrderData.KeyOf(normalizedId);
+        return true;
+    }
+
     private string HandleSetHaulOrder(bool hasJson, JsonElement root)
     {
         if (!hasJson ||
-            !TryReadString(root, "order_id", out string orderId) ||
+            !TryReadString(root, "order_id", out string rawOrderId) ||
             !TryReadString(root, "from_station_id", out string fromId) ||
             !TryReadString(root, "to_station_id", out string toId) ||
             !root.TryGetProperty("goods", out JsonElement goodsElem) ||
             goodsElem.ValueKind != JsonValueKind.Array)
             return "set_haul_order:missing_args";
+
+        if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
+            return "set_haul_order:refused:unauthorized_or_invalid";
 
         // Uniform refusal on any ownership violation (From, To, or pre-existing orderId owned by another team).
         if (!TryResolveOwnedPlace(fromId, out _, out OrbitalEntity fromStation) ||
@@ -682,7 +704,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "set_haul_order:refused:unauthorized_or_invalid";
 
         CultCache cache = _host.World.Cache;
-        HaulOrderData existingOrder = cache.Get<HaulOrderData>(HaulOrderData.KeyOf(orderId));
+        HaulOrderData existingOrder = cache.Get<HaulOrderData>(orderKey);
         if (existingOrder != null && !IsHaulOrderOwnedByTeam(existingOrder))
             return "set_haul_order:refused:unauthorized_or_invalid";
 
@@ -701,11 +723,14 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
     private string HandleCancelHaulOrder(bool hasJson, JsonElement root)
     {
-        if (!hasJson || !TryReadString(root, "order_id", out string orderId))
+        if (!hasJson || !TryReadString(root, "order_id", out string rawOrderId))
             return "cancel_haul_order:missing_args";
 
+        if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
+            return "cancel_haul_order:refused:unauthorized_or_unknown";
+
         CultCache cache = _host.World.Cache;
-        HaulOrderData existingOrder = cache.Get<HaulOrderData>(HaulOrderData.KeyOf(orderId));
+        HaulOrderData existingOrder = cache.Get<HaulOrderData>(orderKey);
         if (existingOrder == null || !IsHaulOrderOwnedByTeam(existingOrder))
             return "cancel_haul_order:refused:unauthorized_or_unknown";
 
@@ -728,11 +753,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         CultRecordKey orderKey = default;
         if (root.TryGetProperty("order_id", out JsonElement orderElem) && orderElem.ValueKind != JsonValueKind.Null)
         {
-            if (orderElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(orderElem.GetString()))
+            if (orderElem.ValueKind != JsonValueKind.String ||
+                !TryNormalizeHaulOrderId(orderElem.GetString(), out _, out orderKey))
                 return "assign_ship_haul:refused:unauthorized_or_invalid";
 
-            string orderId = orderElem.GetString().Trim();
-            orderKey = HaulOrderData.KeyOf(orderId);
             HaulOrderData orderData = _host.World.Cache.Get<HaulOrderData>(orderKey);
             if (orderData == null || !IsHaulOrderOwnedByTeam(orderData))
                 return "assign_ship_haul:refused:unauthorized_or_invalid";
@@ -1009,6 +1033,16 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 {
                     if (e is Ship s && ReferenceEquals(s.Faction, _teamFaction) && _host.IsShipAlive(s))
                         return true;
+                    if (e is OrbitalEntity station && station.Children != null)
+                    {
+                        for (int c = 0; c < station.Children.Count; c++)
+                        {
+                            if (station.Children[c] is Ship docked &&
+                                ReferenceEquals(docked.Faction, _teamFaction) &&
+                                _host.IsShipAlive(docked))
+                                return true;
+                        }
+                    }
                 }
             }
         }
@@ -1089,42 +1123,35 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             }
             w.WriteEndArray();
 
-            // Own live ships only.
+            // Own live ships only (free-flying in zone.Entities + docked in station.Children).
             w.WriteStartArray("ships");
+            var emittedShips = new HashSet<Ship>();
             for (int z = 0; z < world.Galaxy.Zones.Length; z++)
             {
                 Zone zone = world.Galaxy.Zones[z].Contents;
                 if (zone == null) continue;
                 foreach (Entity e in zone.Entities)
                 {
-                    if (!(e is Ship ship) || !ReferenceEquals(ship.Faction, _teamFaction) || !_host.IsShipAlive(ship))
-                        continue;
-
-                    string shipId = _host.GetOrAssignShipId(ship);
-                    string assignedSeatId = null;
-                    for (int t = 0; t < teamTactical.Count; t++)
+                    if (e is Ship ship &&
+                        ReferenceEquals(ship.Faction, _teamFaction) &&
+                        _host.IsShipAlive(ship) &&
+                        emittedShips.Add(ship))
                     {
-                        if (ReferenceEquals(teamTactical[t].AssignedShip, ship))
+                        WriteShipJson(w, ship, zone, z, ship.Parent as OrbitalEntity, teamTactical);
+                    }
+                    else if (e is OrbitalEntity station && station.Children != null)
+                    {
+                        for (int c = 0; c < station.Children.Count; c++)
                         {
-                            assignedSeatId = teamTactical[t].SeatId;
-                            break;
+                            if (station.Children[c] is Ship dockedShip &&
+                                ReferenceEquals(dockedShip.Faction, _teamFaction) &&
+                                _host.IsShipAlive(dockedShip) &&
+                                emittedShips.Add(dockedShip))
+                            {
+                                WriteShipJson(w, dockedShip, zone, z, station, teamTactical);
+                            }
                         }
                     }
-
-                    w.WriteStartObject();
-                    w.WriteString("ship_id", shipId);
-                    w.WriteNumber("zone_index", z);
-                    w.WriteBoolean("docked", ship.Parent is OrbitalEntity);
-                    w.WriteBoolean("is_minion", zone.HasMinionAgent(ship));
-                    if (ship.Haul.Key.IsSet())
-                        w.WriteString("haul_order_id", ship.Haul.Key.Value);
-                    else
-                        w.WriteNull("haul_order_id");
-                    if (assignedSeatId != null)
-                        w.WriteString("tactical_seat_id", assignedSeatId);
-                    else
-                        w.WriteNull("tactical_seat_id");
-                    w.WriteEndObject();
                 }
             }
             w.WriteEndArray();
@@ -1191,6 +1218,45 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             w.WriteEndObject();
         }
         return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    private void WriteShipJson(
+        Utf8JsonWriter w,
+        Ship ship,
+        Zone zone,
+        int zoneIndex,
+        OrbitalEntity dockedStation,
+        IReadOnlyList<ProfitsRisingTacticalSeat> teamTactical)
+    {
+        string shipId = _host.GetOrAssignShipId(ship);
+        string assignedSeatId = null;
+        for (int t = 0; t < teamTactical.Count; t++)
+        {
+            if (ReferenceEquals(teamTactical[t].AssignedShip, ship))
+            {
+                assignedSeatId = teamTactical[t].SeatId;
+                break;
+            }
+        }
+
+        w.WriteStartObject();
+        w.WriteString("ship_id", shipId);
+        w.WriteNumber("zone_index", zoneIndex);
+        w.WriteBoolean("docked", dockedStation != null);
+        if (dockedStation != null && !string.IsNullOrEmpty(dockedStation.OrbitData.Value))
+            w.WriteString("docked_station_id", dockedStation.OrbitData.Value);
+        else
+            w.WriteNull("docked_station_id");
+        w.WriteBoolean("is_minion", zone.HasMinionAgent(ship));
+        if (ship.Haul.Key.IsSet())
+            w.WriteString("haul_order_id", ship.Haul.Key.Value);
+        else
+            w.WriteNull("haul_order_id");
+        if (assignedSeatId != null)
+            w.WriteString("tactical_seat_id", assignedSeatId);
+        else
+            w.WriteNull("tactical_seat_id");
+        w.WriteEndObject();
     }
 
     private static bool TryReadString(JsonElement root, string name, out string value)

@@ -169,13 +169,14 @@ public sealed class ProfitsRisingMultiSeatHamrTests
             Assert.InRange(simTime, 2.9, 3.2);
         }
 
-        // If Strategic stayed holding, Tactical can take another 3s window without Strategic submitting a new command!
-        if (!File.Exists(dir.SeatFile("strat0", "state_0001.json")))
+        // Strategic stayed holding (no state_0001.json), so Tactical MUST be able to take a second 3s window
+        // without Strategic submitting a new command!
+        Assert.False(File.Exists(dir.SeatFile("strat0", "state_0001.json")));
+        WriteCommand(dir, "tact0", 2, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":3.0}");
+        StepOnceToPickUpCommands(session, host);
+        Assert.True(File.Exists(dir.SeatFile("tact0", "state_0002.json")));
+        using (JsonDocument t2 = ReadState(dir, "tact0", 2))
         {
-            WriteCommand(dir, "tact0", 2, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":3.0}");
-            StepOnceToPickUpCommands(session, host);
-            Assert.True(File.Exists(dir.SeatFile("tact0", "state_0002.json")));
-            using JsonDocument t2 = ReadState(dir, "tact0", 2);
             double simTime2 = t2.RootElement.GetProperty("sim_time_s").GetDouble();
             Assert.InRange(simTime2, 5.9, 6.2);
         }
@@ -280,17 +281,31 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.True(strat.TryConsumeWakeAlert(out string blastAlert));
         Assert.Equal("station_under_attack", blastAlert);
 
+        // Advance past debounce and trigger live Entity.Death on an own ship in a warm zone -> "ship_destroyed".
+        Ship ownShipForDeath = host.World.Galaxy.Zones
+            .Where(z => z.Contents != null)
+            .SelectMany(z => z.Contents.Entities.OfType<Ship>())
+            .First(s => ReferenceEquals(s.Faction, host.World.GetSideFaction(0)) && !ReferenceEquals(s, tact.AssignedShip));
+        int deathShipZoneIdx = host.FindZoneIndex(ownShipForDeath.Zone);
+        host.World.WarmZones.Touch(deathShipZoneIdx);
+        host.World.WarmZones.AdvanceClockTo(70.0);
+        ownShipForDeath.Hull.Durability = 0f;
+        ownShipForDeath.HullDamage.OnNext(100f);
+        Assert.True(strat.TryConsumeWakeAlert(out string deathAlert));
+        Assert.Equal("ship_destroyed", deathAlert);
+        Assert.False(host.IsShipAlive(ownShipForDeath));
+
         // Cool the zone (unpin if tact0 happens to be in the same zone) and verify Rx is disposed on ZoneCooled.
         if (host.World.WarmZones.GetPinnedZoneFor(tact.PinId) == stationZoneIdx)
         {
             Assert.True(host.TryBindTacticalSeat(tact, null, out _));
         }
-        host.World.WarmZones.AdvanceClockTo(55.0);
+        host.World.WarmZones.AdvanceClockTo(75.0);
         host.World.WarmZones.SweepCooldowns(); // sweeps cooldown for stationZoneIdx (TTL=1.0s) without triggering 60s NPC hauler re-warm
         Assert.False(host.World.WarmZones.IsWarm(stationZoneIdx));
 
         // Post-cool ShotResolved must NOT raise any alert because ZoneCooled disposed the Rx bundle.
-        host.World.WarmZones.AdvanceClockTo(80.0);
+        host.World.WarmZones.AdvanceClockTo(100.0);
         team0Station.Zone.ShotResolved.OnNext(new ShotOutcome
         {
             Target = team0Station,
@@ -316,23 +331,79 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.NotNull(possessed);
         Assert.False(possessed.Zone.HasMinionAgent(possessed));
 
-        // 1. Verify HaulRun.Call on a possessed hauler (no Minion) does NOT spawn a competing Minion on TryUndock.
-        //    And on an unpossessed Minion hauler, HasMinionAgent remains true after Call.
+        // 1. Bind tact0 to a real Team 0 RegionLegs-seeded hauler, stock From output bay if needed, and invoke HaulRun.Call.
+        //    Kills M1 (HaulRun.cs:193 piloted:true): possessed hauler must execute HaulRun.Call == true,
+        //    keep HasMinionAgent == false after TryUndock, and preserve bay/ledger parity.
         Faction team0Faction = host.World.GetSideFaction(0);
-        if (possessed.Haul.Key.IsSet())
+        Ship team0Hauler = null;
+        HaulOrderData haulerOrder = null;
+        OrbitalEntity fromDepot = null;
+        for (int z = 0; z < host.World.Galaxy.Zones.Length && team0Hauler == null; z++)
         {
-            HaulOrderData order = host.World.Cache.Get<HaulOrderData>(possessed.Haul.Key);
-            OrbitalEntity depot = HaulRun.Station(possessed.Zone, order.From.Key)
-                                  ?? HaulRun.Station(possessed.Zone, order.To.Key);
-            if (depot != null)
+            Zone zone = host.World.Galaxy.Zones[z].Contents;
+            if (zone == null) continue;
+            foreach (Ship candidate in zone.Entities.OfType<Ship>())
             {
-                possessed.Position = depot.Position;
-                HaulRun.Call(possessed, depot);
-                Assert.False(possessed.Zone.HasMinionAgent(possessed));
+                if (!ReferenceEquals(candidate.Faction, team0Faction) || !candidate.Haul.Key.IsSet())
+                    continue;
+                HaulOrderData order = host.World.Cache.Get<HaulOrderData>(candidate.Haul.Key);
+                if (order == null || order.Goods == null || order.Goods.Count == 0)
+                    continue;
+                OrbitalEntity depot = HaulRun.Station(zone, order.From.Key);
+                if (depot != null && depot.DockingBays.Any(b => b.DockedShip == null && !b.Cargo.Any()))
+                {
+                    team0Hauler = candidate;
+                    haulerOrder = order;
+                    fromDepot = depot;
+                    break;
+                }
             }
         }
+        Assert.NotNull(team0Hauler);
+        Assert.NotNull(haulerOrder);
+        Assert.NotNull(fromDepot);
 
-        // Also explicitly verify Zone.DetachAgent + Depot TryDock/TryUndock parity via HaulRun.Call when callable.
+        // Possess the hauler with tact0 -> detaches Minion.
+        Assert.True(host.TryBindTacticalSeat(tact, team0Hauler, out string bindErr), bindErr);
+        possessed = tact.AssignedShip;
+        Assert.Same(team0Hauler, possessed);
+        Assert.False(possessed.Zone.HasMinionAgent(possessed));
+
+        // Ensure From depot output bay has at least 1 unit of an order good so HaulRun.Call is guaranteed to dock+load+undock.
+        int haulerZoneIdx = host.FindZoneIndex(possessed.Zone);
+        bool stockedForCall = false;
+        foreach (CultRecordRef<ItemData> goodRef in haulerOrder.Goods)
+        {
+            CultRecordKey goodKey = goodRef.Key;
+            if (StationWants.OutputBays(fromDepot, goodKey)
+                .SelectMany(b => b.Cargo.Keys)
+                .OfType<ICommodityStack>()
+                .Any(st => ((ItemInstance)st).Data.Key.Equals(goodKey)))
+            {
+                stockedForCall = true;
+                break;
+            }
+            if (host.World.Cache.Get<ItemData>(goodKey) is SimpleCommodityData)
+            {
+                EquippedCargoBay outBay = StationWants.OutputBays(fromDepot, goodKey).FirstOrDefault();
+                if (outBay != null && outBay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(goodKey), Quantity = 1 }))
+                {
+                    host.World.SyncWarmZoneStock(haulerZoneIdx);
+                    stockedForCall = true;
+                    break;
+                }
+            }
+        }
+        Assert.True(stockedForCall, "Expected From depot output bay to hold or accept at least 1 unit of an order good.");
+
+        possessed.Position = fromDepot.Position;
+        bool called = HaulRun.Call(possessed, fromDepot);
+        Assert.True(called, "Expected HaulRun.Call to dock, load, and undock the possessed hauler.");
+        Assert.False(possessed.Zone.HasMinionAgent(possessed));
+        host.World.SyncWarmZoneStock(haulerZoneIdx);
+        host.World.VerifyBayLedgerParity();
+
+        // Also explicitly verify an unpossessed Minion hauler retains its Minion agent.
         Ship minionHauler = null;
         for (int z = 0; z < host.World.Galaxy.Zones.Length && minionHauler == null; z++)
         {
@@ -399,11 +470,13 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.NotNull(ship0);
         string ship0Id = tact0.AssignedShipId;
 
-        // 1. Dock ship0 at a station in its zone and verify IsShipAlive stays true and seat stays pinned across ticks!
+        // 1. Dock ship0 at a station in its zone and verify IsShipAlive stays true, seat stays pinned across ticks,
+        //    AND docked own ship appears in strat0 profits_rising_state.ships[] with docked:true!
         OrbitalEntity station = ship0.Zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(s => s.DockingBays.Count > 0);
         Assert.NotNull(station);
         ship0.Position = station.Position;
-        Assert.NotNull(station.TryDock(ship0));
+        EquippedDockingBay dockedBay = station.TryDock(ship0);
+        Assert.NotNull(dockedBay);
         Assert.True(ship0.Parent is OrbitalEntity);
         Assert.True(host.IsShipAlive(ship0));
 
@@ -411,6 +484,39 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.True(host.IsShipAlive(ship0));
         Assert.NotNull(host.World.WarmZones.GetPinnedZoneFor(tact0.PinId));
         Assert.Same(ship0, tact0.AssignedShip);
+
+        // Pin docked-ships-omitted: docked ship0 MUST appear in strat0 profits_rising_state.ships[] with docked=true.
+        var dockedStateEvents = new List<string>();
+        strat.DrainEvents(dockedStateEvents);
+        string dockedStateJson = dockedStateEvents
+            .Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
+            .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
+        using (JsonDocument dockedDoc = JsonDocument.Parse(dockedStateJson))
+        {
+            JsonElement? foundDocked = null;
+            foreach (JsonElement sElem in dockedDoc.RootElement.GetProperty("ships").EnumerateArray())
+            {
+                if (sElem.GetProperty("ship_id").GetString() == ship0Id)
+                {
+                    foundDocked = sElem;
+                    break;
+                }
+            }
+            Assert.True(foundDocked.HasValue, $"Expected docked ship '{ship0Id}' to appear in profits_rising_state.ships[].");
+            Assert.True(foundDocked.Value.GetProperty("docked").GetBoolean());
+            Assert.False(string.IsNullOrEmpty(foundDocked.Value.GetProperty("docked_station_id").GetString()));
+        }
+
+        // Pin old_ship_undock_blocked: putting cargo in the docking bay blocks TryUndock and refuses unassign cleanly.
+        CultRecordKey blockerKey = host.World.Cache.GetAll<SimpleCommodityData>()
+            .Select(d => host.World.Cache.RefOf(d).Key)
+            .First();
+        var blockerStack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(blockerKey), Quantity = 1 };
+        Assert.True(dockedBay.TryStore(blockerStack));
+        Assert.False(host.TryBindTacticalSeat(tact0, null, out string blockedErr));
+        Assert.Equal("old_ship_undock_blocked", blockedErr);
+        Assert.Same(ship0, tact0.AssignedShip);
+        dockedBay.Cargo.Clear();
 
         // 2. Reject duplicate assignment (assigning tact0's ship to tact1).
         strat.ApplyDevOp(new HamrDevOp
@@ -488,26 +594,157 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         CommodityKey comm = host.World.GetConfiguredMarkets(p0).First();
         string commRec = comm.Import.Record;
 
-        // 1. Cross-team haul ownership uniform refusal & fog-of-war isolation.
-        if (team0Places.Count >= 2)
+        // 1. Cross-team haul ownership uniform refusal (kills M3b) & haul-key-double-prefix round-trip.
+        Assert.True(team0Places.Count >= 2, "Expected Team 0 to own at least 2 stations.");
+        Assert.True(team1Places.Count >= 2, "Expected Team 1 to own at least 2 stations.");
+        string s0bId = team0Places[1].Import.Record;
+        string s1aId = team1Places[0].Import.Record;
+        string s1bId = team1Places[1].Import.Record;
+
+        strat0.ApplyDevOp(new HamrDevOp
         {
-            string s0bId = team0Places[1].Import.Record;
-            strat0.ApplyDevOp(new HamrDevOp
-            {
-                CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"t0-order\",\"from_station_id\":\"{s0Id}\",\"to_station_id\":\"{s0bId}\",\"goods\":[\"{commRec}\"]}}"
-            });
-            Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order")));
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"t0-order\",\"from_station_id\":\"{s0Id}\",\"to_station_id\":\"{s0bId}\",\"goods\":[\"{commRec}\"]}}"
+        });
+        HaulOrderData t0OrderBefore = host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order"));
+        Assert.NotNull(t0OrderBefore);
+        CultRecordKey t0OrigFrom = t0OrderBefore.From.Key;
 
-            // Team 1 trying to cancel or overwrite Team 0's order gets uniform refusal and does not mutate it.
-            strat1.ApplyDevOp(new HamrDevOp
-            {
-                CustomOp = "{\"op\":\"cancel_haul_order\",\"order_id\":\"t0-order\"}"
-            });
-            Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order")));
+        // Team 1 trying to overwrite Team 0's order (both raw id and "haul-order:" prefixed key) gets uniform refusal and leaves Team 0's order untouched (kills M3b).
+        strat1.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"t0-order\",\"from_station_id\":\"{s1aId}\",\"to_station_id\":\"{s1bId}\",\"goods\":[\"{commRec}\"]}}"
+        });
+        strat1.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"haul-order:t0-order\",\"from_station_id\":\"{s1aId}\",\"to_station_id\":\"{s1bId}\",\"goods\":[\"{commRec}\"]}}"
+        });
+        HaulOrderData t0OrderAfterOverwrite = host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order"));
+        Assert.NotNull(t0OrderAfterOverwrite);
+        Assert.Equal(t0OrigFrom, t0OrderAfterOverwrite.From.Key);
 
-            var ev1 = new List<string>();
-            strat1.DrainEvents(ev1);
-            Assert.Contains(ev1, e => e.Contains("cancel_haul_order:refused:unauthorized_or_unknown"));
+        // Team 1 trying to cancel Team 0's order gets uniform refusal and does not mutate it.
+        strat1.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "{\"op\":\"cancel_haul_order\",\"order_id\":\"t0-order\"}"
+        });
+        Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order")));
+
+        var ev1 = new List<string>();
+        strat1.DrainEvents(ev1);
+        Assert.Contains(ev1, e => e.Contains("set_haul_order:refused:unauthorized_or_invalid"));
+        Assert.Contains(ev1, e => e.Contains("cancel_haul_order:refused:unauthorized_or_unknown"));
+
+        // Pin haul-key-double-prefix: read a RegionLegs-seeded "haul-order:..." order_key directly from strat0 profits_rising_state
+        // and round-trip it into assign_ship_haul and cancel_haul_order without out-of-band prefix stripping!
+        var s0StateEvents = new List<string>();
+        strat0.DrainEvents(s0StateEvents);
+        string s0StateJson = s0StateEvents
+            .Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
+            .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
+        string seededOrderKey = null;
+        string ownShipId = null;
+        using (JsonDocument s0Doc = JsonDocument.Parse(s0StateJson))
+        {
+            foreach (JsonElement ho in s0Doc.RootElement.GetProperty("haul_orders").EnumerateArray())
+            {
+                string k = ho.GetProperty("order_key").GetString();
+                if (k != null && k.StartsWith("haul-order:region:", StringComparison.Ordinal))
+                {
+                    seededOrderKey = k;
+                    break;
+                }
+            }
+            foreach (JsonElement sh in s0Doc.RootElement.GetProperty("ships").EnumerateArray())
+            {
+                if (!sh.GetProperty("docked").GetBoolean())
+                {
+                    ownShipId = sh.GetProperty("ship_id").GetString();
+                    break;
+                }
+            }
+        }
+        Assert.NotNull(seededOrderKey);
+        Assert.NotNull(ownShipId);
+
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"assign_ship_haul\",\"ship_id\":\"{ownShipId}\",\"order_id\":\"{seededOrderKey}\"}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"cancel_haul_order\",\"order_id\":\"{seededOrderKey}\"}}"
+        });
+        var s0HaulEvents = new List<string>();
+        strat0.DrainEvents(s0HaulEvents);
+        Assert.Contains(s0HaulEvents, e => e.Contains("assign_ship_haul:ok"));
+        Assert.Contains(s0HaulEvents, e => e.Contains("cancel_haul_order:ok:"));
+        Assert.Null(host.World.Cache.Get<HaulOrderData>(new CultRecordKey(seededOrderKey)));
+
+        // Pin trade-ownership-gap: rival station trade returns uniform refusal identical to unknown station!
+        strat1.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"trade\",\"station_id\":\"{s0Id}\",\"side\":\"buy\",\"commodity\":\"{commRec}\",\"quantity\":1,\"limit_price\":10}}"
+        });
+        var tradeRivalEv = new List<string>();
+        strat1.DrainEvents(tradeRivalEv);
+        string rivalTradeResult = tradeRivalEv.First(e => e.StartsWith("custom_op:trade:", StringComparison.Ordinal));
+
+        strat1.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"trade\",\"station_id\":\"nonexistent-station-xyz\",\"side\":\"buy\",\"commodity\":\"{commRec}\",\"quantity\":1,\"limit_price\":10}}"
+        });
+        var tradeUnknownEv = new List<string>();
+        strat1.DrainEvents(tradeUnknownEv);
+        string unknownTradeResult = tradeUnknownEv.First(e => e.StartsWith("custom_op:trade:", StringComparison.Ordinal));
+
+        Assert.Equal("custom_op:trade:refused:unauthorized_or_unknown_station", rivalTradeResult);
+        Assert.Equal(unknownTradeResult, rivalTradeResult);
+
+        // Own station trade succeeds with queued confirmation.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"trade\",\"station_id\":\"{s0Id}\",\"side\":\"buy\",\"commodity\":\"{commRec}\",\"quantity\":1,\"limit_price\":10}}"
+        });
+        var tradeOwnEv = new List<string>();
+        strat0.DrainEvents(tradeOwnEv);
+        Assert.Contains(tradeOwnEv, e => e.StartsWith("custom_op:trade:queued:", StringComparison.Ordinal));
+
+        // Pin build_ship (exercising Loadouts.Capture fallback when a hull has no catalog Loadout).
+        HullData fallbackHull = host.World.Cache.GetAll<HullData>()
+            .Where(h => h.HullType == HullType.Ship &&
+                        host.World.Cache.GetAll<FactionProductData>().Any(fp =>
+                            fp.Design.Key.Equals(host.World.Cache.RefOf(h).Key) &&
+                            LoadoutGenerator.IsOffered(host.World.Cache, fp)))
+            .OrderBy(h => host.World.Cache.GetAll<Loadout>().Any(l => l != null && l.Hull.IsSet() && l.Hull.Key.Equals(host.World.Cache.RefOf(h).Key)) ? 1 : 0)
+            .ThenBy(h => host.World.Cache.RefOf(h).Key.Value, StringComparer.Ordinal)
+            .FirstOrDefault();
+        Assert.NotNull(fallbackHull);
+        CultRecordKey fallbackHullKey = host.World.Cache.RefOf(fallbackHull).Key;
+        CultRecordKey billItemKey = host.World.Cache.GetAll<SimpleCommodityData>()
+            .Select(d => host.World.Cache.RefOf(d).Key)
+            .First();
+        var fallbackBills = new Dictionary<CultRecordKey, BuildBill>
+        {
+            [fallbackHullKey] = new BuildBill(new[] { (billItemKey, 1) })
+        };
+        using (var buildHost = new AetheriaProfitsRisingHamrHost(_root, new ProfitsRisingHostOptions(
+            seed: 15, seatSpecs: specs, teamCount: 2, maxSimSeconds: 60.0, fallbackBuildBills: fallbackBills)))
+        {
+            var buildStrat0 = (ProfitsRisingStrategicSeat)buildHost.Seats[0];
+            PlaceKey bp0 = buildHost.World.GetAllPlaces().First(p => buildHost.World.GetStationOwner(p) == buildHost.World.GetSideActor(0));
+            OrbitalEntity buildStation = buildHost.World.GetStationEntity(bp0);
+            int buildZoneIdx = buildHost.FindZoneIndex(buildStation.Zone);
+            EquippedCargoBay bay = buildStation.CargoBays.FirstOrDefault(b => b.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(billItemKey), Quantity = 1 }));
+            Assert.NotNull(bay);
+            buildHost.World.SyncWarmZoneStock(buildZoneIdx);
+            buildStrat0.ApplyDevOp(new HamrDevOp
+            {
+                CustomOp = $"{{\"op\":\"build_ship\",\"station_id\":\"{bp0.Import.Record}\",\"hull_design\":\"{fallbackHullKey.Value}\"}}"
+            });
+            var buildEv = new List<string>();
+            buildStrat0.DrainEvents(buildEv);
+            Assert.Contains(buildEv, e => e.StartsWith("custom_op:build_ship:ok:ship:", StringComparison.Ordinal));
+            buildHost.World.VerifyBayLedgerParity();
         }
 
         // 2. Njordr verbs with explicit CommitmentKey threading (set_price_band, post_obligation, settle_contract, trade, set_alerts).
@@ -537,23 +774,44 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.True(host.World.SimTime >= 125.0);
 
         // Verify instant HaulOrder is structurally rejected with UnsupportedTarget on a fresh host.
-        if (team0Places.Count >= 2)
+        // Guarantee a valid same-cell destination (no conditional skip) and step Driver.Step TWICE
+        // because NjordrTickDriver admits O_0 on step 1 and executes O_0 on step 2.
+        using (var haulHost = new AetheriaProfitsRisingHamrHost(_root, new ProfitsRisingHostOptions(seed: 15, seatSpecs: specs, teamCount: 2, maxSimSeconds: 180.0)))
         {
-            var instantCell = host.World.GetPlaceCell(p0);
-            var sameCellDest = team0Places.Skip(1).FirstOrDefault(p => host.World.GetPlaceCell(p) == instantCell);
-            if (!sameCellDest.IsEmpty)
+            PlaceKey haulOrigin = default;
+            PlaceKey haulDest = default;
+            CellKey haulCell = default;
+            foreach (PlaceKey candidate in haulHost.World.GetAllPlaces().Where(p => haulHost.World.GetStationOwner(p) == actor0))
             {
-                using var haulHost = new AetheriaProfitsRisingHamrHost(_root, options);
-                var haulPayload = new HaulOrder(p0, sameCellDest, comm, 1L, null, Array.Empty<RecordId>());
-                var office = AetheriaNjordrWorld.OfficeKeyFor(actor0, instantCell);
-                var orderId = new OrderId(office, "test-instant-haul", 0u);
-                var commitment = new CommitmentKey(actor0, "test-instant-haul", 0u);
-                var draft = new StrategicOrderDraft(orderId, commitment, haulPayload);
-                var brains = new Dictionary<OfficeKey, IStrategicBrain> { [office] = new OneShotHaulBrain(draft) };
-                haulHost.Driver.Step(brains);
-                Assert.Contains(haulHost.World.LastTickRejections, r =>
-                    r.OrderKind == OrderKind.Haul && r.Refusal == StationCommandRefusal.UnsupportedTarget);
+                CellKey cell = haulHost.World.GetPlaceCell(candidate);
+                IReadOnlyList<PlaceKey> inCell = haulHost.World.GetPlacesInCell(cell);
+                PlaceKey other = inCell.FirstOrDefault(p => p != candidate);
+                if (!other.IsEmpty)
+                {
+                    haulOrigin = candidate;
+                    haulDest = other;
+                    haulCell = cell;
+                    break;
+                }
             }
+            if (haulDest.IsEmpty)
+            {
+                // Fallback if every Team 0 cell has only 1 station: use p0 -> team0Places[1] (ExecuteHaulOrder rejects !_allowInstantHaulOrders first).
+                haulOrigin = team0Places[0];
+                haulDest = team0Places[1];
+                haulCell = haulHost.World.GetPlaceCell(haulOrigin);
+            }
+
+            var haulPayload = new HaulOrder(haulOrigin, haulDest, comm, 1L, null, Array.Empty<RecordId>());
+            var office = AetheriaNjordrWorld.OfficeKeyFor(actor0, haulCell);
+            var orderId = new OrderId(office, "test-instant-haul", 0u);
+            var commitment = new CommitmentKey(actor0, "test-instant-haul", 0u);
+            var draft = new StrategicOrderDraft(orderId, commitment, haulPayload);
+            var brains = new Dictionary<OfficeKey, IStrategicBrain> { [office] = new OneShotHaulBrain(draft) };
+            haulHost.Driver.Step(brains);
+            haulHost.Driver.Step(brains);
+            Assert.Contains(haulHost.World.LastTickRejections, r =>
+                r.OrderKind == OrderKind.Haul && r.Refusal == StationCommandRefusal.UnsupportedTarget);
         }
 
         // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 stations/obligations/pins and NO warm_zone_indices.
