@@ -147,6 +147,9 @@ public sealed class PilotView
         return station != null;
     }
 
+    internal bool Matches(ContactId contact, Func<Entity, bool> predicate) =>
+        predicate != null && Subject(contact) is Entity subject && predicate(subject);
+
     public bool Sees(Ship member, ContactId contact) => Holds(member) && member.VisibleEnemies.Contains(Subject(contact));
 
     // The member's own track of the contact, or null while it does not track it.

@@ -338,7 +338,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                         actorId: (uint)ord,
                         teamId: (uint)(s + 1),
                         zonePressureProvider: () => _objective.GetZonePressure(sideIndex, ship),
-                        matchSeedOverride: unchecked((int)_arenaSeed));
+                        matchSeedOverride: unchecked((int)_arenaSeed),
+                        isPriorityObjective: entity => entity != null && _objectiveEntities.ContainsKey(entity));
                     driver.AddUnit(ship, adapter, ord);
                     _zone.ReplaceAgentWithDriver(ship, driver);
                 }

@@ -232,7 +232,7 @@ public sealed class EscortLeague : ITacticalLeague
                 float2 axis = float2(cos(angle), sin(angle));
                 float2 origin = -axis * halfRoute;
                 float2 exit = axis * halfRoute;
-                float2 defAnchor = origin + axis * _options.DefenderEscortOffset;
+                float2 defAnchor = origin + axis * _options.DefenderEscortOffset + float2(-axis.y, axis.x) * 35f;
                 float2 raidAnchor = origin + axis * _options.RaiderInterceptDistance;
 
                 if (TacticalArenaClearance.IsClear(ctx.Zone, origin, _options.MinObstacleClearance, scratch) &&
@@ -324,9 +324,9 @@ public sealed class EscortLeague : ITacticalLeague
             float2 defenderBase = _originXz + bestAxis * _options.DefenderEscortOffset;
             for (int i = 0; i < _options.DefenderShipCount; i++)
             {
-                float lateralOffset = (_options.DefenderShipCount > 1)
-                    ? (i - (_options.DefenderShipCount - 1) * 0.5f) * 35f
-                    : 0f;
+                int rank = (i / 2) + 1;
+                float sign = (i % 2 == 0) ? 1f : -1f;
+                float lateralOffset = sign * rank * 35f;
                 float2 pos = defenderBase + perp * lateralOffset;
                 if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, 28f))
                 {
