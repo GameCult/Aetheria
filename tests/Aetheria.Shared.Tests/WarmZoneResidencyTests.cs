@@ -617,4 +617,55 @@ public sealed class WarmZoneResidencyTests : IDisposable
         Assert.True(world.WarmZones.IsWarm(0));
         Assert.True(world.WarmZones.IsPinned(0));
     }
+
+    [Fact]
+    public void SweepCooldowns_ReentrantTouchDuringTtl_SkipsTouchedZone_AndLruContinuesPastAbortedVictim()
+    {
+        var policy = new WarmZonePolicy(warmTtlSec: 10.0, maxWarmZones: 8, deferCooldownDuringActiveCombatOrJump: true);
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, warmZonePolicy: policy);
+
+        world.WarmZones.EnsureWarm(0, 0.0);
+        world.WarmZones.EnsureWarm(1, 0.0);
+        world.WarmZones.AdvanceClockTo(11.0);
+
+        // Touching zone 1 while zone 0 cools must refresh zone 1 past TTL so Pass 1 does not evict it.
+        bool touchedNext = false;
+        world.WarmZones.ZoneCooled += (idx, _) =>
+        {
+            if (idx == 0 && !touchedNext)
+            {
+                touchedNext = true;
+                world.WarmZones.Touch(1);
+            }
+        };
+
+        Assert.Equal(1, world.WarmZones.SweepCooldowns());
+        Assert.True(touchedNext);
+        Assert.False(world.WarmZones.IsWarm(0));
+        Assert.True(world.WarmZones.IsWarm(1));
+
+        // Under MaxWarmZones cap, pinning the oldest victim inside BeforeZoneCooled must not stop eviction of the next victim.
+        var capPolicy = new WarmZonePolicy(warmTtlSec: 1000.0, maxWarmZones: 2, deferCooldownDuringActiveCombatOrJump: true);
+        using var capWorld = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, warmZonePolicy: capPolicy);
+        capWorld.WarmZones.EnsureWarm(0, 0.0);
+        capWorld.WarmZones.EnsureWarm(1, 1.0);
+        capWorld.WarmZones.EnsureWarm(2, 2.0);
+
+        bool pinnedOldest = false;
+        capWorld.WarmZones.BeforeZoneCooled += (idx, _) =>
+        {
+            if (idx == 0 && !pinnedOldest)
+            {
+                pinnedOldest = true;
+                capWorld.WarmZones.Pin(0, "save-oldest");
+            }
+        };
+
+        Assert.Equal(1, capWorld.WarmZones.SweepCooldowns());
+        Assert.True(pinnedOldest);
+        Assert.True(capWorld.WarmZones.IsWarm(0));
+        Assert.True(capWorld.WarmZones.IsPinned(0));
+        Assert.False(capWorld.WarmZones.IsWarm(1));
+        Assert.True(capWorld.WarmZones.IsWarm(2));
+    }
 }

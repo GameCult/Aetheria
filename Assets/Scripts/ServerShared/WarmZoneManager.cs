@@ -277,12 +277,19 @@ public sealed class WarmZoneManager : IDisposable
         {
             for (int i = 0; i < expired.Count; i++)
             {
-                if (CoolZone(expired[i]))
+                int idx = expired[i];
+                if (!IsWarm(idx) || IsPinned(idx)) continue;
+                double touchedAt = _lastTouched.TryGetValue(idx, out double t) ? t : 0.0;
+                if (_simTime - touchedAt < _policy.WarmTtlSec) continue;
+                Zone zone = _galaxy.Zones[idx].Contents;
+                if (!CanCool(zone)) continue;
+                if (CoolZone(idx))
                     cooledCount++;
             }
         }
 
         // Pass 2: Soft LRU cap eviction among unpinned, coolable zones (hard-pinned / deferred zones may exceed cap).
+        HashSet<int> aborted = null;
         while (_warmIndices.Count > _policy.MaxWarmZones)
         {
             int victimIdx = -1;
@@ -290,7 +297,7 @@ public sealed class WarmZoneManager : IDisposable
             for (int i = 0; i < _warmIndices.Count; i++)
             {
                 int idx = _warmIndices[i];
-                if (IsPinned(idx)) continue;
+                if (IsPinned(idx) || (aborted != null && aborted.Contains(idx))) continue;
                 Zone zone = _galaxy.Zones[idx].Contents;
                 if (!CanCool(zone)) continue;
                 double touchedAt = _lastTouched.TryGetValue(idx, out double t) ? t : 0.0;
@@ -302,7 +309,12 @@ public sealed class WarmZoneManager : IDisposable
             }
 
             if (victimIdx < 0) break;
-            if (!CoolZone(victimIdx)) break;
+            if (!CoolZone(victimIdx))
+            {
+                aborted ??= new HashSet<int>();
+                aborted.Add(victimIdx);
+                continue;
+            }
             cooledCount++;
         }
 
