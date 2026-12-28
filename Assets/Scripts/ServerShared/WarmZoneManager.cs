@@ -277,8 +277,8 @@ public sealed class WarmZoneManager : IDisposable
         {
             for (int i = 0; i < expired.Count; i++)
             {
-                CoolZone(expired[i]);
-                cooledCount++;
+                if (CoolZone(expired[i]))
+                    cooledCount++;
             }
         }
 
@@ -302,7 +302,7 @@ public sealed class WarmZoneManager : IDisposable
             }
 
             if (victimIdx < 0) break;
-            CoolZone(victimIdx);
+            if (!CoolZone(victimIdx)) break;
             cooledCount++;
         }
 
@@ -317,15 +317,20 @@ public sealed class WarmZoneManager : IDisposable
         _galaxy.IsZoneWarm = null;
     }
 
-    private void CoolZone(int zoneIndex)
+    private bool CoolZone(int zoneIndex)
     {
         int pos = _warmIndices.BinarySearch(zoneIndex);
-        if (pos < 0) return;
+        if (pos < 0) return false;
 
         GalaxyZone gz = _galaxy.Zones[zoneIndex];
         Zone zone = gz.Contents;
 
         BeforeZoneCooled?.Invoke(zoneIndex, zone);
+
+        // Re-check after BeforeZoneCooled: a listener may have pinned the zone or warmed/cooled another zone (shifting pos).
+        if (IsPinned(zoneIndex) || !CanCool(zone)) return false;
+        pos = _warmIndices.BinarySearch(zoneIndex);
+        if (pos < 0) return false;
 
         if (zone != null)
             gz.LastSeen = zone.Snapshot();
@@ -337,6 +342,7 @@ public sealed class WarmZoneManager : IDisposable
         _lastTouched.Remove(zoneIndex);
 
         ZoneCooled?.Invoke(zoneIndex, zone);
+        return true;
     }
 
     private void OnPrepareTransferDestination(Ship ship, Zone from, GalaxyZone hop)

@@ -573,4 +573,48 @@ public sealed class WarmZoneResidencyTests : IDisposable
         Assert.Equal(new[] { 0, 1, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
         Assert.True(world.WarmZones.IsWarm(1));
     }
+
+    [Fact]
+    public void CoolZone_ReentrantBeforeZoneCooledListener_KeepsIndicesSortedAndHonorsPins()
+    {
+        var policy = new WarmZonePolicy(warmTtlSec: 10.0, maxWarmZones: 8, deferCooldownDuringActiveCombatOrJump: true);
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, warmZonePolicy: policy);
+
+        world.WarmZones.EnsureWarm(2, 0.0);
+        world.WarmZones.AdvanceClockTo(11.0);
+
+        // Warming lower-index zone 0 during BeforeZoneCooled(2) shifts zone 2's index; zone 2 must still be the one removed.
+        bool warmedLower = false;
+        world.WarmZones.BeforeZoneCooled += (idx, _) =>
+        {
+            if (idx == 2 && !warmedLower)
+            {
+                warmedLower = true;
+                world.WarmZones.EnsureWarm(0);
+            }
+        };
+
+        Assert.Equal(1, world.WarmZones.SweepCooldowns());
+        Assert.True(warmedLower);
+        Assert.Equal(new[] { 0 }, world.WarmZones.WarmZoneIndices.ToArray());
+        Assert.True(world.WarmZones.IsWarm(0));
+        Assert.False(world.WarmZones.IsWarm(2));
+
+        // Pinning zone 0 during BeforeZoneCooled(0) must abort its cooldown cleanly and report 0 cooled.
+        world.WarmZones.AdvanceClockTo(25.0);
+        bool pinnedDuringCool = false;
+        world.WarmZones.BeforeZoneCooled += (idx, _) =>
+        {
+            if (idx == 0 && !pinnedDuringCool)
+            {
+                pinnedDuringCool = true;
+                world.WarmZones.Pin(0, "reentrant-pin");
+            }
+        };
+
+        Assert.Equal(0, world.WarmZones.SweepCooldowns());
+        Assert.True(pinnedDuringCool);
+        Assert.True(world.WarmZones.IsWarm(0));
+        Assert.True(world.WarmZones.IsPinned(0));
+    }
 }
