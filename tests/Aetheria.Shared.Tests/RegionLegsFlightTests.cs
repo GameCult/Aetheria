@@ -84,7 +84,7 @@ public sealed class RegionLegsFlightTests : RegionFixture
         var start = AtTo();
         for (var time = RegionClock.Span; time <= 6 * 3600 && AtTo() == start; time += RegionClock.Span)
         {
-            RegionClock.Advance(galaxy, null, time);
+            RegionClock.Advance(galaxy, (Zone) null, time);
             Assert.Equal(1, galaxy.Zones.Count(zone => zone.Contents.Entities.Contains(leg.Hauler)));
         }
         Assert.True(AtTo() > start, "the To station took none of the leg's goods in 6 sim h");

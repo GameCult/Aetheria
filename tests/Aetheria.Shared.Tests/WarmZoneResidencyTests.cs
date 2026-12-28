@@ -1,0 +1,485 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using CultMath;
+using GameCult.Caching;
+using GameCult.Njordr;
+using GameCult.Valhalla;
+using Xunit;
+
+public sealed class WarmZoneResidencyTests : IDisposable
+{
+    private const float Dt = 1f / 30f;
+
+    private readonly TempDirectory _temp = new TempDirectory("aetheria-warm-zones-");
+    private readonly string _root = TestCatalog.FindRepoRoot();
+    private readonly string _composedCatalogPath;
+    private readonly AuthoredSettings _authored;
+    private readonly string _startingHull;
+    private int _runSeq;
+
+    public WarmZoneResidencyTests()
+    {
+        _composedCatalogPath = AetherDb.ComposeBooted(_root, _temp.Path);
+        _authored = AuthoredSettings.Load(_root);
+        _startingHull = AetheriaNjordrWorld.ReadStartingHullName(_root);
+    }
+
+    public void Dispose()
+    {
+        _temp.Dispose();
+    }
+
+    private sealed class StubSideDriver : IZoneSideDriver
+    {
+        public object SideKey { get; }
+        public bool IsEmpty => false;
+        public int RemovedCount { get; private set; }
+
+        public StubSideDriver(object sideKey) => SideKey = sideKey;
+        public void Step(float deltaTime) { }
+        public void OnShipRemoved(Ship ship) => RemovedCount++;
+    }
+
+    private AetheriaNjordrWorld CreateWorld(
+        int seed = 1,
+        int sideCount = 2,
+        int? activeZoneIndex = null,
+        bool trackEntranceAsActiveZone = false,
+        IEnumerable<int> initialWarmZoneIndices = null,
+        WarmZonePolicy warmZonePolicy = null,
+        bool keepAutonomousHaulers = false)
+    {
+        var sides = new SideSpec[sideCount];
+        var bots = new string[sideCount];
+        for (int s = 0; s < sideCount; s++)
+        {
+            sides[s] = new SideSpec("contender", 1);
+            bots[s] = $"bot-{s}";
+        }
+
+        var fixture = new MatchFixture(0, "demo-terminus", seed, "warm-zones", sides, bots);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(fixture);
+        string runPath = Path.Combine(_temp.Path, $"run-{++_runSeq}.cc");
+
+        return new AetheriaNjordrWorld(
+            _root,
+            _composedCatalogPath,
+            runPath,
+            fixture,
+            rootSeed,
+            _authored,
+            _startingHull,
+            NjordrMatchRules.DefaultStrategic,
+            AetheriaGateConfig.Closed,
+            activeZoneIndex: activeZoneIndex,
+            trackEntranceAsActiveZone: trackEntranceAsActiveZone,
+            fallbackBuildBills: null,
+            initialWarmZoneIndices: initialWarmZoneIndices,
+            warmZonePolicy: warmZonePolicy,
+            keepAutonomousHaulers: keepAutonomousHaulers);
+    }
+
+    private static WorldTickResult StepMinute(AetheriaNjordrWorld world, long tick) =>
+        world.Step(
+            tick,
+            new FictionalMinutes(tick),
+            TickMinutes.OneMinute,
+            Array.AsReadOnly(Array.Empty<StrategicOrder>()),
+            (ulong) tick);
+
+    private static (int fromIdx, int toIdx) FindAdjacentZonePair(Galaxy galaxy, bool requireTargetIndexHigher = false)
+    {
+        for (int i = 0; i < galaxy.Zones.Length; i++)
+        {
+            GalaxyZone gz = galaxy.Zones[i];
+            if (gz.Contents == null) continue;
+            for (int j = 0; j < gz.AdjacentZones.Count; j++)
+            {
+                GalaxyZone adj = gz.AdjacentZones[j];
+                if (adj.Contents == null) continue;
+                int adjIdx = Array.IndexOf(galaxy.Zones, adj);
+                if (adjIdx < 0) continue;
+                if (requireTargetIndexHigher && adjIdx <= i) continue;
+                return (i, adjIdx);
+            }
+        }
+        throw new InvalidOperationException("No matching adjacent zone pair found in galaxy.");
+    }
+
+    private static Ship SpawnTestShip(AetheriaNjordrWorld world, Zone zone, bool piloted, bool isPlayerShip)
+    {
+        HullData hull = world.Items.ItemData.GetAll<HullData>().First(h => h.Name == AetheriaNjordrWorld.ReadStartingHullName(TestCatalog.FindRepoRoot()));
+        Faction owner = zone.GalaxyZone.Owner ?? world.Galaxy.Factions[0];
+        int lot = world.Items.CreateLot(hull, world.Cache.RefOf(owner), 0.5f);
+        var hullItem = (EquippableItem) world.Items.CreateInstance(lot);
+        var ship = new Ship(world.Items, zone, hullItem, world.Items.GameplaySettings.DefaultEntitySettings);
+        ship.Faction = owner;
+        ship.IsPlayerShip = isPlayerShip;
+        zone.Admit(ship, piloted: piloted);
+        return ship;
+    }
+
+    [Fact]
+    public void MultiZone_SimultaneousStepping_AscendingOrder_And_ColdZoneExclusion()
+    {
+        using var world = CreateWorld(initialWarmZoneIndices: new[] { 2, 0 });
+
+        // WarmZoneIndices must always be sorted in deterministic ascending order.
+        Assert.Equal(new[] { 0, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+
+        Zone z0 = world.Galaxy.Zones[0].Contents;
+        Zone z1 = world.Galaxy.Zones[1].Contents;
+        Zone z2 = world.Galaxy.Zones[2].Contents;
+        Assert.NotNull(z0);
+        Assert.NotNull(z1);
+        Assert.NotNull(z2);
+
+        for (int i = 0; i < 30; i++)
+            world.StepWarmZones(Dt);
+
+        Assert.Equal(1.0, z0.ExactTime, 3);
+        Assert.Equal(1.0, z2.ExactTime, 3);
+        Assert.Equal(0.0, z1.ExactTime, 6);
+        Assert.Equal(1.0, world.SimTime, 3);
+
+        // Step minute boundary: cold zone z1 advances to 60s; warm zones stay at their 30 Hz time (1.0s).
+        StepMinute(world, 1L);
+        Assert.Equal(60.0, z1.ExactTime, 6);
+        Assert.Equal(1.0, z0.ExactTime, 3);
+        Assert.Equal(1.0, z2.ExactTime, 3);
+        Assert.True(world.Ledger.VerifyConservation());
+    }
+
+    [Fact]
+    public void MidMinute_WarmUp_CatchesUp_And_MaintainsBayLedgerParity()
+    {
+        using var world = CreateWorld(activeZoneIndex: 0);
+
+        Zone z0 = world.Galaxy.Zones[0].Contents;
+        Zone z1 = world.Galaxy.Zones[1].Contents;
+
+        // Step warm zone 0 to ~30s mid-minute.
+        for (int i = 0; i < 900; i++)
+            world.StepWarmZones(Dt);
+
+        Assert.Equal(30.0, world.SimTime, 2);
+        Assert.Equal(0.0, z1.ExactTime, 6);
+
+        int warmedEvents = 0;
+        world.WarmZones.ZoneWarmed += (idx, _) => { if (idx == 1) warmedEvents++; };
+
+        // Touch cold zone 1 mid-minute: must settle z1 to SimTime and sync bay/ledger parity.
+        world.WarmZones.Touch(1);
+
+        Assert.Equal(1, warmedEvents);
+        Assert.True(world.WarmZones.IsWarm(1));
+        Assert.Equal(world.SimTime, z1.ExactTime, 3);
+
+        // Step remaining 30s and run minute boundary Step (which enforces VerifyConservation + VerifyBayLedgerParity).
+        for (int i = 0; i < 900; i++)
+            world.StepWarmZones(Dt);
+
+        StepMinute(world, 1L);
+        Assert.True(world.Ledger.VerifyConservation());
+    }
+
+    [Fact]
+    public void PureOffscreen_AdvanceClockTo_PreventsClockSplitOnLaterWarmUp()
+    {
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false);
+        Assert.Empty(world.WarmZones.WarmZoneIndices);
+        Assert.Null(world.ActiveZoneIndex);
+
+        StepMinute(world, 1L);
+        StepMinute(world, 2L);
+        Assert.Equal(120.0, world.SimTime, 6);
+
+        // Warming a zone after pure-offscreen ticks must keep SimTime == 120.0 and settle the zone cleanly.
+        Zone z0 = world.WarmZones.Touch(0);
+        Assert.Equal(120.0, world.SimTime, 6);
+        Assert.Equal(120.0, z0.ExactTime, 6);
+    }
+
+    [Fact]
+    public void MidTick_PlayerJumpIntoColdZone_ReentrancySafe_NoDoubleStep_NoMinionSpawned()
+    {
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false);
+        var (fromIdx, toIdx) = FindAdjacentZonePair(world.Galaxy, requireTargetIndexHigher: true);
+        world.WarmZones.Pin(fromIdx, "seat:player");
+
+        Zone fromZone = world.Galaxy.Zones[fromIdx].Contents;
+        GalaxyZone toGz = world.Galaxy.Zones[toIdx];
+        Zone toZone = toGz.Contents;
+
+        Assert.False(world.WarmZones.IsWarm(toIdx));
+
+        Ship playerShip = SpawnTestShip(world, fromZone, piloted: false, isPlayerShip: true);
+        int transferEvents = 0;
+        world.Galaxy.ShipTransferred += (s, f, t) =>
+        {
+            if (ReferenceEquals(s, playerShip) && ReferenceEquals(f, fromZone) && ReferenceEquals(t, toZone))
+                transferEvents++;
+        };
+
+        HaulRun.Jump(playerShip, toGz);
+        Assert.True(playerShip.WormholeAnimationInProgress);
+
+        // Step until the wormhole dive completes mid-tick inside StepWarmZonesOnly.
+        int steps = 0;
+        while (ReferenceEquals(playerShip.Zone, fromZone) && steps < 300)
+        {
+            world.StepWarmZones(Dt);
+            steps++;
+        }
+
+        Assert.Same(toZone, playerShip.Zone);
+        Assert.Equal(1, transferEvents);
+        Assert.True(world.WarmZones.IsWarm(toIdx));
+        // Destination zone was settled to SimTime on the transfer tick and NOT double-stepped to SimTime + Dt.
+        Assert.Equal(world.SimTime, toZone.ExactTime, 6);
+        // Player ship must NOT get a Minion agent, and must play ExitWormhole because destination is warm.
+        Assert.False(toZone.HasMinionAgent(playerShip));
+        Assert.True(playerShip.WormholeAnimationInProgress);
+
+        // Next tick steps both zones cleanly and preserves parity.
+        world.StepWarmZones(Dt);
+        Assert.Equal(world.SimTime, toZone.ExactTime, 5);
+        StepMinute(world, 1L);
+    }
+
+    [Fact]
+    public void SideDriverShip_JumpIntoColdZone_WarmsDestination_WithoutSpawningMinion()
+    {
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false);
+        var (fromIdx, toIdx) = FindAdjacentZonePair(world.Galaxy, requireTargetIndexHigher: true);
+        world.WarmZones.Pin(fromIdx, "seat:tactical");
+
+        Zone fromZone = world.Galaxy.Zones[fromIdx].Contents;
+        GalaxyZone toGz = world.Galaxy.Zones[toIdx];
+        Zone toZone = toGz.Contents;
+
+        Ship minionShip = SpawnTestShip(world, fromZone, piloted: true, isPlayerShip: false);
+        var driver = new StubSideDriver(sideKey: "side-0");
+        fromZone.ReplaceAgentWithDriver(minionShip, driver);
+        Assert.True(fromZone.HasSideDriver(minionShip));
+        Assert.False(fromZone.HasMinionAgent(minionShip));
+
+        HaulRun.Jump(minionShip, toGz);
+
+        int steps = 0;
+        while (ReferenceEquals(minionShip.Zone, fromZone) && steps < 300)
+        {
+            world.StepWarmZones(Dt);
+            steps++;
+        }
+
+        Assert.Same(toZone, minionShip.Zone);
+        Assert.True(world.WarmZones.IsWarm(toIdx));
+        Assert.False(toZone.HasMinionAgent(minionShip));
+        Assert.True(minionShip.WormholeAnimationInProgress);
+        Assert.Equal(1, driver.RemovedCount);
+    }
+
+    [Fact]
+    public void AutonomousNpcHauler_WarmToColdTransfer_DoesNotCascadeWarm_AndPreservesParity()
+    {
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, keepAutonomousHaulers: true);
+        var (fromIdx, toIdx) = FindAdjacentZonePair(world.Galaxy, requireTargetIndexHigher: true);
+        world.WarmZones.Pin(fromIdx, "seat:observer");
+
+        Zone fromZone = world.Galaxy.Zones[fromIdx].Contents;
+        GalaxyZone toGz = world.Galaxy.Zones[toIdx];
+        Zone toZone = toGz.Contents;
+
+        Ship npcHauler = SpawnTestShip(world, fromZone, piloted: true, isPlayerShip: false);
+        Assert.True(fromZone.HasMinionAgent(npcHauler));
+        Assert.False(fromZone.HasSideDriver(npcHauler));
+        Assert.False(npcHauler.IsPlayerShip);
+
+        HaulRun.Jump(npcHauler, toGz);
+
+        int steps = 0;
+        while (ReferenceEquals(npcHauler.Zone, fromZone) && steps < 300)
+        {
+            world.StepWarmZones(Dt);
+            steps++;
+        }
+
+        Assert.Same(toZone, npcHauler.Zone);
+        // Must NOT cascade-warm or mid-minute-settle cold destination.
+        Assert.False(world.WarmZones.IsWarm(toIdx));
+        Assert.Equal(0.0, toZone.ExactTime, 6);
+        // Autonomous NPC hauler is admitted piloted:true and does NOT play on-screen ExitWormhole in a cold zone.
+        Assert.True(toZone.HasMinionAgent(npcHauler));
+        Assert.False(npcHauler.WormholeAnimationInProgress);
+
+        // Minute boundary Step must succeed with VerifyConservation + VerifyBayLedgerParity.
+        StepMinute(world, 1L);
+        Assert.Equal(60.0, toZone.ExactTime, 6);
+    }
+
+    [Fact]
+    public void SoftLruCap_HardPins_UnpinTtlRefresh_And_CanCoolCombatWormholeGuards()
+    {
+        var policy = new WarmZonePolicy(warmTtlSec: 10.0, maxWarmZones: 2, deferCooldownDuringActiveCombatOrJump: true);
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, warmZonePolicy: policy);
+
+        // Hard-pin 3 zones: soft LRU cap of 2 must NEVER refuse warming or evict hard-pinned zones.
+        world.WarmZones.Pin(0, "p0");
+        world.WarmZones.Pin(1, "p1");
+        world.WarmZones.Pin(2, "p2");
+        Assert.Equal(new[] { 0, 1, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+        Assert.Equal(0, world.WarmZones.SweepCooldowns());
+        Assert.Equal(3, world.WarmZones.WarmZoneIndices.Count);
+
+        // Advance time past TTL (15s), then unpin zone 1: Unpin refreshes _lastTouched[1] = SimTime,
+        // and we add a PendingShot to zone 1 so CanCool defers soft-cap eviction too.
+        world.WarmZones.AdvanceClockTo(15.0);
+        Zone z1 = world.Galaxy.Zones[1].Contents;
+        z1.PendingShots.Add(default(PendingShot));
+        Assert.False(world.WarmZones.CanCool(z1));
+
+        Assert.True(world.WarmZones.Unpin(1, "p1"));
+        Assert.Equal(0, world.WarmZones.SweepCooldowns());
+        Assert.True(world.WarmZones.IsWarm(1));
+
+        // Clear PendingShot -> CanCool becomes true -> soft LRU cap evicts unpinned zone 1 down to 2.
+        z1.PendingShots.Clear();
+        Assert.True(world.WarmZones.CanCool(z1));
+        Assert.Equal(1, world.WarmZones.SweepCooldowns());
+        Assert.False(world.WarmZones.IsWarm(1));
+        Assert.Equal(new[] { 0, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+
+        // Wormhole animation guard: warm zone 1, start wormhole animation on a ship in zone 1 -> CanCool is false.
+        world.WarmZones.Touch(1);
+        Ship divingShip = SpawnTestShip(world, z1, piloted: false, isPlayerShip: false);
+        divingShip.EnterWormhole(new CultMath.float2(100f, 0f));
+        Assert.True(divingShip.WormholeAnimationInProgress);
+        Assert.False(world.WarmZones.CanCool(z1));
+        Assert.Equal(0, world.WarmZones.SweepCooldowns());
+        Assert.True(world.WarmZones.IsWarm(1));
+
+        // End wormhole animation -> CanCool becomes true -> zone 1 cools.
+        divingShip.EndWormholeAnimation();
+        Assert.True(world.WarmZones.CanCool(z1));
+        Assert.Equal(1, world.WarmZones.SweepCooldowns());
+        Assert.False(world.WarmZones.IsWarm(1));
+    }
+
+    [Fact]
+    public void ActiveZoneIndex_RemainsStable_WhenLowerIndexZoneWarms()
+    {
+        using var world = CreateWorld(activeZoneIndex: 2);
+        Assert.Equal(2, world.ActiveZoneIndex);
+
+        world.WarmZones.Touch(0);
+        Assert.Equal(new[] { 0, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+        // ActiveZoneIndex derives from LegacyActiveZonePinId and stays pinned to 2 even though 0 < 2.
+        Assert.Equal(2, world.ActiveZoneIndex);
+    }
+
+    [Fact]
+    public void WarmZoneManager_DoubleAttachThrows_AndDisposeDetachesCleanly()
+    {
+        using var world = CreateWorld(activeZoneIndex: 0);
+        Galaxy galaxy = world.Galaxy;
+
+        Assert.True(galaxy.HasWarmZoneHooks);
+        Assert.Throws<InvalidOperationException>(() => new WarmZoneManager(galaxy));
+
+        world.WarmZones.Dispose();
+        Assert.False(galaxy.HasWarmZoneHooks);
+
+        using var replacement = new WarmZoneManager(galaxy);
+        Assert.True(galaxy.HasWarmZoneHooks);
+    }
+
+    [Fact]
+    public void IndustrialOutput_CreditsSameWindowProduceAndConsume_EvenWhenNetDeltaZeroOrCargoUnchanged()
+    {
+        using var world = CreateWorld(activeZoneIndex: 0);
+        ActorKey side0 = world.GetSideActor(0);
+
+        // Find a station owned by side 0 in warm zone 0 (or warm the zone containing a side-0 station).
+        PlaceKey targetPlace = world.GetAllPlaces().First(p => world.GetStationOwner(p) == side0);
+        int targetZoneIdx = world.GetCellZoneIndex(world.AllCells.First(c => world.GetPlacesInCell(c).Contains(targetPlace)));
+        world.WarmZones.Touch(targetZoneIdx);
+        world.SyncWarmZoneStock(targetZoneIdx);
+
+        OrbitalEntity station = world.GetStationEntity(targetPlace);
+        SimpleCommodityData commodity = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .First(c => StationWants.OutputBays(station, world.Cache.RefOf(c).Key).Any());
+        CultRecordKey commodityKey = world.Cache.RefOf(commodity).Key;
+
+        double beforeOutput = world.GetSideMetrics(0)["industrial_output"];
+
+        // Produce 5 units via EntityHold.TryPut and immediately consume 5 units via TryTake so net bay delta == 0L.
+        var hold = new EntityHold(station);
+        Assert.True(hold.TryPut(commodityKey, 5));
+        Assert.True(hold.TryTake(new[] { (commodityKey, 5) }));
+
+        world.SyncWarmZoneStock(targetZoneIdx);
+        double afterZeroNetOutput = world.GetSideMetrics(0)["industrial_output"];
+        Assert.Equal(beforeOutput + 5.0, afterZeroNetOutput);
+
+        // Verify SyncWarmZoneStock does NOT early-return on changedPlaces.Count == 0 before draining ProducedCommodityUnits.
+        station.RecordProducedCommodityUnits(3);
+        world.SyncWarmZoneStock(targetZoneIdx);
+        double afterNoCargoRevOutput = world.GetSideMetrics(0)["industrial_output"];
+        Assert.Equal(beforeOutput + 8.0, afterNoCargoRevOutput);
+    }
+
+    [Fact]
+    public void WarmOnly_Vs_CoolAndRewarm_ProductionAndIndustrialOutputConverge()
+    {
+        // Pick a zone that has at least one side-owned station with facilities.
+        int testZoneIdx;
+        using (var probe = CreateWorld(seed: 1))
+        {
+            ActorKey side0 = probe.GetSideActor(0);
+            PlaceKey place = probe.GetAllPlaces().First(p =>
+                probe.GetStationOwner(p) == side0 &&
+                probe.GetStationEntity(p).Equipment.Any(e => e.Behaviors.OfType<Facility>().Any()));
+            testZoneIdx = probe.GetCellZoneIndex(probe.AllCells.First(c => probe.GetPlacesInCell(c).Contains(place)));
+        }
+
+        // World A: keeps testZoneIdx warm for 2 minutes (120s at 30 Hz).
+        double warmOnlyOutput;
+        using (var worldA = CreateWorld(seed: 1, activeZoneIndex: testZoneIdx))
+        {
+            for (int m = 1; m <= 2; m++)
+            {
+                for (int s = 0; s < 1800; s++)
+                    worldA.StepWarmZones(Dt);
+                StepMinute(worldA, m);
+            }
+            Assert.True(worldA.Ledger.VerifyConservation());
+            warmOnlyOutput = worldA.GetSideMetrics(0)["industrial_output"];
+        }
+
+        // World B: runs minute 1 completely cold (off-screen RegionClock), then warms testZoneIdx for minute 2.
+        double coolThenWarmOutput;
+        using (var worldB = CreateWorld(seed: 1, activeZoneIndex: null, trackEntranceAsActiveZone: false))
+        {
+            StepMinute(worldB, 1L);
+            worldB.WarmZones.Pin(testZoneIdx, "seat:rewarm");
+            for (int s = 0; s < 1800; s++)
+                worldB.StepWarmZones(Dt);
+            StepMinute(worldB, 2L);
+            Assert.True(worldB.Ledger.VerifyConservation());
+            coolThenWarmOutput = worldB.GetSideMetrics(0)["industrial_output"];
+        }
+
+        Assert.True(warmOnlyOutput > 0, $"Expected positive warm-only industrial_output, got {warmOnlyOutput}.");
+        Assert.True(coolThenWarmOutput > 0, $"Expected positive cool-then-warm industrial_output, got {coolThenWarmOutput}.");
+        double ratio = coolThenWarmOutput / warmOnlyOutput;
+        Assert.InRange(ratio, 0.5, 1.5);
+    }
+}

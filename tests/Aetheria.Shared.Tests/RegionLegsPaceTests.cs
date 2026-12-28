@@ -31,7 +31,7 @@ public sealed class RegionLegsPaceTests : RegionFixture
         if (!onScreen)
         {
             var advanced = new HashSet<Zone>(galaxy.Zones.Select(candidate => candidate.Contents).Where(candidate => candidate != hop));
-            var spent = 1000 - HaulRun.Fly(leg.Hauler, 1000, null, advanced);
+            var spent = 1000 - HaulRun.Fly(leg.Hauler, 1000, (Zone) null, advanced);
             Assert.Same(hop, leg.Hauler.Zone);
             return spent;
         }
@@ -76,10 +76,10 @@ public sealed class RegionLegsPaceTests : RegionFixture
         var speed = Agent.TopSpeedOf(leg.Hauler);
         var zone = leg.FromZone.Contents;
         var start = zone.ExactTime;
-        RegionClock.Advance(galaxy, null, start + 60);
+        RegionClock.Advance(galaxy, (Zone) null, start + 60);
         Assert.Same(zone, leg.Hauler.Zone);
         var before = leg.Hauler.Position.xz;
-        RegionClock.Advance(galaxy, null, start + 65);
+        RegionClock.Advance(galaxy, (Zone) null, start + 65);
         Assert.Same(zone, leg.Hauler.Zone);
         Assert.Equal(speed * 5, math.length(leg.Hauler.Position.xz - before), 1);
     }

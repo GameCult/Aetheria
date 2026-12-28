@@ -33,7 +33,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
     {
         var (galaxy, _, legs) = SeededRegion(1, quiet: true);
         var leg = legs.First(candidate => candidate.Path.Length == 2);
-        RegionClock.Advance(galaxy, null, 1000);
+        RegionClock.Advance(galaxy, (Zone) null, 1000);
         Stock(leg.From, leg.Good, 10);
         var before = Held(new[] { leg.From }, leg.Good);
         Assert.True(HaulRun.Call(leg.Hauler, leg.From));
@@ -46,14 +46,14 @@ public sealed class RegionLegsMemoryTests : RegionFixture
         // First to the hop into From's zone, which is not advanced: the sight is read before the unload restarts its clock.
         var withoutFrom = AllZones(galaxy);
         withoutFrom.Remove(leg.FromZone.Contents);
-        HaulRun.Fly(leg.Hauler, 6000, null, withoutFrom);
+        HaulRun.Fly(leg.Hauler, 6000, (Zone) null, withoutFrom);
         Assert.Equal(1, visits);
         Assert.Equal(0, Held(new[] { leg.To }, leg.Good));
         Assert.NotNull(leg.Hauler.HaulSeen);
         var written = Assert.Single(leg.Hauler.HaulSeen.Sights, refusal => refusal.Good.Key.Equals(leg.Good));
         Assert.Equal(leg.ToZone.Contents.ExactTime, written.At);
         Assert.Equal(1, written.Left);
-        HaulRun.Fly(leg.Hauler, 6000, null, AllZones(galaxy));
+        HaulRun.Fly(leg.Hauler, 6000, (Zone) null, AllZones(galaxy));
         Assert.Equal(0, Held(new[] { leg.Hauler }, leg.Good));
         Assert.Equal(before, Held(new[] { leg.From }, leg.Good));
         Assert.Same(leg.FromZone.Contents, leg.Hauler.Zone);
@@ -153,7 +153,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
         var distance = math.length(first.WormholeTo(leg.Path[1]) - first.GetOrbitPosition(leg.From.OrbitData))
             + math.length(second.WormholeTo(leg.Path[2]) - second.WormholeTo(leg.Path[0]));
         var advanced = new HashSet<Zone>(galaxy.Zones.Select(zone => zone.Contents).Where(zone => zone != leg.Path[2].Contents));
-        var spent = 100000 - HaulRun.Fly(leg.Hauler, 100000, null, advanced);
+        var spent = 100000 - HaulRun.Fly(leg.Hauler, 100000, (Zone) null, advanced);
         Assert.Same(leg.Path[2].Contents, leg.Hauler.Zone);
         Assert.Equal(distance / speed + 2 * _items.GameplaySettings.WormholeAnimationDuration, spent, 1);
     }
@@ -180,7 +180,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
     {
         var (galaxy, _, legs) = SeededRegion(1, quiet: true);
         var leg = legs.First(candidate => candidate.Path.Length >= 2);
-        RegionClock.Advance(galaxy, null, 1000);
+        RegionClock.Advance(galaxy, (Zone) null, 1000);
         // The load is what To's share has room for (ruling stations-buy-ingredients-to-target-share): a load past it would be refused in part, which writes a sight.
         var room = StationWants.Landing(leg.To, leg.Good).Sum(landing => landing.Room);
         Assert.True(room > 0);
@@ -188,7 +188,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
         var before = Held(new[] { leg.To }, leg.Good);
         Assert.True(HaulRun.Call(leg.Hauler, leg.From));
         var carried = Held(new[] { leg.Hauler }, leg.Good);
-        HaulRun.Fly(leg.Hauler, 6000, null, AllZones(galaxy));
+        HaulRun.Fly(leg.Hauler, 6000, (Zone) null, AllZones(galaxy));
         var delivered = Held(new[] { leg.To }, leg.Good) - before;
         Assert.True(delivered > 0);
         Assert.Equal(carried, delivered + Held(new[] { leg.Hauler }, leg.Good));
@@ -236,7 +236,7 @@ public sealed class RegionLegsMemoryTests : RegionFixture
         leg.Hauler.Docked.Subscribe(station => { if (ReferenceEquals(station, leg.To)) docks++; });
         foreach (var zone in galaxy.Zones.Select(candidate => candidate.Contents))
             zone.Entities.ObserveAdd().Subscribe(add => { if (add.Value == leg.Hauler) leg.Hauler.HaulSeen = null; });
-        HaulRun.Fly(leg.Hauler, 6000, null, AllZones(galaxy));
+        HaulRun.Fly(leg.Hauler, 6000, (Zone) null, AllZones(galaxy));
         Assert.InRange(docks, 1, 3);
     }
 
