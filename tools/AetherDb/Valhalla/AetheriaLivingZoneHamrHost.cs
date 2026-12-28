@@ -223,6 +223,13 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
         if (op.Reset)
         {
+            if (_seats.Count > 1 && seat.PlayerIndex != 0)
+            {
+                seat.LastActionResult = "dev_op:reset_forbidden_for_non_host_seat";
+                seat.AddEvent("dev_op:reset_forbidden_for_non_host_seat");
+                return;
+            }
+
             InitializeSandbox();
             for (int i = 0; i < _seats.Count; i++)
                 _seats[i].AddEvent("dev_op:reset");
@@ -425,6 +432,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
             {
                 if (!(player.Parent is OrbitalEntity station))
                     return "undock:not_docked";
+                if (!HasOperableControlModule(player))
+                    return "undock:missing_control_module";
                 bool ok = station.TryUndock(player, piloted: false);
                 if (ok)
                 {
@@ -792,6 +801,8 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
     private string HandleNarrativeHail(SandboxSeat seat, bool hasJson, JsonElement root)
     {
+        if (seat.Narrative == null)
+            return "narrative_hail:unavailable";
         if (seat.Player.Parent is OrbitalEntity)
             return "narrative_hail:docked";
         if (!hasJson || !root.TryGetProperty("text", out var textEl) || textEl.ValueKind != JsonValueKind.String)
@@ -825,6 +836,25 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         }
 
         return $"narrative_deliver_hails:ok:count={deliveredCount}";
+    }
+
+    private static bool HasOperableControlModule(Ship player)
+    {
+        if (player == null || player.Cockpit == null)
+            return false;
+
+        for (int i = 0; i < player.Equipment.Count; i++)
+        {
+            var equipped = player.Equipment[i];
+            if (equipped == null || equipped.EquippableItem == null || equipped.EquippableItem.IsDestroyed)
+                continue;
+            if (equipped.Data is EquippableItemData data && data.HardpointType == HardpointType.ControlModule)
+                return true;
+            if (equipped.Behaviors != null && equipped.Behaviors.Any(b => b is Cockpit))
+                return true;
+        }
+
+        return false;
     }
 
     private static bool TryParseDeliverySurface(string value, out DeliverySurface surface)

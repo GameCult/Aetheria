@@ -29,6 +29,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         None,
         HostileContact,
         NeutralShip,
+        AlliedShip,
         Station,
         Facility,
         Loot,
@@ -39,6 +40,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     {
         public readonly TargetKind Kind;
         public readonly PilotView.ContactId Contact;
+        public readonly Ship AlliedShip;
         public readonly OrbitalEntity Station;
         public readonly EquippedItem FacilityItem;
         public readonly Facility Facility;
@@ -48,6 +50,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         private TargetEntry(
             TargetKind kind,
             PilotView.ContactId contact = default,
+            Ship alliedShip = null,
             OrbitalEntity station = null,
             EquippedItem facilityItem = null,
             Facility facility = null,
@@ -56,6 +59,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         {
             Kind = kind;
             Contact = contact;
+            AlliedShip = alliedShip;
             Station = station;
             FacilityItem = facilityItem;
             Facility = facility;
@@ -68,6 +72,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         public static TargetEntry ForNeutralShip(PilotView.ContactId contact) =>
             new TargetEntry(TargetKind.NeutralShip, contact: contact);
+
+        public static TargetEntry ForAlliedShip(Ship ship) =>
+            new TargetEntry(TargetKind.AlliedShip, alliedShip: ship);
 
         public static TargetEntry ForStation(OrbitalEntity station, PilotView.ContactId contact = default) =>
             new TargetEntry(TargetKind.Station, contact: contact, station: station);
@@ -104,6 +111,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly int? _matchSeedOverride;
     private readonly bool _livingZone;
     private readonly AetheriaNarrativeBinding _narrative;
+    private readonly Func<Entity, bool> _isPriorityObjective;
     private readonly IDisposable _grabSub;
 
     private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
@@ -129,7 +137,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         Func<EinheriZonePressure> zonePressureProvider = null,
         int? matchSeedOverride = null,
         bool livingZone = false,
-        AetheriaNarrativeBinding narrativeBinding = null)
+        AetheriaNarrativeBinding narrativeBinding = null,
+        Func<Entity, bool> isPriorityObjective = null)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
@@ -138,6 +147,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _matchSeedOverride = matchSeedOverride;
         _livingZone = livingZone;
         _narrative = narrativeBinding;
+        _isPriorityObjective = isPriorityObjective;
 
         if (actorId != 0)
         {
@@ -274,7 +284,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         var zone = _ship.Zone;
         var dt = SimClock.GameStep;
         var elapsed = zone != null ? (float)zone.ExactTime : 0f;
-        var tickNumber = dt > 0f ? (uint)Math.Max(0L, (long)Math.Round((zone?.ExactTime ?? 0.0) / dt)) : 0u;
+        var tickNumber = CurrentTickNumber();
         var matchSeed = _matchSeedOverride ?? (zone != null ? unchecked((int)zone.CombatSeed) : 0);
 
         var tick = new EinheriTickContext(tickNumber, dt, elapsed, _actorId, _teamId, matchSeed);
@@ -290,7 +300,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         ComputeWeaponEnvelope(out var maxRange, out var preferredRange, out var projectileSpeed, out var canFire);
 
-        var armorRatio = ArmorRatioOf(_ship);
+        var hullRatio = HullRatioOf(_ship);
         var shieldRatio = _ship.Shield == null || _ship.Shield.Broken ? 0f : 1f;
         var heatLoad = clamp(_ship.Heatstroke, 0f, 1f);
         var caps = Capabilities;
@@ -299,7 +309,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             position: selfPos,
             velocity: selfVel,
             forward: selfFwd,
-            healthRatio: armorRatio,
+            healthRatio: hullRatio,
             shieldOrArmorRatio: shieldRatio,
             heatOrResourceLoad: heatLoad,
             maxSpeed: topSpeed,
@@ -331,7 +341,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 if (sideTrack == null) continue;
 
                 var track = sideTrack.Value;
-                var pos = AetheriaEinheriMotionModel.ToVector3(track.Position);
+                var pos = AetheriaEinheriMotionModel.ToVector3(track.Position.xz, _ship.LayerHeight);
                 var vel = new Vector3(track.Velocity.x, 0f, track.Velocity.y);
 
                 EinheriContactFlags flags;
@@ -351,6 +361,10 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                     uncertainty = float.PositiveInfinity;
                 }
 
+                var isPriority = _isPriorityObjective != null && _view.Matches(contactId, _isPriorityObjective);
+                if (isPriority)
+                    flags |= EinheriContactFlags.IsPriority;
+
                 var isStation = _view.TryGetOrbitalEntity(contactId, out var orbital);
                 if (isStation && orbital != null)
                     _emittedHostileOrbitals.Add(orbital);
@@ -369,7 +383,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                     // Unknown-until-scanned sentinel: Pass 1 never leaks ground-truth enemy hull/facility state.
                     healthRatio: 1f,
                     threatScore: 0.75f,
-                    valueScore: 0.5f,
+                    valueScore: isPriority ? 2.0f : 0.5f,
                     smartObject: SmartObjectSnapshot.Empty,
                     positionUncertaintyM: uncertainty,
                     isLiveSensed: true));
@@ -393,7 +407,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                     var track = _view.TrackOf(_ship, contactId);
                     if (track == null) continue;
 
-                    var pos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
+                    var pos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position.xz, _ship.LayerHeight);
                     var vel = new Vector3(track.Value.Velocity.x, 0f, track.Value.Velocity.y);
                     var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
                     var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
@@ -443,14 +457,45 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             {
                 for (var i = 0; i < _ship.VisibleEntities.Count; i++)
                 {
+                    if (_ship.VisibleEntities[i] is Ship otherShip)
+                    {
+                        if (ReferenceEquals(otherShip, _ship) || _ship.VisibleEnemies.Contains(otherShip)) continue;
+                        var isPriority = _isPriorityObjective != null && _isPriorityObjective(otherShip);
+                        var isAllied = isPriority ||
+                                       (_ship.Faction != null && ReferenceEquals(_ship.Faction, otherShip.Faction)) ||
+                                       _ship.IffOverride(otherShip) == false;
+                        if (!isAllied) continue;
+
+                        var allyPos = new Vector3(otherShip.Position.x, _ship.LayerHeight, otherShip.Position.z);
+                        var allyVel = new Vector3(otherShip.Velocity.x, 0f, otherShip.Velocity.y);
+                        var allyHasLos = _motionModel.HasLineOfSight(selfPos, allyPos);
+                        var allyFlags = EinheriContactFlags.Visible |
+                                        (allyHasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None) |
+                                        (isPriority ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
+                        var allyHandle = GetOrAddObjectHandle(otherShip);
+                        _targets[allyHandle] = TargetEntry.ForAlliedShip(otherShip);
+                        _contacts.Add(new EinheriContact(
+                            handleId: allyHandle,
+                            kind: EinheriContactKind.AlliedCombatant,
+                            flags: allyFlags,
+                            position: allyPos,
+                            velocity: allyVel,
+                            aimPosition: allyPos,
+                            healthRatio: HullRatioOf(otherShip),
+                            valueScore: isPriority ? 2.0f : 0.5f,
+                            smartObject: SmartObjectSnapshot.Empty));
+                        continue;
+                    }
+
                     if (!(_ship.VisibleEntities[i] is OrbitalEntity station)) continue;
                     if (_ship.VisibleEnemies.Contains(station) || _emittedHostileOrbitals.Contains(station)) continue;
 
-                    var pos = new Vector3(station.Position.x, station.LayerHeight, station.Position.z);
+                    var pos = new Vector3(station.Position.x, _ship.LayerHeight, station.Position.z);
                     var vel = new Vector3(station.Velocity.x, 0f, station.Velocity.y);
                     var hasLos = _motionModel.HasLineOfSight(selfPos, pos);
                     var baseFlags = EinheriContactFlags.Visible | (hasLos ? EinheriContactFlags.HasLineOfSight : EinheriContactFlags.None);
                     var isHaulTarget = haulWaypoint is { Hop: null } wp && wp.Orbit.Equals(station.OrbitData);
+                    var isPriorityStation = isHaulTarget || (_isPriorityObjective != null && _isPriorityObjective(station));
 
                     var hasFacilities = false;
                     for (var e = 0; e < station.Equipment.Count; e++)
@@ -481,8 +526,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                         var stationSnap = station.DockingBays.Count > 0
                             ? AetheriaSmartObjects.SnapshotOf(station)
                             : SmartObjectSnapshot.Empty;
-                        var stationFlags = baseFlags | (isHaulTarget ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
-                        var valueScore = isHaulTarget ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
+                        var stationFlags = baseFlags | (isPriorityStation ? EinheriContactFlags.IsPriority : EinheriContactFlags.None);
+                        var valueScore = isPriorityStation ? 2.0f : (station.DockingBays.Count > 0 ? 1.0f : 0.4f);
 
                         _targets[stationHandle] = TargetEntry.ForStation(station);
                         _contacts.Add(new EinheriContact(
@@ -502,13 +547,13 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         if (zone != null)
         {
-            var floaterY = _ship.ItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+            var layerY = _ship.LayerHeight;
             var detectThreshold = _ship.ItemManager?.GameplaySettings?.TargetDetectionInfoThreshold ?? 0.5f;
 
             for (var i = 0; i < zone.FloatingItems.Count; i++)
             {
                 var floating = zone.FloatingItems[i];
-                var pos = new Vector3(floating.Body.Position.x, floaterY, floating.Body.Position.y);
+                var pos = new Vector3(floating.Body.Position.x, layerY, floating.Body.Position.y);
                 if (!CanDetectFloatingItem(selfPos, pos, floating.Body.Position, detectThreshold)) continue;
 
                 var handle = GetOrAddObjectHandle(floating);
@@ -533,7 +578,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             for (var i = 0; i < zone.Mines.Count; i++)
             {
                 var mine = zone.Mines[i];
-                var pos = new Vector3(mine.Body.Position.x, floaterY, mine.Body.Position.y);
+                var pos = new Vector3(mine.Body.Position.x, layerY, mine.Body.Position.y);
                 if (!_motionModel.HasLineOfSight(selfPos, pos)) continue;
                 if (_ship.PassiveInfo(mine.Body.Position, MineSensorSignature) <= detectThreshold) continue;
 
@@ -573,6 +618,34 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
     {
         var obs = Observe();
+        if (_livingZone &&
+            intent.Kind == TacticalIntentKind.InteractObjective &&
+            intent.TargetHandle != 0 &&
+            _targets.TryGetValue(intent.TargetHandle, out var entry) &&
+            entry.Kind == TargetKind.Station)
+        {
+            if (intent.Affordance.IsValid && intent.Affordance != AetheriaSmartObjects.DockStation.ToHandle())
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
+
+            var station = entry.Station;
+            var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
+            var stationPos = new Vector3(station.Position.x, _ship.LayerHeight, station.Position.z);
+            if (!_motionModel.EstimateReach(selfPos, stationPos).IsReachable)
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
+
+            var dockingDist = _ship.ItemManager?.GameplaySettings?.DockingDistance ?? 60f;
+            var dist = length(station.Position.xz - _ship.Position.xz);
+            if (dist > dockingDist)
+                return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
+
+            var order = _ship.Haul.IsSet() && _ship.ItemManager != null
+                ? HaulRun.OrderOf(_ship.ItemManager, _ship.Haul.Key)
+                : null;
+            return order != null && HaulRun.CanCall(_ship, station, order)
+                ? EinheriAffordanceEstimate.Full
+                : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.PreconditionNotMet);
+        }
+
         return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
     }
 
@@ -597,11 +670,11 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             case TacticalIntentKind.Hold:
                 if (_livingZone && _scanTarget.HasValue)
                     return ExecuteScanHold(in intent);
-                ReleaseAllWeapons();
                 _ship.Command.Movement = float2.zero;
                 _ship.Command.Turn = IsFinite(intent.TargetPosition) && lengthsq(XzOf(intent.TargetPosition) - _ship.Position.xz) > 1e-4f
                     ? TurnCommand.Toward(XzOf(intent.TargetPosition) - _ship.Position.xz)
                     : TurnCommand.OfRate(0f);
+                ApplyManeuverFirePolicy(intent.FirePolicy, allowAimOverride: true);
                 return EinheriExecutionFeedback.Accepted(TacticalIntentKind.Hold);
 
             case TacticalIntentKind.MoveTo:
@@ -628,6 +701,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 return EinheriExecutionFeedback.Accepted(TacticalIntentKind.RawOverride);
 
             default:
+                StopAllActuators();
                 return new EinheriExecutionFeedback(
                     intent.Kind,
                     EinheriIntentStatus.Unsupported,
@@ -643,6 +717,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         var reach = _motionModel.EstimateReach(selfPos, intent.TargetPosition);
         if (!reach.IsReachable)
         {
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.MoveTo,
                 intent.TargetHandle,
@@ -657,19 +732,22 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 var snap = SnapshotOfEntry(entry);
                 if (snap.HasArchetype && (AetheriaSmartObjects.Ontology.GetWorldEffects(snap) & SmartObjectWorldEffects.BlocksNavigation) != 0)
                 {
+                    StopAllActuators();
                     return BlockedByObstacle(TacticalIntentKind.MoveTo, intent.TargetHandle, intent.TargetHandle, intent.TargetPosition);
                 }
             }
         }
 
-        ReleaseAllWeapons();
-
         var targetXz = XzOf(intent.TargetPosition);
         if (TryCommandWormholeJumpIfTarget(targetXz, out var blockedNullContents))
+        {
+            ReleaseAllWeapons();
             return EinheriExecutionFeedback.Completed(TacticalIntentKind.MoveTo, intent.TargetHandle);
+        }
 
         if (blockedNullContents)
         {
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.MoveTo,
                 intent.TargetHandle,
@@ -678,6 +756,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         }
 
         CommandOrbitalVelocity(targetXz, float2.zero, intent.SpeedScale, matchTargetVelocity: true);
+        ApplyManeuverFirePolicy(intent.FirePolicy, allowAimOverride: true);
         var dist = length(targetXz - _ship.Position.xz);
         return dist <= ArrivalTolerance
             ? EinheriExecutionFeedback.Completed(TacticalIntentKind.MoveTo, intent.TargetHandle)
@@ -689,6 +768,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
         if (!_motionModel.EstimateReach(selfPos, intent.TargetPosition).IsReachable)
         {
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.RetreatAndRepair,
                 intent.TargetHandle,
@@ -696,7 +776,6 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 isTerminal: true);
         }
 
-        ReleaseAllWeapons();
         if (_ship.Heatstroke > 0.1f && !_ship.HasActiveConsumable(b => b is VapourDumpData))
         {
             var vent = _ship.FirstCarriedConsumable(b => b is VapourDumpData);
@@ -705,6 +784,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         var targetXz = XzOf(intent.TargetPosition);
         CommandOrbitalVelocity(targetXz, float2.zero, intent.SpeedScale, matchTargetVelocity: true);
+        ApplyManeuverFirePolicy(intent.FirePolicy, allowAimOverride: true);
         var dist = length(targetXz - _ship.Position.xz);
         return dist <= ArrivalTolerance
             ? EinheriExecutionFeedback.Completed(TacticalIntentKind.RetreatAndRepair, intent.TargetHandle)
@@ -717,11 +797,14 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         ResetActiveLootState();
 
         if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.HostileContact)
+        {
+            StopAllActuators();
             return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+        }
 
         if (!_view.Sees(_ship, entry.Contact))
         {
-            ReleaseAllWeapons();
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 intent.Kind,
                 intent.TargetHandle,
@@ -732,7 +815,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         var track = _view.TrackOf(_ship, entry.Contact);
         if (track == null)
         {
-            ReleaseAllWeapons();
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 intent.Kind,
                 intent.TargetHandle,
@@ -749,36 +832,17 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             ? intent.SecondaryPosition
             : intent.TargetPosition;
 
-        if (!IsFinite(moveGoal)) moveGoal = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
-        if (!IsFinite(aimPos)) aimPos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position);
+        if (!IsFinite(moveGoal)) moveGoal = AetheriaEinheriMotionModel.ToVector3(track.Value.Position.xz, _ship.LayerHeight);
+        if (!IsFinite(aimPos)) aimPos = AetheriaEinheriMotionModel.ToVector3(track.Value.Position.xz, _ship.LayerHeight);
 
         var goalXz = XzOf(moveGoal);
         CommandOrbitalVelocity(goalXz, track.Value.Velocity, intent.SpeedScale, matchTargetVelocity: false, faceTarget: XzOf(aimPos));
 
-        if (intent.FirePolicy == EinheriFirePolicy.HoldFire)
-        {
-            ReleaseAllWeapons();
-        }
-        else
-        {
-            var toAim = new float3(aimPos.X, aimPos.Y, aimPos.Z) - _ship.Position;
-            if (TryNormalize(toAim, out var unitAim))
-                _ship.Command.Aim = unitAim;
-            foreach (var weapon in _ship.Weapons)
-            {
-                if (weapon.Item == null || !weapon.Item.Active.Value)
-                {
-                    _ship.Command.Release(weapon);
-                    continue;
-                }
+        var toAim = new float3(aimPos.X - _ship.Position.x, track.Value.Position.y - _ship.Position.y, aimPos.Z - _ship.Position.z);
+        if (TryNormalize(toAim, out var unitAim))
+            _ship.Command.Aim = unitAim;
 
-                var shouldFire = _view.Designated(_ship, weapon, entry.Contact) && !_view.Refuses(_ship, weapon, entry.Contact);
-                if (shouldFire)
-                    _ship.Command.Pull(weapon);
-                else
-                    _ship.Command.Release(weapon);
-            }
-        }
+        ApplyWeaponFirePolicy(entry.Contact, intent.FirePolicy);
 
         return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
     }
@@ -807,7 +871,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         {
             if (!_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.Loot)
             {
-                _ship.Command.Tractor = 0f;
+                StopAllActuators();
                 ResetActiveLootState();
                 return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.LootNearest, intent.TargetHandle);
             }
@@ -815,7 +879,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             loot = entry.Loot;
             if (zone == null || !zone.FloatingItems.Contains(loot))
             {
-                _ship.Command.Tractor = 0f;
+                StopAllActuators();
                 ResetActiveLootState();
                 return EinheriExecutionFeedback.Blocked(
                     TacticalIntentKind.LootNearest,
@@ -827,14 +891,14 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         else if (zone != null)
         {
             var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
-            var floaterY = _ship.ItemManager?.GameplaySettings?.FloaterLayerHeight ?? 0f;
+            var layerY = _ship.LayerHeight;
             var detectThreshold = _ship.ItemManager?.GameplaySettings?.TargetDetectionInfoThreshold ?? 0.5f;
             var bestDistSq = float.PositiveInfinity;
             foreach (var item in zone.FloatingItems)
             {
                 if (item.Holder != null && !ReferenceEquals(item.Holder, _ship)) continue;
                 if (intent.LootFilter != EinheriLootFilter.Any && (ClassifyLoot(item.Item) & intent.LootFilter) == 0) continue;
-                var itemPos = new Vector3(item.Body.Position.x, floaterY, item.Body.Position.y);
+                var itemPos = new Vector3(item.Body.Position.x, layerY, item.Body.Position.y);
                 if (!CanDetectFloatingItem(selfPos, itemPos, item.Body.Position, detectThreshold)) continue;
                 var dSq = lengthsq(item.Body.Position - _ship.Position.xz);
                 if (dSq < bestDistSq)
@@ -847,7 +911,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         if (loot == null)
         {
-            _ship.Command.Tractor = 0f;
+            StopAllActuators();
             ResetActiveLootState();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.LootNearest,
@@ -858,7 +922,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         if (loot.Holder != null && !ReferenceEquals(loot.Holder, _ship))
         {
-            _ship.Command.Tractor = 0f;
+            StopAllActuators();
             ResetActiveLootState();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.LootNearest,
@@ -870,7 +934,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         var hasCargoSpace = loot.Item != null && _ship.CargoBays.Any(bay => bay.TryFindSpace(loot.Item));
         if (!hasActivePickup || !hasCargoSpace)
         {
-            _ship.Command.Tractor = 0f;
+            StopAllActuators();
             ResetActiveLootState();
             return EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.LootNearest,
@@ -891,7 +955,6 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             _activeLootHandle = intent.TargetHandle;
         }
 
-        ReleaseAllWeapons();
         CommandOrbitalVelocity(loot.Body.Position, loot.Body.TotalVelocity, intent.SpeedScale, matchTargetVelocity: true, faceTarget: loot.Body.Position);
 
         var toAimXz = loot.Body.Position - _ship.Position.xz;
@@ -905,6 +968,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             _ship.Command.Aim = new float3(fwd.x, 0f, fwd.y);
         }
         _ship.Command.Tractor = 1f;
+        ApplyManeuverFirePolicy(intent.FirePolicy, allowAimOverride: false);
 
         return new EinheriExecutionFeedback(TacticalIntentKind.LootNearest, EinheriIntentStatus.InProgress, intent.TargetHandle);
     }
@@ -912,10 +976,16 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private EinheriExecutionFeedback ExecuteInteractObjective(in TacticalIntent intent)
     {
         if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry))
+        {
+            StopAllActuators();
             return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+        }
 
         if (entry.Kind != TargetKind.Station && entry.Kind != TargetKind.Facility)
+        {
+            StopAllActuators();
             return EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.InteractObjective, intent.TargetHandle);
+        }
 
         var station = entry.Station;
         if (!_livingZone)
@@ -928,8 +998,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 var reason = EinheriFailureReason.InvalidTarget;
                 if (!snap.HasArchetype || !AetheriaSmartObjects.Ontology.CanExecute(snap, intent.Affordance, Capabilities, default, out reason))
                 {
+                    StopAllActuators();
                     if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
-                        return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+                        return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position.xz, _ship.LayerHeight));
 
                     return EinheriExecutionFeedback.Blocked(
                         TacticalIntentKind.InteractObjective,
@@ -940,15 +1011,15 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             }
             else if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
             {
-                return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position));
+                StopAllActuators();
+                return BlockedByObstacle(TacticalIntentKind.InteractObjective, intent.TargetHandle, intent.TargetHandle, AetheriaEinheriMotionModel.ToVector3(station.Position.xz, _ship.LayerHeight));
             }
         }
-
-        ReleaseAllWeapons();
 
         if (entry.Kind != TargetKind.Station ||
             (intent.Affordance.IsValid && intent.Affordance != AetheriaSmartObjects.DockStation.ToHandle()))
         {
+            StopAllActuators();
             return new EinheriExecutionFeedback(
                 TacticalIntentKind.InteractObjective,
                 EinheriIntentStatus.Unsupported,
@@ -964,6 +1035,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (dist > dockingDist)
         {
             CommandOrbitalVelocity(stationXz, station.Velocity, intent.SpeedScale, matchTargetVelocity: true);
+            ApplyManeuverFirePolicy(intent.FirePolicy, allowAimOverride: true);
             return new EinheriExecutionFeedback(TacticalIntentKind.InteractObjective, EinheriIntentStatus.InProgress, intent.TargetHandle);
         }
 
@@ -972,10 +1044,12 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             : null;
         if (order != null && HaulRun.CanCall(_ship, station, order))
         {
+            ReleaseAllWeapons();
             _ship.Command.Call(station.OrbitData);
             return EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, intent.TargetHandle);
         }
 
+        StopAllActuators();
         return EinheriExecutionFeedback.Blocked(
             TacticalIntentKind.InteractObjective,
             intent.TargetHandle,
@@ -1074,6 +1148,129 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             _ship.Command.Release(weapon);
     }
 
+    private void StopAllActuators()
+    {
+        ReleaseAllWeapons();
+        _ship.Command.Movement = float2.zero;
+        _ship.Command.Turn = TurnCommand.OfRate(0f);
+        _ship.Command.Tractor = 0f;
+    }
+
+    private uint CurrentTickNumber()
+    {
+        var dt = SimClock.GameStep;
+        var zone = _ship.Zone;
+        return dt > 0f ? (uint)Math.Max(0L, (long)Math.Round((zone?.ExactTime ?? 0.0) / dt)) : 0u;
+    }
+
+    private void ApplyWeaponFirePolicy(PilotView.ContactId contact, EinheriFirePolicy policy)
+    {
+        if (policy == EinheriFirePolicy.HoldFire)
+        {
+            ReleaseAllWeapons();
+            return;
+        }
+
+        var minHitProb = _ship.ItemManager?.GameplaySettings?.AgentMinHitProbability ?? 0.2f;
+        var burstWindowOpen = (CurrentTickNumber() % 6u) < 3u;
+        foreach (var weapon in _ship.Weapons)
+        {
+            if (weapon.Item == null || !weapon.Item.Active.Value)
+            {
+                _ship.Command.Release(weapon);
+                continue;
+            }
+
+            if (!_view.Designated(_ship, weapon, contact) || _view.Refuses(_ship, weapon, contact))
+            {
+                _ship.Command.Release(weapon);
+                continue;
+            }
+
+            bool shouldFire;
+            switch (policy)
+            {
+                case EinheriFirePolicy.FireAtWill:
+                    shouldFire = true;
+                    break;
+                case EinheriFirePolicy.FireWhenAligned:
+                    shouldFire = _view.Fires(_ship, weapon, contact, minHitProb, null);
+                    break;
+                case EinheriFirePolicy.Burst:
+                    shouldFire = burstWindowOpen && _ship.Heatstroke < 0.88f && _view.Fires(_ship, weapon, contact, minHitProb, null);
+                    break;
+                case EinheriFirePolicy.Opportunistic:
+                    shouldFire = _ship.Heatstroke < 0.80f && _view.Fires(_ship, weapon, contact, minHitProb, null);
+                    break;
+                default:
+                    shouldFire = false;
+                    break;
+            }
+
+            if (shouldFire)
+                _ship.Command.Pull(weapon);
+            else
+                _ship.Command.Release(weapon);
+        }
+    }
+
+    private void ApplyManeuverFirePolicy(EinheriFirePolicy policy, bool allowAimOverride)
+    {
+        if (policy == EinheriFirePolicy.HoldFire)
+        {
+            ReleaseAllWeapons();
+            return;
+        }
+
+        var maxRange = 0f;
+        foreach (var weapon in _ship.Weapons)
+        {
+            if (weapon.Item != null && weapon.Item.Active.Value && weapon.Range > maxRange)
+                maxRange = weapon.Range;
+        }
+
+        if (maxRange <= 0f)
+        {
+            ReleaseAllWeapons();
+            return;
+        }
+
+        var picture = _view.Picture();
+        PilotView.ContactId? bestContact = null;
+        PilotView.Track bestTrack = default;
+        var bestDistSq = maxRange * maxRange;
+        for (var i = 0; i < picture.Count; i++)
+        {
+            var contactId = picture[i];
+            if (!_view.Sees(_ship, contactId)) continue;
+            var track = _view.TrackOf(_ship, contactId);
+            if (track == null) continue;
+            var distSq = lengthsq(track.Value.Position.xz - _ship.Position.xz);
+            if (distSq <= bestDistSq)
+            {
+                bestDistSq = distSq;
+                bestContact = contactId;
+                bestTrack = track.Value;
+            }
+        }
+
+        if (!bestContact.HasValue)
+        {
+            ReleaseAllWeapons();
+            return;
+        }
+
+        _view.Designate(_ship, bestContact.Value);
+        if (allowAimOverride)
+        {
+            var toAim = bestTrack.Position - _ship.Position;
+            if (TryNormalize(toAim, out var unitAim))
+                _ship.Command.Aim = unitAim;
+        }
+
+        ApplyWeaponFirePolicy(bestContact.Value, policy);
+    }
+
     private EinheriExecutionFeedback BlockedByObstacle(TacticalIntentKind kind, ulong targetHandle, ulong blockerHandle, Vector3 blockerPos)
     {
         var selfPos = new Vector3(_ship.Position.x, _ship.LayerHeight, _ship.Position.z);
@@ -1147,6 +1344,20 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         preferredRange = maxRange > 0f ? maxRange * 0.65f : 0f;
         projectileSpeed = speedCount > 0 ? speedSum / speedCount : 250f;
+    }
+
+    private static float HullRatioOf(Entity entity)
+    {
+        if (entity?.Hull == null) return ArmorRatioOf(entity);
+        if (entity.Hull.IsDestroyed) return 0f;
+
+        var maxDurability = (entity.EquippedHull?.Data as EquippableItemData)?.Durability
+            ?? (entity.ItemManager?.GetData(entity.Hull) as EquippableItemData)?.Durability
+            ?? 0f;
+        if (!float.IsFinite(maxDurability) || maxDurability <= 0f)
+            return ArmorRatioOf(entity);
+
+        return clamp(entity.Hull.Durability / maxDurability, 0f, 1f);
     }
 
     private static float ArmorRatioOf(Entity entity)
@@ -1255,6 +1466,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         {
             var failedHandle = _scanTargetHandle;
             ClearScanTarget();
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 intent.Kind,
                 failedHandle,
@@ -1274,6 +1486,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (track == null)
         {
             ClearScanTarget();
+            StopAllActuators();
             return EinheriExecutionFeedback.Blocked(
                 intent.Kind,
                 handle,
