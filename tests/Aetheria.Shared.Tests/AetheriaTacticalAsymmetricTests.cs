@@ -341,8 +341,8 @@ policy ""asymmetric_tourney_v3b"":
             }
         });
 
-        // Hold for 1.5s: defender spawned on flank must NOT be rear-ended by convoy autopilot.
-        int holdSteps = (int)Math.Ceiling(1.5 / options.FixedDt);
+        // Hold for 5.0s (past full convoy pass-by): defender spawned on flank must NOT collide with convoy.
+        int holdSteps = (int)Math.Ceiling(5.0 / options.FixedDt);
         for (int i = 0; i < holdSteps && !host.IsCompleted; i++)
             host.Step(options.FixedDt);
 
@@ -359,6 +359,65 @@ policy ""asymmetric_tourney_v3b"":
         Assert.True(defProbe.SawPriorityAlly, "Defender should observe convoy as AlliedCombatant | IsPriority.");
         Assert.True(raidProbe.SawPriorityHostile, "Raider should observe convoy as HostileCombatant | IsPriority.");
         Assert.Equal(1f, raidProbe.PriorityHostileHealthRatio, precision: 4);
+    }
+
+    [Fact]
+    public void Escort_MultiUnitAndMultiConvoy_Hold5Seconds_ZeroFriendlyCollisions()
+    {
+        var cases = new (int Defenders, int Raiders, int Convoys, int Seed)[]
+        {
+            (1, 1, 1, 42),
+            (1, 1, 1, 777),
+            (2, 2, 1, 1009),
+            (3, 3, 1, 1009),
+            (2, 2, 2, 1009),
+            (2, 2, 2, 42),
+            (3, 3, 3, 1009),
+        };
+
+        foreach (var (defCount, raidCount, convoyCount, seed) in cases)
+        {
+            var options = new EscortOptions
+            {
+                DefenderShipCount = defCount,
+                RaiderShipCount = raidCount,
+                ConvoyCount = convoyCount,
+                RequiredExtractedCount = 1,
+                RaiderInterceptDistance = 240f
+            };
+            var league = new EscortLeague(options);
+            var config = CreateConfig(league);
+            var fixture = new MatchFixture(
+                0,
+                $"escort-clear-{defCount}v{raidCount}-c{convoyCount}-s{seed}",
+                seed: seed,
+                variantTag: "",
+                league.Roster.Sides.ToArray(),
+                new[] { "def", "raid" });
+
+            using var host = new AetheriaTacticalHost(_assets, league, config);
+            host.InitializeForFixture(fixture, new IEinherjarBrain[] { new HoldBrain(), new HoldBrain() });
+
+            int friendlyCollisions = 0;
+            using var contactSub = host.Zone.Contacted.Subscribe(c =>
+            {
+                if (c.A is Ship sa && c.B is Ship sb)
+                {
+                    bool aIsRaider = sa.Faction?.ShortName == "S1";
+                    bool bIsRaider = sb.Faction?.ShortName == "S1";
+                    if (aIsRaider == bIsRaider)
+                        friendlyCollisions++;
+                }
+            });
+
+            int holdSteps = (int)Math.Ceiling(5.0 / options.FixedDt);
+            for (int i = 0; i < holdSteps && !host.IsCompleted; i++)
+                host.Step(options.FixedDt);
+
+            Assert.True(
+                friendlyCollisions == 0,
+                $"Expected 0 friendly ship_contact collisions over 5.0s for {defCount}v{raidCount} c={convoyCount} seed={seed}, got {friendlyCollisions}.");
+        }
     }
 
     private sealed class EscortContactProbeBrain : IEinherjarBrain
