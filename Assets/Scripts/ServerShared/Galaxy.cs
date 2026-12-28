@@ -685,6 +685,16 @@ public class Galaxy
             searched.Add(s.Zone);
         }
     }
+
+    // Instance-scoped non-serialized runtime transfer hooks owned by a single WarmZoneManager.
+    internal Action<Ship, Zone, GalaxyZone> PrepareTransferDestination;
+    internal Func<Zone, bool> IsZoneWarm;
+    internal bool HasWarmZoneHooks => PrepareTransferDestination != null || IsZoneWarm != null;
+
+    public event Action<Ship, Zone, Zone> ShipTransferred;
+
+    internal void NotifyShipTransferred(Ship ship, Zone from, Zone into) =>
+        ShipTransferred?.Invoke(ship, from, into);
 }
 
 public class GalaxyZone

@@ -227,22 +227,42 @@ public static class HaulRun
     {
         if (ship.WormholeAnimationInProgress || hop.Contents == null) return;
         ship.EnterWormhole(ship.Zone.WormholeTo(hop));
-        ship.OnEnteredWormhole += () => Transfer(ship, hop);
+        ship.OnEnteredWormhole += () => Transfer(ship, hop, onScreenJump: true);
     }
 
     // The one move between zones: the ship leaves its zone's membership (its agent and flight go with it), is placed at the new zone's
-    // wormhole back to the old one and admitted piloted there, on the task its order gives it.
-    private static void Transfer(Ship ship, GalaxyZone hop)
+    // wormhole back to the old one, and admitted there. Seat/player/side-driver on-screen jumps warm and settle cold destinations via
+    // Galaxy.PrepareTransferDestination and admit piloted:false; autonomous NPC haulers and off-screen Fly never warm cold destinations.
+    private static void Transfer(Ship ship, GalaxyZone hop, bool onScreenJump)
     {
         var from = ship.Zone;
         var into = hop.Contents;
+        if (from == null || into == null) return;
+        var galaxy = from.Galaxy;
+
+        var hadMinion = from.HasMinionAgent(ship);
+        var hadSideDriver = from.HasSideDriver(ship);
+        var isSeatControlled = onScreenJump && (!hadMinion || hadSideDriver || ship.IsPlayerShip);
+        var admitPiloted = onScreenJump ? (hadMinion && !hadSideDriver && !ship.IsPlayerShip) : true;
+
+        if (isSeatControlled)
+            galaxy?.PrepareTransferDestination?.Invoke(ship, from, hop);
+
         from.Remove(ship);
         ship.Deactivate();
         ship.EndWormholeAnimation(); // a dive or exit parked on the ship by another path (the pilot's Jump) is over: nothing may finish it in the new zone
         ship.Zone = into;
         var at = into.WormholeTo(from.GalaxyZone);
         ship.Position = float3(at.x, 0, at.y);
-        into.Admit(ship, piloted: true);
+        into.Admit(ship, piloted: admitPiloted);
+
+        if (onScreenJump && galaxy?.IsZoneWarm?.Invoke(into) == true)
+        {
+            var gate = into.WormholeTo(from.GalaxyZone);
+            ship.ExitWormhole(gate, -normalize(gate) * ship.ItemManager.GameplaySettings.WormholeExitVelocity);
+        }
+
+        galaxy?.NotifyShipTransferred(ship, from, into);
     }
 
     // An off-screen hauler flown `seconds` of sim time, paced as the pilot paces it on screen: straight at its waypoint at its hull's top
@@ -251,10 +271,13 @@ public static class HaulRun
     // off, the rest slower; 2 haulers were shot by Lucent Media patrols and 4 did not finish in the cap, held by gravity wells. Then the
     // one cargo move at a station (Call, when CanCall; otherwise it waits there) or the
     // jump at a wormhole. Position and velocity are its only writes besides Call and Jump. It stops when it waits, when a Call leaves it
-    // docked, or when it has jumped into a zone that is not being advanced (`advanced`: the player's zone, `current`, where it plays the
+    // docked, or when it has jumped into a zone that is not being advanced (`advanced`: any warm zone, where it plays the
     // exit animation and the full sim takes it over, or any zone outside the pass), whose next span flies it from there. Returns the seconds
     // left, below zero when the last dive was begun with less than a dive in hand (the jump is early, never late).
-    public static double Fly(Ship ship, double seconds, Zone current, ICollection<Zone> advanced)
+    public static double Fly(Ship ship, double seconds, Zone current, ICollection<Zone> advanced) =>
+        Fly(ship, seconds, current != null ? (IReadOnlyCollection<Zone>) new[] { current } : Array.Empty<Zone>(), advanced);
+
+    public static double Fly(Ship ship, double seconds, IReadOnlyCollection<Zone> warmZones, ICollection<Zone> advanced)
     {
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
         var speed = Agent.TopSpeedOf(ship);
@@ -291,9 +314,9 @@ public static class HaulRun
             }
             var origin = zone.GalaxyZone;
             if (hop.Contents == null) return seconds;
-            Transfer(ship, hop);
+            Transfer(ship, hop, onScreenJump: false);
             seconds -= ship.ItemManager.GameplaySettings.WormholeAnimationDuration; // the pilot's dive, which a jump takes on screen
-            if (hop.Contents == current)
+            if (warmZones != null && warmZones.Contains(hop.Contents))
             {
                 var gate = hop.Contents.WormholeTo(origin);
                 ship.ExitWormhole(gate, -normalize(gate) * ship.ItemManager.GameplaySettings.WormholeExitVelocity); // into the zone, not out of it

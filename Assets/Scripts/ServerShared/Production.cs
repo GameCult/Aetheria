@@ -498,6 +498,7 @@ public sealed class EntityHold : IGradedProductionHold
             stored += chunk;
             left -= chunk;
         }
+        if (stored > 0) _entity.RecordProducedCommodityUnits(stored);
         return true;
     }
 

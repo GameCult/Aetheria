@@ -106,6 +106,14 @@ public abstract class Entity
     // hold changed since, without comparing the contents.
     public long CargoRevision { get; private set; }
     internal void CargoChanged() => CargoRevision++;
+    // Runtime-only counter of gross commodity units produced by this entity's facilities (EntityHold.TryPut and
+    // Facility.Work ore extraction). Not persisted. Monotonically increasing so hosts can drain gross industrial
+    // output independently of net bay deltas.
+    public long ProducedCommodityUnits { get; private set; }
+    internal void RecordProducedCommodityUnits(long units)
+    {
+        if (units > 0) ProducedCommodityUnits += units;
+    }
     public readonly ReactiveCollection<EquippedDockingBay> DockingBays = new ReactiveCollection<EquippedDockingBay>();
     public readonly ReactiveCollection<Entity> VisibleEntities = new ReactiveCollection<Entity>();
     // The cache of IsHostileTo for each zone entity: written only by RefreshStance, refreshed each Update.

@@ -92,6 +92,10 @@ public class Facility : Behavior
     // The off-screen step: the span the zone missed, always the recipe rule.
     public void Span(double seconds)
     {
+        _worked = -1;
+        _working = null;
+        _rocked = false;
+        _into = 0;
         Tooled();
         Advance(seconds, _runList);
     }
@@ -156,11 +160,29 @@ public class Facility : Behavior
         var damage = (float) (_working.OutputCount / (double) _working.Cycle * dt / settings.AsteroidYield.Evaluate(size) * settings.AsteroidHitpoints.Evaluate(size));
         var place = Entity.Equipment.IndexOf(Item);
         var ordinal = SimulationDice.Mix(unchecked((uint) (long) Math.Floor(zone.ExactTime * 1000))) ^ (uint) place;
+        var outputBays = StationWants.OutputBays(Entity, ore).ToArray();
+        var beforeOre = CountStoredCommodity(outputBays, ore);
         FireControl.Extract(zone, _rock, zone.Wear(_rock, damage), Entity, SimulationDice.For(zone.DropSeed, SimulationDice.RigStream, ordinal),
-            ore, StationWants.OutputBays(Entity, ore));
+            ore, outputBays);
+        var afterOre = CountStoredCommodity(outputBays, ore);
+        if (afterOre > beforeOre) Entity.RecordProducedCommodityUnits(afterOre - beforeOre);
         Stall = Stall.None;
         _into += dt;
         if (_into >= _working.Cycle) { _worked++; _working = null; _rocked = false; }
+    }
+
+    private static long CountStoredCommodity(EquippedCargoBay[] bays, CultRecordKey design)
+    {
+        long total = 0;
+        for (var i = 0; i < bays.Length; i++)
+        {
+            if (bays[i].ItemsOfType.TryGetValue(design, out var items))
+            {
+                for (var j = 0; j < items.Count; j++)
+                    total += items[j] is ICommodityStack stack ? stack.Quantity : 1;
+            }
+        }
+        return total;
     }
 
     private void Advance(double seconds, IReadOnlyList<RecipeData> list)

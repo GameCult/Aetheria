@@ -29,6 +29,19 @@ public static class RegionClock
         Advance(current.Galaxy, current, current.ExactTime);
     }
 
+    // Multi-zone game step: each warm zone in `warmZones` steps `delta` (from a snapshot so mid-step changes never
+    // invalidate enumeration), and when `simTime + delta` crosses a multiple of Span every cold zone of `galaxy` advances.
+    public static void Step(Galaxy galaxy, IReadOnlyList<Zone> warmZones, float delta, double simTime)
+    {
+        var boundary = Math.Floor(simTime / Span);
+        var snapshot = warmZones != null && warmZones.Count > 0 ? warmZones.ToArray() : Array.Empty<Zone>();
+        for (var i = 0; i < snapshot.Length; i++)
+            snapshot[i].Update(delta);
+        var nextSimTime = simTime + delta;
+        if (galaxy == null || Math.Floor(nextSimTime / Span) <= boundary) return;
+        Advance(galaxy, (IReadOnlyCollection<Zone>) warmZones ?? Array.Empty<Zone>(), nextSimTime);
+    }
+
     // The player goes to `entering`. A zone of this galaxy being left is recorded as the player saw it (LastSeen, a copy
     // that no later step touches), and the entering zone, which lags by less than a Span, is settled to the time of the
     // zone left. Only a zone of this galaxy counts as left: the previous run's zone, or none (a new run, Continue), is no
@@ -39,23 +52,43 @@ public static class RegionClock
         if (leaving != null && leaving.Galaxy == galaxy && leaving.GalaxyZone != null && leaving != contents)
         {
             leaving.GalaxyZone.LastSeen = leaving.Snapshot();
-            Advance(new[] { contents }, null, leaving.ExactTime);
+            SettleZone(contents, Array.Empty<Zone>(), leaving.ExactTime);
         }
         galaxy.VisitedZones.Add(entering);
         return contents;
     }
 
+    // Catch a single cold zone up to `time` before warming it into live simulation, honoring `warmZones` for
+    // wormhole exit animations on any off-screen hauler that crosses into an already-warm zone.
+    public static void SettleZone(Zone zone, IReadOnlyCollection<Zone> warmZones, double time)
+    {
+        if (zone == null) throw new ArgumentNullException(nameof(zone));
+        if (time <= zone.ExactTime) return;
+        Advance(new[] { zone }, warmZones ?? Array.Empty<Zone>(), time);
+    }
 
     // Every zone of the galaxy that exists but the player's (`current`, null in a harness where none is) advances to `time`, then the
     // haulers fly. Haulers fly off screen and nothing else does (thermal, flight and combat are on-screen detail).
     public static void Advance(Galaxy galaxy, Zone current, double time) =>
-        Advance(galaxy.Zones.Where(zone => zone.Contents != null && zone.Contents != current).Select(zone => zone.Contents).ToArray(), current, time);
+        Advance(galaxy, current != null ? (IReadOnlyCollection<Zone>) new[] { current } : Array.Empty<Zone>(), time);
+
+    // Every materialized zone of `galaxy` not in `warmZones` advances to `time`, then its haulers fly.
+    public static void Advance(Galaxy galaxy, IReadOnlyCollection<Zone> warmZones, double time)
+    {
+        var warm = warmZones ?? Array.Empty<Zone>();
+        var warmSet = warm as ISet<Zone> ?? new HashSet<Zone>(warm);
+        var cold = galaxy.Zones
+            .Where(zone => zone.Contents != null && !warmSet.Contains(zone.Contents))
+            .Select(zone => zone.Contents)
+            .ToArray();
+        Advance(cold, warm, time);
+    }
 
     // The zones advance in the order given, each by the span it missed (time less its own ExactTime, read before it advances); then every
     // hauler (a ship whose Haul is set) of those zones, snapshotted before any flies, in zone and entity order, is flown once by HaulRun.Fly
-    // for its starting zone's span. Known skew: a ship that crosses into or out of the player's zone, or out of a zone being entered, is
+    // for its starting zone's span. Known skew: a ship that crosses into or out of a warm zone, or out of a zone being entered, is
     // flown by its new zone's next span from that zone's own time, up to one Span (60 s) more than it spent; no per-ship time is kept.
-    private static void Advance(IReadOnlyList<Zone> zones, Zone current, double time)
+    private static void Advance(IReadOnlyList<Zone> zones, IReadOnlyCollection<Zone> warmZones, double time)
     {
         var spans = zones.Select(zone => time - zone.ExactTime).ToArray();
         foreach (var zone in zones) zone.AdvanceTo(time);
@@ -64,12 +97,16 @@ public static class RegionClock
         for (var i = 0; i < zones.Count; i++)
             if (spans[i] > 0)
                 flights.AddRange(zones[i].Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).Select(ship => (ship, spans[i])));
-        foreach (var (hauler, seconds) in flights) HaulRun.Fly(hauler, seconds, current, advanced);
+        foreach (var (hauler, seconds) in flights) HaulRun.Fly(hauler, seconds, warmZones, advanced);
     }
+
     // What the map may say of a zone: the live zone as it stands, a zone left as the player saw it leaving, and null for a
     // zone never seen.
     public static ZonePack Seen(GalaxyZone zone, Zone current) =>
         zone.Contents != null && zone.Contents == current ? current.PackZone() : zone.LastSeen;
+
+    public static ZonePack Seen(GalaxyZone zone, IReadOnlyCollection<Zone> warmZones) =>
+        zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
     // The entity's installed plant and populations run `seconds`, as EquippedItem.Update runs them each step: a unit that is enabled
     // and not destroyed (Active also needs ThermalOnline, which only a stepped entity sets, so it is not the off-screen gate). The
