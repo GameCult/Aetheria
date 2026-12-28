@@ -159,6 +159,41 @@ public sealed class TacticalLeagueContext
         ship.Direction = lengthsq(facing) > 1e-8f ? normalize(facing) : new float2(0f, 1f);
         return ship;
     }
+
+    public Ship SpawnLoadout(string loadoutName, float2 position, float2 facing, float quality = DemoTerminus.StarterQuality)
+    {
+        if (string.IsNullOrWhiteSpace(loadoutName))
+            throw new ArgumentException("Loadout name cannot be null or whitespace.", nameof(loadoutName));
+
+        var loadout = Cache.Get<Loadout>(Loadouts.KeyOf(loadoutName));
+        if (loadout == null)
+            throw new InvalidOperationException($"Loadout '{loadoutName}' was not found in the composed catalog.");
+
+        var chooser = new LoadoutGenerator(ref ItemManager.Random, ItemManager, Zone.Galaxy, Zone.GalaxyZone, null, 2);
+        var failures = new List<string>();
+        var entity = Loadouts.Materialize(
+            ItemManager,
+            Zone,
+            loadout,
+            chooser.ChooseProduct,
+            failures,
+            quality: quality,
+            stockAmmunition: true);
+        if (entity == null || failures.Count > 0 || !(entity is Ship ship))
+        {
+            throw new InvalidOperationException(
+                $"Failed to materialize Loadout '{loadoutName}': " + string.Join("; ", failures));
+        }
+
+        ship.Position = float3(position.x, 0f, position.y);
+        ship.Direction = lengthsq(facing) > 1e-8f ? normalize(facing) : new float2(0f, 1f);
+        return ship;
+    }
+
+    public Ship SpawnShip(string loadoutName, float2 position, float2 facing) =>
+        string.IsNullOrWhiteSpace(loadoutName)
+            ? SpawnStarterShip(position, facing)
+            : SpawnLoadout(loadoutName, position, facing);
 }
 
 // Sentinel IEinherjarBrain selecting Aetheria's native Zone.EnsureAgent (Minion) baseline.

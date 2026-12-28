@@ -32,6 +32,9 @@ public sealed class RaidOptions
     public double FixedDt { get; set; } = SimClock.GameStep;
     public float? StationHullDurabilityOverride { get; set; } = 800f;
     public float? StationArmorPerCellOverride { get; set; } = 20f;
+    public string LoadoutName { get; set; } = null;
+    public string AttackerLoadoutName { get; set; } = null;
+    public string DefenderLoadoutName { get; set; } = null;
 }
 
 public sealed class RaidLeague : ITacticalLeague
@@ -243,7 +246,7 @@ public sealed class RaidLeague : ITacticalLeague
 
                 occupied.Add(pos);
                 float2 defFacing = lengthsq(midpoint - pos) > 1e-6f ? normalize(midpoint - pos) : -primaryFlank;
-                var ship = ctx.SpawnStarterShip(pos, defFacing);
+                var ship = ctx.SpawnShip(_options.DefenderLoadoutName ?? _options.LoadoutName, pos, defFacing);
                 ctx.RegisterSideShip(1, ship);
                 defenders[i] = ship;
             }
@@ -269,7 +272,7 @@ public sealed class RaidLeague : ITacticalLeague
 
                 occupied.Add(pos);
                 float2 toStation = lengthsq(_stationPosXz - pos) > 1e-6f ? normalize(_stationPosXz - pos) : -attackAxis;
-                var ship = ctx.SpawnStarterShip(pos, toStation);
+                var ship = ctx.SpawnShip(_options.AttackerLoadoutName ?? _options.LoadoutName, pos, toStation);
                 ctx.RegisterSideShip(0, ship);
                 attackers[i] = ship;
             }

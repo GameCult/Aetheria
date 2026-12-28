@@ -83,6 +83,7 @@ public static class ValhallaCommand
     private static int RunTactical(string[] args, TextWriter stdout, TextWriter stderr, string root)
     {
         string leagueId = null;
+        string loadoutName = null;
         var botSpecs = new List<string>();
         int? seedCount = null;
         int seedStart = 0;
@@ -110,6 +111,9 @@ public static class ValhallaCommand
             {
                 case "--league":
                     if (!TryReadValue(args, ref i, flag, stderr, out leagueId)) return 2;
+                    break;
+                case "--loadout":
+                    if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out loadoutName)) return 2;
                     break;
                 case "--bots":
                 {
@@ -253,12 +257,23 @@ public static class ValhallaCommand
             return botExitCode;
         }
 
-        ITacticalLeague league = CreateTacticalLeague(leagueId, sides, maxSimSeconds);
+        using AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot);
+        if (loadoutName != null)
+        {
+            using var probeCache = AetheriaStores.Open(assets.ComposedCatalogPath);
+            if (probeCache.Get<Loadout>(Loadouts.KeyOf(loadoutName)) == null)
+            {
+                stderr.WriteLine($"Unknown --loadout '{loadoutName}': no Loadout with that name exists in the composed catalog.");
+                return 2;
+            }
+        }
+
+        ITacticalLeague league = CreateTacticalLeague(leagueId, sides, maxSimSeconds, loadoutName);
         string effectiveScenario = scenarioId ?? leagueId;
-        ScenarioSeedSpec[] seeds = BuildSeeds(effectiveScenario, seedStart, seedCount.Value);
+        string variantTag = loadoutName != null ? "loadout:" + loadoutName : string.Empty;
+        ScenarioSeedSpec[] seeds = BuildSeeds(effectiveScenario, seedStart, seedCount.Value, variantTag);
         bool effectiveCaptureReplays = captureReplays || replayDir != null;
 
-        using AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot);
         VerseConfig config = league.CreateVerseConfig(
             codeRev,
             assets.CatalogRev,
@@ -972,49 +987,70 @@ public static class ValhallaCommand
         return 0;
     }
 
-    private static ITacticalLeague CreateTacticalLeague(string leagueId, int? sides, double? maxSimSeconds)
+    private static ITacticalLeague CreateTacticalLeague(string leagueId, int? sides, double? maxSimSeconds, string loadoutName = null)
     {
         switch (leagueId)
         {
             case "duelist-1v1":
-                return new DuelistLeague(maxSimSeconds.HasValue
-                    ? new DuelistOptions { MaxSimSeconds = maxSimSeconds.Value }
-                    : new DuelistOptions());
+                return new DuelistLeague(new DuelistOptions
+                {
+                    MaxSimSeconds = maxSimSeconds ?? new DuelistOptions().MaxSimSeconds,
+                    LoadoutName = loadoutName,
+                });
             case "derelict-scramble":
                 return new BattleRoyaleLeague(new BattleRoyaleOptions
                 {
                     SideCount = sides ?? 4,
-                    MaxSimSeconds = maxSimSeconds ?? new BattleRoyaleOptions().MaxSimSeconds
+                    MaxSimSeconds = maxSimSeconds ?? new BattleRoyaleOptions().MaxSimSeconds,
+                    LoadoutName = loadoutName,
                 });
             case "escort-convoy":
-                return new EscortLeague(maxSimSeconds.HasValue
-                    ? new EscortOptions { MaxSimSeconds = maxSimSeconds.Value }
-                    : new EscortOptions());
+                return new EscortLeague(new EscortOptions
+                {
+                    MaxSimSeconds = maxSimSeconds ?? new EscortOptions().MaxSimSeconds,
+                    LoadoutName = loadoutName,
+                });
             case "facility-raid":
-                return new RaidLeague(maxSimSeconds.HasValue
-                    ? new RaidOptions { MaxSimSeconds = maxSimSeconds.Value }
-                    : new RaidOptions());
+                return new RaidLeague(new RaidOptions
+                {
+                    MaxSimSeconds = maxSimSeconds ?? new RaidOptions().MaxSimSeconds,
+                    LoadoutName = loadoutName,
+                });
             default:
                 throw new InvalidOperationException($"Unsupported league '{leagueId}'.");
         }
     }
 
+    private static string DecodeLoadoutFromVariantTag(string variantTag)
+    {
+        const string prefix = "loadout:";
+        if (!string.IsNullOrEmpty(variantTag) && variantTag.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            string name = variantTag.Substring(prefix.Length);
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+        return null;
+    }
+
     private static ITacticalLeague CreateTacticalLeagueFromEnvelope(ValhallaReplayEnvelope expected)
     {
+        string loadoutName = DecodeLoadoutFromVariantTag(expected.VariantTag);
         switch (expected.LeagueId)
         {
             case "duelist-1v1":
                 return new DuelistLeague(new DuelistOptions
                 {
                     MaxSimSeconds = expected.MaxSimSeconds,
-                    FixedDt = expected.FixedDt
+                    FixedDt = expected.FixedDt,
+                    LoadoutName = loadoutName,
                 });
             case "derelict-scramble":
                 return new BattleRoyaleLeague(new BattleRoyaleOptions
                 {
                     SideCount = expected.Roster.SideCount,
                     MaxSimSeconds = expected.MaxSimSeconds,
-                    FixedDt = expected.FixedDt
+                    FixedDt = expected.FixedDt,
+                    LoadoutName = loadoutName,
                 });
             case "escort-convoy":
                 return new EscortLeague(new EscortOptions
@@ -1022,7 +1058,8 @@ public static class ValhallaCommand
                     DefenderShipCount = expected.Roster.Sides[0].UnitCount,
                     RaiderShipCount = expected.Roster.Sides[1].UnitCount,
                     MaxSimSeconds = expected.MaxSimSeconds,
-                    FixedDt = expected.FixedDt
+                    FixedDt = expected.FixedDt,
+                    LoadoutName = loadoutName,
                 });
             case "facility-raid":
                 return new RaidLeague(new RaidOptions
@@ -1030,7 +1067,8 @@ public static class ValhallaCommand
                     AttackerShipCount = expected.Roster.Sides[0].UnitCount,
                     DefenderShipCount = expected.Roster.Sides[1].UnitCount,
                     MaxSimSeconds = expected.MaxSimSeconds,
-                    FixedDt = expected.FixedDt
+                    FixedDt = expected.FixedDt,
+                    LoadoutName = loadoutName,
                 });
             default:
                 throw new InvalidOperationException($"Unsupported league '{expected.LeagueId}'.");
@@ -1588,12 +1626,13 @@ public static class ValhallaCommand
         }
     }
 
-    private static ScenarioSeedSpec[] BuildSeeds(string scenarioId, int seedStart, int count)
+    private static ScenarioSeedSpec[] BuildSeeds(string scenarioId, int seedStart, int count, string variantTag = null)
     {
         var seeds = new ScenarioSeedSpec[count];
+        string tag = variantTag ?? string.Empty;
         for (int i = 0; i < count; i++)
         {
-            seeds[i] = new ScenarioSeedSpec(scenarioId, unchecked(seedStart + i));
+            seeds[i] = new ScenarioSeedSpec(scenarioId, unchecked(seedStart + i), tag);
         }
         return seeds;
     }

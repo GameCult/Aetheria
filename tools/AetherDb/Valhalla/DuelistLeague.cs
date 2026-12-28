@@ -13,6 +13,8 @@ public sealed class DuelistOptions
     public double FixedDt { get; set; } = SimClock.GameStep;
     public float BaseSeparation { get; set; } = 220f;
     public float MinObstacleClearance { get; set; } = 40f;
+    public string LoadoutName { get; set; } = null;
+    public string[] SideLoadouts { get; set; } = null;
 }
 
 public sealed class DuelistLeague : ITacticalLeague
@@ -115,8 +117,10 @@ public sealed class DuelistLeague : ITacticalLeague
                 }
             }
 
-            var ship0 = ctx.SpawnStarterShip(pos0, facing0);
-            var ship1 = ctx.SpawnStarterShip(pos1, facing1);
+            string loadout0 = (_options.SideLoadouts != null && _options.SideLoadouts.Length > 0 ? _options.SideLoadouts[0] : null) ?? _options.LoadoutName;
+            string loadout1 = (_options.SideLoadouts != null && _options.SideLoadouts.Length > 1 ? _options.SideLoadouts[1] : null) ?? _options.LoadoutName;
+            var ship0 = ctx.SpawnShip(loadout0, pos0, facing0);
+            var ship1 = ctx.SpawnShip(loadout1, pos1, facing1);
 
             ctx.RegisterSideShip(0, ship0);
             ctx.RegisterSideShip(1, ship1);
