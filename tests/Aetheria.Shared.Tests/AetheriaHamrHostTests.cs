@@ -245,8 +245,7 @@ policy ""hamr_test_kiter"":
             expectedTick += brainTicks;
             Assert.Equal(expectedTick, host.TacticalHost.TickCount);
             Assert.Equal("brain", s1.RootElement.GetProperty("mode").GetString());
-            // HamrSession @ 57f9d9c0 refreshes observation metadata pre-Execute, so without break_when tick_index lags by 1.
-            Assert.Equal((uint)(expectedTick - 1), s1.RootElement.GetProperty("tick_index").GetUInt32());
+            Assert.Equal((uint)expectedTick, s1.RootElement.GetProperty("tick_index").GetUInt32());
         }
 
         // Read a real observed hostile handle_id from state_0001.json (or state_0000.json).
@@ -622,6 +621,21 @@ policy ""hamr_test_kiter"":
             Assert.True(fb.IsTerminal);
             Assert.Equal(frozenTicks, host.TacticalHost.TickCount);
             Assert.Equal(frozenSim, host.TacticalHost.SimTime);
+
+            // Regression for observe-stale-fb-after-end: out-of-band ship death after PreconditionNotMet
+            // must immediately report InvalidTarget in Observe(), matching EstimateAffordance and HealthRatio == 0.
+            Ship victim = host.PrimaryShip;
+            victim.Hull.Durability = 0.01f;
+            victim.DamageHull(50f);
+            host.TacticalHost.Zone.Update((float)league.FixedDt);
+
+            EinheriObservation deadAfterTimeoutObs = host.Actor.Observe();
+            Assert.Equal(0f, deadAfterTimeoutObs.Self.HealthRatio);
+            Assert.False(deadAfterTimeoutObs.Self.CanFire);
+            Assert.Equal(EinheriIntentStatus.Blocked, deadAfterTimeoutObs.LastFeedback.Status);
+            Assert.Equal(EinheriFailureReason.InvalidTarget, deadAfterTimeoutObs.LastFeedback.FailureReason);
+            Assert.True(deadAfterTimeoutObs.LastFeedback.IsTerminal);
+            Assert.Equal(EinheriFailureReason.InvalidTarget, host.Actor.EstimateAffordance(TacticalIntent.Hold()).Reason);
         }
     }
 
