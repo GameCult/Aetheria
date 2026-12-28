@@ -217,7 +217,11 @@ policy ""hamr_test_kiter"":
             using JsonDocument state0 = ReadPureAsciiJson(state0Path);
             Assert.Equal(0, state0.RootElement.GetProperty("step").GetInt32());
             Assert.Equal(0u, state0.RootElement.GetProperty("tick_index").GetUInt32());
-            Assert.True(state0.RootElement.GetProperty("observation_summary").GetProperty("self").GetProperty("health_ratio").GetSingle() > 0f);
+            JsonElement self0 = state0.RootElement.GetProperty("observation_summary").GetProperty("self");
+            Assert.True(self0.GetProperty("health_ratio").GetSingle() > 0f);
+            Assert.True(self0.GetProperty("can_fire").GetBoolean(), $"{league.LeagueId} side {side}: expected can_fire at t=0.");
+            Assert.True(self0.GetProperty("max_weapon_range").GetSingle() > 0f, $"{league.LeagueId} side {side}: expected max_weapon_range > 0 at t=0.");
+            Assert.True(self0.GetProperty("preferred_range").GetSingle() > 0f, $"{league.LeagueId} side {side}: expected preferred_range > 0 at t=0.");
         }
 
         // UnitCount != 1 fail-fast guard.
