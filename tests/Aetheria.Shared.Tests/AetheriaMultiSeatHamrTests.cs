@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using Aetheria.Aetherlight;
+using GameCult.Caching;
 using GameCult.Einherjar;
 using GameCult.Einherjar.BuiltinBrains;
 using GameCult.Hamr;
@@ -738,6 +740,185 @@ public sealed class AetheriaMultiSeatHamrTests : IClassFixture<ArenaAssetsFixtur
             Assert.Equal(0, code);
             Assert.True(File.Exists(allHumanDir.SeatFile("p1", "ready.json")));
             Assert.True(File.Exists(allHumanDir.SeatFile("p2", "ready.json")));
+        }
+    }
+
+    [Fact]
+    public void LivingZone_DockedFeedbackClearedOnUndock_AndObserveIgnoresStaleDockedFeedback()
+    {
+        using var tmp = new TempSessionDir("aeth-ms-lz-undock-");
+        using var host = new AetheriaLivingZoneHamrHost(_assets, seed: 42, playerCount: 2);
+        HamrSession session = CreateMultiSeatSession(host.MultiSeatHost, tmp.Path, defaultCaptureMode: HamrCaptureMode.None);
+
+        OrbitalEntity station = host.Zone.Entities.OfType<OrbitalEntity>().First();
+        Ship p0 = host.Players[0];
+        var bay = station.TryDock(p0);
+        Assert.NotNull(bay);
+        Assert.IsAssignableFrom<OrbitalEntity>(p0.Parent);
+
+        // Step 1: Docked non-Hold intent caches Blocked(PreconditionNotMet, isTerminal=true).
+        string moveCmd = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""move_to"",""target_pos"":[100,0,0]},""duration_s"":0.05}";
+        string holdCmd = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""hold""},""duration_s"":0.05}";
+        var s1 = RunMultiSeatStep(
+            session, () => host.ExitRequested, SimClock.GameStep, 1,
+            new[] { ("player0", moveCmd), ("player1", holdCmd) });
+        try
+        {
+            var fb1 = s1["player0"].RootElement.GetProperty("execution_feedback");
+            Assert.Equal("precondition_not_met", fb1.GetProperty("failure_reason").GetString());
+            Assert.True(fb1.GetProperty("is_terminal").GetBoolean());
+            Assert.Equal(EinheriFailureReason.PreconditionNotMet, host.MultiSeatHost.Seats[0].Actor.Observe().LastFeedback.FailureReason);
+        }
+        finally
+        {
+            foreach (var d in s1.Values) d.Dispose();
+        }
+
+        // Step 2: Zero-duration custom_op undock (Execute is not called).
+        string undockCmd = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""move_to"",""target_pos"":[100,0,0]},""duration_s"":0.0,""dev_ops"":[{""custom_op"":""undock""}]}";
+        string holdZeroCmd = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""hold""},""duration_s"":0.0}";
+        var s2 = RunMultiSeatStep(
+            session, () => host.ExitRequested, SimClock.GameStep, 2,
+            new[] { ("player0", undockCmd), ("player1", holdZeroCmd) });
+        try
+        {
+            Assert.False(p0.Parent is OrbitalEntity);
+            string[] p0Events = s2["player0"].RootElement.GetProperty("events").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.Contains("custom_op:undock:ok", p0Events);
+
+            // Host Actor.Observe() must immediately stop returning stale DockedFeedback(PreconditionNotMet).
+            EinheriObservation obs2 = host.MultiSeatHost.Seats[0].Actor.Observe();
+            Assert.NotEqual(EinheriFailureReason.PreconditionNotMet, obs2.LastFeedback.FailureReason);
+            Assert.Equal(EinheriIntentStatus.None, obs2.LastFeedback.Status);
+
+            var est2 = s2["player0"].RootElement.GetProperty("affordance_estimate");
+            Assert.Equal("none", est2.GetProperty("reason").GetString());
+            Assert.Equal(
+                EinheriFailureReason.None,
+                host.MultiSeatHost.Seats[0].Actor.EstimateAffordance(TacticalIntent.MoveTo(new System.Numerics.Vector3(100f, 0f, 0f))).Reason);
+        }
+        finally
+        {
+            foreach (var d in s2.Values) d.Dispose();
+        }
+
+        // Direct out-of-band undock (bypassing custom_op): Observe() must still ignore/clear stale DockedFeedback.
+        Assert.NotNull(station.TryDock(p0));
+        var dockedFb = host.MultiSeatHost.Seats[0].Actor.Execute(TacticalIntent.MoveTo(new System.Numerics.Vector3(100f, 0f, 0f)));
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, dockedFb.FailureReason);
+        Assert.Equal(EinheriFailureReason.PreconditionNotMet, host.MultiSeatHost.Seats[0].Actor.Observe().LastFeedback.FailureReason);
+
+        Assert.True(station.TryUndock(p0, piloted: false));
+        Assert.False(p0.Parent is OrbitalEntity);
+        Assert.NotEqual(EinheriFailureReason.PreconditionNotMet, host.MultiSeatHost.Seats[0].Actor.Observe().LastFeedback.FailureReason);
+    }
+
+    private sealed class MinimalNarrativeCastScenario : Scenario
+    {
+        private static readonly GalaxyCast SmallCast = new GalaxyCast
+        {
+            ProtagonistFaction = "Pirates",
+            AntagonistFaction = "Zhe",
+            BufferFaction = "Luc",
+            NeutralFactions = new[] { "Aero" },
+            QuestFaction = null,
+            ZoneCount = 16,
+            LinkDensity = 0.5f,
+            InfluenceScale = 0.5f,
+        };
+
+        public override string Name => "MultiSeat Narrative Test";
+        public override string Id => "multiseat-narrative-test";
+        public override string Brief => "Minimal narrative galaxy";
+        public override uint Seed => 42u;
+        public override bool Ambient => false;
+        public override bool Saved => false;
+        public override bool HasEntrancePreference => false;
+        public override Galaxy Generate(GalaxyStage stage) => stage.Cast(SmallCast);
+        public override void Stage(ScenarioStage stage) { }
+    }
+
+    [Fact]
+    public void LivingZone_MultiSeat_NarrativeDeliverHails_UnavailableOnNonNarrativeSeat()
+    {
+        AetherlightBindingTests.InitNativeResolver();
+
+        using var runDir = new TempSessionDir("aeth-ms-lz-narr-run-");
+        using var sessionDir = new TempSessionDir("aeth-ms-lz-narr-sess-");
+        using CultCache cache = _assets.OpenMatchCache(Path.Combine(runDir.Path, "run.cc"));
+        var galaxyStage = new GalaxyStage(
+            _assets.SectorGenerationSettings,
+            _assets.SectorBackgroundSettings,
+            _assets.CastBackgroundSettings,
+            cache,
+            _ => { });
+        Galaxy galaxy = RunStart.Generate(new MinimalNarrativeCastScenario(), galaxyStage);
+        Faction zhe = galaxy.ResolveFaction("Zhe");
+        Faction aero = galaxy.ResolveFaction("Aero");
+        int zheZoneIndex = Math.Max(0, Array.IndexOf(galaxy.Zones, galaxy.HomeZones[zhe]));
+
+        using var narrativeHost = AetherlightRunHost.CreateForRun(
+            cache,
+            galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("player", "Kael", zhe, zoneIndex: zheZoneIndex),
+                new RunPilotSeed("vex", "Vex", aero, zoneIndex: zheZoneIndex),
+            });
+
+        using var host = new AetheriaLivingZoneHamrHost(_assets, seed: 42, narrativeHost: narrativeHost, playerCount: 2);
+        Assert.True(narrativeHost.TryGetBoundSubject(host.Players[0], out _));
+        Assert.False(narrativeHost.TryGetBoundSubject(host.Players[1], out _));
+
+        // Direct seat-1 dev_op while paused: must return unavailable and must NOT mark seat 0's shared state dirty.
+        var p0Drain = new List<string>();
+        var p1Drain = new List<string>();
+        host.MultiSeatHost.SyncPauseState(true);
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Drain);
+        host.MultiSeatHost.Seats[1].DrainEvents(p1Drain);
+        p0Drain.Clear();
+        p1Drain.Clear();
+
+        host.MultiSeatHost.Seats[1].ApplyDevOp(new HamrDevOp { CustomOp = "narrative_deliver_hails" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Drain);
+        host.MultiSeatHost.Seats[1].DrainEvents(p1Drain);
+
+        Assert.Empty(p0Drain);
+        Assert.Contains("custom_op:narrative_deliver_hails:unavailable", p1Drain);
+        Assert.DoesNotContain(p1Drain, e => e.StartsWith("custom_op:narrative_deliver_hails:ok:", StringComparison.Ordinal));
+
+        // End-to-end HamrSession check: seat 1 gets unavailable + narrative=null; seat 0 succeeds.
+        HamrSession session = CreateMultiSeatSession(host.MultiSeatHost, sessionDir.Path, defaultCaptureMode: HamrCaptureMode.None);
+        string holdZero = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""hold""},""duration_s"":0.0}";
+        string deliverHailsZero = @"{""mode"":""intent"",""capture_mode"":""none"",""intent"":{""kind"":""hold""},""duration_s"":0.0,""dev_ops"":[{""custom_op"":""narrative_deliver_hails""}]}";
+
+        var s1 = RunMultiSeatStep(
+            session, () => host.ExitRequested, SimClock.GameStep, 1,
+            new[] { ("player0", holdZero), ("player1", deliverHailsZero) });
+        try
+        {
+            string[] p1Events = s1["player1"].RootElement.GetProperty("events").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.Contains("custom_op:narrative_deliver_hails:unavailable", p1Events);
+            JsonElement lz1 = ExtractLivingZoneState(s1["player1"]);
+            Assert.Equal("narrative_deliver_hails:unavailable", lz1.GetProperty("last_action_result").GetString());
+            Assert.Equal(JsonValueKind.Null, lz1.GetProperty("narrative").ValueKind);
+        }
+        finally
+        {
+            foreach (var d in s1.Values) d.Dispose();
+        }
+
+        var s2 = RunMultiSeatStep(
+            session, () => host.ExitRequested, SimClock.GameStep, 2,
+            new[] { ("player0", deliverHailsZero), ("player1", holdZero) });
+        try
+        {
+            string[] p0Events = s2["player0"].RootElement.GetProperty("events").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.Contains(p0Events, e => e.StartsWith("custom_op:narrative_deliver_hails:ok:count=", StringComparison.Ordinal));
+        }
+        finally
+        {
+            foreach (var d in s2.Values) d.Dispose();
         }
     }
 }

@@ -426,7 +426,11 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                 if (!(player.Parent is OrbitalEntity station))
                     return "undock:not_docked";
                 bool ok = station.TryUndock(player, piloted: false);
-                if (ok) sharedWorldMutated = true;
+                if (ok)
+                {
+                    seat.DockedFeedback = null;
+                    sharedWorldMutated = true;
+                }
                 return ok ? "undock:ok" : "undock:failed";
             }
 
@@ -657,8 +661,10 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
             case "narrative_deliver_hails":
             {
-                sharedWorldMutated = true;
-                return HandleNarrativeDeliverHails(seat);
+                string res = HandleNarrativeDeliverHails(seat);
+                if (res.StartsWith("narrative_deliver_hails:ok:", StringComparison.Ordinal))
+                    sharedWorldMutated = true;
+                return res;
             }
 
             default:
@@ -801,7 +807,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
     private string HandleNarrativeDeliverHails(SandboxSeat seat)
     {
-        if (_narrativeHost == null)
+        if (seat.Narrative == null || _narrativeHost == null)
             return "narrative_deliver_hails:unavailable";
         if (_zone == null)
             return "narrative_deliver_hails:no_zone";
@@ -1720,14 +1726,18 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                 _seat.FrozenSimTime = liveObs.Tick.ElapsedTimeSec;
                 if (_seat.DockedFeedback.HasValue)
                 {
-                    return new EinheriObservation(
-                        liveObs.Tick,
-                        liveObs.Self,
-                        liveObs.Contacts,
-                        liveObs.Zone,
-                        _seat.DockedFeedback.Value,
-                        liveObs.Motion,
-                        liveObs.Ontology);
+                    if (_seat.Player.Parent is OrbitalEntity)
+                    {
+                        return new EinheriObservation(
+                            liveObs.Tick,
+                            liveObs.Self,
+                            liveObs.Contacts,
+                            liveObs.Zone,
+                            _seat.DockedFeedback.Value,
+                            liveObs.Motion,
+                            liveObs.Ontology);
+                    }
+                    _seat.DockedFeedback = null;
                 }
                 return liveObs;
             }
