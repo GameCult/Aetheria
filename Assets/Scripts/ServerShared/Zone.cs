@@ -558,6 +558,30 @@ public class Zone
         return agent;
     }
 
+    public bool DetachAgent(Ship ship)
+    {
+        if (ship == null) return false;
+        _fleetOrders.Remove(ship);
+
+        var detached = false;
+        var agent = Agents.FirstOrDefault(a => ReferenceEquals(a.Ship, ship));
+        if (agent != null)
+        {
+            Agents.Remove(agent);
+            foreach (var kv in _flights) kv.Value.Leave(agent);
+            PruneEmptyFlights();
+            detached = true;
+        }
+
+        if (_shipDrivers.ContainsKey(ship))
+        {
+            DetachDriver(ship);
+            detached = true;
+        }
+
+        return detached;
+    }
+
     public void ReplaceAgentWithDriver(Ship ship, IZoneSideDriver driver)
     {
         if (ship == null) throw new ArgumentNullException(nameof(ship));

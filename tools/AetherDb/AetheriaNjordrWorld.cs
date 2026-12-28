@@ -113,7 +113,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
     }
 
-    private sealed class TrackedObligation
+    internal sealed class TrackedObligation
     {
         public CommitmentKey Key { get; }
         public PlaceKey IssuingPlace { get; }
@@ -186,6 +186,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly HashSet<PlaceKey> _sameTickOwnershipFlipped = new HashSet<PlaceKey>();
     private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
 
+    private readonly bool _allowInstantHaulOrders;
+    private IReadOnlyList<StrategicRecord> _lastTickFacts = Array.Empty<StrategicRecord>();
     private LocalAuthorityGate _gate;
     private Func<CommitmentKey, long?> _commitmentEscrowLookup;
     private long _tickCount;
@@ -205,6 +207,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     public IReadOnlyList<CellKey> ContestedCells => _contestedCells;
     public IReadOnlyDictionary<OrderKind, long> UnwiredOrderCounts => _unwiredOrderCounts;
     public IReadOnlyList<OrderExecutionRejection> LastTickRejections => _lastTickRejections;
+    internal IReadOnlyList<StrategicRecord> LastTickFacts => _lastTickFacts;
     public event Action<PlaceKey, CommodityKey, PriceQuote> PriceQuoteChanged;
     internal CultCache Cache => _cache;
     internal ItemManager Items => _items;
@@ -238,6 +241,57 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         return station.OrbitData.Value;
+    }
+
+    internal bool TryGetPlaceById(string placeId, out PlaceKey place)
+    {
+        place = default;
+        if (string.IsNullOrWhiteSpace(placeId)) return false;
+        string trimmed = placeId.Trim();
+        foreach (KeyValuePair<PlaceKey, OrbitalEntity> kv in _stationEntities)
+        {
+            if (string.Equals(kv.Key.Import.Record, trimmed, StringComparison.Ordinal) ||
+                string.Equals(kv.Key.ToString(), trimmed, StringComparison.Ordinal) ||
+                (kv.Value != null && kv.Value.OrbitData.IsSet() &&
+                 string.Equals(kv.Value.OrbitData.Value, trimmed, StringComparison.Ordinal)))
+            {
+                place = kv.Key;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool TryGetCommodityByRecord(CultRecordKey recordKey, out CommodityKey commodity)
+    {
+        if (recordKey.IsSet() && _commodityByRecord.TryGetValue(recordKey, out CommodityEntry entry))
+        {
+            commodity = entry.Key;
+            return true;
+        }
+        commodity = default;
+        return false;
+    }
+
+    internal IReadOnlyCollection<CommodityKey> GetConfiguredMarkets(PlaceKey place)
+    {
+        return _configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> markets)
+            ? markets
+            : (IReadOnlyCollection<CommodityKey>)Array.Empty<CommodityKey>();
+    }
+
+    internal IReadOnlyList<TrackedObligation> GetOpenObligations(ActorKey ownerActor)
+    {
+        if (_openObligations.Count == 0)
+            return Array.Empty<TrackedObligation>();
+
+        var result = new List<TrackedObligation>();
+        foreach (TrackedObligation ob in _openObligations.Values)
+        {
+            if (_stationOwners.TryGetValue(ob.IssuingPlace, out ActorKey owner) && owner == ownerActor)
+                result.Add(ob);
+        }
+        return result;
     }
 
     internal Faction GetActorFaction(ActorKey actor)
@@ -302,7 +356,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         IReadOnlyDictionary<CultRecordKey, BuildBill> fallbackBuildBills = null,
         IEnumerable<int> initialWarmZoneIndices = null,
         WarmZonePolicy warmZonePolicy = null,
-        bool keepAutonomousHaulers = false)
+        bool keepAutonomousHaulers = false,
+        bool seedRegionLegs = false,
+        bool allowInstantHaulOrders = true)
     {
         if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
         if (string.IsNullOrWhiteSpace(composedCatalogPath)) throw new ArgumentException("ComposedCatalogPath cannot be null or whitespace.", nameof(composedCatalogPath));
@@ -312,7 +368,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             throw new ArgumentException("Cannot specify both activeZoneIndex and trackEntranceAsActiveZone.", nameof(activeZoneIndex));
         }
+        if (seedRegionLegs && !keepAutonomousHaulers)
+        {
+            throw new ArgumentException("seedRegionLegs requires keepAutonomousHaulers=true.", nameof(seedRegionLegs));
+        }
 
+        _allowInstantHaulOrders = allowInstantHaulOrders;
         _fallbackBuildBills = fallbackBuildBills;
 
         _matchRules = matchRules ?? NjordrMatchRules.DefaultStrategic;
@@ -425,6 +486,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
             RunStart.Materialize(_items, zoneSettings, planetSettings, _galaxy);
             Tooling.Deal(_items, _galaxy);
+            if (seedRegionLegs)
+            {
+                RegionLegs.Seed(_items, _galaxy);
+            }
 
             // Remove any Ship carrying an autonomous Haul order in off-screen zones unless keepAutonomousHaulers is set.
             if (!keepAutonomousHaulers)
@@ -857,6 +922,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         EmitPhase3Records(now, tickSettledVolume, factsOut);
 
         factsOut.Sort((a, b) => a.Id.CompareTo(b.Id));
+        _lastTickFacts = factsOut.ToArray();
         return new WorldTickResult(factsOut, ComputeWorldEconomyDigest());
     }
 
@@ -1592,6 +1658,17 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         HaulOrder haul,
         List<StrategicRecord> factsOut)
     {
+        if (!_allowInstantHaulOrders)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Origin,
+                StationCommandRefusal.UnsupportedTarget,
+                "Instant HaulOrder disabled in physical-ship Profits Rising mode."));
+            return;
+        }
+
         if (!haul.Commodity.HasValue || haul.Quantity <= 0L)
         {
             return;

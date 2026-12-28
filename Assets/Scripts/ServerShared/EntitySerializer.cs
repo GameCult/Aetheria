@@ -9,7 +9,29 @@ using CultMath;
 
 public static class EntitySerializer
 {
-    private static readonly MessagePackSerializerOptions Wire = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
+    private sealed class CultRecordKeyFormatter : MessagePack.Formatters.IMessagePackFormatter<CultRecordKey>
+    {
+        public void Serialize(ref MessagePackWriter writer, CultRecordKey value, MessagePackSerializerOptions options) =>
+            writer.Write(value.Value ?? "");
+
+        public CultRecordKey Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+        {
+            if (reader.TryReadNil()) return default;
+            var key = reader.ReadString();
+            return string.IsNullOrEmpty(key) ? default : new CultRecordKey(key);
+        }
+    }
+
+    private static readonly MessagePackSerializerOptions Wire = CreateWireOptions();
+
+    private static MessagePackSerializerOptions CreateWireOptions()
+    {
+        var baseOptions = CultDocumentMessagePackSerialization.OptionsFor(typeof(HullData).Assembly);
+        var resolver = MessagePack.Resolvers.CompositeResolver.Create(
+            new MessagePack.Formatters.IMessagePackFormatter[] { new CultRecordKeyFormatter() },
+            new[] { baseOptions.Resolver });
+        return baseOptions.WithResolver(resolver);
+    }
 
     // A value as the bytes a save would hold, read back: nothing of the copy is the original's. Pack alone shares the live
     // stack objects (a live stack's Quantity is seen through a pack), so a sighting or a save takes this copy instead.

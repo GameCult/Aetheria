@@ -113,9 +113,10 @@ public static class HaulRun
         var order = OrderOf(ship.ItemManager, ship.Haul.Key);
         if (order == null || !(station is OrbitalEntity depot) || !Callable(ship, depot, order, out var taken)) return false;
 
-        // Capture ClaimedHull, Faction, and zone time before TryDock because TryDock calls Deactivate (clearing _itemClaims).
+        // Capture ClaimedHull, Faction, piloted authority, and zone time before TryDock because TryDock calls Deactivate (clearing _itemClaims).
         var shipHullRef = SupplyChainIntel.HullRefOf(ship);
         var shipFactionRef = SupplyChainIntel.RefOfOrDefault(ship.ItemManager.ItemData, ship.Faction);
+        var undockPiloted = offScreen || (ship.Zone != null && ship.Zone.HasMinionAgent(ship) && !ship.Zone.HasSideDriver(ship) && !ship.IsPlayerShip);
         var now = depot.Zone?.ExactTime ?? ship.Zone?.ExactTime ?? 0;
         if (depot.TryDock(ship) == null) return false;
 
@@ -189,7 +190,7 @@ public static class HaulRun
                 depot.Zone?.PostShipment(depot, entry);
         }
 
-        depot.TryUndock(ship, piloted: true);
+        depot.TryUndock(ship, piloted: undockPiloted);
         return true;
     }
 
