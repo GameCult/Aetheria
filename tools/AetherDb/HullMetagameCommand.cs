@@ -548,41 +548,37 @@ public static class HullMetagameCommand
                 }
                 if (area2 < 0f) poly = poly.Reverse().ToArray();
 
-                // Compute centroid for fan triangulation of top (+Z) and bottom (-Z) caps.
-                float cx = 0f, cy = 0f;
-                for (int i = 0; i < n; i++) { cx += poly[i].x; cy += poly[i].y; }
-                cx /= n; cy /= n;
+                // Triangulate the simple CCW polygon with 2D ear-clipping so non-star-shaped
+                // silhouettes (e.g. Halcyon Cutwater's twin-pronged bow) produce zero inverted
+                // or self-overlapping cap triangles.
+                var capTris = TriangulateSimpleCcwPolygon(poly);
 
                 // Top cap (+Z)
-                ushort topCenter = (ushort)(positions.Count / 3);
-                positions.AddRange(Gltf(cx, cy, hz));
-                normals.AddRange(Gltf(0f, 0f, 1f));
+                ushort topStart = (ushort)(positions.Count / 3);
                 for (int i = 0; i < n; i++)
                 {
                     positions.AddRange(Gltf(poly[i].x, poly[i].y, hz));
                     normals.AddRange(Gltf(0f, 0f, 1f));
                 }
-                for (int i = 0; i < n; i++)
+                foreach (var (a, b, c) in capTris)
                 {
-                    indices.Add(topCenter);
-                    indices.Add((ushort)(topCenter + 1 + i));
-                    indices.Add((ushort)(topCenter + 1 + (i + 1) % n));
+                    indices.Add((ushort)(topStart + a));
+                    indices.Add((ushort)(topStart + b));
+                    indices.Add((ushort)(topStart + c));
                 }
 
                 // Bottom cap (-Z)
-                ushort botCenter = (ushort)(positions.Count / 3);
-                positions.AddRange(Gltf(cx, cy, -hz));
-                normals.AddRange(Gltf(0f, 0f, -1f));
+                ushort botStart = (ushort)(positions.Count / 3);
                 for (int i = 0; i < n; i++)
                 {
                     positions.AddRange(Gltf(poly[i].x, poly[i].y, -hz));
                     normals.AddRange(Gltf(0f, 0f, -1f));
                 }
-                for (int i = 0; i < n; i++)
+                foreach (var (a, b, c) in capTris)
                 {
-                    indices.Add(botCenter);
-                    indices.Add((ushort)(botCenter + 1 + (i + 1) % n));
-                    indices.Add((ushort)(botCenter + 1 + i));
+                    indices.Add((ushort)(botStart + a));
+                    indices.Add((ushort)(botStart + c));
+                    indices.Add((ushort)(botStart + b));
                 }
 
                 // Side quads
@@ -670,6 +666,71 @@ public static class HullMetagameCommand
 
     private static float[] Gltf(float x, float y, float z) => new[] { x, z, -y };
 
+    private static List<(int A, int B, int C)> TriangulateSimpleCcwPolygon(float2[] poly)
+    {
+        static float Cross2D(float2 u, float2 v) => u.x * v.y - u.y * v.x;
+
+        static bool PointInOrOnTriangleCcw(float2 p, float2 a, float2 b, float2 c)
+        {
+            const float eps = -1e-6f;
+            return Cross2D(b - a, p - a) >= eps
+                && Cross2D(c - b, p - b) >= eps
+                && Cross2D(a - c, p - c) >= eps;
+        }
+
+        int n = poly.Length;
+        var remaining = new List<int>(n);
+        for (int i = 0; i < n; i++) remaining.Add(i);
+
+        var tris = new List<(int A, int B, int C)>(Math.Max(0, n - 2));
+        while (remaining.Count > 3)
+        {
+            bool clipped = false;
+            int m = remaining.Count;
+            for (int i = 0; i < m; i++)
+            {
+                int prev = remaining[(i - 1 + m) % m];
+                int curr = remaining[i];
+                int next = remaining[(i + 1) % m];
+                var a = poly[prev];
+                var b = poly[curr];
+                var c = poly[next];
+
+                if (Cross2D(b - a, c - a) <= 1e-6f) continue;
+
+                bool containsOther = false;
+                for (int j = 0; j < m; j++)
+                {
+                    int idx = remaining[j];
+                    if (idx == prev || idx == curr || idx == next) continue;
+                    if (PointInOrOnTriangleCcw(poly[idx], a, b, c))
+                    {
+                        containsOther = true;
+                        break;
+                    }
+                }
+                if (containsOther) continue;
+
+                tris.Add((prev, curr, next));
+                remaining.RemoveAt(i);
+                clipped = true;
+                break;
+            }
+
+            if (!clipped)
+                throw new InvalidOperationException("Polygon ear-clipping failed: silhouette is not a simple CCW polygon.");
+        }
+
+        if (remaining.Count == 3)
+        {
+            int a = remaining[0], b = remaining[1], c = remaining[2];
+            if (Cross2D(poly[b] - poly[a], poly[c] - poly[a]) <= 1e-6f)
+                throw new InvalidOperationException("Polygon ear-clipping ended with a degenerate or inverted final triangle.");
+            tris.Add((a, b, c));
+        }
+        return tris;
+    }
+
     private static byte[] GlbContainer(string json, byte[] bin)
     {
         static byte[] Pad(byte[] bytes, byte fill)
@@ -716,7 +777,7 @@ public static class HullMetagameCommand
             LoadoutName: "Naga-Vayu Interceptor",
             Width: 6, Height: 9,
             Mass: 2200f, Durability: 140f, Armor: 14f, Drag: 0.08f, TopSpeed: 210f,
-            CrossSectionMin: 9f, CrossSectionMax: 18f, PlatingCount: 120, Price: 32000,
+            CrossSectionMin: 130f, CrossSectionMax: 400f, PlatingCount: 120, Price: 32000,
             ShieldScale: new float3(3.6f, 5.2f, 2.0f),
             TractorPos: new float3(0f, -4.6f, 0f),
             SilhouettePoly: new[]
@@ -746,8 +807,8 @@ public static class HullMetagameCommand
             },
             LoadoutSlots: new[]
             {
-                new LoadoutSlotSpec(0, 0, ItemRotation.Reversed, "Racing Drive", "Prokope"),
-                new LoadoutSlotSpec(4, 0, ItemRotation.Reversed, "Racing Drive", "Prokope"),
+                new LoadoutSlotSpec(0, 0, ItemRotation.Reversed, "Medium Drive", "Stagecoach"),
+                new LoadoutSlotSpec(4, 0, ItemRotation.Reversed, "Medium Drive", "Stagecoach"),
                 new LoadoutSlotSpec(0, 1, ItemRotation.CounterClockwise, "Small Drive", "Short Hop"),
                 new LoadoutSlotSpec(5, 1, ItemRotation.Clockwise, "Small Drive", "Short Hop"),
                 new LoadoutSlotSpec(0, 7, ItemRotation.CounterClockwise, "Small Drive", "Short Hop"),
@@ -761,6 +822,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(2, 7, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Flicker"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Precision Sensor Pod", "Windvane"),
+                new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
             },
             WeaponGroups: new[] { new[] { 9, 10 } }
         ),
@@ -775,7 +837,7 @@ public static class HullMetagameCommand
             LoadoutName: "Halcyon Recon Picket",
             Width: 6, Height: 9,
             Mass: 2800f, Durability: 185f, Armor: 16f, Drag: 0.09f, TopSpeed: 185f,
-            CrossSectionMin: 5f, CrossSectionMax: 12f, PlatingCount: 140, Price: 44000,
+            CrossSectionMin: 85f, CrossSectionMax: 260f, PlatingCount: 140, Price: 44000,
             ShieldScale: new float3(3.8f, 5.4f, 2.0f),
             TractorPos: new float3(0f, -4.5f, 0f),
             SilhouettePoly: new[]
@@ -821,6 +883,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(2, 7, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Flicker"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Silent Listening Sensor", "Gossamer Ear"),
+                new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
             },
             WeaponGroups: new[] { new[] { 9, 10 } }
         ),
@@ -835,7 +898,7 @@ public static class HullMetagameCommand
             LoadoutName: "Conch Fast Courier",
             Width: 6, Height: 9,
             Mass: 3400f, Durability: 220f, Armor: 18f, Drag: 0.085f, TopSpeed: 195f,
-            CrossSectionMin: 14f, CrossSectionMax: 26f, PlatingCount: 160, Price: 38000,
+            CrossSectionMin: 105f, CrossSectionMax: 310f, PlatingCount: 160, Price: 38000,
             ShieldScale: new float3(3.8f, 5.5f, 2.2f),
             TractorPos: new float3(0f, -4.5f, 0f),
             SilhouettePoly: new[]
@@ -895,7 +958,7 @@ public static class HullMetagameCommand
             LoadoutName: "Barnacle Ambush Cutter",
             Width: 7, Height: 9,
             Mass: 3800f, Durability: 260f, Armor: 24f, Drag: 0.11f, TopSpeed: 168f,
-            CrossSectionMin: 11f, CrossSectionMax: 22f, PlatingCount: 175, Price: 41000,
+            CrossSectionMin: 145f, CrossSectionMax: 440f, PlatingCount: 175, Price: 41000,
             ShieldScale: new float3(4.2f, 5.4f, 2.3f),
             TractorPos: new float3(0.4f, -4.4f, 0f),
             SilhouettePoly: new[]
@@ -926,8 +989,8 @@ public static class HullMetagameCommand
             },
             LoadoutSlots: new[]
             {
-                new LoadoutSlotSpec(0, 0, ItemRotation.Reversed, "Racing Drive", "Prokope"),
-                new LoadoutSlotSpec(5, 0, ItemRotation.Reversed, "Racing Drive", "Prokope"),
+                new LoadoutSlotSpec(0, 0, ItemRotation.Reversed, "Medium Drive", "Stagecoach"),
+                new LoadoutSlotSpec(5, 0, ItemRotation.Reversed, "Medium Drive", "Stagecoach"),
                 new LoadoutSlotSpec(0, 1, ItemRotation.CounterClockwise, "Small Drive", "Short Hop"),
                 new LoadoutSlotSpec(6, 1, ItemRotation.Clockwise, "Small Drive", "Short Hop"),
                 new LoadoutSlotSpec(0, 7, ItemRotation.CounterClockwise, "Small Drive", "Short Hop"),
@@ -942,6 +1005,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(2, 7, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
                 new LoadoutSlotSpec(1, 1, ItemRotation.None, "Skirmish Shield Projector", "Quickwall"),
                 new LoadoutSlotSpec(4, 1, ItemRotation.None, "Silent Listening Sensor", "Nightjar"),
+                new LoadoutSlotSpec(2, 3, ItemRotation.None, "Cargo Bay", "Pithos"),
             },
             WeaponGroups: new[] { new[] { 9, 10 }, new[] { 11 } }
         ),
@@ -956,7 +1020,7 @@ public static class HullMetagameCommand
             LoadoutName: "Bullhead Missile Tender",
             Width: 8, Height: 10,
             Mass: 7800f, Durability: 390f, Armor: 30f, Drag: 0.13f, TopSpeed: 122f,
-            CrossSectionMin: 28f, CrossSectionMax: 48f, PlatingCount: 280, Price: 76000,
+            CrossSectionMin: 560f, CrossSectionMax: 2200f, PlatingCount: 280, Price: 76000,
             ShieldScale: new float3(5.4f, 6.4f, 2.8f),
             TractorPos: new float3(0f, -5.0f, 0f),
             SilhouettePoly: new[]
@@ -1009,6 +1073,8 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(3, 1, ItemRotation.None, "Compact Reactor", "Hestia"),
                 new LoadoutSlotSpec(5, 1, ItemRotation.None, "Long-Range Search Array", "Overwatch"),
                 new LoadoutSlotSpec(3, 8, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
+                new LoadoutSlotSpec(3, 3, ItemRotation.None, "Cargo Bay", "SafeStuff"),
+                new LoadoutSlotSpec(3, 5, ItemRotation.None, "Cargo Bay", "Pithos"),
             },
             WeaponGroups: new[] { new[] { 10, 11, 12, 13 }, new[] { 14 } }
         ),
@@ -1023,7 +1089,7 @@ public static class HullMetagameCommand
             LoadoutName: "Aegis Fleet Escort",
             Width: 8, Height: 10,
             Mass: 8400f, Durability: 460f, Armor: 38f, Drag: 0.135f, TopSpeed: 118f,
-            CrossSectionMin: 30f, CrossSectionMax: 52f, PlatingCount: 310, Price: 92000,
+            CrossSectionMin: 340f, CrossSectionMax: 1350f, PlatingCount: 310, Price: 92000,
             ShieldScale: new float3(5.8f, 6.4f, 3.0f),
             TractorPos: new float3(0f, -4.8f, 0f),
             SilhouettePoly: new[]
@@ -1078,6 +1144,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(3, 1, ItemRotation.None, "Compact Reactor", "Hestia"),
                 new LoadoutSlotSpec(5, 1, ItemRotation.None, "Long-Range Search Array", "Highwatch"),
                 new LoadoutSlotSpec(3, 8, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
+                new LoadoutSlotSpec(3, 4, ItemRotation.None, "Cargo Bay", "SafeStuff"),
             },
             WeaponGroups: new[] { new[] { 10, 11 }, new[] { 12, 13, 14, 15 } }
         ),
@@ -1092,7 +1159,7 @@ public static class HullMetagameCommand
             LoadoutName: "Scarab Broadside Corvette",
             Width: 8, Height: 11,
             Mass: 9800f, Durability: 560f, Armor: 48f, Drag: 0.145f, TopSpeed: 108f,
-            CrossSectionMin: 34f, CrossSectionMax: 58f, PlatingCount: 360, Price: 108000,
+            CrossSectionMin: 420f, CrossSectionMax: 1650f, PlatingCount: 360, Price: 108000,
             ShieldScale: new float3(5.6f, 7.0f, 3.2f),
             TractorPos: new float3(0f, -5.6f, 0f),
             SilhouettePoly: new[]
@@ -1144,6 +1211,7 @@ public static class HullMetagameCommand
                 new LoadoutSlotSpec(5, 2, ItemRotation.None, "Bastion Shield Projector", "Anvil Ward"),
                 new LoadoutSlotSpec(1, 9, ItemRotation.None, "Long-Range Search Array", "Overwatch"),
                 new LoadoutSlotSpec(3, 9, ItemRotation.None, "Cockpit 2x2", "Wheelhouse"),
+                new LoadoutSlotSpec(3, 4, ItemRotation.None, "Cargo Bay", "SafeStuff"),
             },
             WeaponGroups: new[] { new[] { 10, 11, 12 }, new[] { 13 } }
         ),
@@ -1158,7 +1226,7 @@ public static class HullMetagameCommand
             LoadoutName: "Nautilus Heavy Dredger",
             Width: 8, Height: 12,
             Mass: 12500f, Durability: 640f, Armor: 42f, Drag: 0.16f, TopSpeed: 94f,
-            CrossSectionMin: 44f, CrossSectionMax: 72f, PlatingCount: 400, Price: 88000,
+            CrossSectionMin: 680f, CrossSectionMax: 2800f, PlatingCount: 400, Price: 88000,
             ShieldScale: new float3(6.0f, 7.8f, 3.4f),
             TractorPos: new float3(0f, -6.2f, 0f),
             SilhouettePoly: new[]
