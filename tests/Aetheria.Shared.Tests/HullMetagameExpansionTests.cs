@@ -183,6 +183,13 @@ public sealed class HullMetagameExpansionTests
             var ship = (Ship)entity;
             Assert.NotEmpty(ship.CargoBays);
 
+            // Every authored default loadout must equip a TargetingSystemData module so FireControl
+            // does not collapse to unaided floors (Acc=0.05, Res=1.0, Prec=0.30).
+            var targeting = ship.GetBehavior<TargetingSystem>();
+            Assert.NotNull(targeting);
+            Assert.Contains(loadout.Slots, s =>
+                cache.Get<EquippableItemData>(s.Design.Key)?.Behaviors.OfType<TargetingSystemData>().Any() == true);
+
             foreach (var weapon in ship.Weapons)
             {
                 if (weapon.WeaponData.AmmoType.IsSet())
@@ -194,6 +201,14 @@ public sealed class HullMetagameExpansionTests
 
             zone.Admit(ship, piloted: false);
             zone.Update(0f); // warm-up equipment stats
+            Assert.True(targeting.Item.Active.Value,
+                $"{loadoutName} TargetingSystem '{targeting.Item.Data.Name}' is not active after warm-up (Online={targeting.Item.Online.Value}, PowerSupply={targeting.Item.PowerSupply:0.###}).");
+            Assert.True(FireControl.Accuracy(ship) > settings.UnaidedAccuracy,
+                $"{loadoutName} FireControl.Accuracy={FireControl.Accuracy(ship):0.###} did not exceed UnaidedAccuracy={settings.UnaidedAccuracy:0.###} (PowerSupply={targeting.Item.PowerSupply:0.###}).");
+            Assert.True(FireControl.Resolution(ship) > 1f,
+                $"{loadoutName} FireControl.Resolution={FireControl.Resolution(ship):0.###} did not exceed unaided 1.0.");
+            Assert.True(FireControl.Precision(ship) > settings.UnaidedPrecision,
+                $"{loadoutName} FireControl.Precision={FireControl.Precision(ship):0.###} did not exceed UnaidedPrecision={settings.UnaidedPrecision:0.###}.");
             var startPos = ship.Position;
             var startDir = ship.Direction;
 
@@ -208,6 +223,11 @@ public sealed class HullMetagameExpansionTests
 
             float moved = length(ship.Position.xz - startPos.xz);
             Assert.True(moved > 0.25f, $"{loadoutName} failed to accelerate under real-power forward thrust (moved={moved:0.###}).");
+            Assert.True(targeting.Item.Active.Value && targeting.Item.PowerSupply >= 0.99f,
+                $"{loadoutName} TargetingSystem '{targeting.Item.Data.Name}' browned out under forward thrust (Active={targeting.Item.Active.Value}, PowerSupply={targeting.Item.PowerSupply:0.###}).");
+            float minWeaponPower = ship.Weapons.Min(w => w.Item.PowerSupply);
+            Assert.True(minWeaponPower >= 0.99f,
+                $"{loadoutName} weapons browned out under forward thrust (minWeaponPower={minWeaponPower:0.###}).");
 
             ship.MovementDirection = float2.zero;
             ship.Turn = 1f;
@@ -379,7 +399,8 @@ public sealed class HullMetagameExpansionTests
                 $"{hullName} CrossSection ({cs.Max}..{cs.Min}) is underscaled below Aetheria's calibrated hull range.");
         }
 
-        // Verify all 6 combat loadouts detect at default 220m separation and engage with non-zero hits/damage in DuelistLeague.
+        // Verify all 6 combat loadouts detect and engage with non-zero AetheriaMinionBrain fire/hits
+        // at DuelistLeague's default 220m separation (no BaseSeparation override).
         var combatLoadouts = new[]
         {
             "Naga-Vayu Interceptor",
@@ -393,29 +414,29 @@ public sealed class HullMetagameExpansionTests
         using var assets = AetheriaArenaAssets.Load(root);
         foreach (var loadoutName in combatLoadouts)
         {
-            var league = new DuelistLeague(new DuelistOptions { MaxSimSeconds = 25.0, BaseSeparation = 160f, LoadoutName = loadoutName });
+            var league = new DuelistLeague(new DuelistOptions { MaxSimSeconds = 30.0, LoadoutName = loadoutName });
             var cfg = league.CreateVerseConfig("test-rev", assets.CatalogRev, HostDeterminismClass.Current());
-            double totalShotsHit = 0;
-            double totalRawDamage = 0;
+            double minionShotsHit = 0;
+            double minionRawDamage = 0;
 
             foreach (int seed in new[] { 1, 2, 3 })
             {
                 using var host = new AetheriaTacticalHost(assets, league, cfg);
                 var fixture = new MatchFixture(0, league.LeagueId, seed: seed, variantTag: "loadout:" + loadoutName,
-                    league.Roster.Sides.ToArray(), new[] { "utility", "goap" });
+                    league.Roster.Sides.ToArray(), new[] { "minion-0", "minion-1" });
                 var res = ValhallaMatchRunner.Run(
                     host,
                     fixture,
-                    new IEinherjarBrain[] { new UtilityEinherjarBrain(), new GoapEinherjarBrain() },
+                    new IEinherjarBrain[] { AetheriaMinionBrain.Instance, AetheriaMinionBrain.Instance },
                     captureReplay: false);
 
-                totalShotsHit += res.SideResults[0].Metrics["shots_hit"] + res.SideResults[1].Metrics["shots_hit"];
-                totalRawDamage += res.SideResults[0].Metrics["raw_damage_dealt"] + res.SideResults[1].Metrics["raw_damage_dealt"];
-                if (totalShotsHit > 0 && totalRawDamage > 0) break;
+                minionShotsHit += res.SideResults[0].Metrics["shots_hit"] + res.SideResults[1].Metrics["shots_hit"];
+                minionRawDamage += res.SideResults[0].Metrics["raw_damage_dealt"] + res.SideResults[1].Metrics["raw_damage_dealt"];
+                if (minionShotsHit > 0 && minionRawDamage > 0) break;
             }
 
-            Assert.True(totalShotsHit > 0 && totalRawDamage > 0,
-                $"{loadoutName} failed to detect/engage across DuelistLeague seeds 1..3 (shots_hit={totalShotsHit}, raw_damage={totalRawDamage}).");
+            Assert.True(minionShotsHit > 0 && minionRawDamage > 0,
+                $"{loadoutName} failed to fire/hit with AetheriaMinionBrain at default 220m separation across seeds 1..3 (shots_hit={minionShotsHit}, raw_damage={minionRawDamage}).");
         }
     }
 
