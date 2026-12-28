@@ -1478,6 +1478,460 @@ public sealed class AetheriaEinheriTests : IDisposable
     }
 
     [Fact]
+    public void Adapter_PlanarObservationAndRideHeightAimInGravityWell()
+    {
+        var enemyFaction = new Faction { Name = "Raiders" };
+        var (cache, items, zone) = CreateZone();
+        var self = SpawnShip(cache, items, zone, equipGun: true, equipSensor: true);
+        var enemy = SpawnShip(cache, items, zone, faction: enemyFaction, equipGun: false);
+        var station = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), default, new EntitySettings())
+        {
+            Name = "GravityDepot",
+            Position = new float3(0f, -500f, 120f)
+        };
+        zone.Admit(station, piloted: false);
+
+        // Simulate deep negative gravity-well RideHeight (~-537m) on ships and station.
+        self.Position = new float3(0f, -537f, 0f);
+        enemy.Position = new float3(100f, -537f, 0f);
+        self.VisibleEntities.Add(enemy);
+        self.VisibleEnemies.Add(enemy);
+        self.VisibleEntities.Add(station);
+
+        var oreKey = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Iron Ore"));
+        zone.Release(new SimpleCommodity { Data = oreKey, Quantity = 1 }, new float2(20f, 0f), float2.zero);
+
+        using var adapter = new AetheriaEinheriAdapter(self);
+        var obs = adapter.Observe();
+
+        Assert.False(obs.Self.Is3D);
+        Assert.Equal(self.LayerHeight, obs.Self.Position.Y, precision: 4);
+        Assert.NotEmpty(obs.Contacts.ToArray());
+
+        foreach (var contact in obs.Contacts.ToArray())
+        {
+            Assert.Equal(self.LayerHeight, contact.Position.Y, precision: 4);
+            Assert.Equal(self.LayerHeight, contact.AimPosition.Y, precision: 4);
+        }
+
+        var hostileContact = obs.Contacts.ToArray().Single(c => c.Kind == EinheriContactKind.HostileCombatant);
+        var dist3d = Vector3.Distance(obs.Self.Position, hostileContact.Position);
+        Assert.InRange(dist3d, 99.9f, 100.1f);
+
+        // ExecuteCombat must aim along enemy.Position - self.Position (non-skyward Y ~= 0), not +537m skyward.
+        var fb = adapter.Execute(TacticalIntent.EngageTarget(
+            hostileContact.HandleId,
+            hostileContact.AimPosition,
+            obs.Self.Position,
+            firePolicy: EinheriFirePolicy.FireAtWill));
+        Assert.Equal(EinheriIntentStatus.InProgress, fb.Status);
+        Assert.NotNull(self.Command.Aim);
+        var aim = self.Command.Aim.Value;
+        Assert.InRange(math.length(aim), 0.999f, 1.001f);
+        Assert.InRange(math.abs(aim.y), 0f, 0.01f);
+        Assert.True(aim.x > 0.99f, $"Expected horizontal aim toward +X, got {aim}");
+
+        // Living-zone path must also project visible contacts onto self.LayerHeight.
+        using var lzAdapter = new AetheriaEinheriAdapter(self, livingZone: true);
+        var lzObs = lzAdapter.Observe();
+        foreach (var contact in lzObs.Contacts.ToArray())
+            Assert.Equal(self.LayerHeight, contact.Position.Y, precision: 4);
+    }
+
+    [Fact]
+    public void Adapter_RejectedIntentsClearWeaponsMovementTurnAndTractor()
+    {
+        var enemyFaction = new Faction { Name = "Raiders" };
+        var (cache, items, zone) = CreateZone();
+        var self = SpawnShip(cache, items, zone, equipGun: true, equipCargo: true, equipSensor: true);
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+        self.Direction = new float2(1f, 0f);
+
+        var enemy = SpawnShip(cache, items, zone, faction: enemyFaction, equipGun: false);
+        enemy.Position = new float3(80f, enemy.LayerHeight, 0f);
+        zone.Update(SimClock.GameStep);
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+        self.Direction = new float2(1f, 0f);
+        enemy.Position = new float3(80f, enemy.LayerHeight, 0f);
+        if (!self.VisibleEntities.Contains(enemy)) self.VisibleEntities.Add(enemy);
+        if (!self.VisibleEnemies.Contains(enemy)) self.VisibleEnemies.Add(enemy);
+
+        using var adapter = new AetheriaEinheriAdapter(self);
+        var obs = adapter.Observe();
+        var hostile = obs.Contacts.ToArray().Single(c => c.Kind == EinheriContactKind.HostileCombatant);
+
+        static bool HasAnyPulledWeapon(Ship s)
+        {
+            foreach (var w in s.Weapons)
+            {
+                bool pulled = false;
+                for (int i = 0; i < s.Command.Triggers.Count; i++)
+                {
+                    if (ReferenceEquals(s.Command.Triggers[i].Behavior, w))
+                        pulled = s.Command.Triggers[i].Pull;
+                }
+                if (pulled) return true;
+            }
+            return false;
+        }
+
+        void PrimeActiveActuators()
+        {
+            self.Command.Triggers.Clear();
+            var fb = adapter.Execute(TacticalIntent.EngageTarget(
+                hostile.HandleId,
+                hostile.AimPosition,
+                new Vector3(200f, self.LayerHeight, 50f),
+                firePolicy: EinheriFirePolicy.FireAtWill));
+            Assert.Equal(EinheriIntentStatus.InProgress, fb.Status);
+            self.Command.Tractor = 1f;
+            Assert.True(self.Command.Movement.HasValue && math.lengthsq(self.Command.Movement.Value) > 0.01f);
+            Assert.True(HasAnyPulledWeapon(self));
+        }
+
+        void AssertActuatorsStopped()
+        {
+            Assert.Equal(float2.zero, self.Command.Movement);
+            Assert.True(self.Command.Turn.HasValue && self.Command.Turn.Value.Resolve(self) == 0f);
+            Assert.Equal(0f, self.Command.Tractor);
+            Assert.False(HasAnyPulledWeapon(self));
+        }
+
+        // 1. InvalidHandle on EngageTarget
+        PrimeActiveActuators();
+        var inv = adapter.Execute(TacticalIntent.EngageTarget(999999UL, Vector3.Zero, Vector3.Zero));
+        Assert.Equal(EinheriIntentStatus.InvalidHandle, inv.Status);
+        AssertActuatorsStopped();
+
+        // 2. Blocked on MoveTo (NaN unreachable)
+        PrimeActiveActuators();
+        var blocked = adapter.Execute(TacticalIntent.MoveTo(new Vector3(float.NaN, 0f, 0f)));
+        Assert.Equal(EinheriIntentStatus.Blocked, blocked.Status);
+        AssertActuatorsStopped();
+
+        // 3. Unsupported intent kind
+        PrimeActiveActuators();
+        var unsupported = adapter.Execute(new TacticalIntent((TacticalIntentKind)250));
+        Assert.Equal(EinheriIntentStatus.Unsupported, unsupported.Status);
+        AssertActuatorsStopped();
+
+        // 4. InvalidHandle on LootNearest and InteractObjective
+        PrimeActiveActuators();
+        Assert.Equal(EinheriIntentStatus.InvalidHandle, adapter.Execute(TacticalIntent.LootNearest(preferredHandle: 999999UL)).Status);
+        AssertActuatorsStopped();
+
+        PrimeActiveActuators();
+        Assert.Equal(EinheriIntentStatus.InvalidHandle, adapter.Execute(TacticalIntent.InteractObjective(999999UL, Vector3.Zero)).Status);
+        AssertActuatorsStopped();
+    }
+
+    [Fact]
+    public void Adapter_HealthRatioTracksHullDurabilityNotJustArmor()
+    {
+        var (cache, items, zone) = CreateZone();
+        var self = SpawnShip(cache, items, zone, equipGun: false, equipSensor: false);
+        using var adapter = new AetheriaEinheriAdapter(self);
+
+        // Full hull (100/100) and unshielded => HealthRatio == 1, ShieldOrArmorRatio == 0.
+        var full = adapter.Observe();
+        Assert.Equal(1f, full.Self.HealthRatio, precision: 4);
+        Assert.Equal(0f, full.Self.ShieldOrArmorRatio, precision: 4);
+
+        // Reduce Hull.Durability to 40/100 while leaving armor untouched (>99%).
+        self.Hull.Durability = 40f;
+        var damaged = adapter.Observe();
+        Assert.Equal(0.4f, damaged.Self.HealthRatio, precision: 4);
+        Assert.Equal(0f, damaged.Self.ShieldOrArmorRatio, precision: 4);
+
+        // Hull destruction => HealthRatio == 0.
+        self.Hull.Durability = 0f;
+        Assert.True(self.Hull.IsDestroyed);
+        var destroyed = adapter.Observe();
+        Assert.Equal(0f, destroyed.Self.HealthRatio, precision: 4);
+        Assert.Equal(0f, destroyed.Self.ShieldOrArmorRatio, precision: 4);
+    }
+
+    [Fact]
+    public void Adapter_HonorsFirePolicyAcrossCombatAndManeuverIntents()
+    {
+        var enemyFaction = new Faction { Name = "Raiders" };
+        var (cache, items, zone) = CreateZone(
+            configureSettings: s => { s.UnaidedAccuracy = 1f; s.UnaidedPrecision = 1f; },
+            seedCatalog: c =>
+        {
+            c.Upsert(new GearData
+            {
+                Name = "TestTractor",
+                Hardpoint = HardpointType.Tool,
+                Shape = new Shape(),
+                Durability = 1,
+                MinimumTemperature = -100,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 280,
+                PlateauWidth = 500,
+                Behaviors =
+                {
+                    new PickupData
+                    {
+                        Range = new PerformanceStat { Min = 100f, Max = 100f },
+                        BeamRadius = new PerformanceStat { Min = 20f, Max = 20f },
+                        GrabPower = new PerformanceStat { Min = 0.5f, Max = 0.5f },
+                        ExtendTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        EnvelopTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        PullTime = new PerformanceStat { Min = 0.02f, Max = 0.02f },
+                        SpinRate = new PerformanceStat { Min = 30f, Max = 30f }
+                    }
+                }
+            });
+        });
+        var self = new Ship(items, zone, MakeEquippable(items, cache, "TestSkiff"), new EntitySettings()) { Name = "FirePolicyShip" };
+        Assert.True(self.TryEquip(MakeEquippable(items, cache, "TestDrive"), new int2(1, 0)));
+        Assert.True(self.TryEquip(MakeEquippable(items, cache, "TestGun"), new int2(0, 0)));
+        Assert.True(self.TryEquip(MakeEquippable(items, cache, "TestCargoBay"), new int2(1, 1)));
+        Assert.True(self.TryEquip(MakeEquippable(items, cache, "TestSensor")));
+        Assert.True(self.TryEquip(MakeEquippable(items, cache, "TestTractor")));
+        zone.Admit(self, piloted: false);
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+        self.Direction = new float2(1f, 0f);
+
+        var enemy = SpawnShip(cache, items, zone, faction: enemyFaction, equipGun: false);
+        enemy.Position = new float3(15f, enemy.LayerHeight, 0f);
+        self.SetIff(enemy, true);
+        self.VisibleEntities.Add(enemy);
+        self.VisibleEnemies.Add(enemy);
+
+        var station = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), default, new EntitySettings())
+        {
+            Name = "ObjectiveDepot",
+            Position = new float3(0f, self.LayerHeight, 300f)
+        };
+        Assert.True(station.TryEquip(MakeEquippable(items, cache, "TestDockBay")));
+        zone.Admit(station, piloted: false);
+        self.VisibleEntities.Add(station);
+
+        var oreKey = cache.RefOf<ItemData>(cache.GetByName<SimpleCommodityData>("Iron Ore"));
+        var floating = zone.Release(new SimpleCommodity { Data = oreKey, Quantity = 1 }, new float2(0f, 30f), float2.zero);
+
+        for (int t = 0; t < 20; t++)
+        {
+            self.Position = new float3(0f, self.LayerHeight, 0f);
+            self.Velocity = float2.zero;
+            self.Direction = new float2(1f, 0f);
+            enemy.Position = new float3(15f, enemy.LayerHeight, 0f);
+            enemy.Velocity = float2.zero;
+            zone.Update(SimClock.GameStep);
+        }
+
+        // Re-assert positions and visibility after sensor lock steps.
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+        self.Velocity = float2.zero;
+        self.Direction = new float2(1f, 0f);
+        enemy.Position = new float3(15f, enemy.LayerHeight, 0f);
+        enemy.Velocity = float2.zero;
+        if (!self.VisibleEntities.Contains(enemy)) self.VisibleEntities.Add(enemy);
+        if (!self.VisibleEnemies.Contains(enemy)) self.VisibleEnemies.Add(enemy);
+        if (!self.VisibleEntities.Contains(station)) self.VisibleEntities.Add(station);
+        self.EntityInfoGathered[enemy] = 1f;
+
+        using var adapter = new AetheriaEinheriAdapter(self);
+        var obs = adapter.Observe();
+        var hostile = obs.Contacts.ToArray().Single(c => c.Kind == EinheriContactKind.HostileCombatant);
+        Assert.True(adapter.TryGetHandle(station, out var stationHandle));
+        Assert.True(adapter.TryGetHandle(floating, out var lootHandle));
+
+        static bool HasAnyPulledWeapon(Ship s)
+        {
+            foreach (var w in s.Weapons)
+            {
+                bool pulled = false;
+                for (int i = 0; i < s.Command.Triggers.Count; i++)
+                {
+                    if (ReferenceEquals(s.Command.Triggers[i].Behavior, w))
+                        pulled = s.Command.Triggers[i].Pull;
+                }
+                if (pulled) return true;
+            }
+            return false;
+        }
+
+        var heatProp = typeof(Entity).GetProperty("Heatstroke");
+        Assert.NotNull(heatProp);
+
+        // 1. Non-combat intents honor Opportunistic vs HoldFire.
+        // Hold
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.Hold(firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.True(HasAnyPulledWeapon(self));
+        adapter.Execute(TacticalIntent.Hold(firePolicy: EinheriFirePolicy.HoldFire));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // MoveTo
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.MoveTo(new Vector3(100f, self.LayerHeight, 0f), firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.True(HasAnyPulledWeapon(self));
+        adapter.Execute(TacticalIntent.MoveTo(new Vector3(100f, self.LayerHeight, 0f), firePolicy: EinheriFirePolicy.HoldFire));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // RetreatAndRepair
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.RetreatAndRepair(new Vector3(-100f, self.LayerHeight, 0f), firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.True(HasAnyPulledWeapon(self));
+        adapter.Execute(TacticalIntent.RetreatAndRepair(new Vector3(-100f, self.LayerHeight, 0f), firePolicy: EinheriFirePolicy.HoldFire));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // LootNearest: preserves tractor Aim toward loot (+Z) while firing opportunistically on aligned enemy (+X).
+        self.Command.Triggers.Clear();
+        var lootFb = adapter.Execute(TacticalIntent.LootNearest(preferredHandle: lootHandle, firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.Equal(EinheriIntentStatus.InProgress, lootFb.Status);
+        Assert.True(HasAnyPulledWeapon(self));
+        Assert.NotNull(self.Command.Aim);
+        Assert.True(self.Command.Aim.Value.z > 0.9f, $"Expected LootNearest to preserve tractor aim toward +Z, got {self.Command.Aim.Value}");
+        adapter.Execute(TacticalIntent.LootNearest(preferredHandle: lootHandle, firePolicy: EinheriFirePolicy.HoldFire));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // InteractObjective (approach branch > dockingDist)
+        var stationPos = new Vector3(station.Position.x, self.LayerHeight, station.Position.z);
+        self.Command.Triggers.Clear();
+        var objFb = adapter.Execute(TacticalIntent.InteractObjective(stationHandle, stationPos, firePolicy: EinheriFirePolicy.Opportunistic, affordance: AetheriaSmartObjects.DockStation.ToHandle()));
+        Assert.Equal(EinheriIntentStatus.InProgress, objFb.Status);
+        Assert.True(HasAnyPulledWeapon(self));
+        adapter.Execute(TacticalIntent.InteractObjective(stationHandle, stationPos, firePolicy: EinheriFirePolicy.HoldFire, affordance: AetheriaSmartObjects.DockStation.ToHandle()));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // 2. ExecuteCombat distinguishes HoldFire, FireAtWill, FireWhenAligned, Burst, Opportunistic.
+        // HoldFire never pulls.
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.HoldFire));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        // FireAtWill pulls even at high heatstroke.
+        heatProp.SetValue(self, 0.95f);
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.FireAtWill));
+        Assert.True(HasAnyPulledWeapon(self));
+
+        // Opportunistic holds at heatstroke >= 0.80, pulls below 0.80.
+        heatProp.SetValue(self, 0.85f);
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        heatProp.SetValue(self, 0.2f);
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.Opportunistic));
+        Assert.True(HasAnyPulledWeapon(self));
+
+        // Burst obeys deterministic (tickNumber % 6) < 3 window and heatstroke < 0.88.
+        heatProp.SetValue(self, 0.90f);
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.Burst));
+        Assert.False(HasAnyPulledWeapon(self));
+
+        heatProp.SetValue(self, 0.2f);
+        bool sawBurstOn = false;
+        bool sawBurstOff = false;
+        for (int step = 0; step < 6; step++)
+        {
+            self.Position = new float3(0f, self.LayerHeight, 0f);
+            self.Velocity = float2.zero;
+            self.Direction = new float2(1f, 0f);
+            enemy.Position = new float3(15f, enemy.LayerHeight, 0f);
+            enemy.Velocity = float2.zero;
+            if (!self.VisibleEntities.Contains(enemy)) self.VisibleEntities.Add(enemy);
+            if (!self.VisibleEnemies.Contains(enemy)) self.VisibleEnemies.Add(enemy);
+            self.EntityInfoGathered[enemy] = 1f;
+            adapter.Observe();
+            self.Command.Triggers.Clear();
+            adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.Burst));
+            if (HasAnyPulledWeapon(self)) sawBurstOn = true;
+            else sawBurstOff = true;
+            zone.Update(SimClock.GameStep);
+        }
+        Assert.True(sawBurstOn && sawBurstOff, "Expected Burst policy to alternate on/off across 6-tick window.");
+
+        // FireWhenAligned pulls when aligned.
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+        self.Velocity = float2.zero;
+        self.Direction = new float2(1f, 0f);
+        enemy.Position = new float3(15f, enemy.LayerHeight, 0f);
+        enemy.Velocity = float2.zero;
+        if (!self.VisibleEntities.Contains(enemy)) self.VisibleEntities.Add(enemy);
+        if (!self.VisibleEnemies.Contains(enemy)) self.VisibleEnemies.Add(enemy);
+        self.EntityInfoGathered[enemy] = 1f;
+        adapter.Observe();
+        self.Command.Triggers.Clear();
+        adapter.Execute(TacticalIntent.EngageTarget(hostile.HandleId, hostile.AimPosition, obs.Self.Position, firePolicy: EinheriFirePolicy.FireWhenAligned));
+        Assert.True(HasAnyPulledWeapon(self));
+    }
+
+    [Fact]
+    public void LivingZone_DockStationEstimateMatchesExecuteWithoutBayLeak()
+    {
+        var (cache, items, zone) = CreateZone();
+        var self = SpawnShip(cache, items, zone, equipGun: false, equipSensor: true);
+        self.Position = new float3(0f, self.LayerHeight, 0f);
+
+        var bayedStation = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), default, new EntitySettings())
+        {
+            Name = "BayedStation",
+            Position = new float3(200f, self.LayerHeight, 0f)
+        };
+        Assert.True(bayedStation.TryEquip(MakeEquippable(items, cache, "TestDockBay")));
+        zone.Admit(bayedStation, piloted: false);
+
+        var baylessStation = new OrbitalEntity(items, zone, MakeEquippable(items, cache, "TestDepot"), default, new EntitySettings())
+        {
+            Name = "BaylessStation",
+            Position = new float3(-200f, self.LayerHeight, 0f)
+        };
+        zone.Admit(baylessStation, piloted: false);
+
+        self.VisibleEntities.Add(bayedStation);
+        self.VisibleEntities.Add(baylessStation);
+
+        using var adapter = new AetheriaEinheriAdapter(self, livingZone: true);
+        var obs = adapter.Observe();
+        Assert.True(adapter.TryGetHandle(bayedStation, out var bayedHandle));
+        Assert.True(adapter.TryGetHandle(baylessStation, out var baylessHandle));
+
+        var bayedContact = obs.Contacts.ToArray().Single(c => c.HandleId == bayedHandle);
+        var baylessContact = obs.Contacts.ToArray().Single(c => c.HandleId == baylessHandle);
+
+        // Both unscanned stations emit SmartObjectSnapshot.Empty (zero bay-presence leak).
+        Assert.Equal(SmartObjectSnapshot.Empty, bayedContact.SmartObject);
+        Assert.Equal(SmartObjectSnapshot.Empty, baylessContact.SmartObject);
+
+        // EstimateAffordance(InteractObjective(DockStation)) is identical and executable for both, matching Execute InProgress.
+        var dockAff = AetheriaSmartObjects.DockStation.ToHandle();
+        var bayedEst = adapter.EstimateAffordance(TacticalIntent.InteractObjective(bayedHandle, bayedContact.Position, affordance: dockAff));
+        var baylessEst = adapter.EstimateAffordance(TacticalIntent.InteractObjective(baylessHandle, baylessContact.Position, affordance: dockAff));
+
+        Assert.Equal(bayedEst, baylessEst);
+        Assert.True(bayedEst.IsExecutable);
+        Assert.Equal(EinheriFailureReason.OutOfRange, bayedEst.Reason);
+
+        var bayedExec = adapter.Execute(TacticalIntent.InteractObjective(bayedHandle, bayedContact.Position, affordance: dockAff));
+        var baylessExec = adapter.Execute(TacticalIntent.InteractObjective(baylessHandle, baylessContact.Position, affordance: dockAff));
+        Assert.Equal(EinheriIntentStatus.InProgress, bayedExec.Status);
+        Assert.Equal(EinheriIntentStatus.InProgress, baylessExec.Status);
+
+        // Non-DockStation affordances return UnsupportedCapability in both EstimateAffordance and Execute.
+        var otherAff = AetheriaSmartObjects.RestorePower.ToHandle();
+        var bayedUnsupportedEst = adapter.EstimateAffordance(TacticalIntent.InteractObjective(bayedHandle, bayedContact.Position, affordance: otherAff));
+        var baylessUnsupportedEst = adapter.EstimateAffordance(TacticalIntent.InteractObjective(baylessHandle, baylessContact.Position, affordance: otherAff));
+        Assert.False(bayedUnsupportedEst.IsExecutable);
+        Assert.Equal(EinheriFailureReason.UnsupportedCapability, bayedUnsupportedEst.Reason);
+        Assert.Equal(bayedUnsupportedEst, baylessUnsupportedEst);
+
+        var bayedUnsupportedExec = adapter.Execute(TacticalIntent.InteractObjective(bayedHandle, bayedContact.Position, affordance: otherAff));
+        var baylessUnsupportedExec = adapter.Execute(TacticalIntent.InteractObjective(baylessHandle, baylessContact.Position, affordance: otherAff));
+        Assert.Equal(EinheriIntentStatus.Unsupported, bayedUnsupportedExec.Status);
+        Assert.Equal(EinheriFailureReason.UnsupportedCapability, bayedUnsupportedExec.FailureReason);
+        Assert.Equal(EinheriIntentStatus.Unsupported, baylessUnsupportedExec.Status);
+        Assert.Equal(EinheriFailureReason.UnsupportedCapability, baylessUnsupportedExec.FailureReason);
+    }
+
+    [Fact]
     public void Zone_EnforcesRebindAndDriverMembershipSeamInvariants()
     {
         var (cache, items, zone) = CreateZone();
