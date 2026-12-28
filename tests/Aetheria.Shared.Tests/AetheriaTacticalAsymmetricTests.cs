@@ -21,7 +21,7 @@ public sealed class AetheriaTacticalAsymmetricTests : IClassFixture<ArenaAssetsF
     private const string RaidAttackerDslSource = @"
 policy ""raid_attacker_v3b"":
     rule siege_station(when=nearest_structure.exists):
-        attack_structure(nearest_structure, 65.0, fire_at_will, 0.7, 10)
+        attack_structure(nearest_structure, 65.0, fire_at_will, 0.2, 10)
     rule fight_defender(when=best_hostile.exists):
         engage_target(best_hostile, 80.0, fire_at_will, 0.9, 1.0, 20)
     rule hold_pos:
@@ -304,6 +304,91 @@ policy ""asymmetric_tourney_v3b"":
             Assert.Equal(new[] { 2, 1 }, host.GetPlacements());
             host.OnSideForfeited(1);
             Assert.Equal(new[] { 1, 1 }, host.GetPlacements());
+        }
+    }
+
+    [Fact]
+    public void Escort_1v1_NoRearEndCollision_AndPriorityConvoyContacts()
+    {
+        var options = new EscortOptions
+        {
+            DefenderShipCount = 1,
+            RaiderShipCount = 1,
+            ConvoyCount = 1,
+            RaiderInterceptDistance = 120f
+        };
+        var league = new EscortLeague(options);
+        var config = CreateConfig(league);
+        var fixture = new MatchFixture(0, "escort-bug-t5", seed: 1009, variantTag: "", league.Roster.Sides.ToArray(), new[] { "def", "raid" });
+
+        var defProbe = new EscortContactProbeBrain();
+        var raidProbe = new EscortContactProbeBrain();
+
+        using var host = new AetheriaTacticalHost(_assets, league, config);
+        host.InitializeForFixture(fixture, new IEinherjarBrain[] { defProbe, raidProbe });
+
+        var convoy = host.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.Name == "EscortConvoy");
+        var defender = host.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.ShortName == "S0");
+        var raider = host.Zone.Entities.OfType<Ship>().Single(s => s.Faction?.ShortName == "S1");
+
+        int defenderConvoyCollisions = 0;
+        using var contactSub = host.Zone.Contacted.Subscribe(c =>
+        {
+            if ((ReferenceEquals(c.A, defender) && ReferenceEquals(c.B, convoy)) ||
+                (ReferenceEquals(c.A, convoy) && ReferenceEquals(c.B, defender)))
+            {
+                defenderConvoyCollisions++;
+            }
+        });
+
+        // Hold for 1.5s: defender spawned on flank must NOT be rear-ended by convoy autopilot.
+        int holdSteps = (int)Math.Ceiling(1.5 / options.FixedDt);
+        for (int i = 0; i < holdSteps && !host.IsCompleted; i++)
+            host.Step(options.FixedDt);
+
+        Assert.Equal(0, defenderConvoyCollisions);
+
+        // Damage convoy hull so we can prove raider still gets sentinel HealthRatio == 1f (A-truthful-view).
+        convoy.Hull.Durability *= 0.5f;
+        // Move raider within sensor range of convoy to guarantee live track if not already sensed.
+        raider.Position = new float3(convoy.Position.x + 80f, raider.RideHeight(new float2(convoy.Position.x + 80f, convoy.Position.z)), convoy.Position.z);
+        raider.Direction = new float2(-1f, 0f);
+        for (int i = 0; i < 40 && !(defProbe.SawPriorityAlly && raidProbe.SawPriorityHostile); i++)
+            host.Step(options.FixedDt);
+
+        Assert.True(defProbe.SawPriorityAlly, "Defender should observe convoy as AlliedCombatant | IsPriority.");
+        Assert.True(raidProbe.SawPriorityHostile, "Raider should observe convoy as HostileCombatant | IsPriority.");
+        Assert.Equal(1f, raidProbe.PriorityHostileHealthRatio, precision: 4);
+    }
+
+    private sealed class EscortContactProbeBrain : IEinherjarBrain
+    {
+        public BrainKey Key => EinherjarBrains.Utility;
+        public bool SawPriorityAlly { get; private set; }
+        public bool SawPriorityHostile { get; private set; }
+        public float PriorityHostileHealthRatio { get; private set; } = -1f;
+
+        public void Reset(int matchSeed, uint actorId, uint teamId) { }
+
+        public TacticalIntent Decide(in EinheriObservation obs)
+        {
+            var contacts = obs.Contacts;
+            for (int i = 0; i < contacts.Length; i++)
+            {
+                ref readonly var c = ref contacts[i];
+                if ((c.Flags & EinheriContactFlags.IsPriority) == 0)
+                    continue;
+
+                if (c.Kind == EinheriContactKind.AlliedCombatant)
+                    SawPriorityAlly = true;
+                else if (c.Kind == EinheriContactKind.HostileCombatant)
+                {
+                    SawPriorityHostile = true;
+                    PriorityHostileHealthRatio = c.HealthRatio;
+                }
+            }
+
+            return TacticalIntent.Hold(obs.Self.Position + obs.Self.Forward * 10f, EinheriFirePolicy.HoldFire);
         }
     }
 

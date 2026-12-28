@@ -921,4 +921,96 @@ public sealed class AetheriaMultiSeatHamrTests : IClassFixture<ArenaAssetsFixtur
             foreach (var d in s2.Values) d.Dispose();
         }
     }
+
+    [Fact]
+    public void LivingZone_CockpitUndockGuard_NarrativeHailGuard_AndMultiSeatResetGuard()
+    {
+        using var host = new AetheriaLivingZoneHamrHost(_assets, seed: 42, playerCount: 2);
+        var p0Events = new List<string>();
+        var p1Events = new List<string>();
+
+        host.MultiSeatHost.SyncPauseState(true);
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        host.MultiSeatHost.Seats[1].DrainEvents(p1Events);
+        p0Events.Clear();
+        p1Events.Clear();
+
+        // BUG-LZ2: non-host seat (Narrative == null) narrative_hail returns unavailable.
+        host.MultiSeatHost.Seats[1].ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"narrative_hail\",\"text\":\"hello\"}" });
+        host.MultiSeatHost.Seats[1].DrainEvents(p1Events);
+        Assert.Contains("custom_op:narrative_hail:unavailable", p1Events);
+        p1Events.Clear();
+
+        // BUG-LZ3: non-host seat reset is refused without wiping player0.
+        Ship originalP0 = host.Players[0];
+        var sentinelPos = new float3(123f, originalP0.Position.y, -45f);
+        originalP0.Position = sentinelPos;
+
+        host.MultiSeatHost.Seats[1].ApplyDevOp(new HamrDevOp { Reset = true });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        host.MultiSeatHost.Seats[1].DrainEvents(p1Events);
+        Assert.Contains("dev_op:reset_forbidden_for_non_host_seat", p1Events);
+        Assert.DoesNotContain("dev_op:reset", p0Events);
+        Assert.Same(originalP0, host.Players[0]);
+        Assert.Equal(sentinelPos, host.Players[0].Position);
+        p0Events.Clear();
+        p1Events.Clear();
+
+        // BUG-LZ1: unequipping cockpit while docked refuses undock with undock:missing_control_module; re-equipping allows undock:ok.
+        var station = host.Zone.Entities.OfType<OrbitalEntity>().First(o => o.DockingBays.Count > 0);
+        Assert.NotNull(station.TryDock(originalP0));
+        Assert.Same(station, originalP0.Parent);
+        Assert.NotNull(originalP0.Cockpit);
+
+        // Drain living_zone_state to refresh seat item registry and find the equipped cockpit item_id.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"undock_probe_noop\"}" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        string lzRaw = p0Events.Last(e => e.StartsWith("living_zone_state:", StringComparison.Ordinal))
+            .Substring("living_zone_state:".Length);
+        p0Events.Clear();
+
+        string cockpitItemId = null;
+        using (JsonDocument doc = JsonDocument.Parse(lzRaw))
+        {
+            foreach (JsonElement eq in doc.RootElement.GetProperty("equipped").EnumerateArray())
+            {
+                string hp = eq.TryGetProperty("hardpoint", out var hpEl) ? hpEl.GetString() : null;
+                string name = eq.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+                if (string.Equals(hp, "ControlModule", StringComparison.OrdinalIgnoreCase) ||
+                    (name != null && name.Contains("Cockpit", StringComparison.OrdinalIgnoreCase)))
+                {
+                    cockpitItemId = eq.GetProperty("item_id").GetString();
+                    break;
+                }
+            }
+        }
+        Assert.False(string.IsNullOrEmpty(cockpitItemId), "Expected an equipped ControlModule/Cockpit item_id in living_zone_state.");
+
+        // Unequip cockpit while docked -> ok.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"unequip\",\"item_id\":\"{cockpitItemId}\"}}" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        Assert.Contains("custom_op:unequip:ok", p0Events);
+        Assert.Null(originalP0.Cockpit);
+        p0Events.Clear();
+
+        // Undock without cockpit -> refused with undock:missing_control_module; ship remains docked.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "undock" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        Assert.Contains("custom_op:undock:missing_control_module", p0Events);
+        Assert.Same(station, originalP0.Parent);
+        p0Events.Clear();
+
+        // Re-equip cockpit -> ok.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"equip\",\"item_id\":\"{cockpitItemId}\"}}" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        Assert.Contains("custom_op:equip:ok", p0Events);
+        Assert.NotNull(originalP0.Cockpit);
+        p0Events.Clear();
+
+        // Undock with cockpit restored -> undock:ok and ship leaves station.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "undock" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        Assert.Contains("custom_op:undock:ok", p0Events);
+        Assert.Null(originalP0.Parent);
+    }
 }

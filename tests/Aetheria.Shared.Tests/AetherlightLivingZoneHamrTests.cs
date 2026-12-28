@@ -284,7 +284,7 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
         using (JsonDocument hDoc = RunSessionCommand(host, session, step++, CustomOpCmd(new { op = "narrative_hail", text = "hello in null mode" })))
         {
             JsonElement lz = ExtractSingleLivingZoneState(hDoc);
-            Assert.Equal("narrative_hail:pending_tick", lz.GetProperty("last_action_result").GetString());
+            Assert.Equal("narrative_hail:unavailable", lz.GetProperty("last_action_result").GetString());
             Assert.Equal(JsonValueKind.Null, lz.GetProperty("narrative").ValueKind);
         }
 
@@ -358,7 +358,7 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
                     string lzRaw = events.Single(e => e.StartsWith("living_zone_state:", StringComparison.Ordinal))
                         .Substring("living_zone_state:".Length);
                     using JsonDocument doc = JsonDocument.Parse(lzRaw);
-                    Assert.Equal("narrative_hail:pending_tick", doc.RootElement.GetProperty("last_action_result").GetString());
+                    Assert.Equal("narrative_hail:unavailable", doc.RootElement.GetProperty("last_action_result").GetString());
                     Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("narrative").ValueKind);
                     Assert.Equal(0, alc.AetherlightLoadRequests);
                 }
