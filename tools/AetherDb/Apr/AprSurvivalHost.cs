@@ -393,7 +393,7 @@ policy ""raid_attacker_v3b"":
         }
 
         double prevBoundary = Math.Floor(ActiveZone.ExactTime / RegionClock.Span);
-        ActiveZone.Update(deltaTime);
+        World.StepWarmZones(deltaTime);
 
         if (!World.IsStationLive(HomePlace))
         {
@@ -401,8 +401,6 @@ policy ""raid_attacker_v3b"":
             EndReason = AprEndReason.HomeStationDestroyed;
             return;
         }
-
-        World.SyncActiveZoneStock();
 
         double nextBoundary = Math.Floor(ActiveZone.ExactTime / RegionClock.Span);
         while (prevBoundary < nextBoundary && !Driver.IsCompleted)

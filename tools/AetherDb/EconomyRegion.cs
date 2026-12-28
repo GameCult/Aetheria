@@ -148,7 +148,7 @@ public static class EconomyRegion
         for (var tick = 1; tick <= ticks; tick++)
         {
             var time = tick * RegionClock.Span;
-            RegionClock.Advance(galaxy, null, time);
+            RegionClock.Advance(galaxy, (Zone) null, time);
             for (var s = 0; s < tracked.Count; s++)
             {
                 var (station, entity, facilities, outputs) = tracked[s];

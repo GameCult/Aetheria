@@ -170,7 +170,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly long[] _transfersAppliedBySide;
     private readonly SortedDictionary<OrderKind, long> _unwiredOrderCounts = new SortedDictionary<OrderKind, long>();
 
-    private readonly int? _activeZoneIndex;
+    public const string LegacyActiveZonePinId = "host:active-zone";
+
+    private readonly WarmZoneManager _warmZones;
+    private readonly Dictionary<PlaceKey, long> _lastAccountedProducedUnits = new Dictionary<PlaceKey, long>();
     private readonly IReadOnlyDictionary<CultRecordKey, BuildBill> _fallbackBuildBills;
     private readonly Dictionary<PlaceKey, long> _lastSyncedCargoRevision = new Dictionary<PlaceKey, long>();
     private readonly Dictionary<PlaceCommodityKey, PriceQuote> _lastPublishedQuotes = new Dictionary<PlaceCommodityKey, PriceQuote>();
@@ -191,9 +194,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     public NjordrLedger Ledger => _ledger;
     public Galaxy Galaxy => _galaxy;
+    public WarmZoneManager WarmZones => _warmZones;
+    public double SimTime => _warmZones.SimTime;
     public int SideCount => _sideCount;
     public long TickCount => _tickCount;
-    public int? ActiveZoneIndex => _activeZoneIndex;
+    public int? ActiveZoneIndex =>
+        _warmZones.GetPinnedZoneFor(LegacyActiveZonePinId)
+        ?? (_warmZones.WarmZoneIndices.Count > 0 ? (int?)_warmZones.WarmZoneIndices[0] : null);
     public int ContestedZoneCount => _contestedCells.Count;
     public IReadOnlyList<CellKey> ContestedCells => _contestedCells;
     public IReadOnlyDictionary<OrderKind, long> UnwiredOrderCounts => _unwiredOrderCounts;
@@ -292,7 +299,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         AetheriaGateConfig gateConfig = null,
         int? activeZoneIndex = null,
         bool trackEntranceAsActiveZone = false,
-        IReadOnlyDictionary<CultRecordKey, BuildBill> fallbackBuildBills = null)
+        IReadOnlyDictionary<CultRecordKey, BuildBill> fallbackBuildBills = null,
+        IEnumerable<int> initialWarmZoneIndices = null,
+        WarmZonePolicy warmZonePolicy = null,
+        bool keepAutonomousHaulers = false)
     {
         if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
         if (string.IsNullOrWhiteSpace(composedCatalogPath)) throw new ArgumentException("ComposedCatalogPath cannot be null or whitespace.", nameof(composedCatalogPath));
@@ -359,6 +369,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
 
             RunStart.GenerateArena(_items, zoneSettings, planetSettings, _galaxy, scenario);
+            int? legacyActiveZoneIndex = null;
             if (trackEntranceAsActiveZone)
             {
                 int entranceIdx = _galaxy.Entrance != null ? Array.IndexOf(_galaxy.Zones, _galaxy.Entrance) : -1;
@@ -366,7 +377,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 {
                     throw new InvalidOperationException("Galaxy entrance zone could not be resolved.");
                 }
-                _activeZoneIndex = entranceIdx;
+                legacyActiveZoneIndex = entranceIdx;
             }
             else if (activeZoneIndex.HasValue)
             {
@@ -377,7 +388,31 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         activeZoneIndex.Value,
                         $"activeZoneIndex must be in [0, {_galaxy.Zones.Length - 1}].");
                 }
-                _activeZoneIndex = activeZoneIndex.Value;
+                legacyActiveZoneIndex = activeZoneIndex.Value;
+            }
+
+            var initialWarmSet = new HashSet<int>();
+            var validatedInitialWarm = new List<int>();
+            if (legacyActiveZoneIndex.HasValue)
+            {
+                initialWarmSet.Add(legacyActiveZoneIndex.Value);
+            }
+            if (initialWarmZoneIndices != null)
+            {
+                foreach (int idx in initialWarmZoneIndices)
+                {
+                    if (idx < 0 || idx >= _galaxy.Zones.Length)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(initialWarmZoneIndices),
+                            idx,
+                            $"initialWarmZoneIndices entry must be in [0, {_galaxy.Zones.Length - 1}].");
+                    }
+                    if (initialWarmSet.Add(idx))
+                    {
+                        validatedInitialWarm.Add(idx);
+                    }
+                }
             }
 
             var arena = RunStart.BuildArena(_items, planetSettings, _galaxy);
@@ -391,16 +426,19 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             RunStart.Materialize(_items, zoneSettings, planetSettings, _galaxy);
             Tooling.Deal(_items, _galaxy);
 
-            // Remove any Ship carrying an autonomous Haul order in off-screen zones (strategic world uses Njordr orders only; active zone keeps live haulers).
-            for (int z = 0; z < _galaxy.Zones.Length; z++)
+            // Remove any Ship carrying an autonomous Haul order in off-screen zones unless keepAutonomousHaulers is set.
+            if (!keepAutonomousHaulers)
             {
-                if (_activeZoneIndex.HasValue && z == _activeZoneIndex.Value) continue;
-                Zone contents = _galaxy.Zones[z].Contents;
-                if (contents == null) continue;
-                var haulers = contents.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
-                for (int h = 0; h < haulers.Count; h++)
+                for (int z = 0; z < _galaxy.Zones.Length; z++)
                 {
-                    contents.Remove(haulers[h]);
+                    if (initialWarmSet.Contains(z)) continue;
+                    Zone contents = _galaxy.Zones[z].Contents;
+                    if (contents == null) continue;
+                    var haulers = contents.Entities.OfType<Ship>().Where(ship => ship.Haul.Key.IsSet()).ToList();
+                    for (int h = 0; h < haulers.Count; h++)
+                    {
+                        contents.Remove(haulers[h]);
+                    }
                 }
             }
 
@@ -502,9 +540,32 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 throw new InvalidOperationException("Genesis ledger failed VerifyConservation().");
             }
             VerifyBayLedgerParity();
+
+            foreach (KeyValuePair<PlaceKey, OrbitalEntity> kvp in _stationEntities)
+            {
+                _lastAccountedProducedUnits[kvp.Key] = kvp.Value.ProducedCommodityUnits;
+            }
+
+            _warmZones = new WarmZoneManager(_galaxy, warmZonePolicy);
+            if (legacyActiveZoneIndex.HasValue)
+            {
+                _warmZones.Pin(legacyActiveZoneIndex.Value, LegacyActiveZonePinId);
+            }
+            for (int i = 0; i < validatedInitialWarm.Count; i++)
+            {
+                _warmZones.Touch(validatedInitialWarm[i]);
+            }
+            _warmZones.ZoneWarmed += OnWarmZoneLifecycleSync;
+            _warmZones.BeforeZoneCooled += OnWarmZoneLifecycleSync;
         }
         catch
         {
+            if (_warmZones != null)
+            {
+                _warmZones.ZoneWarmed -= OnWarmZoneLifecycleSync;
+                _warmZones.BeforeZoneCooled -= OnWarmZoneLifecycleSync;
+                _warmZones.Dispose();
+            }
             _cache.Dispose();
             throw;
         }
@@ -689,6 +750,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _gate = gate ?? throw new ArgumentNullException(nameof(gate));
     }
 
+    public void StepWarmZones(float deltaTime)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AetheriaNjordrWorld));
+        _warmZones.StepWarmZonesOnly(deltaTime);
+        SyncWarmZoneStock();
+    }
+
     public WorldTickResult Step(
         long tick,
         FictionalMinutes now,
@@ -713,9 +781,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _tickRecordOrdinals.Clear();
         _lastTickRejections.Clear();
 
-        // Sync any live active-zone bay changes BEFORE Phase 1 so Phase 1 orders see current stock
+        // Sync any live warm-zone bay changes BEFORE Phase 1 so Phase 1 orders see current stock
         // and never bundle unrelated bay mutations into Phase 1 gear-build commits.
-        SyncActiveZoneStock();
+        SyncWarmZoneStock();
 
         var tickSettledVolume = new Dictionary<PlaceCommodityKey, long>();
         var factsOut = new List<StrategicRecord>();
@@ -766,13 +834,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        // Phase 2: Snapshot stock, advance RegionClock(60s) on off-screen zones only, commit net deltas
+        // Phase 2: Snapshot stock, advance RegionClock(60s) on cold zones only, commit net deltas, and drain gross production
         var beforeStock = SnapshotAllStationStock();
-        Zone activeZone = _activeZoneIndex.HasValue ? _galaxy.Zones[_activeZoneIndex.Value].Contents : null;
-        RegionClock.Advance(_galaxy, activeZone, tick * RegionClock.Span);
+        double targetSimTime = tick * RegionClock.Span;
+        _warmZones.AdvanceClockTo(targetSimTime);
+        RegionClock.Advance(_galaxy, _warmZones.WarmZones, targetSimTime);
         var afterStock = SnapshotAllStationStock();
 
         CommitNetSimulationDeltas(tick, beforeStock, afterStock);
+        AccountAllProducedCommodityUnits();
         bool gateMoved = ApplyOptionalGateFlow(tick);
         RefreshAllLiveCargoRevisions();
 
@@ -1035,6 +1105,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_warmZones != null)
+        {
+            _warmZones.ZoneWarmed -= OnWarmZoneLifecycleSync;
+            _warmZones.BeforeZoneCooled -= OnWarmZoneLifecycleSync;
+            _warmZones.Dispose();
+        }
         _cache.Dispose();
     }
 
@@ -2075,16 +2151,37 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             new OwnershipChangedRecord(transfer.Place, currentOwner, transfer.NewOwner, order.Id)));
     }
 
-    public int SyncActiveZoneStock()
+    private void OnWarmZoneLifecycleSync(int zoneIndex, Zone zone)
+    {
+        if (_disposed) return;
+        SyncWarmZoneStock(zoneIndex);
+    }
+
+    public int SyncActiveZoneStock() => SyncWarmZoneStock(null);
+
+    public int SyncWarmZoneStock(int? onlyZoneIndex = null)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(AetheriaNjordrWorld));
-        if (!_activeZoneIndex.HasValue)
+
+        var places = new List<PlaceKey>();
+        if (onlyZoneIndex.HasValue)
         {
-            return 0;
+            int idx = onlyZoneIndex.Value;
+            if (idx < 0 || idx >= _allCells.Count)
+            {
+                throw new ArgumentOutOfRangeException(nameof(onlyZoneIndex), idx, $"onlyZoneIndex must be in [0, {_allCells.Count - 1}].");
+            }
+            places.AddRange(_placesByCell[_allCells[idx]]);
+        }
+        else
+        {
+            IReadOnlyList<int> warmIndices = _warmZones.WarmZoneIndices;
+            for (int w = 0; w < warmIndices.Count; w++)
+            {
+                places.AddRange(_placesByCell[_allCells[warmIndices[w]]]);
+            }
         }
 
-        CellKey activeCell = _allCells[_activeZoneIndex.Value];
-        List<PlaceKey> places = _placesByCell[activeCell];
         if (places.Count == 0)
         {
             return 0;
@@ -2102,81 +2199,106 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        if (changedPlaces.Count == 0)
+        int committedDeltas = 0;
+        if (changedPlaces.Count > 0)
         {
-            return 0;
-        }
+            var before = new SortedDictionary<PlaceCommodityKey, long>();
+            var after = new SortedDictionary<PlaceCommodityKey, long>();
 
-        var before = new SortedDictionary<PlaceCommodityKey, long>();
-        var after = new SortedDictionary<PlaceCommodityKey, long>();
-
-        for (int p = 0; p < changedPlaces.Count; p++)
-        {
-            (PlaceKey place, OrbitalEntity station) = changedPlaces[p];
-            var seenCommodities = new HashSet<CommodityKey>();
-
-            for (int b = 0; b < station.CargoBays.Count; b++)
+            for (int p = 0; p < changedPlaces.Count; p++)
             {
-                foreach (KeyValuePair<CultRecordKey, List<ItemInstance>> itemKvp in station.CargoBays[b].ItemsOfType)
+                (PlaceKey place, OrbitalEntity station) = changedPlaces[p];
+                var seenCommodities = new HashSet<CommodityKey>();
+
+                for (int b = 0; b < station.CargoBays.Count; b++)
                 {
-                    if (!_commodityByRecord.TryGetValue(itemKvp.Key, out CommodityEntry entry)) continue;
-                    int qty = 0;
-                    List<ItemInstance> items = itemKvp.Value;
-                    for (int i = 0; i < items.Count; i++)
+                    foreach (KeyValuePair<CultRecordKey, List<ItemInstance>> itemKvp in station.CargoBays[b].ItemsOfType)
                     {
-                        qty += items[i] is ICommodityStack stack ? stack.Quantity : 1;
+                        if (!_commodityByRecord.TryGetValue(itemKvp.Key, out CommodityEntry entry)) continue;
+                        int qty = 0;
+                        List<ItemInstance> items = itemKvp.Value;
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            qty += items[i] is ICommodityStack stack ? stack.Quantity : 1;
+                        }
+                        if (qty > 0)
+                        {
+                            var pc = new PlaceCommodityKey(place, entry.Key);
+                            after.TryGetValue(pc, out long cur);
+                            after[pc] = cur + qty;
+                            seenCommodities.Add(entry.Key);
+                        }
                     }
-                    if (qty > 0)
+                }
+
+                if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> configured))
+                {
+                    foreach (CommodityKey commodity in configured)
                     {
-                        var pc = new PlaceCommodityKey(place, entry.Key);
-                        after.TryGetValue(pc, out long cur);
-                        after[pc] = cur + qty;
-                        seenCommodities.Add(entry.Key);
+                        seenCommodities.Add(commodity);
                     }
                 }
-            }
 
-            if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> configured))
-            {
-                foreach (CommodityKey commodity in configured)
+                for (int c = 0; c < _commodities.Count; c++)
                 {
-                    seenCommodities.Add(commodity);
+                    CommodityKey commodity = _commodities[c].Key;
+                    if (_ledger.GetStock(place, commodity) != 0L)
+                    {
+                        seenCommodities.Add(commodity);
+                    }
+                }
+
+                foreach (CommodityKey commodity in seenCommodities)
+                {
+                    var pc = new PlaceCommodityKey(place, commodity);
+                    before[pc] = _ledger.GetStock(place, commodity);
                 }
             }
 
-            for (int c = 0; c < _commodities.Count; c++)
-            {
-                CommodityKey commodity = _commodities[c].Key;
-                if (_ledger.GetStock(place, commodity) != 0L)
-                {
-                    seenCommodities.Add(commodity);
-                }
-            }
+            committedDeltas = CommitStockDeltas(
+                $"rz-{_tickCount}-{_reactiveSyncSeq}",
+                before,
+                after,
+                StockFlowKind.EntityInflow,
+                StockSinkKind.EntityOutflow,
+                "zone-sync",
+                "zone-sync",
+                incrementSeqOnCommit: true);
 
-            foreach (CommodityKey commodity in seenCommodities)
+            for (int p = 0; p < changedPlaces.Count; p++)
             {
-                var pc = new PlaceCommodityKey(place, commodity);
-                before[pc] = _ledger.GetStock(place, commodity);
+                _lastSyncedCargoRevision[changedPlaces[p].Place] = changedPlaces[p].Station.CargoRevision;
             }
         }
 
-        int committedDeltas = CommitStockDeltas(
-            $"rz-{_tickCount}-{_reactiveSyncSeq}",
-            before,
-            after,
-            StockFlowKind.EntityInflow,
-            StockSinkKind.EntityOutflow,
-            "zone-sync",
-            "zone-sync",
-            countIndustrialOutput: false,
-            incrementSeqOnCommit: true);
-
-        for (int p = 0; p < changedPlaces.Count; p++)
-        {
-            _lastSyncedCargoRevision[changedPlaces[p].Place] = changedPlaces[p].Station.CargoRevision;
-        }
+        // Always drain gross Entity.ProducedCommodityUnits independently of changedPlaces / delta == 0L.
+        AccountProducedCommodityUnits(places);
 
         return committedDeltas;
+    }
+
+    private void AccountAllProducedCommodityUnits()
+    {
+        AccountProducedCommodityUnits(_stationEntities.Keys);
+    }
+
+    private void AccountProducedCommodityUnits(IEnumerable<PlaceKey> places)
+    {
+        foreach (PlaceKey place in places)
+        {
+            if (!_stationEntities.TryGetValue(place, out OrbitalEntity station)) continue;
+            long current = station.ProducedCommodityUnits;
+            _lastAccountedProducedUnits.TryGetValue(place, out long previous);
+            long delta = current - previous;
+            if (delta > 0L)
+            {
+                _lastAccountedProducedUnits[place] = current;
+                if (_actorToSide.TryGetValue(_stationOwners[place], out int sideId))
+                {
+                    _industrialOutputBySide[sideId] += delta;
+                }
+            }
+        }
     }
 
     private void RefreshAllLiveCargoRevisions()
@@ -2253,7 +2375,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             StockSinkKind.ProductionInput,
             "sim-output",
             "sim-input",
-            countIndustrialOutput: true,
             incrementSeqOnCommit: false);
     }
 
@@ -2265,7 +2386,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         StockSinkKind sinkKind,
         string inflowReasonCode,
         string outflowReasonCode,
-        bool countIndustrialOutput,
         bool incrementSeqOnCommit)
     {
         var keys = new SortedSet<PlaceCommodityKey>();
@@ -2303,11 +2423,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 }
 
                 ops.Add(new IssueStockOp(pc.Place, pc.Commodity, delta, flowKind, inflowReasonCode));
-
-                if (countIndustrialOutput && _actorToSide.TryGetValue(_stationOwners[pc.Place], out int sideId))
-                {
-                    _industrialOutputBySide[sideId] += delta;
-                }
             }
             else
             {
