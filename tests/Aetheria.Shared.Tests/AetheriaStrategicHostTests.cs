@@ -1010,6 +1010,8 @@ public sealed class AetheriaStrategicHostTests
         string[] expectedKeys =
         {
             "economic_power_score",
+            "passive_baseline_score",
+            "economic_power_delta",
             "territory_ratio",
             "contested_zones_controlled",
             "contested_zones_total",
@@ -1030,7 +1032,7 @@ public sealed class AetheriaStrategicHostTests
         for (int s = 0; s < 2; s++)
         {
             IReadOnlyDictionary<string, double> m = result.SideResults[s].Metrics;
-            Assert.Equal(16, m.Count);
+            Assert.Equal(18, m.Count);
             foreach (string key in expectedKeys)
             {
                 Assert.True(m.ContainsKey(key), $"Missing metric '{key}' on side {s}.");
@@ -1044,21 +1046,23 @@ public sealed class AetheriaStrategicHostTests
                 Math.Log10(1.0 + m["stock_value"] + m["treasury"]) * 100.0 +
                 m["capital_held"] * 50.0;
             Assert.Equal(expectedScore, m["economic_power_score"], precision: 10);
+            Assert.Equal(m["economic_power_score"], m["passive_baseline_score"], precision: 10);
+            Assert.Equal(0.0, m["economic_power_delta"], precision: 12);
             Assert.Equal(0.0, m["domination_win"]);
         }
 
-        // Non-tie placements verified strictly (no dead conditional)
+        // Raw score is asymmetric on seed 1, yet passive-vs-passive ties at Rank 1 on both sides.
         Assert.NotEqual(result.SideResults[0].Metrics["economic_power_score"], result.SideResults[1].Metrics["economic_power_score"]);
-        Assert.Equal(1, result.SideResults[0].Metrics["economic_power_score"] > result.SideResults[1].Metrics["economic_power_score"] ? result.SideResults[0].Rank : result.SideResults[1].Rank);
-        Assert.Equal(2, result.SideResults[0].Metrics["economic_power_score"] > result.SideResults[1].Metrics["economic_power_score"] ? result.SideResults[1].Rank : result.SideResults[0].Rank);
+        Assert.Equal(1, result.SideResults[0].Rank);
+        Assert.Equal(1, result.SideResults[1].Rank);
     }
 
     [Fact]
     public void StrategicHost_GetPlacements_TieSharesRank()
     {
-        // On DemoTerminus seed 1 with 4 sides, sides 2 and 3 start with welfare_ratio=1.0 and industrial_output=0.
-        // Transferring side 2's stations to side 0 and side 3's stations to side 1 and sinking sides 2/3 treasuries
-        // yields exact equal score=300.0 for sides 2 and 3 without triggering domination, proving competition tie-rank sharing.
+        // Part 1 (BUG-S1): On DemoTerminus seed 1 with 4 sides, transferring sides 2 & 3's stations away on tick 1
+        // leaves them with 0 stations on tick 2 -> tick-2 welfare is 0.0 (not 1.0), so 2-tick average welfare_ratio
+        // is 0.5 and raw economic_power_score is 150.0 (not 300.0).
         VerseConfig tieCfg = CreateShortConfig(sideCount: 4, maxTicks: 5);
         using var tieHost = new AetheriaStrategicHost(Root, tieCfg);
         var initBrains = new IStrategicBrain[]
@@ -1094,7 +1098,7 @@ public sealed class AetheriaStrategicHostTests
             new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance, tieB2, tieB3 });
         tieWorld = tieHost.World;
         tieHost.Step(RegionClock.Span, null); // tick 1: emit transfers (both sides 2 & 3 have welfare=1.0, ind=0)
-        tieHost.Step(RegionClock.Span, null); // tick 2: execute transfers (both sides 2 & 3 now own 0 stations)
+        tieHost.Step(RegionClock.Span, null); // tick 2: execute transfers (both sides 2 & 3 now own 0 stations -> tick-2 welfare=0.0)
         Assert.False(tieHost.IsCompleted);
 
         var eqOps = new List<LedgerOp>();
@@ -1107,14 +1111,59 @@ public sealed class AetheriaStrategicHostTests
         }
         Assert.True(tieWorld.Ledger.TryCommit(new LedgerCommit("tie-eq", eqOps)).Succeeded);
 
-        double score2 = tieWorld.GetSideMetrics(2)["economic_power_score"];
-        double score3 = tieWorld.GetSideMetrics(3)["economic_power_score"];
-        Assert.Equal(300.0, score2, precision: 12);
-        Assert.Equal(300.0, score3, precision: 12);
+        IReadOnlyDictionary<string, double> m2 = tieWorld.GetSideMetrics(2);
+        IReadOnlyDictionary<string, double> m3 = tieWorld.GetSideMetrics(3);
+        Assert.Equal(0.5, m2["welfare_ratio"], precision: 12);
+        Assert.Equal(0.5, m3["welfare_ratio"], precision: 12);
+        Assert.Equal(150.0, m2["economic_power_score"], precision: 12);
+        Assert.Equal(150.0, m3["economic_power_score"], precision: 12);
+
+        // Part 2 (BUG-S0): GetPlacements() competition tie-rank sharing on equal economic_power_delta.
+        // (a) Two passive sides tie at Rank 1.
+        VerseConfig twoCfg = CreateShortConfig(sideCount: 2, maxTicks: 3);
+        using (var passiveHost = new AetheriaStrategicHost(Root, twoCfg))
+        {
+            passiveHost.InitializeForFixture(
+                CreateFixture(2, seed: 1, "passive-a", "passive-b"),
+                new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+            passiveHost.Step(RegionClock.Span, null);
+            passiveHost.Step(RegionClock.Span, null);
+            IReadOnlyList<int> passivePlacements = passiveHost.GetPlacements();
+            Assert.Equal(1, passivePlacements[0]);
+            Assert.Equal(1, passivePlacements[1]);
+        }
+
+        // (b) 4-side run where side 0 transfers a station to side 1 while sides 2 & 3 stay passive:
+        // side 1 has delta > 0 (Rank 1), sides 2 & 3 share delta == 0.0 (Rank 2, 2), side 0 has delta < 0 (Rank 4).
+        tieHost.InitializeForFixture(CreateFixture(4, seed: 1), initBrains);
+        AetheriaNjordrWorld probeWorld = tieHost.World;
+        ActorKey p0 = probeWorld.GetSideActor(0);
+        ActorKey p1 = probeWorld.GetSideActor(1);
+        PlaceKey s0Station = probeWorld.GetAllPlaces().First(p => probeWorld.GetStationOwner(p) == p0);
+        CellKey s0Cell = probeWorld.GetPlaceCell(s0Station);
+
+        var giveAwayB0 = new ScriptedBrain("give0", f =>
+        {
+            if (f.Tick != 1 || f.Cell != s0Cell) return Array.Empty<StrategicOrderDraft>();
+            return new[] { MakeDraft(f, 0u, new TransferOwnershipOrder(s0Station, p1, null), "give-s0") };
+        });
+        tieHost.InitializeForFixture(
+            CreateFixture(4, seed: 1),
+            new IStrategicBrain[] { giveAwayB0, PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+        tieHost.Step(RegionClock.Span, null);
+        tieHost.Step(RegionClock.Span, null);
+        Assert.False(tieHost.IsCompleted);
+
+        Assert.True(tieHost.ReadMetrics(1)["economic_power_delta"] > 0.0);
+        Assert.Equal(0.0, tieHost.ReadMetrics(2)["economic_power_delta"], precision: 12);
+        Assert.Equal(0.0, tieHost.ReadMetrics(3)["economic_power_delta"], precision: 12);
+        Assert.True(tieHost.ReadMetrics(0)["economic_power_delta"] < 0.0);
 
         IReadOnlyList<int> placements = tieHost.GetPlacements();
-        Assert.Equal(3, placements[2]);
-        Assert.Equal(3, placements[3]);
+        Assert.Equal(1, placements[1]);
+        Assert.Equal(2, placements[2]);
+        Assert.Equal(2, placements[3]);
+        Assert.Equal(4, placements[0]);
     }
 
     [Fact]
@@ -1616,6 +1665,714 @@ public sealed class AetheriaStrategicHostTests
         Assert.NotEqual(
             passiveMetrics["economic_power_score"],
             qmMetrics["economic_power_score"]);
+    }
+
+    [Fact]
+    public void StrategicHost_PassiveBaselineDelta_TiesPassiveAndRewardsActiveOnBothSides()
+    {
+        // BUG-S0: on demo-terminus seeds 0..2, passive-vs-passive yields economic_power_delta == 0.0 and Rank 1 on both sides.
+        VerseConfig passiveCfg = CreateShortConfig(sideCount: 2, maxTicks: 10);
+        using (var passiveHost = new AetheriaStrategicHost(Root, passiveCfg))
+        {
+            for (int seed = 0; seed <= 2; seed++)
+            {
+                MatchFixtureResult res = ValhallaMatchRunner.Run(
+                    passiveHost,
+                    CreateFixture(2, seed, "passive-0", "passive-1"),
+                    new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance },
+                    captureReplay: false);
+
+                Assert.Equal(0.0, res.SideResults[0].Metrics["economic_power_delta"], precision: 12);
+                Assert.Equal(0.0, res.SideResults[1].Metrics["economic_power_delta"], precision: 12);
+                Assert.Equal(1, res.SideResults[0].Rank);
+                Assert.Equal(1, res.SideResults[1].Rank);
+            }
+        }
+
+        // Mirrored active-vs-passive: an active brain improving output/welfare/wealth over passive beats passive
+        // (Rank 1 vs Rank 2) on BOTH Side 0 and Side 1.
+        VerseConfig activeCfg = CreateShortConfig(sideCount: 2, maxTicks: 30);
+        QuartermasterConfig qmCfg = AetheriaStrategicHost.CreateCatalogQuartermasterConfig(Root);
+        var openGate = new AetheriaGateConfig(enabled: true, maxUnitsPerTick: 50L);
+
+        Func<IStrategicBrain> mkActiveBrain = () =>
+        {
+            var tuned = new HashSet<(PlaceKey, CommodityKey)>();
+            return new ScriptedBrain("active-economy-brain", facts =>
+            {
+                var drafts = new List<StrategicOrderDraft>();
+                uint idx = 0u;
+                var ownStock = new Dictionary<(PlaceKey, CommodityKey), long>();
+                var peerReports = new List<(PlaceKey Place, MarketReportRecord Report)>();
+
+                for (int i = 0; i < facts.Knowledge.Count; i++)
+                {
+                    StrategicRecord rec = facts.Knowledge[i];
+                    PlaceKey place = rec.Id.IssuerPlace;
+                    if (rec.Payload is ShortageRecord shortage &&
+                        shortage.SlotOrdinal.HasValue &&
+                        facts.DelegatedPlaces.Contains(place) &&
+                        tuned.Add((place, shortage.Commodity)))
+                    {
+                        long anchor = 100L;
+                        if (qmCfg.BaseBands.TryGetValue(shortage.Commodity, out PriceBand baseBand))
+                        {
+                            anchor = Math.Max(1L, baseBand.MaxPrice / 2L);
+                        }
+
+                        long tightMid = (anchor * 10000L + 9749L) / 9750L;
+                        drafts.Add(MakeDraft(
+                            facts,
+                            idx++,
+                            new PriceBandOrder(place, shortage.Commodity, tightMid, tightMid, 60L),
+                            "tune"));
+                    }
+                    else if (rec.Payload is MarketReportRecord mr)
+                    {
+                        if (facts.DelegatedPlaces.Contains(place))
+                        {
+                            ownStock[(place, mr.Commodity)] = mr.ReportedStock;
+                        }
+                        else
+                        {
+                            peerReports.Add((place, mr));
+                        }
+                    }
+                }
+
+                // Also execute profitable intra-cell trades (buy below anchor, sell above anchor) to grow wealth.
+                if (facts.DelegatedPlaces.Count > 0)
+                {
+                    PlaceKey home = facts.DelegatedPlaces[0];
+                    for (int i = 0; i < peerReports.Count && drafts.Count < 8; i++)
+                    {
+                        MarketReportRecord peer = peerReports[i].Report;
+                        if (!qmCfg.BaseBands.TryGetValue(peer.Commodity, out PriceBand baseBand)) continue;
+                        long anchor = Math.Max(1L, baseBand.MaxPrice / 2L);
+
+                        if (peer.ReportedStock > 0L && peer.SellPrice > 0L && peer.SellPrice < anchor)
+                        {
+                            drafts.Add(MakeDraft(
+                                facts,
+                                idx++,
+                                new TradeOrder(home, TradeSide.Buy, peer.Commodity, Math.Min(10L, peer.ReportedStock), anchor - 1L),
+                                "buy"));
+                        }
+                        else if (peer.BuyPrice > anchor &&
+                                 ownStock.TryGetValue((home, peer.Commodity), out long avail) &&
+                                 avail > 0L)
+                        {
+                            drafts.Add(MakeDraft(
+                                facts,
+                                idx++,
+                                new TradeOrder(home, TradeSide.Sell, peer.Commodity, Math.Min(10L, avail), anchor + 1L),
+                                "sell"));
+                        }
+                    }
+                }
+
+                return drafts;
+            });
+        };
+
+        using (var host = new AetheriaStrategicHost(Root, activeCfg, openGate))
+        {
+            MatchFixtureResult activeOnSide0 = ValhallaMatchRunner.Run(
+                host,
+                CreateFixture(2, seed: 1, "active", "passive"),
+                new IStrategicBrain[] { mkActiveBrain(), PassiveBaselineBrain.Instance },
+                captureReplay: false);
+
+            Assert.True(
+                activeOnSide0.SideResults[0].Metrics["economic_power_delta"] > 0.0,
+                $"Expected active Side 0 delta > 0, got {activeOnSide0.SideResults[0].Metrics["economic_power_delta"]}.");
+            Assert.True(
+                activeOnSide0.SideResults[0].Metrics["economic_power_delta"] > activeOnSide0.SideResults[1].Metrics["economic_power_delta"],
+                $"Expected active Side 0 delta ({activeOnSide0.SideResults[0].Metrics["economic_power_delta"]}) > passive Side 1 delta ({activeOnSide0.SideResults[1].Metrics["economic_power_delta"]}).");
+            Assert.Equal(1, activeOnSide0.SideResults[0].Rank);
+            Assert.Equal(2, activeOnSide0.SideResults[1].Rank);
+
+            MatchFixtureResult activeOnSide1 = ValhallaMatchRunner.Run(
+                host,
+                CreateFixture(2, seed: 1, "passive", "active"),
+                new IStrategicBrain[] { PassiveBaselineBrain.Instance, mkActiveBrain() },
+                captureReplay: false);
+
+            Assert.True(
+                activeOnSide1.SideResults[1].Metrics["economic_power_delta"] > 0.0,
+                $"Expected active Side 1 delta > 0, got {activeOnSide1.SideResults[1].Metrics["economic_power_delta"]}.");
+            Assert.True(
+                activeOnSide1.SideResults[1].Metrics["economic_power_delta"] > activeOnSide1.SideResults[0].Metrics["economic_power_delta"],
+                $"Expected active Side 1 delta ({activeOnSide1.SideResults[1].Metrics["economic_power_delta"]}) > passive Side 0 delta ({activeOnSide1.SideResults[0].Metrics["economic_power_delta"]}).");
+            Assert.Equal(2, activeOnSide1.SideResults[0].Rank);
+            Assert.Equal(1, activeOnSide1.SideResults[1].Rank);
+        }
+    }
+
+    [Fact]
+    public void StrategicWorld_WelfareDenominatorFloor_BlocksDemolitionPruning_AndEmitsStallRoomCapacity()
+    {
+        // BUG-S1 Part A: removing stalled facilities or all facilities/habitations via BuildOrRemoveGearOrder(Remove)
+        // yields zero welfare_ratio increase and evaluates to 0.0 (not 1.0) when 0 units remain.
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 40);
+        using var hostBaseline = new AetheriaStrategicHost(Root, cfg);
+        using var hostDemolish = new AetheriaStrategicHost(Root, cfg);
+
+        hostBaseline.InitializeForFixture(
+            CreateFixture(2, seed: 1, "passive-a", "passive-b"),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+        hostDemolish.InitializeForFixture(
+            CreateFixture(2, seed: 1, "demo", "passive-b"),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+
+        AetheriaNjordrWorld baseWorld = hostBaseline.World;
+        AetheriaNjordrWorld demoWorld = hostDemolish.World;
+        ActorKey side0Actor = demoWorld.GetSideActor(0);
+
+        // Collect all Facility and Habitation equipment on Side 0 stations in demoWorld and build Remove orders for tick 1.
+        var removeTargets = new List<(PlaceKey Place, CellKey Cell, int Ordinal, ImportKey ItemKey)>();
+        foreach (PlaceKey place in demoWorld.GetAllPlaces())
+        {
+            if (demoWorld.GetStationOwner(place) != side0Actor) continue;
+            OrbitalEntity station = demoWorld.GetStationEntity(place);
+            CellKey cell = demoWorld.GetPlaceCell(place);
+            int ord = 0;
+            foreach (EquippedItem eq in station.Equipment)
+            {
+                bool isWelfareUnit = eq.Behaviors.Any(b => b is Facility || b is Habitation);
+                if (isWelfareUnit)
+                {
+                    removeTargets.Add((place, cell, ord, AetheriaNjordrWorld.ToItemImportKey(eq.EquippableItem.Data.Key)));
+                }
+                ord++;
+            }
+        }
+        Assert.NotEmpty(removeTargets);
+
+        var demolishBrain = new ScriptedBrain("demolish", f =>
+        {
+            if (f.Tick != 1) return Array.Empty<StrategicOrderDraft>();
+            var drafts = new List<StrategicOrderDraft>();
+            uint idx = 0u;
+            foreach (var group in removeTargets.Where(t => t.Cell == f.Cell).GroupBy(t => t.Place))
+            {
+                foreach (var target in group.OrderByDescending(t => t.Ordinal))
+                {
+                    drafts.Add(MakeDraft(
+                        f,
+                        idx++,
+                        new BuildOrRemoveGearOrder(new FacilitySlot(target.Place, target.Ordinal), GearOperation.Remove, target.ItemKey),
+                        "demolish"));
+                }
+            }
+            return drafts;
+        });
+
+        LocalAuthorityGate baseGate = baseWorld.CreateInitialGate();
+        LocalAuthorityGate demoGate = demoWorld.CreateInitialGate();
+        var matchRules = new NjordrMatchRules(cfg.MaxTicks, 0.75);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1));
+        var baseDriver = new NjordrTickDriver(baseWorld, baseGate, rootSeed, TickMinutes.OneMinute, matchRules);
+        var demoDriver = new NjordrTickDriver(demoWorld, demoGate, rootSeed, TickMinutes.OneMinute, matchRules);
+
+        var baseBrains = BuildOfficeBrainMap(baseWorld, baseGate, PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance);
+        var demoBrains = BuildOfficeBrainMap(demoWorld, demoGate, demolishBrain, PassiveBaselineBrain.Instance);
+
+        baseDriver.Step(baseBrains); // tick 1
+        demoDriver.Step(demoBrains); // tick 1: draft Remove orders
+        baseDriver.Step(baseBrains); // tick 2
+        demoDriver.Step(demoBrains); // tick 2: execute Remove orders
+
+        double baseWelfareTick2 = baseWorld.GetSideMetrics(0)["welfare_ratio"];
+        double demoWelfareTick2 = demoWorld.GetSideMetrics(0)["welfare_ratio"];
+        Assert.True(
+            demoWelfareTick2 <= baseWelfareTick2 + 1e-12,
+            $"Demolishing welfare units must never increase welfare_ratio (demo={demoWelfareTick2}, baseline={baseWelfareTick2}).");
+
+        // Remove every remaining Facility/Habitation from Side 0 stations to verify 0 live units -> tick welfare == 0.0 (not 1.0).
+        foreach (PlaceKey place in demoWorld.GetAllPlaces())
+        {
+            if (demoWorld.GetStationOwner(place) != side0Actor) continue;
+            OrbitalEntity station = demoWorld.GetStationEntity(place);
+            var toStrip = station.Equipment.Where(eq => eq.Behaviors.Any(b => b is Facility || b is Habitation)).ToList();
+            for (int i = 0; i < toStrip.Count; i++)
+            {
+                // Free non-commodity gear from Stock bays so RemoveStationGear never runs out of Stock bay space.
+                foreach (EquippedCargoBay stockBay in StationWants.RoleBays(station, BayRole.Stock))
+                {
+                    foreach (ItemInstance gear in stockBay.Cargo.Keys.Where(k => !(k is ICommodityStack)).ToList())
+                    {
+                        stockBay.Remove(gear);
+                    }
+                }
+                StationCommandResult rem = StationCommands.RemoveStationGear(demoWorld.Cache, station, toStrip[i], out _);
+                Assert.True(rem.Succeeded, $"Expected RemoveStationGear to succeed on {place}: {rem.Refusal}");
+            }
+        }
+
+        double beforeZeroUnitsSum = demoWelfareTick2 * 2.0;
+        demoDriver.Step(demoBrains); // tick 3
+        double afterZeroUnitsWelfare = demoWorld.GetSideMetrics(0)["welfare_ratio"];
+        double tick3Contribution = afterZeroUnitsWelfare * 3.0 - beforeZeroUnitsSum;
+        Assert.Equal(0.0, tick3Contribution, precision: 12);
+
+        // BUG-S1 Part B: Stall.Room emits CapacityChangedRecord(FacilitySlot, totalCap, totalCap) and zero ShortageRecord for that output.
+        PlaceKey roomPlace = default;
+        int roomFacilityOrdinal = -1;
+        CultRecordKey roomOutputKey = default;
+        bool foundFacility = false;
+
+        foreach (PlaceKey place in baseWorld.GetAllPlaces())
+        {
+            OrbitalEntity station = baseWorld.GetStationEntity(place);
+            int fOrd = 0;
+            foreach (EquippedItem eq in station.Equipment)
+            {
+                foreach (Behavior b in eq.Behaviors)
+                {
+                    if (b is Facility fac)
+                    {
+                        IReadOnlyList<RecipeData> runList = Tooling.RunList(station, eq.EquippableItem);
+                        if (fac.Stall != Stall.Inputs && runList.Count > 0)
+                        {
+                            // Fill Products bay for EVERY recipe output in this facility's runList so no recipe can start
+                            // and Production.Step enters Stall.Room cleanly on the next cycle.
+                            bool anyPositiveAlloc = false;
+                            var fillOps = new List<LedgerOp>();
+                            CultRecordKey firstOutput = default;
+                            for (int r = 0; r < runList.Count; r++)
+                            {
+                                RecipeData recipe = runList[r];
+                                CultRecordKey outKey = recipe.Output.Key;
+                                int? alloc = StationWants.Allocation(station, outKey);
+                                if (!alloc.HasValue || alloc.Value <= 0) continue;
+                                if (!StationWants.OutputBays(station, outKey).Any()) continue;
+
+                                anyPositiveAlloc = true;
+                                if (!firstOutput.IsSet()) firstOutput = outKey;
+
+                                int fillNeeded = Math.Max(0, StationWants.Room(station, outKey));
+                                int added = 0;
+                                foreach (EquippedCargoBay bay in StationWants.OutputBays(station, outKey))
+                                {
+                                    while (added < fillNeeded &&
+                                           bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(outKey), Quantity = 1 }))
+                                    {
+                                        added++;
+                                    }
+                                }
+                                if (added > 0)
+                                {
+                                    fillOps.Add(new IssueStockOp(place, baseWorld.ToNjordrCommodity(outKey), added, StockFlowKind.Genesis, "test-fill-room"));
+                                }
+                            }
+
+                            if (fillOps.Count > 0)
+                            {
+                                Assert.True(baseWorld.Ledger.TryCommit(new LedgerCommit($"room-fill-{fOrd}", fillOps)).Succeeded);
+                            }
+
+                            if (anyPositiveAlloc && runList.All(r => !StationWants.CanStart(station, r)))
+                            {
+                                roomPlace = place;
+                                roomFacilityOrdinal = fOrd;
+                                roomOutputKey = firstOutput;
+                                foundFacility = true;
+                                break;
+                            }
+                        }
+                        fOrd++;
+                    }
+                }
+                if (foundFacility) break;
+            }
+            if (foundFacility) break;
+        }
+        Assert.True(foundFacility, "Expected at least one recipe facility whose Products bay could be filled to trigger Stall.Room.");
+
+        CommodityKey roomCommodityKey = baseWorld.ToNjordrCommodity(roomOutputKey);
+        var expectedSlot = new FacilitySlot(roomPlace, roomFacilityOrdinal);
+
+        // Step until the facility finishes its current cycle and enters Stall.Room.
+        CapacityChangedRecord capRec = null;
+        NjordrTickResult roomTick = null;
+        for (int step = 0; step < 35 && capRec == null; step++)
+        {
+            roomTick = baseDriver.Step(baseBrains);
+            capRec = roomTick.FactsOut
+                .Select(r => r.Payload)
+                .OfType<CapacityChangedRecord>()
+                .FirstOrDefault(c => c.TargetSlot == expectedSlot);
+        }
+
+        Assert.NotNull(capRec);
+        Assert.True(capRec.TotalCapacity > 0L);
+        Assert.Equal(capRec.TotalCapacity, capRec.ReservedCapacity);
+
+        bool hasOutputShortage = roomTick.FactsOut
+            .Where(r => r.Id.IssuerPlace == roomPlace)
+            .Select(r => r.Payload)
+            .OfType<ShortageRecord>()
+            .Any(s => s.Commodity == roomCommodityKey);
+        Assert.False(hasOutputShortage, "Stall.Room facility must not emit a ShortageRecord for its blocked output.");
+    }
+
+    [Fact]
+    public void StrategicWorld_PriceBandValidation_AndAnchorFlooredOpenGateImports()
+    {
+        // BUG-S2: PriceBandOrder(0,0,1_000_000) and TargetStock > 100_000 are rejected with InvalidOrder without mutating the ledger.
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 10);
+        var openGate = new AetheriaGateConfig(enabled: true, maxUnitsPerTick: 50L);
+        using var host = new AetheriaStrategicHost(Root, cfg, openGate);
+        host.InitializeForFixture(
+            CreateFixture(2, seed: 1, "p0", "p1"),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+
+        AetheriaNjordrWorld world = host.World;
+        ActorKey side0 = world.GetSideActor(0);
+
+        List<(CultRecordKey RecKey, CommodityKey CommKey)> allComms = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .Select(c =>
+            {
+                CultRecordKey rk = world.Cache.RefOf(c).Key;
+                return (rk, world.ToNjordrCommodity(rk));
+            })
+            .ToList();
+
+        // Find a Side 0 station and a configured commodity with CatalogAnchorPrice >= 2 and landing room.
+        PlaceKey targetPlace = default;
+        CommodityKey targetCommodity = default;
+        long anchorPrice = 0L;
+        MarketBandConfig origCfg = null;
+        bool found = false;
+
+        foreach (PlaceKey place in world.GetAllPlaces())
+        {
+            if (world.GetStationOwner(place) != side0) continue;
+            OrbitalEntity station = world.GetStationEntity(place);
+            foreach (var (recKey, c) in allComms)
+            {
+                if (!world.Ledger.TryGetMarketConfig(place, c, out MarketBandConfig mc) || mc == null) continue;
+                if (mc.CatalogAnchorPrice < 2L) continue;
+                if (StationWants.Landing(station, recKey).Any(l => l.Room > 0))
+                {
+                    targetPlace = place;
+                    targetCommodity = c;
+                    anchorPrice = mc.CatalogAnchorPrice;
+                    origCfg = mc;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        Assert.True(found, "Expected a Side 0 station with a configured commodity having anchor >= 2 and landing room.");
+
+        CellKey cell = world.GetPlaceCell(targetPlace);
+        var badBandBrain = new ScriptedBrain("bad-band", f =>
+        {
+            if (f.Tick != 1 || f.Cell != cell) return Array.Empty<StrategicOrderDraft>();
+            return new[]
+            {
+                MakeDraft(f, 0u, new PriceBandOrder(targetPlace, targetCommodity, 0L, 0L, 1_000_000L), "bad-zero"),
+                MakeDraft(f, 1u, new PriceBandOrder(targetPlace, targetCommodity, anchorPrice, anchorPrice * 2L, 100_001L), "bad-target")
+            };
+        });
+
+        LocalAuthorityGate gate = world.CreateInitialGate();
+        var matchRules = new NjordrMatchRules(cfg.MaxTicks, 0.75);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1));
+        var driver = new NjordrTickDriver(world, gate, rootSeed, TickMinutes.OneMinute, matchRules);
+        var brains = BuildOfficeBrainMap(world, gate, badBandBrain, PassiveBaselineBrain.Instance);
+
+        driver.Step(brains); // tick 1: admit bad PriceBandOrders
+        driver.Step(brains); // tick 2: execute & reject bad PriceBandOrders
+
+        Assert.Equal(2, world.LastTickRejections.Count);
+        Assert.All(world.LastTickRejections, r => Assert.Equal(StationCommandRefusal.InvalidOrder, r.Refusal));
+        Assert.True(world.Ledger.TryGetMarketConfig(targetPlace, targetCommodity, out MarketBandConfig afterBad));
+        Assert.Equal(origCfg.Band.MinPrice, afterBad.Band.MinPrice);
+        Assert.Equal(origCfg.Band.MaxPrice, afterBad.Band.MaxPrice);
+        Assert.Equal(origCfg.Band.TargetStock, afterBad.Band.TargetStock);
+
+        // Mute all other markets' TargetStock to 0 so open-gate Sol debit is isolated strictly to targetCommodity.
+        var zeroOtherOps = new List<LedgerOp>();
+        foreach (PlaceKey p in world.GetAllPlaces())
+        {
+            foreach (var (_, c) in allComms)
+            {
+                if (p == targetPlace && c == targetCommodity) continue;
+                if (world.Ledger.TryGetMarketConfig(p, c, out MarketBandConfig oc) && oc != null)
+                {
+                    zeroOtherOps.Add(new SetPriceBandOp(p, c, new PriceBand(oc.Band.MinPrice, oc.Band.MaxPrice, 0L), "mute-other"));
+                }
+            }
+        }
+        Assert.True(world.Ledger.TryCommit(new LedgerCommit("mute-others", zeroOtherOps)).Succeeded);
+
+        // Manually set a sub-anchor price band directly on the ledger and verify ApplyOptionalGateFlow refuses to import.
+        long stockBeforeLow = world.Ledger.GetStock(targetPlace, targetCommodity);
+        Assert.True(world.Ledger.TryCommit(new LedgerCommit("low-band-isolated", new LedgerOp[]
+        {
+            new SetPriceBandOp(targetPlace, targetCommodity, new PriceBand(1L, anchorPrice - 1L, stockBeforeLow + 20L), "test-low-isolated")
+        })).Succeeded);
+        Assert.True(world.Ledger.TryQuoteBand(targetPlace, targetCommodity, out PriceQuote lowQuote));
+        Assert.True(lowQuote.BidPrice < anchorPrice);
+
+        long solBeforeLow = world.Ledger.GetBalance(cell, side0, AetheriaNjordrWorld.SolCurrency);
+        driver.Step(brains); // tick 3: gate must refuse sub-anchor import
+        long solAfterLow = world.Ledger.GetBalance(cell, side0, AetheriaNjordrWorld.SolCurrency);
+        Assert.Equal(solBeforeLow, solAfterLow);
+
+        // Now set a valid anchor-floored band and verify gate imports > 0 units and debits Sol >= anchorPrice per unit.
+        long stockBeforeValid = world.Ledger.GetStock(targetPlace, targetCommodity);
+        Assert.True(world.Ledger.TryCommit(new LedgerCommit("valid-band-isolated", new LedgerOp[]
+        {
+            new SetPriceBandOp(targetPlace, targetCommodity, new PriceBand(anchorPrice, anchorPrice * 2L, stockBeforeValid + 20L), "test-valid-isolated")
+        })).Succeeded);
+        long solBeforeValid = world.Ledger.GetBalance(cell, side0, AetheriaNjordrWorld.SolCurrency);
+        driver.Step(brains); // tick 4: gate imports
+        long stockAfterValid = world.Ledger.GetStock(targetPlace, targetCommodity);
+        long solAfterValid = world.Ledger.GetBalance(cell, side0, AetheriaNjordrWorld.SolCurrency);
+
+        long imported = stockAfterValid - stockBeforeValid;
+        long solDebited = solBeforeValid - solAfterValid;
+        Assert.True(imported > 0L, $"Expected open gate to import > 0 units at anchor-floored band, got {imported}.");
+        Assert.True(
+            solDebited >= imported * anchorPrice,
+            $"Expected Sol debited ({solDebited}) >= imported ({imported}) * anchorPrice ({anchorPrice}).");
+    }
+
+    [Fact]
+    public void StrategicWorld_MarketReportPublishesProductsStock_AndEmitsFailedDeliveryReceipts()
+    {
+        // BUG-S3: MarketReportRecord.ReportedStock equals CountProductsStock (0 when commodity is only in Ingredients bay);
+        // unfilled HaulOrder and unfilled TradeOrder emit failed DeliveryReceiptRecord in factsOut without polluting LastTickRejections.
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 10);
+        using var host = new AetheriaStrategicHost(Root, cfg);
+        host.InitializeForFixture(
+            CreateFixture(2, seed: 1, "p0", "p1"),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+
+        AetheriaNjordrWorld world = host.World;
+        ActorKey side0 = world.GetSideActor(0);
+
+        List<(CultRecordKey RecKey, CommodityKey CommKey)> allComms = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .Select(c =>
+            {
+                CultRecordKey rk = world.Cache.RefOf(c).Key;
+                return (rk, world.ToNjordrCommodity(rk));
+            })
+            .ToList();
+
+        PlaceKey originPlace = default;
+        PlaceKey peerPlace = default;
+        CellKey sharedCell = default;
+        CommodityKey ingCommodity = default;
+        bool found = false;
+
+        foreach (CellKey cell in world.ContestedCells)
+        {
+            var cellPlaces = world.GetAllPlaces().Where(p => world.GetPlaceCell(p) == cell).ToList();
+            if (cellPlaces.Count < 2) continue;
+            foreach (PlaceKey p in cellPlaces)
+            {
+                if (world.GetStationOwner(p) != side0) continue;
+                OrbitalEntity st = world.GetStationEntity(p);
+                EquippedCargoBay ingBay = StationWants.RoleBays(st, BayRole.Ingredients).FirstOrDefault();
+                if (ingBay == null) continue;
+
+                foreach (var (recKey, c) in allComms)
+                {
+                    if (!world.Ledger.TryGetMarketConfig(p, c, out _)) continue;
+                    int prodCount = world.CountProductsStock(p, c);
+                    int ingCount = StationWants.RoleBays(st, BayRole.Ingredients).Sum(b => b.Count(recKey));
+                    if (prodCount == 0 &&
+                        (ingCount > 0 || ingBay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(recKey), Quantity = 1 })))
+                    {
+                        if (ingCount == 0)
+                        {
+                            Assert.True(world.Ledger.TryCommit(new LedgerCommit("s3-ing-mint", new LedgerOp[]
+                            {
+                                new IssueStockOp(p, c, 1L, StockFlowKind.Genesis, "test-ing-only")
+                            })).Succeeded);
+                        }
+                        originPlace = p;
+                        peerPlace = cellPlaces.First(other => other != p);
+                        sharedCell = cell;
+                        ingCommodity = c;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+            if (found) break;
+        }
+        Assert.True(found, "Expected a Side 0 station with an Ingredients-only commodity and a same-cell peer.");
+        Assert.True(world.Ledger.GetStock(originPlace, ingCommodity) > 0L);
+
+        OrderId haulOrderId = default;
+        OrderId sellOrderId = default;
+        OrderId buyOrderId = default;
+
+        var s3Brain = new ScriptedBrain("s3", f =>
+        {
+            if (f.Tick != 1 || f.Cell != sharedCell) return Array.Empty<StrategicOrderDraft>();
+            var d0 = MakeDraft(f, 0u, new HaulOrder(originPlace, peerPlace, ingCommodity, 5L, null, Array.Empty<RecordId>()), "s3");
+            var d1 = MakeDraft(f, 1u, new TradeOrder(originPlace, TradeSide.Sell, ingCommodity, 5L, 1L), "s3");
+            var d2 = MakeDraft(f, 2u, new TradeOrder(originPlace, TradeSide.Buy, ingCommodity, 5L, 1L), "s3");
+            haulOrderId = d0.Id;
+            sellOrderId = d1.Id;
+            buyOrderId = d2.Id;
+            return new[] { d0, d1, d2 };
+        });
+
+        LocalAuthorityGate gate = world.CreateInitialGate();
+        var matchRules = new NjordrMatchRules(cfg.MaxTicks, 0.75);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1));
+        var driver = new NjordrTickDriver(world, gate, rootSeed, TickMinutes.OneMinute, matchRules);
+        var brains = BuildOfficeBrainMap(world, gate, s3Brain, PassiveBaselineBrain.Instance);
+
+        driver.Step(brains); // tick 1: admit orders
+        NjordrTickResult tick2 = driver.Step(brains); // tick 2: execute unfilled orders
+
+        // Unfilled Haul/Trade must NOT pollute LastTickRejections.
+        Assert.Empty(world.LastTickRejections);
+
+        // MarketReportRecord.ReportedStock must equal CountProductsStock (0L), even though ledger stock > 0.
+        long actualProdStock = world.CountProductsStock(originPlace, ingCommodity);
+        MarketReportRecord report = tick2.FactsOut
+            .Where(r => r.Id.IssuerPlace == originPlace)
+            .Select(r => r.Payload)
+            .OfType<MarketReportRecord>()
+            .FirstOrDefault(mr => mr.Commodity == ingCommodity);
+        Assert.NotNull(report);
+        Assert.Equal(actualProdStock, report.ReportedStock);
+
+        // Failed DeliveryReceiptRecord entries emitted for all 3 unfilled orders.
+        var receipts = tick2.FactsOut.Select(r => r.Payload).OfType<DeliveryReceiptRecord>().ToList();
+        DeliveryReceiptRecord rHaul = receipts.FirstOrDefault(r => r.Order == haulOrderId);
+        DeliveryReceiptRecord rSell = receipts.FirstOrDefault(r => r.Order == sellOrderId);
+        DeliveryReceiptRecord rBuy = receipts.FirstOrDefault(r => r.Order == buyOrderId);
+
+        Assert.NotNull(rHaul);
+        Assert.False(rHaul.Succeeded);
+        Assert.Equal("no-products-stock", rHaul.ReasonCode);
+
+        Assert.NotNull(rSell);
+        Assert.False(rSell.Succeeded);
+        Assert.Equal("no-products-stock", rSell.ReasonCode);
+
+        Assert.NotNull(rBuy);
+        Assert.False(rBuy.Succeeded);
+        Assert.Equal("no-matching-peer", rBuy.ReasonCode);
+    }
+
+    [Fact]
+    public void StrategicWorld_CrossCellHaulOrder_IsRejectedWithZeroTransfer()
+    {
+        // BUG-S4: a HaulOrder whose Destination lies in a different cell than Origin/order.Cell is rejected
+        // with OrderExecutionRejection(InvalidOrder) and a 'cross-cell-haul' failed DeliveryReceiptRecord,
+        // moving 0 stock and incrementing hauls_settled by 0.
+        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 10);
+        using var host = new AetheriaStrategicHost(Root, cfg);
+        host.InitializeForFixture(
+            CreateFixture(2, seed: 1, "p0", "p1"),
+            new IStrategicBrain[] { PassiveBaselineBrain.Instance, PassiveBaselineBrain.Instance });
+
+        AetheriaNjordrWorld world = host.World;
+        ActorKey side0 = world.GetSideActor(0);
+
+        List<(CultRecordKey RecKey, CommodityKey CommKey)> allComms = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .Select(c =>
+            {
+                CultRecordKey rk = world.Cache.RefOf(c).Key;
+                return (rk, world.ToNjordrCommodity(rk));
+            })
+            .ToList();
+
+        PlaceKey originPlace = default;
+        PlaceKey foreignDest = default;
+        CellKey originCell = default;
+        CommodityKey haulCommodity = default;
+        bool found = false;
+
+        foreach (PlaceKey p in world.GetAllPlaces())
+        {
+            if (world.GetStationOwner(p) != side0) continue;
+            CellKey pCell = world.GetPlaceCell(p);
+            PlaceKey otherCellPlace = world.GetAllPlaces().FirstOrDefault(other => world.GetPlaceCell(other) != pCell);
+            if (otherCellPlace.IsEmpty) continue;
+
+            OrbitalEntity st = world.GetStationEntity(p);
+            EquippedCargoBay prodBay = StationWants.RoleBays(st, BayRole.Products).FirstOrDefault();
+            if (prodBay == null) continue;
+
+            foreach (var (recKey, c) in allComms)
+            {
+                if (!world.Ledger.TryGetMarketConfig(p, c, out _)) continue;
+                int prodCount = world.CountProductsStock(p, c);
+                if (prodCount > 0 || prodBay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(recKey), Quantity = 5 }))
+                {
+                    if (prodCount == 0)
+                    {
+                        Assert.True(world.Ledger.TryCommit(new LedgerCommit("s4-prod-mint", new LedgerOp[]
+                        {
+                            new IssueStockOp(p, c, 5L, StockFlowKind.Genesis, "test-cross-cell-origin")
+                        })).Succeeded);
+                    }
+                    originPlace = p;
+                    foreignDest = otherCellPlace;
+                    originCell = pCell;
+                    haulCommodity = c;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        Assert.True(found, "Expected a Side 0 station with Products stock and a destination in another cell.");
+        Assert.NotEqual(originCell, world.GetPlaceCell(foreignDest));
+
+        OrderId crossHaulId = default;
+        var crossBrain = new ScriptedBrain("s4-cross", f =>
+        {
+            if (f.Tick != 1 || f.Cell != originCell) return Array.Empty<StrategicOrderDraft>();
+            var draft = MakeDraft(f, 0u, new HaulOrder(originPlace, foreignDest, haulCommodity, 2L, null, Array.Empty<RecordId>()), "s4-cross");
+            crossHaulId = draft.Id;
+            return new[] { draft };
+        });
+
+        LocalAuthorityGate gate = world.CreateInitialGate();
+        var matchRules = new NjordrMatchRules(cfg.MaxTicks, 0.75);
+        ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1));
+        var driver = new NjordrTickDriver(world, gate, rootSeed, TickMinutes.OneMinute, matchRules);
+        var brains = BuildOfficeBrainMap(world, gate, crossBrain, PassiveBaselineBrain.Instance);
+
+        driver.Step(brains); // tick 1: admit cross-cell haul
+        long destStockBefore = world.Ledger.GetStock(foreignDest, haulCommodity);
+        double haulsBefore = world.GetSideMetrics(0)["hauls_settled"];
+
+        NjordrTickResult tick2 = driver.Step(brains); // tick 2: reject cross-cell haul
+
+        Assert.Contains(
+            world.LastTickRejections,
+            r => r.OrderId == crossHaulId && r.Refusal == StationCommandRefusal.InvalidOrder);
+
+        DeliveryReceiptRecord receipt = tick2.FactsOut
+            .Select(r => r.Payload)
+            .OfType<DeliveryReceiptRecord>()
+            .FirstOrDefault(r => r.Order == crossHaulId);
+        Assert.NotNull(receipt);
+        Assert.False(receipt.Succeeded);
+        Assert.Equal("cross-cell-haul", receipt.ReasonCode);
+
+        Assert.Equal(haulsBefore, world.GetSideMetrics(0)["hauls_settled"]);
+        Assert.Equal(destStockBefore, world.Ledger.GetStock(foreignDest, haulCommodity));
     }
 
     private static Dictionary<OfficeKey, IStrategicBrain> BuildOfficeBrainMap(
