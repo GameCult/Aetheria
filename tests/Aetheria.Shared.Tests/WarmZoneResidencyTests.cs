@@ -482,4 +482,95 @@ public sealed class WarmZoneResidencyTests : IDisposable
         double ratio = coolThenWarmOutput / warmOnlyOutput;
         Assert.InRange(ratio, 0.5, 1.5);
     }
+
+    [Fact]
+    public void HaulerUnload_BayDeposit_IncreasesLedgerStock_WithoutInflatingIndustrialOutput()
+    {
+        using var world = CreateWorld(activeZoneIndex: 0);
+        ActorKey side0 = world.GetSideActor(0);
+
+        PlaceKey targetPlace = world.GetAllPlaces().First(p => world.GetStationOwner(p) == side0);
+        int targetZoneIdx = world.GetCellZoneIndex(world.AllCells.First(c => world.GetPlacesInCell(c).Contains(targetPlace)));
+        world.WarmZones.Touch(targetZoneIdx);
+        world.SyncWarmZoneStock(targetZoneIdx);
+
+        OrbitalEntity station = world.GetStationEntity(targetPlace);
+        SimpleCommodityData commodity = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .First(c => StationWants.OutputBays(station, world.Cache.RefOf(c).Key).Any());
+        CultRecordKey commodityKey = world.Cache.RefOf(commodity).Key;
+        CommodityKey njKey = world.ToNjordrCommodity(commodityKey);
+
+        long stockBefore = world.Ledger.GetStock(targetPlace, njKey);
+        double outputBefore = world.GetSideMetrics(0)["industrial_output"];
+
+        // Direct non-production bay deposit (hauler unload): increases station bay stock without ProducedCommodityUnits.
+        const int depositQty = 5;
+        var unloadedStack = new SimpleCommodity { Data = new CultRecordRef<ItemData>(commodityKey), Quantity = depositQty };
+        Assert.True(StationWants.OutputBays(station, commodityKey).Any(bay => bay.TryStore(unloadedStack)));
+
+        world.SyncWarmZoneStock(targetZoneIdx);
+
+        Assert.Equal(stockBefore + depositQty, world.Ledger.GetStock(targetPlace, njKey));
+        Assert.Equal(world.CountTotalBayStock(targetPlace, njKey), world.Ledger.GetStock(targetPlace, njKey));
+        Assert.Equal(outputBefore, world.GetSideMetrics(0)["industrial_output"]);
+        Assert.True(world.Ledger.VerifyConservation());
+    }
+
+    [Fact]
+    public void Pin_InvalidZoneIndex_PreservesPreviousPinAtomically()
+    {
+        var policy = new WarmZonePolicy(warmTtlSec: 0.0, maxWarmZones: 0, deferCooldownDuringActiveCombatOrJump: false);
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false, warmZonePolicy: policy);
+
+        world.WarmZones.Pin(0, "seat:player");
+        Assert.True(world.WarmZones.IsPinned(0));
+        Assert.Equal(0, world.WarmZones.GetPinnedZoneFor("seat:player"));
+
+        // Re-pinning to an out-of-range zone index must throw WITHOUT dropping the existing hard pin on zone 0.
+        Assert.Throws<ArgumentOutOfRangeException>(() => world.WarmZones.Pin(-1, "seat:player"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => world.WarmZones.Pin(world.Galaxy.Zones.Length, "seat:player"));
+
+        Assert.True(world.WarmZones.IsPinned(0));
+        Assert.Equal(0, world.WarmZones.GetPinnedZoneFor("seat:player"));
+        // Zone 0 must remain protected from cooldown sweep despite warmTtlSec=0, maxWarmZones=0.
+        Assert.Equal(0, world.WarmZones.SweepCooldowns());
+        Assert.True(world.WarmZones.IsWarm(0));
+    }
+
+    [Fact]
+    public void EnsureWarm_RejectsNonFiniteTargetSimTime_AndPreservesSortOrderOnReentrantListener()
+    {
+        using var world = CreateWorld(activeZoneIndex: null, trackEntranceAsActiveZone: false);
+
+        // Non-finite targetSimTime must throw without mutating SimTime or warming the zone.
+        Assert.Throws<ArgumentOutOfRangeException>(() => world.WarmZones.EnsureWarm(0, double.NaN));
+        Assert.Throws<ArgumentOutOfRangeException>(() => world.WarmZones.EnsureWarm(0, double.PositiveInfinity));
+        Assert.Throws<ArgumentOutOfRangeException>(() => world.WarmZones.EnsureWarm(0, double.NegativeInfinity));
+        Assert.Equal(0.0, world.SimTime, 6);
+        Assert.False(world.WarmZones.IsWarm(0));
+
+        // Re-entrant BeforeZoneWarmed listener warming a lower-index zone (0) while zone 2 is warming
+        // must not corrupt ascending _warmIndices sort order or BinarySearch lookups.
+        bool listenerRan = false;
+        world.WarmZones.BeforeZoneWarmed += (idx, _) =>
+        {
+            if (idx == 2 && !listenerRan)
+            {
+                listenerRan = true;
+                world.WarmZones.EnsureWarm(0);
+            }
+        };
+
+        world.WarmZones.EnsureWarm(2);
+        Assert.True(listenerRan);
+        Assert.Equal(new[] { 0, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+        Assert.True(world.WarmZones.IsWarm(0));
+        Assert.True(world.WarmZones.IsWarm(2));
+
+        // Warming an intermediate zone (1) afterwards must also land in sorted order.
+        world.WarmZones.EnsureWarm(1);
+        Assert.Equal(new[] { 0, 1, 2 }, world.WarmZones.WarmZoneIndices.ToArray());
+        Assert.True(world.WarmZones.IsWarm(1));
+    }
 }

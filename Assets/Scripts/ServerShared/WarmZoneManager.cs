@@ -110,16 +110,14 @@ public sealed class WarmZoneManager : IDisposable
     public Zone EnsureWarm(int zoneIndex, double? targetSimTime = null)
     {
         ThrowIfDisposed();
+        if (targetSimTime.HasValue && (double.IsNaN(targetSimTime.Value) || double.IsInfinity(targetSimTime.Value)))
+            throw new ArgumentOutOfRangeException(nameof(targetSimTime), targetSimTime.Value, "targetSimTime must be finite.");
         Zone zone = ValidateZoneIndex(zoneIndex);
 
-        double settleTime = targetSimTime.HasValue && targetSimTime.Value > _simTime
-            ? targetSimTime.Value
-            : _simTime;
-        if (settleTime > _simTime)
-            _simTime = settleTime;
+        if (targetSimTime.HasValue && targetSimTime.Value > _simTime)
+            _simTime = targetSimTime.Value;
 
-        int existingPos = _warmIndices.BinarySearch(zoneIndex);
-        if (existingPos >= 0)
+        if (_warmIndices.BinarySearch(zoneIndex) >= 0)
         {
             _lastTouched[zoneIndex] = _simTime;
             return zone;
@@ -127,10 +125,24 @@ public sealed class WarmZoneManager : IDisposable
 
         BeforeZoneWarmed?.Invoke(zoneIndex, zone);
 
-        if (settleTime > zone.ExactTime)
-            RegionClock.SettleZone(zone, _warmZones, settleTime);
+        // Re-check after BeforeZoneWarmed: a listener may have warmed another zone (shifting insertion index) or this zone.
+        if (_warmIndices.BinarySearch(zoneIndex) >= 0)
+        {
+            _lastTouched[zoneIndex] = _simTime;
+            return zone;
+        }
 
-        int insertAt = ~existingPos;
+        if (_simTime > zone.ExactTime)
+            RegionClock.SettleZone(zone, _warmZones, _simTime);
+
+        int insertPos = _warmIndices.BinarySearch(zoneIndex);
+        if (insertPos >= 0)
+        {
+            _lastTouched[zoneIndex] = _simTime;
+            return zone;
+        }
+
+        int insertAt = ~insertPos;
         _warmIndices.Insert(insertAt, zoneIndex);
         _warmZones.Insert(insertAt, zone);
         _warmZoneSet.Add(zone);
@@ -146,6 +158,9 @@ public sealed class WarmZoneManager : IDisposable
         if (string.IsNullOrWhiteSpace(pinId))
             throw new ArgumentException("pinId cannot be null or whitespace.", nameof(pinId));
 
+        // Validate and warm the target zone BEFORE mutating pin maps so an invalid zoneIndex never splits pin truth.
+        Zone zone = EnsureWarm(zoneIndex);
+
         if (_zoneByPinId.TryGetValue(pinId, out int prevZoneIndex) && prevZoneIndex != zoneIndex)
         {
             if (_pinsByZone.TryGetValue(prevZoneIndex, out var prevPins))
@@ -158,7 +173,6 @@ public sealed class WarmZoneManager : IDisposable
                 _lastTouched[prevZoneIndex] = _simTime;
         }
 
-        Zone zone = EnsureWarm(zoneIndex);
         if (!_pinsByZone.TryGetValue(zoneIndex, out var pins))
         {
             pins = new HashSet<string>(StringComparer.Ordinal);
