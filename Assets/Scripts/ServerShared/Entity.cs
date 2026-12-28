@@ -1839,6 +1839,7 @@ public abstract class Entity
         Equipment.Add(EquippedHull);
         // A bare hull, one TryEquip never ran on, still updates: its ordered equipment is the hull alone.
         _orderedEquipment = Equipment.ToArray();
+        EquippedHull.UpdatePerformance();
         Mass = hullData.Mass;
     }
 
@@ -2220,6 +2221,7 @@ public abstract class Entity
 
         Mass += itemData.Mass;
         _orderedEquipment = Equipment.ToArray();
+        equippedItem.UpdatePerformance();
         return true;
     }
 

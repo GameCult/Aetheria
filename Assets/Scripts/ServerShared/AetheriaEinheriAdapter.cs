@@ -1334,6 +1334,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         {
             if (weapon.Item == null || !weapon.Item.Active.Value) continue;
             canFire = true;
+            if (weapon.Range <= 0f) weapon.Rate();
             if (weapon.Range > maxRange) maxRange = weapon.Range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
             {
