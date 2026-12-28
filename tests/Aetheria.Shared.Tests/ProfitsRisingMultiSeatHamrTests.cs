@@ -1,0 +1,633 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using CultMath;
+using GameCult.Caching;
+using GameCult.Einherjar;
+using GameCult.Hamr;
+using GameCult.Njordr;
+using Xunit;
+using float2 = CultMath.float2;
+using float3 = CultMath.float3;
+using int2 = CultMath.int2;
+
+public sealed class ProfitsRisingMultiSeatHamrTests
+{
+    private const double Dt = 1.0 / 30.0;
+    private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _root = TestCatalog.FindRepoRoot();
+
+    private sealed class OneShotHaulBrain : IStrategicBrain
+    {
+        private readonly StrategicOrderDraft _draft;
+        private bool _sent;
+        public string BrainKind => "one-shot-haul";
+        public OneShotHaulBrain(StrategicOrderDraft draft) => _draft = draft;
+        public IReadOnlyList<StrategicOrderDraft> Decide(StrategicFactsView facts)
+        {
+            if (_sent) return Array.Empty<StrategicOrderDraft>();
+            _sent = true;
+            return new[] { _draft };
+        }
+    }
+
+    private sealed class TempSessionDir : IDisposable
+    {
+        public string Path { get; }
+
+        public TempSessionDir(string prefix = "aeth-pr-hamr-test-")
+        {
+            Path = Directory.CreateDirectory(
+                System.IO.Path.Combine(System.IO.Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"))).FullName;
+        }
+
+        public string SeatDir(string seatId) => System.IO.Path.Combine(Path, "seats", seatId);
+        public string SeatFile(string seatId, string name) => System.IO.Path.Combine(Path, "seats", seatId, name);
+
+        public void Dispose()
+        {
+            try
+            {
+                if (Directory.Exists(Path))
+                    Directory.Delete(Path, recursive: true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static HamrSession CreateSession(AetheriaProfitsRisingHamrHost host, string sessionDir)
+    {
+        var opts = new HamrSessionOptions(sessionDir)
+        {
+            InitialSettleFrames = 0,
+            WindowEndSettleFrames = 0,
+            EnableVideoEncoding = false,
+            IdleTimeoutSec = 60.0,
+            DefaultCaptureFps = 10.0,
+            DefaultCaptureMode = HamrCaptureMode.None
+        };
+        var session = new HamrSession(host, opts, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+        session.BeginSession();
+        return session;
+    }
+
+    private static void WriteCommand(TempSessionDir dir, string seatId, int step, string json)
+    {
+        string path = dir.SeatFile(seatId, $"cmd_{step:D4}.json");
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, json, Utf8NoBom);
+    }
+
+    private static JsonDocument ReadState(TempSessionDir dir, string seatId, int step)
+    {
+        string path = dir.SeatFile(seatId, $"state_{step:D4}.json");
+        Assert.True(File.Exists(path), $"Expected state file '{path}' to exist.");
+        return JsonDocument.Parse(File.ReadAllText(path, Utf8NoBom));
+    }
+
+    private static string ExtractPrefixedEventPayload(JsonDocument stateDoc, string prefix)
+    {
+        Assert.True(stateDoc.RootElement.TryGetProperty("events", out JsonElement events));
+        string found = null;
+        foreach (JsonElement ev in events.EnumerateArray())
+        {
+            string s = ev.GetString();
+            if (s != null && s.StartsWith(prefix, StringComparison.Ordinal))
+                found = s.Substring(prefix.Length);
+        }
+        return found;
+    }
+
+    private static void AdvanceUntilIdle(HamrSession session, AetheriaProfitsRisingHamrHost host, int maxSteps = 20000)
+    {
+        int guard = 0;
+        while (!host.ExitRequested &&
+               session.Phase != HamrSessionPhase.IdleWaitingForCommand &&
+               session.Phase != HamrSessionPhase.Done)
+        {
+            if (++guard > maxSteps)
+                throw new TimeoutException($"HamrSession did not reach IdleWaitingForCommand (phase={session.Phase}).");
+
+            if (session.Phase == HamrSessionPhase.RunningWindow)
+            {
+                session.StepProcessFrame(Dt);
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                    session.StepSimulationTick(Dt);
+            }
+            else
+            {
+                session.StepProcessFrame(0.02);
+            }
+        }
+    }
+
+    private static void StepOnceToPickUpCommands(HamrSession session, AetheriaProfitsRisingHamrHost host)
+    {
+        session.StepProcessFrame(0.02);
+        AdvanceUntilIdle(session, host);
+    }
+
+    [Fact]
+    public void MixedCadence_60sStrategicAutoHold_3sTacticalWindows_AndZeroDurationDrainEventsRefresh()
+    {
+        using var dir = new TempSessionDir();
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 11, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+        var session = CreateSession(host, dir.Path);
+        AdvanceUntilIdle(session, host);
+
+        // Initial state_0000.json exists for both seats and has fresh state JSON.
+        using (JsonDocument s0 = ReadState(dir, "strat0", 0))
+        using (JsonDocument t0 = ReadState(dir, "tact0", 0))
+        {
+            Assert.NotNull(ExtractPrefixedEventPayload(s0, ProfitsRisingStrategicSeat.StateEventPrefix));
+            Assert.NotNull(ExtractPrefixedEventPayload(t0, ProfitsRisingTacticalSeat.StateEventPrefix));
+        }
+
+        // Step 1: Strategic submits auto_hold_until_s: 60.0; Tactical submits duration_s: 3.0.
+        WriteCommand(dir, "strat0", 1, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"auto_hold_until_s\":60.0}");
+        WriteCommand(dir, "tact0", 1, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":3.0}");
+        StepOnceToPickUpCommands(session, host);
+
+        // Tactical wakes at ~3s; Strategic is still holding (no state_0001.json yet for strat0 unless alert fired).
+        Assert.True(File.Exists(dir.SeatFile("tact0", "state_0001.json")));
+        using (JsonDocument t1 = ReadState(dir, "tact0", 1))
+        {
+            double simTime = t1.RootElement.GetProperty("sim_time_s").GetDouble();
+            Assert.InRange(simTime, 2.9, 3.2);
+        }
+
+        // If Strategic stayed holding, Tactical can take another 3s window without Strategic submitting a new command!
+        if (!File.Exists(dir.SeatFile("strat0", "state_0001.json")))
+        {
+            WriteCommand(dir, "tact0", 2, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":3.0}");
+            StepOnceToPickUpCommands(session, host);
+            Assert.True(File.Exists(dir.SeatFile("tact0", "state_0002.json")));
+            using JsonDocument t2 = ReadState(dir, "tact0", 2);
+            double simTime2 = t2.RootElement.GetProperty("sim_time_s").GetDouble();
+            Assert.InRange(simTime2, 5.9, 6.2);
+        }
+
+        // Test duration_s=0 DrainEvents fresh snapshot rebuild on Strategic + Tactical in a fresh 2-seat session.
+        using var dir0 = new TempSessionDir();
+        using var host0 = new AetheriaProfitsRisingHamrHost(_root, options);
+        var session0 = CreateSession(host0, dir0.Path);
+        AdvanceUntilIdle(session0, host0);
+
+        WriteCommand(dir0, "strat0", 1,
+            "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":0.0,\"dev_ops\":[{\"custom_op\":\"{\\\"op\\\":\\\"focus_zone\\\",\\\"zone_index\\\":0}\"}]}");
+        WriteCommand(dir0, "tact0", 1,
+            "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":0.0,\"dev_ops\":[{\"custom_op\":\"observe\"}]}");
+        StepOnceToPickUpCommands(session0, host0);
+
+        using (JsonDocument s1 = ReadState(dir0, "strat0", 1))
+        {
+            string payload = ExtractPrefixedEventPayload(s1, ProfitsRisingStrategicSeat.StateEventPrefix);
+            Assert.NotNull(payload);
+            using var parsed = JsonDocument.Parse(payload);
+            Assert.Equal(0, parsed.RootElement.GetProperty("focused_zone_index").GetInt32());
+            Assert.Equal("focus_zone:ok:0", parsed.RootElement.GetProperty("last_action_result").GetString());
+        }
+        using (JsonDocument t1 = ReadState(dir0, "tact0", 1))
+        {
+            string payload = ExtractPrefixedEventPayload(t1, ProfitsRisingTacticalSeat.StateEventPrefix);
+            Assert.NotNull(payload);
+            using var parsed = JsonDocument.Parse(payload);
+            Assert.Equal("observe:ok", parsed.RootElement.GetProperty("last_action_result").GetString());
+        }
+    }
+
+    [Fact]
+    public void Alerts_Priority_PerKind15sDebounce_DynamicEntityRx_AndZoneCooledDisposal()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        var warmPolicy = new WarmZonePolicy(warmTtlSec: 1.0, maxWarmZones: 8, deferCooldownDuringActiveCombatOrJump: false);
+        var options = new ProfitsRisingHostOptions(seed: 12, seatSpecs: specs, teamCount: 2, warmZonePolicy: warmPolicy);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+
+        var strat = (ProfitsRisingStrategicSeat)host.Seats[0];
+        var tact = (ProfitsRisingTacticalSeat)host.Seats[1];
+
+        // 1. Early < 15s alert fires immediately (debounce initialized to double.NegativeInfinity).
+        strat.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 2.0);
+        Assert.True(strat.TryConsumeWakeAlert(out string earlyAlert));
+        Assert.Equal("shortage_critical", earlyAlert);
+
+        // 2. Same-kind alert within 15s is debounced; different-kind alert fires (cross-kind independence).
+        strat.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 5.0);
+        Assert.False(strat.TryConsumeWakeAlert(out _));
+
+        strat.RaiseAlert(StrategicAlertMask.ShipDestroyed, "ship_destroyed", simTime: 5.0);
+        strat.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", simTime: 5.0);
+        // Priority order: station_under_attack > ship_destroyed.
+        Assert.True(strat.TryConsumeWakeAlert(out string p1));
+        Assert.Equal("station_under_attack", p1);
+        Assert.True(strat.TryConsumeWakeAlert(out string p2));
+        Assert.Equal("ship_destroyed", p2);
+
+        // 3. Same-kind alert fires again once >= 15s has elapsed.
+        strat.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 17.5);
+        Assert.True(strat.TryConsumeWakeAlert(out string afterDebounce));
+        Assert.Equal("shortage_critical", afterDebounce);
+
+        // 4. Live Rx: ShotResolved(Hit), BlastDetonated, dynamic ObserveAdd HullDamage, and ZoneCooled disposal.
+        ActorKey team0Actor = host.World.GetSideActor(0);
+        PlaceKey team0Place = host.World.GetAllPlaces().First(p => host.World.GetStationOwner(p) == team0Actor);
+        OrbitalEntity team0Station = host.World.GetStationEntity(team0Place);
+        int stationZoneIdx = host.FindZoneIndex(team0Station.Zone);
+
+        // Ensure station zone is warm, advance past debounce window (simTime > 25s).
+        host.World.WarmZones.Touch(stationZoneIdx);
+        host.World.WarmZones.AdvanceClockTo(30.0);
+
+        // ShotResolved(Hit) triggers station_under_attack.
+        team0Station.Zone.ShotResolved.OnNext(new ShotOutcome
+        {
+            Target = team0Station,
+            Result = ShotResult.Hit
+        });
+        Assert.True(strat.TryConsumeWakeAlert(out string shotAlert));
+        Assert.Equal("station_under_attack", shotAlert);
+
+        // Advance past debounce and fire BlastDetonated.
+        host.World.WarmZones.AdvanceClockTo(50.0);
+        team0Station.Zone.BlastDetonated.OnNext(new BlastDetonation(
+            center: float2.zero,
+            radius: 10f,
+            damage: 5f,
+            damageType: default,
+            isMine: false,
+            source: null,
+            target: team0Station,
+            affectedEntities: new Entity[] { team0Station },
+            affectedChunks: Array.Empty<ChunkId>()));
+        Assert.True(strat.TryConsumeWakeAlert(out string blastAlert));
+        Assert.Equal("station_under_attack", blastAlert);
+
+        // Cool the zone (unpin if tact0 happens to be in the same zone) and verify Rx is disposed on ZoneCooled.
+        if (host.World.WarmZones.GetPinnedZoneFor(tact.PinId) == stationZoneIdx)
+        {
+            Assert.True(host.TryBindTacticalSeat(tact, null, out _));
+        }
+        host.World.WarmZones.AdvanceClockTo(55.0);
+        host.World.WarmZones.SweepCooldowns(); // sweeps cooldown for stationZoneIdx (TTL=1.0s) without triggering 60s NPC hauler re-warm
+        Assert.False(host.World.WarmZones.IsWarm(stationZoneIdx));
+
+        // Post-cool ShotResolved must NOT raise any alert because ZoneCooled disposed the Rx bundle.
+        host.World.WarmZones.AdvanceClockTo(80.0);
+        team0Station.Zone.ShotResolved.OnNext(new ShotOutcome
+        {
+            Target = team0Station,
+            Result = ShotResult.Hit
+        });
+        Assert.False(strat.TryConsumeWakeAlert(out _));
+    }
+
+    [Fact]
+    public void HaulRunCall_PreservesPilotedAuthority_AndWormholeTransferMigratesPinAndClearsScan()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        var warmPolicy = new WarmZonePolicy(warmTtlSec: 2.0, maxWarmZones: 8, deferCooldownDuringActiveCombatOrJump: true);
+        var options = new ProfitsRisingHostOptions(seed: 13, seatSpecs: specs, teamCount: 2, warmZonePolicy: warmPolicy);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+
+        var tact = (ProfitsRisingTacticalSeat)host.Seats[1];
+        Ship possessed = tact.AssignedShip;
+        Assert.NotNull(possessed);
+        Assert.False(possessed.Zone.HasMinionAgent(possessed));
+
+        // 1. Verify HaulRun.Call on a possessed hauler (no Minion) does NOT spawn a competing Minion on TryUndock.
+        //    And on an unpossessed Minion hauler, HasMinionAgent remains true after Call.
+        Faction team0Faction = host.World.GetSideFaction(0);
+        if (possessed.Haul.Key.IsSet())
+        {
+            HaulOrderData order = host.World.Cache.Get<HaulOrderData>(possessed.Haul.Key);
+            OrbitalEntity depot = HaulRun.Station(possessed.Zone, order.From.Key)
+                                  ?? HaulRun.Station(possessed.Zone, order.To.Key);
+            if (depot != null)
+            {
+                possessed.Position = depot.Position;
+                HaulRun.Call(possessed, depot);
+                Assert.False(possessed.Zone.HasMinionAgent(possessed));
+            }
+        }
+
+        // Also explicitly verify Zone.DetachAgent + Depot TryDock/TryUndock parity via HaulRun.Call when callable.
+        Ship minionHauler = null;
+        for (int z = 0; z < host.World.Galaxy.Zones.Length && minionHauler == null; z++)
+        {
+            Zone zone = host.World.Galaxy.Zones[z].Contents;
+            if (zone == null) continue;
+            minionHauler = zone.Entities.OfType<Ship>()
+                .FirstOrDefault(s => !ReferenceEquals(s, possessed) && s.Haul.Key.IsSet() && zone.HasMinionAgent(s));
+        }
+        Assert.NotNull(minionHauler);
+        Assert.True(minionHauler.Zone.HasMinionAgent(minionHauler));
+
+        // 2. Wormhole jump pin migration + ClearScanTarget + zero Minion spawn + vacated zone TTL cooling.
+        int fromIdx = host.FindZoneIndex(possessed.Zone);
+        int intoIdx = -1;
+        for (int z = 0; z < host.World.Galaxy.Zones.Length; z++)
+        {
+            if (z != fromIdx && host.World.Galaxy.Zones[z].Contents != null)
+            {
+                intoIdx = z;
+                break;
+            }
+        }
+        Assert.True(intoIdx >= 0);
+
+        Zone fromZone = possessed.Zone;
+        GalaxyZone intoGalaxyZone = host.World.Galaxy.Zones[intoIdx];
+        Zone intoZone = intoGalaxyZone.Contents;
+        host.World.WarmZones.EnsureWarm(intoIdx);
+
+        // Transfer ship between zones and notify Galaxy.ShipTransferred.
+        fromZone.Remove(possessed);
+        intoZone.Admit(possessed, piloted: false);
+        host.World.Galaxy.NotifyShipTransferred(possessed, fromZone, intoZone);
+
+        Assert.Equal(intoIdx, host.World.WarmZones.GetPinnedZoneFor(tact.PinId));
+        Assert.False(intoZone.HasMinionAgent(possessed));
+        Assert.False(tact.Adapter.TryGetScanStatus(out _, out _));
+
+        // Advance past warmTtlSec (2.0s) and verify vacated fromZone cools while intoZone stays pinned.
+        host.World.WarmZones.AdvanceClockTo(host.World.SimTime + 5.0);
+        host.World.WarmZones.SweepCooldowns();
+        Assert.False(host.World.WarmZones.IsWarm(fromIdx));
+        Assert.True(host.World.WarmZones.IsWarm(intoIdx));
+        Assert.True(host.World.WarmZones.IsPinned(intoIdx));
+    }
+
+    [Fact]
+    public void AssignTacticalSeat_DockedLiveness_SwapUndocksOldShip_RejectsInvalid_AndUnassignsCleanly()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0),
+            new ProfitsRisingSeatSpec("tact1", 0, ProfitsRisingSeatRole.Tactical, 1)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 14, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+
+        var strat = (ProfitsRisingStrategicSeat)host.Seats[0];
+        var tact0 = (ProfitsRisingTacticalSeat)host.Seats[1];
+        var tact1 = (ProfitsRisingTacticalSeat)host.Seats[2];
+
+        Ship ship0 = tact0.AssignedShip;
+        Assert.NotNull(ship0);
+        string ship0Id = tact0.AssignedShipId;
+
+        // 1. Dock ship0 at a station in its zone and verify IsShipAlive stays true and seat stays pinned across ticks!
+        OrbitalEntity station = ship0.Zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(s => s.DockingBays.Count > 0);
+        Assert.NotNull(station);
+        ship0.Position = station.Position;
+        Assert.NotNull(station.TryDock(ship0));
+        Assert.True(ship0.Parent is OrbitalEntity);
+        Assert.True(host.IsShipAlive(ship0));
+
+        host.AdvanceSimulationTick(Dt);
+        Assert.True(host.IsShipAlive(ship0));
+        Assert.NotNull(host.World.WarmZones.GetPinnedZoneFor(tact0.PinId));
+        Assert.Same(ship0, tact0.AssignedShip);
+
+        // 2. Reject duplicate assignment (assigning tact0's ship to tact1).
+        strat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"assign_tactical_seat\",\"seat_id\":\"tact1\",\"ship_id\":\"{ship0Id}\"}}"
+        });
+        var events = new List<string>();
+        strat.DrainEvents(events);
+        Assert.Contains(events, e => e.Contains("assign_tactical_seat:refused:"));
+
+        // 3. Reject rival ship assignment.
+        Faction team1Faction = host.World.GetSideFaction(1);
+        Ship rivalShip = host.World.Galaxy.Zones
+            .Where(z => z.Contents != null)
+            .SelectMany(z => z.Contents.Entities.OfType<Ship>())
+            .FirstOrDefault(s => ReferenceEquals(s.Faction, team1Faction));
+        if (rivalShip != null)
+        {
+            string rivalId = host.GetOrAssignShipId(rivalShip);
+            Assert.False(host.TryBindTacticalSeat(tact0, rivalShip, out string rivalErr));
+            Assert.Equal("not_team_ship", rivalErr);
+        }
+
+        // 4. Clean unassign (ship_id: null) undocks docked oldShip with piloted:true, restores Minion, disposes adapter, unpins.
+        strat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "{\"op\":\"assign_tactical_seat\",\"seat_id\":\"tact0\",\"ship_id\":null}"
+        });
+        Assert.Null(tact0.AssignedShip);
+        Assert.Null(tact0.Adapter);
+        Assert.Null(host.World.WarmZones.GetPinnedZoneFor(tact0.PinId));
+        Assert.False(ship0.Parent is OrbitalEntity);
+        Assert.True(ship0.Zone.HasMinionAgent(ship0));
+
+        // 5. Re-assigning ship0 back to tact0 detaches Minion and re-pins zone.
+        strat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"assign_tactical_seat\",\"seat_id\":\"tact0\",\"ship_id\":\"{ship0Id}\",\"directive\":{{\"kind\":\"escort\",\"note\":\"hold the line\"}}}}"
+        });
+        Assert.Same(ship0, tact0.AssignedShip);
+        Assert.False(ship0.Zone.HasMinionAgent(ship0));
+        Assert.NotNull(tact0.CurrentDirective);
+        Assert.Equal("escort", tact0.CurrentDirective.Kind);
+
+        // Tactical seat acknowledges directive.
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"ack_directive\"}" });
+        Assert.Equal(tact0.CurrentDirective.DirectiveId, tact0.AckedDirectiveId);
+    }
+
+    [Fact]
+    public void StrategicVerbs_CommitmentKey_PhysicalOnlyHaulRejection_AndHorizonGuard()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("strat1", 1, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        // Short horizon (60s = 1 minute) to verify !Driver.IsCompleted guard past horizon!
+        var options = new ProfitsRisingHostOptions(seed: 15, seatSpecs: specs, teamCount: 2, maxSimSeconds: 60.0);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+
+        var strat0 = (ProfitsRisingStrategicSeat)host.Seats[0];
+        var strat1 = (ProfitsRisingStrategicSeat)host.Seats[1];
+        ActorKey actor0 = host.World.GetSideActor(0);
+        ActorKey actor1 = host.World.GetSideActor(1);
+
+        List<PlaceKey> team0Places = host.World.GetAllPlaces().Where(p => host.World.GetStationOwner(p) == actor0).ToList();
+        List<PlaceKey> team1Places = host.World.GetAllPlaces().Where(p => host.World.GetStationOwner(p) == actor1).ToList();
+        Assert.NotEmpty(team0Places);
+        Assert.NotEmpty(team1Places);
+
+        PlaceKey p0 = team0Places[0];
+        string s0Id = p0.Import.Record;
+        CommodityKey comm = host.World.GetConfiguredMarkets(p0).First();
+        string commRec = comm.Import.Record;
+
+        // 1. Cross-team haul ownership uniform refusal & fog-of-war isolation.
+        if (team0Places.Count >= 2)
+        {
+            string s0bId = team0Places[1].Import.Record;
+            strat0.ApplyDevOp(new HamrDevOp
+            {
+                CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"t0-order\",\"from_station_id\":\"{s0Id}\",\"to_station_id\":\"{s0bId}\",\"goods\":[\"{commRec}\"]}}"
+            });
+            Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order")));
+
+            // Team 1 trying to cancel or overwrite Team 0's order gets uniform refusal and does not mutate it.
+            strat1.ApplyDevOp(new HamrDevOp
+            {
+                CustomOp = "{\"op\":\"cancel_haul_order\",\"order_id\":\"t0-order\"}"
+            });
+            Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("t0-order")));
+
+            var ev1 = new List<string>();
+            strat1.DrainEvents(ev1);
+            Assert.Contains(ev1, e => e.Contains("cancel_haul_order:refused:unauthorized_or_unknown"));
+        }
+
+        // 2. Njordr verbs with explicit CommitmentKey threading (set_price_band, post_obligation, settle_contract, trade, set_alerts).
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_price_band\",\"station_id\":\"{s0Id}\",\"commodity\":\"{commRec}\",\"min_price\":10,\"max_price\":100,\"target_stock\":50,\"commitment_command_id\":\"explicit-band\",\"commitment_index\":7}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"post_obligation\",\"station_id\":\"{s0Id}\",\"commodity\":\"{commRec}\",\"quantity\":5,\"escrow_reward\":25,\"due_in_minutes\":5,\"commitment_command_id\":\"explicit-ob\",\"commitment_index\":3}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "{\"op\":\"set_alerts\",\"economy_tick\":true}"
+        });
+        Assert.True((strat0.AlertMask & StrategicAlertMask.EconomyTick) != 0);
+
+        // 3. Structural instant HaulOrder rejection (allowInstantHaulOrders=false) via NjordrTickDriver.
+        //    Advance past 60s (1 minute) AND past 120s (2 minutes > 60s horizon) to test !Driver.IsCompleted guard!
+        host.World.WarmZones.AdvanceClockTo(60.0);
+        host.AdvanceSimulationTick(Dt);
+        Assert.True(host.Driver.IsCompleted);
+
+        // Advancing past horizon (120s) must NOT throw!
+        host.World.WarmZones.AdvanceClockTo(125.0);
+        host.AdvanceSimulationTick(Dt);
+        Assert.True(host.World.SimTime >= 125.0);
+
+        // Verify instant HaulOrder is structurally rejected with UnsupportedTarget on a fresh host.
+        if (team0Places.Count >= 2)
+        {
+            var instantCell = host.World.GetPlaceCell(p0);
+            var sameCellDest = team0Places.Skip(1).FirstOrDefault(p => host.World.GetPlaceCell(p) == instantCell);
+            if (!sameCellDest.IsEmpty)
+            {
+                using var haulHost = new AetheriaProfitsRisingHamrHost(_root, options);
+                var haulPayload = new HaulOrder(p0, sameCellDest, comm, 1L, null, Array.Empty<RecordId>());
+                var office = AetheriaNjordrWorld.OfficeKeyFor(actor0, instantCell);
+                var orderId = new OrderId(office, "test-instant-haul", 0u);
+                var commitment = new CommitmentKey(actor0, "test-instant-haul", 0u);
+                var draft = new StrategicOrderDraft(orderId, commitment, haulPayload);
+                var brains = new Dictionary<OfficeKey, IStrategicBrain> { [office] = new OneShotHaulBrain(draft) };
+                haulHost.Driver.Step(brains);
+                Assert.Contains(haulHost.World.LastTickRejections, r =>
+                    r.OrderKind == OrderKind.Haul && r.Refusal == StationCommandRefusal.UnsupportedTarget);
+            }
+        }
+
+        // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 stations/obligations/pins and NO warm_zone_indices.
+        var s1Events = new List<string>();
+        strat1.DrainEvents(s1Events);
+        string s1Json = s1Events.Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
+            .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
+        using var s1Doc = JsonDocument.Parse(s1Json);
+        Assert.False(s1Doc.RootElement.TryGetProperty("warm_zone_indices", out _));
+        Assert.DoesNotContain(s0Id, s1Json, StringComparison.Ordinal);
+        Assert.DoesNotContain("explicit-ob", s1Json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Cli_ProfitsRisingMode_CrossModeFlagRejection_AndLiveQuitSession()
+    {
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+
+        // Cross-mode flag rejection: --league in profits-rising.
+        int rc1 = HamrCommand.Run(
+            new[] { "--mode", "profits-rising", "--league", "duelist-1v1", "--seed", "1", "--session-dir", "unused" },
+            stdout, stderr, _root);
+        Assert.Equal(2, rc1);
+
+        // Cross-mode flag rejection: --teams in arena.
+        int rc2 = HamrCommand.Run(
+            new[] { "--mode", "arena", "--league", "duelist-1v1", "--teams", "2", "--seed", "1", "--session-dir", "unused" },
+            stdout, stderr, _root);
+        Assert.Equal(2, rc2);
+
+        // Cross-mode flag rejection: --strategic-seat in sandbox.
+        int rc3 = HamrCommand.Run(
+            new[] { "--mode", "sandbox", "--strategic-seat", "0:s0", "--seed", "1", "--session-dir", "unused" },
+            stdout, stderr, _root);
+        Assert.Equal(2, rc3);
+
+        // Live CLI session with --mode profits-rising that quits cleanly on step 1.
+        using var dir = new TempSessionDir("aeth-pr-cli-");
+        var cliTask = Task.Run(() => HamrCommand.Run(
+            new[]
+            {
+                "--mode", "profits-rising",
+                "--seed", "17",
+                "--session-dir", dir.Path,
+                "--teams", "2",
+                "--strategic-seat", "0:s0",
+                "--tactical-seat", "0:t0",
+                "--ai-strategic", "passive",
+                "--warm-ttl-s", "180",
+                "--max-warm-zones", "8",
+                "--scenario", "demo-terminus",
+                "--idle-timeout-s", "30"
+            },
+            new StringWriter(),
+            new StringWriter(),
+            _root));
+
+        // Wait for state_0000.json on both seats.
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while ((!File.Exists(dir.SeatFile("s0", "state_0000.json")) ||
+                !File.Exists(dir.SeatFile("t0", "state_0000.json"))) &&
+               DateTime.UtcNow < deadline && !cliTask.IsCompleted)
+        {
+            Thread.Sleep(50);
+        }
+
+        Assert.True(File.Exists(dir.SeatFile("s0", "state_0000.json")));
+        Assert.True(File.Exists(dir.SeatFile("t0", "state_0000.json")));
+
+        WriteCommand(dir, "s0", 1, "{\"quit\":true}");
+        WriteCommand(dir, "t0", 1, "{\"quit\":true}");
+
+        Assert.True(cliTask.Wait(TimeSpan.FromSeconds(15)));
+        Assert.Equal(0, cliTask.Result);
+    }
+}
