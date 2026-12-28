@@ -28,7 +28,8 @@ public static class LivingZoneSandboxBuilder
         public ItemManager ItemManager { get; }
         public Galaxy Galaxy { get; }
         public Zone Zone { get; }
-        public Ship Player { get; }
+        public IReadOnlyList<Ship> Players { get; }
+        public Ship Player => Players[0];
         public int StartingCredits { get; }
 
         internal SandboxWorld(
@@ -37,7 +38,7 @@ public static class LivingZoneSandboxBuilder
             ItemManager itemManager,
             Galaxy galaxy,
             Zone zone,
-            Ship player,
+            IReadOnlyList<Ship> players,
             int startingCredits)
         {
             _scratchDir = scratchDir;
@@ -45,7 +46,7 @@ public static class LivingZoneSandboxBuilder
             ItemManager = itemManager;
             Galaxy = galaxy;
             Zone = zone;
-            Player = player;
+            Players = players;
             StartingCredits = startingCredits;
         }
 
@@ -100,9 +101,11 @@ public static class LivingZoneSandboxBuilder
         public override void Stage(ScenarioStage stage) { }
     }
 
-    public static SandboxWorld Build(AetheriaArenaAssets assets, int seed)
+    public static SandboxWorld Build(AetheriaArenaAssets assets, int seed, int playerCount = 1)
     {
         if (assets == null) throw new ArgumentNullException(nameof(assets));
+        if (playerCount < 1 || playerCount > 4)
+            throw new ArgumentOutOfRangeException(nameof(playerCount), playerCount, "playerCount must be in [1, 4].");
         uint uSeed = seed == 0 ? ZeroSeedFallback : unchecked((uint)seed);
 
         string scratchDir = Directory.CreateDirectory(
@@ -160,37 +163,69 @@ public static class LivingZoneSandboxBuilder
             var clusterCenter = FindOpenClusterCenter(zone);
             PlaceStationCluster(cache, zone, clusterCenter, miningStation, refineryStation, fabAStation, fabBStation, salvageStation);
 
-            var (playerLmg, sleeperScattergun) = ProduceSandboxChains(
-                cache, itemManager, galaxy, miningStation, refineryStation, fabAStation, fabBStation);
+            var (playerLmgs, sleeperScattergun) = ProduceSandboxChains(
+                cache, itemManager, galaxy, miningStation, refineryStation, fabAStation, fabBStation, playerCount);
 
-            // Build player ship (Djinni) with full thermal/power/sensor fit, 4x4+ Cargo Bay, Inspection Scanner, Tractor Beam, low-Q LMG, Ammo.
-            var player = BuildPlayerShip(cache, itemManager, galaxy, zone, clusterCenter, playerLmg, fabAStation, fabBStation, salvageStation);
+            // Build player ship(s) (Djinni) with full thermal/power/sensor fit, 4x4+ Cargo Bay, Inspection Scanner, Tractor Beam, low-Q LMG, Ammo.
+            var spawnOffsets = new[]
+            {
+                float2.zero,
+                new float2(30f, 0f),
+                new float2(-30f, 0f),
+                new float2(0f, -30f)
+            };
+            var players = new List<Ship>(playerCount);
+            for (int p = 0; p < playerCount; p++)
+            {
+                float2 spawnXz = clusterCenter + spawnOffsets[p];
+                string playerName = p == 0 ? "Sandbox Player" : $"Sandbox Player {p + 1}";
+                var ship = BuildPlayerShip(
+                    cache, itemManager, galaxy, zone, spawnXz, playerName, playerLmgs[p], fabAStation, fabBStation, salvageStation);
+                players.Add(ship);
+            }
+
+            for (int a = 0; a < players.Count; a++)
+            {
+                for (int b = a + 1; b < players.Count; b++)
+                {
+                    players[a].SetIff(players[b], false);
+                    players[b].SetIff(players[a], false);
+                }
+            }
 
             // Build unarmed, lightly armored neutral hauler carrying the sleeper Charged Scattergun on a real HaulOrderData route.
-            BuildNeutralHauler(cache, itemManager, galaxy, zone, sleeperScattergun, refineryStation, fabAStation, player.Position.xz);
+            BuildNeutralHauler(cache, itemManager, galaxy, zone, sleeperScattergun, refineryStation, fabAStation, players[0].Position.xz);
 
             // Step warmup ticks (with a standard search radar ping once capacitor is online) so all 5 nearby stations
             // cross TargetDetectionInfoThreshold into player.VisibleEntities before the session opens.
             for (int i = 0; i < 90; i++)
             {
-                if (i == 30) player.Command.Ping();
+                if (i == 30)
+                {
+                    for (int p = 0; p < players.Count; p++)
+                        players[p].Command.Ping();
+                }
                 zone.Update(1f / 30f);
             }
 
-            var scannerEq = player.GetBehaviors<Scanner>().FirstOrDefault()?.Item
-                            ?? throw new InvalidOperationException("Player Inspection Scanner missing.");
-            if (!scannerEq.Active.Value)
-                throw new InvalidOperationException(
-                    $"Player Inspection Scanner is not active (Temp={scannerEq.Temperature:F1}K Thermal={scannerEq.ThermalOnline.Value} Durability={scannerEq.DurabilityOnline.Value}).");
-            var tractorEq = player.GetBehaviors<Pickup>().FirstOrDefault()?.Item
-                            ?? throw new InvalidOperationException("Player Tractor Beam missing.");
-            if (!tractorEq.Active.Value)
-                throw new InvalidOperationException(
-                    $"Player Tractor Beam is not active (Temp={scannerEq.Temperature:F1}K/{tractorEq.Temperature:F1}K " +
-                    $"Thermal={tractorEq.ThermalOnline.Value}({tractorEq.ThermalPerformance:F3}) " +
-                    $"Dur={tractorEq.EquippableItem.Durability:F2}/{tractorEq.Data.Durability:F2} Wear={tractorEq.Wear:F4} Res={tractorEq.Data.ThermalResilience:F2}).");
+            for (int p = 0; p < players.Count; p++)
+            {
+                var player = players[p];
+                var scannerEq = player.GetBehaviors<Scanner>().FirstOrDefault()?.Item
+                                ?? throw new InvalidOperationException($"Player {p} Inspection Scanner missing.");
+                if (!scannerEq.Active.Value)
+                    throw new InvalidOperationException(
+                        $"Player {p} Inspection Scanner is not active (Temp={scannerEq.Temperature:F1}K Thermal={scannerEq.ThermalOnline.Value} Durability={scannerEq.DurabilityOnline.Value}).");
+                var tractorEq = player.GetBehaviors<Pickup>().FirstOrDefault()?.Item
+                                ?? throw new InvalidOperationException($"Player {p} Tractor Beam missing.");
+                if (!tractorEq.Active.Value)
+                    throw new InvalidOperationException(
+                        $"Player {p} Tractor Beam is not active (Temp={scannerEq.Temperature:F1}K/{tractorEq.Temperature:F1}K " +
+                        $"Thermal={tractorEq.ThermalOnline.Value}({tractorEq.ThermalPerformance:F3}) " +
+                        $"Dur={tractorEq.EquippableItem.Durability:F2}/{tractorEq.Data.Durability:F2} Wear={tractorEq.Wear:F4} Res={tractorEq.Data.ThermalResilience:F2}).");
+            }
 
-            return new SandboxWorld(scratchDir, cache, itemManager, galaxy, zone, player, DefaultStartingCredits);
+            return new SandboxWorld(scratchDir, cache, itemManager, galaxy, zone, players, DefaultStartingCredits);
         }
         catch
         {
@@ -310,14 +345,15 @@ public static class LivingZoneSandboxBuilder
             throw new InvalidOperationException("Salvage station workshop failed operational check.");
     }
 
-    private static (EquippableItem playerLmg, EquippableItem sleeperScattergun) ProduceSandboxChains(
+    private static (IReadOnlyList<EquippableItem> playerLmgs, EquippableItem sleeperScattergun) ProduceSandboxChains(
         CultCache cache,
         ItemManager itemManager,
         Galaxy galaxy,
         OrbitalEntity miningStation,
         OrbitalEntity refineryStation,
         OrbitalEntity fabAStation,
-        OrbitalEntity fabBStation)
+        OrbitalEntity fabBStation,
+        int playerCount = 1)
     {
         // Prepare stations: ensure Ingredient/Product bays and clean Stock bays on fabA/fabB.
         var stockBayDesign = cache.GetAll<CargoBayData>()
@@ -373,17 +409,22 @@ public static class LivingZoneSandboxBuilder
         SwapFacilityUnit(fabAStation, eliteFabItem);
         SwapFacilityUnit(fabBStation, lowFabItem);
 
-        // --- 1. Low chain -> Player's low-Q LMG (Origin = Produced) ---
+        // --- 1. Low chain -> Player(s)' low-Q LMG(s) (Origin = Produced) ---
         SwapFacilityUnit(miningStation, lowRigItem);
         SwapFacilityUnit(refineryStation, lowRefineryItem);
-        var lowSteel = ProduceCompound(cache, refineryStation, steelKey, Array.Empty<ItemInstance>(), stationByKind);
-        var lowGunForgingForLmg = ProduceCompound(cache, refineryStation, gunForgingKey, new[] { lowSteel }, stationByKind);
-        var lowGunBarrel = ProduceCompound(cache, fabBStation, gunBarrelKey, new[] { lowGunForgingForLmg }, stationByKind);
-        var lowBoardForLmg = ProduceCompound(cache, fabBStation, circuitBoardKey, Array.Empty<ItemInstance>(), stationByKind);
-        var lowActuatorForLmg = ProduceMany(cache, fabBStation, actuatorKey, 2, new[] { lowBoardForLmg }, stationByKind);
-        var lowAutoloaderForLmg = ProduceCompound(cache, fabBStation, autoloaderKey, lowActuatorForLmg, stationByKind);
-        var playerLmg = ProduceEquippable(cache, fabBStation, lmgKey, new[] { lowGunBarrel, lowAutoloaderForLmg }, stationByKind);
-        RemoveItemFromStationBays(fabBStation, playerLmg);
+        var playerLmgs = new List<EquippableItem>(playerCount);
+        for (int p = 0; p < playerCount; p++)
+        {
+            var lowSteel = ProduceCompound(cache, refineryStation, steelKey, Array.Empty<ItemInstance>(), stationByKind);
+            var lowGunForgingForLmg = ProduceCompound(cache, refineryStation, gunForgingKey, new[] { lowSteel }, stationByKind);
+            var lowGunBarrel = ProduceCompound(cache, fabBStation, gunBarrelKey, new[] { lowGunForgingForLmg }, stationByKind);
+            var lowBoardForLmg = ProduceCompound(cache, fabBStation, circuitBoardKey, Array.Empty<ItemInstance>(), stationByKind);
+            var lowActuatorForLmg = ProduceMany(cache, fabBStation, actuatorKey, 2, new[] { lowBoardForLmg }, stationByKind);
+            var lowAutoloaderForLmg = ProduceCompound(cache, fabBStation, autoloaderKey, lowActuatorForLmg, stationByKind);
+            var playerLmg = ProduceEquippable(cache, fabBStation, lmgKey, new[] { lowGunBarrel, lowAutoloaderForLmg }, stationByKind);
+            RemoveItemFromStationBays(fabBStation, playerLmg);
+            playerLmgs.Add(playerLmg);
+        }
 
         // --- 2. Elite chain A (>= 0.94) -> Fab A Offered elite Gun Barrel ---
         SwapFacilityUnit(miningStation, eliteRigItem);
@@ -442,7 +483,7 @@ public static class LivingZoneSandboxBuilder
         var gunBarrelRecipe = cache.Get<RecipeData>(RecipeData.KeyOf(gunBarrelKey));
         Tooling.Tool(cache, eliteFabItem, gunBarrelRecipe);
 
-        return (playerLmg, sleeperScattergun);
+        return (playerLmgs, sleeperScattergun);
     }
 
     private static void PrepareProductionStation(
@@ -743,7 +784,8 @@ public static class LivingZoneSandboxBuilder
         ItemManager itemManager,
         Galaxy galaxy,
         Zone zone,
-        float2 clusterCenter,
+        float2 spawnXz,
+        string name,
         EquippableItem producedLowLmg,
         OrbitalEntity fabAStation,
         OrbitalEntity fabBStation,
@@ -755,7 +797,7 @@ public static class LivingZoneSandboxBuilder
         var hull = (EquippableItem)itemManager.CreateInstance(itemManager.CreateLot(hullProduct, 0.55f));
         var player = new Ship(itemManager, zone, hull, itemManager.GameplaySettings.DefaultEntitySettings)
         {
-            Name = "Sandbox Player",
+            Name = name,
             IsPlayerShip = true,
             Faction = null
         };
@@ -790,7 +832,7 @@ public static class LivingZoneSandboxBuilder
         for (int i = 0; i < 3; i++)
             bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(ammoKey), Quantity = ammoData.MaxStack });
 
-        player.Position = new float3(clusterCenter.x, player.RideHeight(clusterCenter), clusterCenter.y);
+        player.Position = new float3(spawnXz.x, player.RideHeight(spawnXz), spawnXz.y);
         player.Direction = new float2(0f, 1f);
         player.GenerateWeaponGroups();
 

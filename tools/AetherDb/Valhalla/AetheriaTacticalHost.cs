@@ -91,6 +91,10 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
     internal double GetInitialSideMaxArmor(int sideId) => _initialSideMaxArmor[sideId];
     internal AetheriaEinheriAdapter GetPrimaryAdapter(int sideId) =>
         (uint)sideId < (uint)_sideCount ? _sideDrivers[sideId]?.GetPrimaryAdapter() : null;
+    internal AetheriaEinheriAdapter GetUnitAdapter(int sideId, int unitIndex) =>
+        (uint)sideId < (uint)_sideCount ? _sideDrivers[sideId]?.GetUnitAdapter(unitIndex) : null;
+    internal AetheriaEinheriAdapter GetAdapterForShip(int sideId, Ship ship) =>
+        (uint)sideId < (uint)_sideCount ? _sideDrivers[sideId]?.GetAdapterForShip(ship) : null;
 
     private readonly struct PendingShotRecord
     {
@@ -1460,6 +1464,21 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
         }
 
         public AetheriaEinheriAdapter GetPrimaryAdapter() => _units.Count > 0 ? _units[0].Adapter : null;
+
+        public AetheriaEinheriAdapter GetUnitAdapter(int unitIndex) =>
+            (uint)unitIndex < (uint)_units.Count ? _units[unitIndex].Adapter : null;
+
+        public AetheriaEinheriAdapter GetAdapterForShip(Ship ship)
+        {
+            if (ship == null)
+                return null;
+            for (int i = 0; i < _units.Count; i++)
+            {
+                if (ReferenceEquals(_units[i].Ship, ship))
+                    return _units[i].Adapter;
+            }
+            return null;
+        }
 
         public void DisposeAllAdapters()
         {
