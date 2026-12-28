@@ -1491,9 +1491,9 @@ public sealed class AetheriaEinheriTests : IDisposable
         };
         zone.Admit(station, piloted: false);
 
-        // Simulate deep negative gravity-well RideHeight (~-537m) on ships and station.
-        self.Position = new float3(0f, -537f, 0f);
-        enemy.Position = new float3(100f, -537f, 0f);
+        // Simulate distinct deep negative gravity-well RideHeights (non-zero 3D vertical slope delta = +92m).
+        self.Position = new float3(0f, -492f, 0f);
+        enemy.Position = new float3(100f, -400f, 0f);
         self.VisibleEntities.Add(enemy);
         self.VisibleEnemies.Add(enemy);
         self.VisibleEntities.Add(station);
@@ -1518,7 +1518,7 @@ public sealed class AetheriaEinheriTests : IDisposable
         var dist3d = Vector3.Distance(obs.Self.Position, hostileContact.Position);
         Assert.InRange(dist3d, 99.9f, 100.1f);
 
-        // ExecuteCombat must aim along enemy.Position - self.Position (non-skyward Y ~= 0), not +537m skyward.
+        // ExecuteCombat must aim along the 3D vertical slope enemy.Position - self.Position (not flattened to Y=0 and not +492m skyward).
         var fb = adapter.Execute(TacticalIntent.EngageTarget(
             hostileContact.HandleId,
             hostileContact.AimPosition,
@@ -1527,9 +1527,23 @@ public sealed class AetheriaEinheriTests : IDisposable
         Assert.Equal(EinheriIntentStatus.InProgress, fb.Status);
         Assert.NotNull(self.Command.Aim);
         var aim = self.Command.Aim.Value;
+        var expectedAim = math.normalize(enemy.Position - self.Position);
         Assert.InRange(math.length(aim), 0.999f, 1.001f);
-        Assert.InRange(math.abs(aim.y), 0f, 0.01f);
-        Assert.True(aim.x > 0.99f, $"Expected horizontal aim toward +X, got {aim}");
+        Assert.True(aim.y > 0.6f, $"Expected non-zero upward slope aim along +92m vertical delta, got {aim}");
+        Assert.True(
+            math.dot(aim, expectedAim) > 0.999f,
+            $"Expected 3D slope aim {expectedAim}, got {aim}");
+
+        // Overflowing planar aimPos in a gravity well must still normalize cleanly without NaN.
+        var overflowFb = adapter.Execute(TacticalIntent.EngageTarget(
+            hostileContact.HandleId,
+            new Vector3(1e30f, self.LayerHeight, 0f),
+            obs.Self.Position,
+            firePolicy: EinheriFirePolicy.FireAtWill));
+        Assert.Equal(EinheriIntentStatus.InProgress, overflowFb.Status);
+        Assert.NotNull(self.Command.Aim);
+        Assert.InRange(math.length(self.Command.Aim.Value), 0.999f, 1.001f);
+        Assert.True(math.dot(new float3(1f, 0f, 0f), self.Command.Aim.Value) > 0.999f);
 
         // Living-zone path must also project visible contacts onto self.LayerHeight.
         using var lzAdapter = new AetheriaEinheriAdapter(self, livingZone: true);

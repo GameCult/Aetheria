@@ -219,12 +219,25 @@ public sealed class EscortLeague : ITacticalLeague
             _convoyDistanceToExit = new float[_convoyCount];
         }
 
+        private const float ShipClearanceMargin = 12f;
+
         public void Stage(TacticalLeagueContext ctx)
         {
             uint rngSeed = ctx.ArenaSeed ^ 0x45534354u;
             if (rngSeed == 0u) rngSeed = 1u;
             var rng = new CultMath.Random(rngSeed);
             var scratch = new List<TargetCandidate>();
+
+            // Materialize the first convoy ship up front to derive spawn spacing and flank offsets
+            // from the real hull contact radius instead of hardcoded magic distances.
+            var firstConvoy = ctx.SpawnShip(_options.ConvoyLoadoutName, float2.zero, new float2(1f, 0f));
+            float convoyRadius = Contacts.Radius(firstConvoy);
+            float minShipClearance = convoyRadius * 2f + ShipClearanceMargin;
+            float convoySpacing = max(_options.ConvoyFormationSpacing, minShipClearance);
+            float convoyHalfSpan = (_convoyCount > 1)
+                ? (_convoyCount - 1) * 0.5f * convoySpacing
+                : 0f;
+            float rank1FlankOffset = convoyHalfSpan + minShipClearance;
 
             float halfRoute = _options.RouteLength * 0.5f;
             float2 bestAxis = new float2(1f, 0f);
@@ -234,14 +247,17 @@ public sealed class EscortLeague : ITacticalLeague
             {
                 float angle = rng.NextFloat(0f, 2f * PI);
                 float2 axis = float2(cos(angle), sin(angle));
+                float2 perpAxis = float2(-axis.y, axis.x);
                 float2 origin = -axis * halfRoute;
                 float2 exit = axis * halfRoute;
-                float2 defAnchor = origin + axis * _options.DefenderEscortOffset + float2(-axis.y, axis.x) * 35f;
+                float2 defAnchorRight = origin + axis * _options.DefenderEscortOffset + perpAxis * rank1FlankOffset;
+                float2 defAnchorLeft = origin + axis * _options.DefenderEscortOffset - perpAxis * rank1FlankOffset;
                 float2 raidAnchor = origin + axis * _options.RaiderInterceptDistance;
 
                 if (TacticalArenaClearance.IsClear(ctx.Zone, origin, _options.MinObstacleClearance, scratch) &&
                     TacticalArenaClearance.IsClear(ctx.Zone, exit, _options.MinObstacleClearance, scratch) &&
-                    TacticalArenaClearance.IsClear(ctx.Zone, defAnchor, _options.MinObstacleClearance, scratch) &&
+                    TacticalArenaClearance.IsClear(ctx.Zone, defAnchorRight, _options.MinObstacleClearance, scratch) &&
+                    TacticalArenaClearance.IsClear(ctx.Zone, defAnchorLeft, _options.MinObstacleClearance, scratch) &&
                     TacticalArenaClearance.IsClear(ctx.Zone, raidAnchor, _options.MinObstacleClearance, scratch))
                 {
                     bestAxis = axis;
@@ -265,28 +281,39 @@ public sealed class EscortLeague : ITacticalLeague
             _convoyDriver = new ConvoyAutopilotDriver(ctx.Zone, convoyFaction, _extractionXz, _options.ConvoySpeedScale);
 
             var occupied = new List<float2>(_convoyCount + _options.DefenderShipCount + _options.RaiderShipCount);
+            float2 normalizedAxis = lengthsq(bestAxis) > 1e-8f ? normalize(bestAxis) : new float2(0f, 1f);
 
             for (int i = 0; i < _convoyCount; i++)
             {
                 float lateralOffset = (_convoyCount > 1)
-                    ? (i - (_convoyCount - 1) * 0.5f) * _options.ConvoyFormationSpacing
+                    ? (i - (_convoyCount - 1) * 0.5f) * convoySpacing
                     : 0f;
                 float2 candidate = _originXz + perp * lateralOffset;
-                if (!TacticalArenaClearance.IsClear(ctx.Zone, candidate, _options.MinObstacleClearance, scratch, occupied, 28f))
+                if (!TacticalArenaClearance.IsClear(ctx.Zone, candidate, _options.MinObstacleClearance, scratch, occupied, minShipClearance))
                 {
                     candidate = TacticalArenaClearance.SampleClearedPosition(
                         ctx.Zone,
                         ref rng,
-                        maxRadius: max(30f, _options.ConvoyFormationSpacing),
+                        maxRadius: max(30f, convoySpacing),
                         obstacleClearance: _options.MinObstacleClearance,
                         scratch: scratch,
                         avoidA: occupied,
-                        avoidAClearance: 28f,
+                        avoidAClearance: minShipClearance,
                         center: candidate);
                 }
 
                 occupied.Add(candidate);
-                var convoy = ctx.SpawnShip(_options.ConvoyLoadoutName, candidate, bestAxis);
+                Ship convoy;
+                if (i == 0)
+                {
+                    convoy = firstConvoy;
+                    convoy.Position = float3(candidate.x, 0f, candidate.y);
+                    convoy.Direction = normalizedAxis;
+                }
+                else
+                {
+                    convoy = ctx.SpawnShip(_options.ConvoyLoadoutName, candidate, bestAxis);
+                }
                 if (_options.ConvoyHullDurabilityOverride.HasValue && convoy.Hull != null)
                     convoy.Hull.Durability = _options.ConvoyHullDurabilityOverride.Value;
 
@@ -328,25 +355,27 @@ public sealed class EscortLeague : ITacticalLeague
             float2 defenderBase = _originXz + bestAxis * _options.DefenderEscortOffset;
             for (int i = 0; i < _options.DefenderShipCount; i++)
             {
+                var ship = ctx.SpawnShip(_options.DefenderLoadoutName ?? _options.LoadoutName, float2.zero, bestAxis);
+                float defenderClearance = convoyRadius + Contacts.Radius(ship) + ShipClearanceMargin;
                 int rank = (i / 2) + 1;
                 float sign = (i % 2 == 0) ? 1f : -1f;
-                float lateralOffset = sign * rank * 35f;
+                float lateralOffset = sign * (convoyHalfSpan + rank * defenderClearance);
                 float2 pos = defenderBase + perp * lateralOffset;
-                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, 28f))
+                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, defenderClearance))
                 {
                     pos = TacticalArenaClearance.SampleClearedPosition(
                         ctx.Zone,
                         ref rng,
-                        maxRadius: 30f,
+                        maxRadius: max(30f, defenderClearance),
                         obstacleClearance: _options.MinObstacleClearance,
                         scratch: scratch,
                         avoidA: occupied,
-                        avoidAClearance: 28f,
+                        avoidAClearance: defenderClearance,
                         center: pos);
                 }
 
                 occupied.Add(pos);
-                var ship = ctx.SpawnShip(_options.DefenderLoadoutName ?? _options.LoadoutName, pos, bestAxis);
+                ship.Position = float3(pos.x, 0f, pos.y);
                 ctx.RegisterSideShip(0, ship);
                 defenders[i] = ship;
             }
@@ -355,26 +384,29 @@ public sealed class EscortLeague : ITacticalLeague
             float2 raiderBase = _originXz + bestAxis * _options.RaiderInterceptDistance;
             for (int i = 0; i < _options.RaiderShipCount; i++)
             {
+                var ship = ctx.SpawnShip(_options.RaiderLoadoutName ?? _options.LoadoutName, float2.zero, -bestAxis);
+                float raiderClearance = Contacts.Radius(ship) * 2f + ShipClearanceMargin;
                 float lateralOffset = (_options.RaiderShipCount > 1)
-                    ? (i - (_options.RaiderShipCount - 1) * 0.5f) * 35f
+                    ? (i - (_options.RaiderShipCount - 1) * 0.5f) * raiderClearance
                     : 0f;
                 float2 pos = raiderBase + perp * lateralOffset;
-                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, 28f))
+                if (!TacticalArenaClearance.IsClear(ctx.Zone, pos, _options.MinObstacleClearance, scratch, occupied, raiderClearance))
                 {
                     pos = TacticalArenaClearance.SampleClearedPosition(
                         ctx.Zone,
                         ref rng,
-                        maxRadius: 20f,
+                        maxRadius: max(30f, raiderClearance),
                         obstacleClearance: _options.MinObstacleClearance,
                         scratch: scratch,
                         avoidA: occupied,
-                        avoidAClearance: 28f,
+                        avoidAClearance: raiderClearance,
                         center: pos);
                 }
 
                 occupied.Add(pos);
                 float2 toConvoy = lengthsq(_originXz - pos) > 1e-6f ? normalize(_originXz - pos) : -bestAxis;
-                var ship = ctx.SpawnShip(_options.RaiderLoadoutName ?? _options.LoadoutName, pos, toConvoy);
+                ship.Position = float3(pos.x, 0f, pos.y);
+                ship.Direction = toConvoy;
                 ctx.RegisterSideShip(1, ship);
                 raiders[i] = ship;
             }
