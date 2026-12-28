@@ -63,13 +63,13 @@ public sealed class RegionLegsPaceTests : RegionFixture
     {
         Leg leg = null;
         Galaxy galaxy = null;
-        foreach (var seed in new uint[] { 1, 2, 3 })
+        for (uint seed = 1; seed <= 32 && leg == null; seed++)
         {
             var (candidateGalaxy, _, legs) = SeededRegion(seed, quiet: true);
             leg = legs.Where(candidate => candidate.Path.Length >= 2 && candidate.FromZone != candidateGalaxy.Entrance)
-                .FirstOrDefault(candidate => FirstHopReach(candidate) > Agent.TopSpeedOf(candidate.Hauler) * 80);
+                .FirstOrDefault(candidate => FirstHopReach(candidate) > Agent.TopSpeedOf(candidate.Hauler) * 80
+                    && legs.First(other => other.From == candidate.From && other.Good.Equals(candidate.Good)) == candidate);
             galaxy = candidateGalaxy;
-            if (leg != null) break;
         }
         Assert.NotNull(leg);
         Stock(leg.From, leg.Good, 10);
