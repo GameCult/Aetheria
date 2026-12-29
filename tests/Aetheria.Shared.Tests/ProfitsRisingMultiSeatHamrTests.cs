@@ -564,6 +564,31 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         // Tactical seat acknowledges directive.
         tact0.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"ack_directive\"}" });
         Assert.Equal(tact0.CurrentDirective.DirectiveId, tact0.AckedDirectiveId);
+
+        // Plain CustomOp verb + CustomPayload (the wire shape emitted by hamr_step.py).
+        strat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "assign_tactical_seat",
+            CustomPayload = $"{{\"seat_id\":\"tact0\",\"directive\":{{\"kind\":\"patrol\",\"note\":\"payload-ok\"}}}}"
+        });
+        Assert.NotNull(tact0.CurrentDirective);
+        Assert.Equal("patrol", tact0.CurrentDirective.Kind);
+        Assert.Equal("payload-ok", tact0.CurrentDirective.Note);
+
+        // Malformed and non-object CustomPayload fail cleanly instead of being silently ignored.
+        var stratEvents = new List<string>();
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{not-json" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "[]" });
+        strat.DrainEvents(stratEvents);
+        Assert.Contains("custom_op:error:malformed_json", stratEvents);
+        Assert.Contains("custom_op:error:invalid_json_object", stratEvents);
+
+        var tactEvents = new List<string>();
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "ack_directive", CustomPayload = "{not-json" });
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "ack_directive" });
+        tact0.DrainEvents(tactEvents);
+        Assert.Contains("custom_op:error:malformed_json", tactEvents);
+        Assert.Equal(tact0.CurrentDirective.DirectiveId, tact0.AckedDirectiveId);
     }
 
     [Fact]
