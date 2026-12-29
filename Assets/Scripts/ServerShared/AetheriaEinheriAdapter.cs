@@ -197,6 +197,17 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public bool TryGetContactHandle(PilotView.ContactId contact, out ulong handle) =>
         _contactHandles.TryGetValue(contact, out handle);
 
+    public bool TryGetClaimedFactionKey(ulong handleId, out string factionKey)
+    {
+        factionKey = null;
+        if (!TryResolveContact(handleId, out var contact)) return false;
+        if (!_view.TryGetClaimedFaction(_ship, contact, out var faction) || faction == null) return false;
+        var key = _ship.ItemManager?.ItemData?.TryGetHandle(faction)?.Key;
+        if (key == null) return false;
+        factionKey = key.Value.Value;
+        return true;
+    }
+
     internal bool SetScanTarget(ulong handle)
     {
         if (!_livingZone) return false;

@@ -610,7 +610,9 @@ public class SupplyChainIntel
         return new ObservedShipRecord
         {
             Hull = HullRefOf(subject),
-            Faction = RefOfOrDefault(items.ItemData, subject.Faction),
+            Faction = observer.TryGetTelemetry(subject, out var claimedFaction)
+                ? RefOfOrDefault(items.ItemData, claimedFaction)
+                : default,
             ObservedAt = now,
             Zone = observer.Zone?.GalaxyZone?.Name ?? subject.Zone?.GalaxyZone?.Name ?? "",
             Gear = gear,
@@ -654,7 +656,7 @@ public class SupplyChainIntel
             docked.Add(new ObservedDockedShipEntry
             {
                 Hull = HullRefOf(ship),
-                Faction = RefOfOrDefault(items.ItemData, ship.Faction)
+                Faction = RefOfOrDefault(items.ItemData, ship.BroadcastFaction)
             });
         }
         record.DockedShips = docked;

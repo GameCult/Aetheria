@@ -204,6 +204,8 @@ public class Zone
     public Subject<(Entity giver, Entity receiver, ItemData design, int moved, GiveEnd? endReason)> CargoTransferred = new Subject<(Entity, Entity, ItemData, int, GiveEnd?)>();
     // Published by Entity.RecordInspection after SupplyChainIntel records a completed scan.
     public Subject<(Entity Observer, Entity Target)> InspectionCompleted = new Subject<(Entity, Entity)>();
+    // Published by Entity.RecordInspection when a forensic scan proves a transponder mismatch or silent identity.
+    public Subject<TransponderMismatchEvent> TransponderMismatchDetected = new Subject<TransponderMismatchEvent>();
     // Published by PilotApplier.Apply after Entity.SetMessage delivers a pilot-commanded hail.
     public Subject<(Entity Speaker, string Message)> PilotHailed = new Subject<(Entity, string)>();
     private int _nextShotId;
@@ -1388,6 +1390,24 @@ public class AsteroidBelt
 // Cut 2 (docs/mining-cut.md): a chunk is (field, index). "Field" is deliberate, not "belt" -- the operator's
 // ruling generalizes chunks to other kinds of debris field later; only AsteroidBelt/AsteroidBeltData, the one
 // live field kind, keep their existing names.
+public readonly struct TransponderMismatchEvent
+{
+    public readonly Entity Observer;
+    public readonly Entity Subject;
+    public readonly Faction ClaimedFaction;
+    public readonly Faction TrueFaction;
+    public readonly double At;
+
+    public TransponderMismatchEvent(Entity observer, Entity subject, Faction claimedFaction, Faction trueFaction, double at)
+    {
+        Observer = observer;
+        Subject = subject;
+        ClaimedFaction = claimedFaction;
+        TrueFaction = trueFaction;
+        At = at;
+    }
+}
+
 public readonly struct BlastDetonation
 {
     public readonly float2 Center;
