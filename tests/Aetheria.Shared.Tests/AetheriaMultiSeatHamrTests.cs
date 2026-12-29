@@ -986,8 +986,17 @@ public sealed class AetheriaMultiSeatHamrTests : IClassFixture<ArenaAssetsFixtur
         }
         Assert.False(string.IsNullOrEmpty(cockpitItemId), "Expected an equipped ControlModule/Cockpit item_id in living_zone_state.");
 
-        // Unequip cockpit while docked -> ok.
-        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"unequip\",\"item_id\":\"{cockpitItemId}\"}}" });
+        // Malformed and non-object CustomPayload fail cleanly instead of being silently ignored.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "unequip", CustomPayload = "{not-json" });
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "unequip", CustomPayload = "[]" });
+        host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
+        Assert.Contains("custom_op:error:malformed_json", p0Events);
+        Assert.Contains("custom_op:error:invalid_json_object", p0Events);
+        Assert.NotNull(originalP0.Cockpit);
+        p0Events.Clear();
+
+        // Unequip cockpit while docked via plain verb + CustomPayload (hamr_step.py wire shape) -> ok.
+        host.MultiSeatHost.Seats[0].ApplyDevOp(new HamrDevOp { CustomOp = "unequip", CustomPayload = $"{{\"item_id\":\"{cockpitItemId}\"}}" });
         host.MultiSeatHost.Seats[0].DrainEvents(p0Events);
         Assert.Contains("custom_op:unequip:ok", p0Events);
         Assert.Null(originalP0.Cockpit);
