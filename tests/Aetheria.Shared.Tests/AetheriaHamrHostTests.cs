@@ -418,6 +418,7 @@ policy ""hamr_test_kiter"":
             Assert.Contains("shot_resolved:target:Hit", events);
             Assert.Equal(1, s6.RootElement.GetProperty("collision_events").GetArrayLength());
             Assert.Equal("ship_contact", s6.RootElement.GetProperty("collision_events")[0].GetProperty("kind").GetString());
+            Assert.Equal(newShip.LayerHeight, s6.RootElement.GetProperty("collision_events")[0].GetProperty("point")[1].GetSingle());
         }
     }
 
@@ -664,6 +665,7 @@ policy ""hamr_test_kiter"":
         Assert.True(collisions.GetArrayLength() >= 1);
         Assert.Equal(0UL, collisions[0].GetProperty("other_handle").GetUInt64());
         Assert.Equal("ship_contact", collisions[0].GetProperty("kind").GetString());
+        Assert.Equal(host.PrimaryShip.LayerHeight, collisions[0].GetProperty("point")[1].GetSingle());
     }
 
     [Fact]
