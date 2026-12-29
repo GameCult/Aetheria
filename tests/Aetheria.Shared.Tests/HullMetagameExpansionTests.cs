@@ -25,11 +25,11 @@ public sealed class HullMetagameExpansionTests
 {
     private static readonly string[] NewHullNames =
     {
-        "Aegis Escort",
         "Barnacle Leech",
         "Bullhead Ordnance Tender",
         "Conch Relay",
         "Halcyon Cutwater",
+        "Magen Escort",
         "Naga-Vayu",
         "Nautilus Dredger",
         "Scarab Heavy Corvette",
@@ -37,11 +37,11 @@ public sealed class HullMetagameExpansionTests
 
     private static readonly string[] NewLoadoutNames =
     {
-        "Aegis Fleet Escort",
         "Barnacle Ambush Cutter",
         "Bullhead Missile Tender",
         "Conch Fast Courier",
         "Halcyon Recon Picket",
+        "Magen Fleet Escort",
         "Naga-Vayu Interceptor",
         "Nautilus Heavy Dredger",
         "Scarab Broadside Corvette",
@@ -407,7 +407,7 @@ public sealed class HullMetagameExpansionTests
             "Halcyon Recon Picket",
             "Barnacle Ambush Cutter",
             "Bullhead Missile Tender",
-            "Aegis Fleet Escort",
+            "Magen Fleet Escort",
             "Scarab Broadside Corvette",
         };
 
@@ -451,7 +451,7 @@ public sealed class HullMetagameExpansionTests
         {
             new DuelistLeague(new DuelistOptions { MaxSimSeconds = 3.0, LoadoutName = "Naga-Vayu Interceptor" }),
             new BattleRoyaleLeague(new BattleRoyaleOptions { SideCount = 2, MaxSimSeconds = 3.0, LoadoutName = "Barnacle Ambush Cutter" }),
-            new EscortLeague(new EscortOptions { MaxSimSeconds = 3.0, LoadoutName = "Aegis Fleet Escort" }),
+            new EscortLeague(new EscortOptions { MaxSimSeconds = 3.0, LoadoutName = "Magen Fleet Escort" }),
             new RaidLeague(new RaidOptions { MaxSimSeconds = 3.0, LoadoutName = "Scarab Broadside Corvette" }),
         };
 
