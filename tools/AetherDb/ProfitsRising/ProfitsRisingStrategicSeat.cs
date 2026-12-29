@@ -867,8 +867,11 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 return $"assign_tactical_seat:refused:{error}";
         }
 
-        if (root.TryGetProperty("directive", out JsonElement dirElem) && dirElem.ValueKind == JsonValueKind.Object)
+        if (root.TryGetProperty("directive", out JsonElement dirElem) && dirElem.ValueKind != JsonValueKind.Null)
         {
+            if (dirElem.ValueKind != JsonValueKind.Object)
+                return "assign_tactical_seat:refused:invalid_directive";
+
             string kind = TryReadString(dirElem, "kind", out string k) ? k : "task";
             int? targetZone = TryReadInt(dirElem, "target_zone_index", out int tz) ? (int?)tz : null;
             string targetStation = TryReadString(dirElem, "target_station_id", out string ts) ? ts : null;
@@ -908,11 +911,17 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             switch (prop.Name)
             {
                 case "mask":
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out _))
+                        return "set_alerts:invalid_value:mask";
+                    hasRecognized = true;
+                    break;
                 case "station_under_attack":
                 case "ship_destroyed":
                 case "convoy_raided":
                 case "shortage_critical":
                 case "economy_tick":
+                    if (prop.Value.ValueKind != JsonValueKind.True && prop.Value.ValueKind != JsonValueKind.False)
+                        return $"set_alerts:invalid_value:{prop.Name}";
                     hasRecognized = true;
                     break;
                 default:
