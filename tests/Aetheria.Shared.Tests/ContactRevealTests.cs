@@ -354,6 +354,26 @@ public sealed class ContactRevealTests : ContactRevealFixture
     }
 
     [Fact]
+    public void SteppingThroughDetectionThresholdStillTransitions()
+    {
+        var e = Add(float3(30, 0, 40), new[] { "Gun" });
+        var o = Add(float3(0, 0, 0), new[] { "Eye" });
+        float threshold = o.ItemManager.GameplaySettings.TargetDetectionInfoThreshold;
+
+        o.EntityInfoGathered[e] = threshold * 0.5f;
+        Assert.False(o.VisibleEntities.Contains(e));
+
+        o.EntityInfoGathered[e] = threshold;
+        Assert.False(o.VisibleEntities.Contains(e));
+
+        o.EntityInfoGathered[e] = threshold * 1.5f;
+        Assert.True(o.VisibleEntities.Contains(e));
+
+        o.EntityInfoGathered[e] = threshold;
+        Assert.False(o.VisibleEntities.Contains(e));
+    }
+
+    [Fact]
     public void AShipNothingHasShownIsNotDetected()
     {
         var e = Add(float3(0, 0, 150));
