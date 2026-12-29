@@ -13,6 +13,8 @@ using GameCult.Hamr;
 using GameCult.Njordr;
 using GameCult.Valhalla;
 using UniRx;
+using Al = Aetheria.Aetherlight;
+using Alw = Aetheria.Aetherlight.Weaver;
 
 // Pure IMultiSeatHamrHost running ONE unified AetheriaNjordrWorld with multi-zone warm residency,
 // native Einherjar Minions, physical faction ships, and mixed Strategic/Tactical Hamr seats.
@@ -55,7 +57,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     private readonly string _runCcPath;
 
     private readonly AetheriaNjordrWorld _world;
-    private readonly LocalAuthorityGate _gate;
+    private readonly Al.AetherlightRunHost _runHost;
+    private readonly AetherlightTickBridge _bridge;
     private readonly NjordrTickDriver _driver;
 
     private readonly List<IHamrSeat> _seats = new List<IHamrSeat>();
@@ -71,9 +74,22 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     private readonly HashSet<Entity> _deadEntities = new HashSet<Entity>(ReferenceIdentityComparer.Instance);
     private readonly HashSet<Ship> _deadShips = new HashSet<Ship>(ReferenceIdentityComparer.Instance);
     private readonly Dictionary<int, ZoneRxBundle> _zoneRxBundles = new Dictionary<int, ZoneRxBundle>();
+    private readonly Dictionary<Entity, Entity> _lastAttackerByEntity =
+        new Dictionary<Entity, Entity>(ReferenceIdentityComparer.Instance);
+    private readonly List<IncidentCorrelation> _incidentCorrelations = new List<IncidentCorrelation>();
+
+    private sealed class IncidentCorrelation
+    {
+        public string IncidentId;
+        public Entity Attacker;
+        public Faction VictimFaction;
+        public Faction AttributedFaction;
+    }
 
     private long _nextShipId = 1L;
     private long _nextDirectiveId = 1L;
+    private long _nextIncidentSeq = 1L;
+    private long _nextScandalSeq = 1L;
     private long _lastEconomyMinute;
     private uint _tickIndex;
     private bool _isPaused = true;
@@ -89,7 +105,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     public uint TickIndex => _tickIndex;
 
     public AetheriaNjordrWorld World => _world;
-    public LocalAuthorityGate Gate => _gate;
+    public Al.AetherlightRunHost RunHost => _runHost;
+    public AetherlightTickBridge Bridge => _bridge;
     public NjordrTickDriver Driver => _driver;
     public ProfitsRisingHostOptions Options => _options;
 
@@ -149,8 +166,24 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 seedRegionLegs: true,
                 allowInstantHaulOrders: false);
 
-            _gate = _world.CreateInitialGate();
-            _driver = new NjordrTickDriver(_world, _gate, rootSeed, TickMinutes.OneMinute, matchRules);
+            _world.Galaxy.SeedStandings(_world.Cache);
+
+            var voicesByImportKey = NarrativeCiCommand.BuildFactionVoicesByImportKey(_world);
+            _runHost = Al.AetherlightRunHost.CreateForRun(
+                _world.Cache,
+                _world.Galaxy,
+                owner: new Al.PrincipalId("profits-rising@aetheria.local"),
+                title: $"ProfitsRising Seed {_options.Seed}",
+                defaultImportKeyVoices: voicesByImportKey,
+                storylets: Alw.StarterStorylets.CreateDefault(),
+                extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+
+            _bridge = AetherlightTickBridge.AttachToRunHost(
+                _runHost,
+                _world,
+                NarrativeCiCommand.VoiceForFaction);
+
+            _driver = new NjordrTickDriver(_world, _bridge, rootSeed, TickMinutes.OneMinute, matchRules);
 
             RegisterExistingShipsInDeterministicOrder();
 
@@ -542,11 +575,15 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         var bundle = new ZoneRxBundle();
         _zoneRxBundles[zoneIndex] = bundle;
 
+        _runHost.Attach(zone);
+
         bundle.ZoneSubs.Add(zone.ShotResolved.Subscribe(outcome => OnShotResolved(zoneIndex, outcome)));
         bundle.ZoneSubs.Add(zone.BlastDetonated.Subscribe(blast => OnBlastDetonated(zoneIndex, blast)));
+        bundle.ZoneSubs.Add(zone.TransponderMismatchDetected.Subscribe(OnTransponderMismatch));
 
         foreach (Entity entity in zone.Entities)
         {
+            BindEntityToFaction(entity);
             AttachEntityRx(zoneIndex, bundle, entity);
         }
 
@@ -555,6 +592,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             if (ev.Value != null)
             {
                 if (ev.Value is Ship s) GetOrAssignShipId(s);
+                BindEntityToFaction(ev.Value);
                 AttachEntityRx(zoneIndex, bundle, ev.Value);
             }
         }));
@@ -571,11 +609,22 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
     private void OnZoneCooled(int zoneIndex, Zone zone)
     {
+        if (zone != null)
+            _runHost?.Detach(zone);
         if (_zoneRxBundles.TryGetValue(zoneIndex, out ZoneRxBundle bundle))
         {
             bundle.Dispose();
             _zoneRxBundles.Remove(zoneIndex);
         }
+    }
+
+    private void BindEntityToFaction(Entity entity)
+    {
+        if (_runHost == null || entity == null || entity.Faction == null) return;
+        if (!(entity is Ship) && !(entity is OrbitalEntity)) return;
+        var factionSubject = _runHost.LookupFaction(_world.Cache, entity.Faction);
+        if (!factionSubject.IsEmpty)
+            _runHost.BindEntity(entity, factionSubject);
     }
 
     private void AttachEntityRx(int zoneIndex, ZoneRxBundle bundle, Entity entity)
@@ -602,6 +651,11 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     {
         if (_disposed || outcome == null || !outcome.Hit || outcome.Target == null)
             return;
+        if (outcome.Source != null && !ReferenceEquals(outcome.Source, outcome.Target))
+        {
+            _lastAttackerByEntity[outcome.Target] = outcome.Source;
+            RecordWitnessedIncident(outcome.Source, outcome.Target, isKillOrStation: outcome.Target is OrbitalEntity);
+        }
         EmitDamageAlertForEntity(outcome.Target, zoneIndex);
     }
 
@@ -614,9 +668,163 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             Entity affected = blast.AffectedEntities[i];
             if (affected != null)
             {
+                if (blast.Source != null && !ReferenceEquals(blast.Source, affected))
+                {
+                    _lastAttackerByEntity[affected] = blast.Source;
+                    RecordWitnessedIncident(blast.Source, affected, isKillOrStation: affected is OrbitalEntity);
+                }
                 EmitDamageAlertForEntity(affected, zoneIndex);
             }
         }
+    }
+
+    internal void RecordWitnessedIncident(Entity attacker, Entity victim, bool isKillOrStation)
+    {
+        if (_disposed || _runHost == null || attacker == null || victim == null) return;
+        Zone zone = victim.Zone ?? attacker.Zone;
+        if (zone == null) return;
+        Faction victimFaction = victim.Faction;
+        if (victimFaction == null) return;
+
+        // Collect one believing witness entity per witness faction that tracks or remembers attacker.
+        var witnessedByFaction = new Dictionary<Faction, Entity>(ReferenceIdentityComparer.Instance);
+        for (int i = 0; i < zone.Entities.Count; i++)
+        {
+            Entity candidate = zone.Entities[i];
+            if (candidate == null || candidate.Faction == null || ReferenceEquals(candidate, attacker)) continue;
+            if (witnessedByFaction.ContainsKey(candidate.Faction)) continue;
+
+            bool tracksAttacker = candidate.VisibleEntities.Contains(attacker);
+            bool revealsAttacker = false;
+            if (!tracksAttacker)
+            {
+                foreach (var revealed in candidate.RevealedSubjects)
+                {
+                    if (ReferenceEquals(revealed, attacker))
+                    {
+                        revealsAttacker = true;
+                        break;
+                    }
+                }
+            }
+            if (!tracksAttacker && !revealsAttacker) continue;
+            witnessedByFaction[candidate.Faction] = candidate;
+        }
+
+        if (witnessedByFaction.Count == 0) return;
+
+        string incidentId = $"inc-{_nextIncidentSeq++}";
+        string victimLabel = victim is Ship vs ? GetOrAssignShipId(vs) : victim.Name ?? "station";
+        string actLabel = isKillOrStation ? "Witnessed Strike" : "Witnessed Attack";
+
+        foreach (var kv in witnessedByFaction)
+        {
+            Faction witnessFaction = kv.Key;
+            Entity witnessEntity = kv.Value;
+
+            if (!witnessEntity.TryGetTelemetry(attacker, out Faction attributed) || attributed == null)
+                continue; // Silent or unidentified contact: zero faction blame.
+            if (ReferenceEquals(attributed, victimFaction) || ReferenceEquals(attributed, witnessFaction))
+                continue;
+
+            _world.Galaxy.Standings?.RecordIncident(incidentId, victimFaction, witnessFaction, attributed, isKillOrStation);
+
+            Al.SubjectId witnessSubj = _runHost.LookupFaction(_world.Cache, witnessFaction);
+            Al.SubjectId attributedSubj = _runHost.LookupFaction(_world.Cache, attributed);
+            if (!witnessSubj.IsEmpty && !attributedSubj.IsEmpty && witnessSubj != attributedSubj)
+            {
+                _runHost.DeclareScandalFact(
+                    author: witnessSubj,
+                    implicated: attributedSubj,
+                    eventRef: incidentId,
+                    label: actLabel,
+                    statement: new Al.Statement($"{witnessFaction.Name} witnessed {attributed.Name}-transponder craft attack {victimLabel}."),
+                    deliverTo: new[] { witnessSubj },
+                    confidence: Al.Confidence.Believed);
+            }
+
+            _incidentCorrelations.Add(new IncidentCorrelation
+            {
+                IncidentId = incidentId,
+                Attacker = attacker,
+                VictimFaction = victimFaction,
+                AttributedFaction = attributed,
+            });
+        }
+    }
+
+    private void OnTransponderMismatch(TransponderMismatchEvent ev)
+    {
+        if (_disposed || _runHost == null || ev.Observer == null || ev.Subject == null) return;
+        Faction observerFaction = ev.Observer.Faction;
+        Faction claimed = ev.ClaimedFaction;
+        Faction trueFaction = ev.TrueFaction;
+        if (observerFaction == null || trueFaction == null) return;
+
+        string shipId = ev.Subject is Ship s ? GetOrAssignShipId(s) : (ev.Subject.Name ?? "unknown");
+        var claimedHandle = claimed != null ? _world.Cache.TryGetHandle(claimed) : null;
+        string claimedKey = claimedHandle.HasValue && claimedHandle.Value.Key.IsSet() ? claimedHandle.Value.Key.Value : null;
+        var trueHandle = _world.Cache.TryGetHandle(trueFaction);
+        string trueKey = trueHandle.HasValue && trueHandle.Value.Key.IsSet() ? trueHandle.Value.Key.Value : null;
+        string factIdStr = null;
+
+        if (!ReferenceEquals(observerFaction, trueFaction))
+        {
+            Al.SubjectId observerSubj = _runHost.LookupFaction(_world.Cache, observerFaction);
+            Al.SubjectId trueSubj = _runHost.LookupFaction(_world.Cache, trueFaction);
+            if (!observerSubj.IsEmpty && !trueSubj.IsEmpty && observerSubj != trueSubj)
+            {
+                string eventRef = $"mismatch-{_nextScandalSeq++}";
+                Al.EntityId factId = _runHost.DeclareScandalFact(
+                    author: observerSubj,
+                    implicated: trueSubj,
+                    eventRef: eventRef,
+                    label: "Verified Transponder Mismatch",
+                    statement: new Al.Statement(
+                        $"Forensic scan caught {shipId} claiming {claimed?.Name ?? "SILENT"} while registered to {trueFaction.Name}."),
+                    deliverTo: new[] { observerSubj },
+                    confidence: Al.Confidence.Certain);
+                factIdStr = factId.Value.ToString("D");
+            }
+        }
+
+        // Reconcile any correlated incident caused by ev.Subject for the observer's own faction.
+        for (int i = 0; i < _incidentCorrelations.Count; i++)
+        {
+            IncidentCorrelation corr = _incidentCorrelations[i];
+            if (ReferenceEquals(corr.Attacker, ev.Subject))
+                ApplyVerifiedMismatchToFaction(corr.IncidentId, observerFaction, claimed, trueFaction);
+        }
+
+        for (int i = 0; i < _tacticalSeats.Count; i++)
+        {
+            if (ReferenceEquals(_tacticalSeats[i].AssignedShip, ev.Observer))
+            {
+                _tacticalSeats[i].RecordMismatchNotice(shipId, claimedKey, trueKey, factIdStr);
+                break;
+            }
+        }
+    }
+
+    internal bool ApplyVerifiedMismatchToFaction(string incidentId, Faction recipient, Faction claimed, Faction trueFaction)
+    {
+        if (_world?.Galaxy?.Standings == null) return false;
+        return _world.Galaxy.Standings.ApplyVerifiedMismatch(incidentId, recipient, claimed, trueFaction);
+    }
+
+    internal IReadOnlyList<string> GetIncidentIdsForAttacker(Entity attacker)
+    {
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < _incidentCorrelations.Count; i++)
+        {
+            if (ReferenceEquals(_incidentCorrelations[i].Attacker, attacker) &&
+                seen.Add(_incidentCorrelations[i].IncidentId))
+            {
+                ids.Add(_incidentCorrelations[i].IncidentId);
+            }
+        }
+        return ids;
     }
 
     private void EmitDamageAlertForEntity(Entity entity, int zoneIndex)
@@ -645,6 +853,11 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         if (entity is Ship deadShip)
         {
             _deadShips.Add(deadShip);
+            if (_lastAttackerByEntity.TryGetValue(deadShip, out Entity killer))
+            {
+                RecordWitnessedIncident(killer, deadShip, isKillOrStation: true);
+                _lastAttackerByEntity.Remove(deadShip);
+            }
             if (TryGetTeamIdForFaction(deadShip.Faction, out int teamId) &&
                 _strategicSeatByTeam.TryGetValue(teamId, out ProfitsRisingStrategicSeat seat))
             {
@@ -751,6 +964,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
 
         _driver.Step(_stepBrainsScratch);
+        _runHost?.FlushPendingNarrativeOutcomes();
 
         // Inspect LastTickFacts for team-scoped shortage_critical alerts.
         IReadOnlyList<StrategicRecord> facts = _world.LastTickFacts;
@@ -860,6 +1074,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             _tacticalSeats[i].DisposeAdapterOnly();
         }
 
+        _bridge?.Dispose();
+        _runHost?.Dispose();
         _world?.Dispose();
 
         try

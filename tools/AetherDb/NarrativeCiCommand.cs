@@ -1546,7 +1546,7 @@ public static class NarrativeCiCommand
         return MapDoctrineAxisToVoice(FactionStrategicProfile.FromFaction(faction).DominantAxis);
     }
 
-    private static Dictionary<Al.ImportKey, Alw.FactionVoiceTag> BuildFactionVoicesByImportKey(AetheriaNjordrWorld world)
+    internal static Dictionary<Al.ImportKey, Alw.FactionVoiceTag> BuildFactionVoicesByImportKey(AetheriaNjordrWorld world)
     {
         var voices = new Dictionary<Al.ImportKey, Alw.FactionVoiceTag>();
         for (int i = 0; i < world.Galaxy.Factions.Length; i++)
