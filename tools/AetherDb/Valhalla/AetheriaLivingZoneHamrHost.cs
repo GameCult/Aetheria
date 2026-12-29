@@ -1436,7 +1436,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                         Point = new[]
                         {
                             float.IsFinite(ev.Point.x) ? ev.Point.x : 0f,
-                            0f,
+                            float.IsFinite(ship.LayerHeight) ? ship.LayerHeight : 0f,
                             float.IsFinite(ev.Point.y) ? ev.Point.y : 0f
                         },
                         SimTimeS = zone.ExactTime
