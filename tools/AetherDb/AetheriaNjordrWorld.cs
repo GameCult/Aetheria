@@ -3295,6 +3295,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             return new DemoTerminus();
         }
+        if (string.Equals(scenarioId, "main-galaxy", StringComparison.OrdinalIgnoreCase))
+        {
+            return new MainGalaxy();
+        }
+        if (string.Equals(scenarioId, "profits-rising", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ProfitsRising();
+        }
 
         throw new ArgumentException($"Unsupported strategic scenario '{scenarioId}'.", nameof(scenarioId));
     }
