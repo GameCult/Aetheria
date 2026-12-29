@@ -19,6 +19,12 @@ public sealed class RuntimeFactionStandings
     public const int KillOrStationWitnessDelta = -15;
     public const int DefaultMismatchPenalty = -30;
     public const int MismatchTrustDrop = 25;
+    public const int AllegationBaseDelta = -12;
+    public const int StanceEmbargoScore = -30;
+    public const int StanceHostileScore = -55;
+    public const int StanceNeutralScore = 0;
+    public const int StanceTruceScore = 10;
+    public const int StanceAllyScore = 50;
 
     public readonly struct StandingEntry
     {
@@ -144,6 +150,32 @@ public sealed class RuntimeFactionStandings
         if (regarding == null || regarded == null || ReferenceEquals(regarding, regarded)) return;
         var current = Get(regarding, regarded);
         _entries[(regarding, regarded)] = new StandingEntry(targetScore, current.Trust, embargoed);
+    }
+
+    public bool IsEmbargoed(Faction regarding, Faction regarded)
+    {
+        return Get(regarding, regarded).Embargoed;
+    }
+
+    public int ApplyAllegationDelta(Faction listener, Faction speaker, Faction accused, bool hasVerifiedBacking)
+    {
+        if (listener == null || speaker == null || accused == null) return 0;
+        if (ReferenceEquals(listener, accused) || ReferenceEquals(listener, speaker)) return 0;
+
+        int trust = Get(listener, speaker).Trust;
+        int delta;
+        if (!hasVerifiedBacking)
+        {
+            if (trust < 25) return 0;
+            delta = -(int)Math.Round(Math.Abs(AllegationBaseDelta) * (trust / 100.0), MidpointRounding.AwayFromZero);
+        }
+        else
+        {
+            delta = -(int)Math.Round(Math.Abs(AllegationBaseDelta) * 1.5, MidpointRounding.AwayFromZero);
+        }
+
+        if (delta == 0) return 0;
+        return AdjustScoreAndTrust(listener, accused, delta, trustDelta: 0);
     }
 
     private int AdjustScoreAndTrust(Faction regarding, Faction regarded, int scoreDelta, int trustDelta)

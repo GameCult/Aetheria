@@ -114,6 +114,8 @@ namespace Aetheria.Aetherlight
         private readonly Dictionary<(EntityId From, EntityId To), EdgeId> _routesByEndpoints = new Dictionary<(EntityId, EntityId), EdgeId>();
         private readonly Dictionary<EdgeId, bool> _routeOpenById = new Dictionary<EdgeId, bool>();
         private readonly Dictionary<EntityId, EntityId> _channelsByPlace = new Dictionary<EntityId, EntityId>();
+        private readonly Dictionary<(SubjectId A, SubjectId B), EntityId> _diplomaticChannels = new Dictionary<(SubjectId, SubjectId), EntityId>();
+        private EntityId? _broadcastDiplomaticChannel;
         private readonly Dictionary<string, AffordanceId> _affordancesByKind = new Dictionary<string, AffordanceId>(StringComparer.Ordinal);
 
         private readonly Dictionary<Entity, SubjectId> _entityToSubject = new Dictionary<Entity, SubjectId>();
@@ -1395,6 +1397,160 @@ namespace Aetheria.Aetherlight
             return receipt;
         }
 
+        public EntityId EnsureDiplomaticPairChannel(SubjectId a, SubjectId b)
+        {
+            ThrowIfDisposed();
+            if (a.IsEmpty) throw new ArgumentException("SubjectId A cannot be empty.", nameof(a));
+            if (b.IsEmpty) throw new ArgumentException("SubjectId B cannot be empty.", nameof(b));
+
+            (SubjectId first, SubjectId second) = a.Value.CompareTo(b.Value) <= 0 ? (a, b) : (b, a);
+            if (_diplomaticChannels.TryGetValue((first, second), out EntityId existing))
+            {
+                return existing;
+            }
+
+            string label = $"dip:{first.Value:N}:{second.Value:N}";
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareChannel(
+                new DraftHandle(label),
+                label,
+                ChannelReach.Subjects(new[] { first, second }),
+                controller: null));
+
+            EntityId channelId = ResolveSingleDeclaredChannelId(receipt.ResultingRevision);
+            _diplomaticChannels[(first, second)] = channelId;
+            return channelId;
+        }
+
+        public EntityId EnsureDiplomaticBroadcastChannel(IReadOnlyList<SubjectId> allFactions)
+        {
+            ThrowIfDisposed();
+            if (_broadcastDiplomaticChannel.HasValue)
+            {
+                return _broadcastDiplomaticChannel.Value;
+            }
+
+            if (allFactions == null || allFactions.Count == 0)
+            {
+                throw new ArgumentException("At least one faction SubjectId is required.", nameof(allFactions));
+            }
+
+            const string label = "dip:broadcast";
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareChannel(
+                new DraftHandle(label),
+                label,
+                ChannelReach.Subjects(allFactions),
+                controller: null));
+
+            EntityId channelId = ResolveSingleDeclaredChannelId(receipt.ResultingRevision);
+            _broadcastDiplomaticChannel = channelId;
+            return channelId;
+        }
+
+        public bool ShareDiplomaticFact(SubjectId sender, EntityId factId, SubjectId recipient)
+        {
+            ThrowIfDisposed();
+            if (sender.IsEmpty || recipient.IsEmpty || factId.IsEmpty || sender == recipient)
+            {
+                return false;
+            }
+
+            if (!_sifter.Projection.HasKnowledge(sender, factId))
+            {
+                return false;
+            }
+
+            EntityId channel = EnsureDiplomaticPairChannel(sender, recipient);
+            SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(factId);
+            if (implicated.HasValue && implicated.Value != sender)
+            {
+                ObserverSnapshot recipientSnap = _bridge.Observer.GetKnowledge(recipient);
+                if (!recipientSnap.Retired && recipientSnap.Kind == SubjectKind.Institution)
+                {
+                    ReportExposedIntel(sender, factId, recipient, channel);
+                    return true;
+                }
+            }
+
+            SubmitPlay(NarrativeCommand.CommunicateFact(sender, factId, Audience.Channel(channel)));
+            return true;
+        }
+
+        public EntityId DeclareBountyAnnouncement(
+            SubjectId issuer,
+            SubjectId target,
+            string commitmentTag,
+            long escrowReward,
+            string note,
+            IReadOnlyList<SubjectId> deliverTo)
+        {
+            ThrowIfDisposed();
+            if (issuer.IsEmpty) throw new ArgumentException("Issuer SubjectId cannot be empty.", nameof(issuer));
+            if (target.IsEmpty) throw new ArgumentException("Target SubjectId cannot be empty.", nameof(target));
+            if (string.IsNullOrWhiteSpace(commitmentTag))
+                throw new ArgumentException("CommitmentTag cannot be empty.", nameof(commitmentTag));
+
+            string safeNote = string.IsNullOrWhiteSpace(note) ? "bounty" : note.Trim();
+            string recordKey = $"bounty:{commitmentTag.Trim()}:about:{target.Value:D}";
+            IReadOnlyList<SubjectId> effectiveDeliverTo = (deliverTo != null && deliverTo.Count > 0)
+                ? deliverTo
+                : new[] { issuer };
+
+            SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareFactsBatch(new[]
+            {
+                new FactBatchItem(
+                    "Bounty Announcement",
+                    new Statement($"Bounty ({escrowReward} Sol): {safeNote}"),
+                    FactBatchStanding.Claimed(issuer),
+                    Confidence.Certain,
+                    key: FactKey.EconomyRecord(recordKey),
+                    deliverTo: effectiveDeliverTo),
+            }));
+
+            return ResolveSingleDeclaredFactId(receipt.ResultingRevision);
+        }
+
+        public bool TryGetFactStanding(
+            EntityId factId,
+            out SubjectId? author,
+            out Confidence? confidence,
+            out string recordKey)
+        {
+            ThrowIfDisposed();
+            author = null;
+            confidence = null;
+            recordKey = null;
+
+            if (!_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry))
+            {
+                return false;
+            }
+
+            if (entry.Standing is FactStandingView.ClaimedStanding claimed)
+            {
+                author = claimed.By;
+            }
+
+            if (entry.Key is ParsedFactKey.EconomyRecordKey econ)
+            {
+                recordKey = econ.RecordId;
+            }
+
+            if (author.HasValue)
+            {
+                ObserverSnapshot snap = _bridge.Observer.GetKnowledge(author.Value);
+                for (int i = 0; i < snap.Knowledge.Count; i++)
+                {
+                    if (snap.Knowledge[i].Fact == factId)
+                    {
+                        confidence = snap.Knowledge[i].Confidence;
+                        break;
+                    }
+                }
+            }
+
+            return true;
+        }
+
         public void ReportExposedIntel(
             SubjectId reporter,
             EntityId factId,
@@ -2450,6 +2606,19 @@ namespace Aetheria.Aetherlight
             }
 
             throw new InvalidOperationException($"Expected declared fact at revision {commitRevision}.");
+        }
+
+        private EntityId ResolveSingleDeclaredChannelId(ulong commitRevision)
+        {
+            DeltaBatch batch = _bridge.PullDeltas(commitRevision, 1u);
+            if (batch.Commits.Count == 1
+                && batch.Commits[0].Effect is CommitEffect.PatchAdmittedEffect admitted
+                && admitted.Resolved.Channels.Count > 0)
+            {
+                return admitted.Resolved.Channels[0].EntityId;
+            }
+
+            throw new InvalidOperationException($"Expected declared channel at revision {commitRevision}.");
         }
 
         private static bool BindingsContainSubject(ThreadBindings bindings, SubjectId subject)

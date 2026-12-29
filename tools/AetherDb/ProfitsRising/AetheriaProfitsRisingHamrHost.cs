@@ -77,6 +77,20 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     private readonly Dictionary<Entity, Entity> _lastAttackerByEntity =
         new Dictionary<Entity, Entity>(ReferenceIdentityComparer.Instance);
     private readonly List<IncidentCorrelation> _incidentCorrelations = new List<IncidentCorrelation>();
+    private readonly Dictionary<Al.EntityId, (Entity Subject, Faction Claimed, Faction TrueFaction)> _verifiedMismatchFacts =
+        new Dictionary<Al.EntityId, (Entity, Faction, Faction)>();
+    private readonly List<OpenBountyEntry> _openBounties = new List<OpenBountyEntry>();
+
+    internal sealed class OpenBountyEntry
+    {
+        public CommitmentKey CommitmentKey;
+        public int IssuerTeamId;
+        public int TargetTeamId;
+        public long EscrowReward;
+        public long DueAtMinute;
+        public string Note;
+        public Al.EntityId FactId;
+    }
 
     private sealed class IncidentCorrelation
     {
@@ -374,6 +388,84 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 return i;
         }
         return -1;
+    }
+
+    internal bool TryGetTeamIdForSubject(Al.SubjectId subject, out int teamId)
+    {
+        if (!subject.IsEmpty && _runHost != null)
+        {
+            for (int s = 0; s < _options.TeamCount; s++)
+            {
+                Faction faction = _world.GetSideFaction(s);
+                if (faction != null && _runHost.LookupFaction(_world.Cache, faction) == subject)
+                {
+                    teamId = s;
+                    return true;
+                }
+            }
+        }
+        teamId = -1;
+        return false;
+    }
+
+    internal bool IsVerifiedMismatchFact(Al.EntityId factId)
+    {
+        return !factId.IsEmpty && _verifiedMismatchFacts.ContainsKey(factId);
+    }
+
+    internal void RegisterBounty(OpenBountyEntry entry)
+    {
+        if (entry != null)
+            _openBounties.Add(entry);
+    }
+
+    internal IReadOnlyList<OpenBountyEntry> GetOpenBounties()
+    {
+        PruneClosedBounties();
+        return _openBounties;
+    }
+
+    private void PruneClosedBounties()
+    {
+        if (_openBounties.Count == 0) return;
+        for (int i = _openBounties.Count - 1; i >= 0; i--)
+        {
+            OpenBountyEntry b = _openBounties[i];
+            if (b.IssuerTeamId < 0 || b.IssuerTeamId >= _options.TeamCount)
+            {
+                _openBounties.RemoveAt(i);
+                continue;
+            }
+
+            ActorKey issuerActor = _world.GetSideActor(b.IssuerTeamId);
+            IReadOnlyList<AetheriaNjordrWorld.TrackedObligation> obs = _world.GetOpenObligations(issuerActor);
+            bool stillOpen = false;
+            for (int j = 0; j < obs.Count; j++)
+            {
+                if (obs[j].Key == b.CommitmentKey)
+                {
+                    stillOpen = true;
+                    break;
+                }
+            }
+
+            if (!stillOpen && _driver.Now.Value > b.DueAtMinute)
+            {
+                _openBounties.RemoveAt(i);
+            }
+        }
+    }
+
+    internal StrategicSchemeBrain GetAiSchemeBrainForTeam(int teamId)
+    {
+        if (teamId < 0 || teamId >= _options.TeamCount) return null;
+        ActorKey sideActor = _world.GetSideActor(teamId);
+        foreach (KeyValuePair<OfficeKey, IStrategicBrain> kv in _aiOfficeBrains)
+        {
+            if (kv.Key.Institution == sideActor && kv.Value is StrategicSchemeBrain schemeBrain)
+                return schemeBrain;
+        }
+        return null;
     }
 
     internal bool TryGetTeamIdForFaction(Faction faction, out int teamId)
@@ -786,6 +878,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                     deliverTo: new[] { observerSubj },
                     confidence: Al.Confidence.Certain);
                 factIdStr = factId.Value.ToString("D");
+                _verifiedMismatchFacts[factId] = (ev.Subject, claimed, trueFaction);
             }
         }
 
@@ -811,6 +904,250 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 break;
             }
         }
+    }
+
+    internal bool TryApplyVerifiedMismatchFact(Al.EntityId factId, Faction recipient)
+    {
+        if (_world?.Galaxy?.Standings == null || recipient == null || factId.IsEmpty) return false;
+        if (!_verifiedMismatchFacts.TryGetValue(factId, out var info)) return false;
+
+        bool changed = false;
+        if (info.Claimed != null)
+        {
+            for (int i = 0; i < _incidentCorrelations.Count; i++)
+            {
+                IncidentCorrelation corr = _incidentCorrelations[i];
+                if (ReferenceEquals(corr.Attacker, info.Subject) &&
+                    ReferenceEquals(corr.AttributedFaction, info.Claimed))
+                {
+                    if (ApplyVerifiedMismatchToFaction(corr.IncidentId, recipient, info.Claimed, info.TrueFaction))
+                        changed = true;
+                }
+            }
+        }
+
+        if (!changed)
+        {
+            changed = _world.Galaxy.Standings.ApplyVerifiedMismatch(
+                $"fact:{factId.Value:N}",
+                recipient,
+                info.Claimed,
+                info.TrueFaction);
+        }
+
+        return changed;
+    }
+
+    internal string ShareIntel(
+        int senderTeam,
+        int targetTeam,
+        string factIdStr,
+        int? aboutTeam,
+        string claimKind,
+        string note)
+    {
+        if (_runHost == null || _world?.Galaxy?.Standings == null)
+            return "share_intel:refused:no_run_host";
+        if (senderTeam < 0 || senderTeam >= _options.TeamCount ||
+            targetTeam < 0 || targetTeam >= _options.TeamCount ||
+            senderTeam == targetTeam)
+            return "share_intel:refused:invalid_target";
+
+        Faction senderFaction = _world.GetSideFaction(senderTeam);
+        Faction targetFaction = _world.GetSideFaction(targetTeam);
+        Al.SubjectId senderSubj = _runHost.LookupFaction(_world.Cache, senderFaction);
+        Al.SubjectId targetSubj = _runHost.LookupFaction(_world.Cache, targetFaction);
+        if (senderSubj.IsEmpty || targetSubj.IsEmpty)
+            return "share_intel:refused:missing_subject";
+
+        if (!string.IsNullOrWhiteSpace(factIdStr))
+        {
+            if (!Guid.TryParse(factIdStr, out Guid factGuid))
+                return "share_intel:refused:invalid_fact_id";
+
+            var factId = new Al.EntityId(factGuid);
+            if (!_runHost.ShareDiplomaticFact(senderSubj, factId, targetSubj))
+                return "share_intel:refused:fact_not_held";
+
+            if (_verifiedMismatchFacts.ContainsKey(factId))
+            {
+                TryApplyVerifiedMismatchFact(factId, targetFaction);
+                return $"share_intel:ok:verified:{factGuid:D}";
+            }
+
+            if (_runHost.TryGetFactStanding(factId, out _, out _, out string recKey) &&
+                !string.IsNullOrEmpty(recKey) &&
+                recKey.StartsWith("scandal:", StringComparison.Ordinal) &&
+                Al.Sifter.ParsedFactKey.TryParseAboutSubject(recKey, out Al.SubjectId aboutSubj) &&
+                TryGetTeamIdForSubject(aboutSubj, out int implicatedTeam))
+            {
+                Faction accusedFaction = _world.GetSideFaction(implicatedTeam);
+                _world.Galaxy.Standings.ApplyAllegationDelta(
+                    targetFaction,
+                    senderFaction,
+                    accusedFaction,
+                    hasVerifiedBacking: false);
+            }
+
+            return $"share_intel:ok:shared:{factGuid:D}";
+        }
+
+        if (!aboutTeam.HasValue ||
+            aboutTeam.Value < 0 || aboutTeam.Value >= _options.TeamCount ||
+            aboutTeam.Value == senderTeam)
+            return "share_intel:refused:invalid_about_team";
+
+        Faction aboutFaction = _world.GetSideFaction(aboutTeam.Value);
+        Al.SubjectId aboutSubjNew = _runHost.LookupFaction(_world.Cache, aboutFaction);
+        if (aboutSubjNew.IsEmpty)
+            return "share_intel:refused:missing_about_subject";
+
+        string safeKind = string.IsNullOrWhiteSpace(claimKind) ? "allegation" : claimKind.Trim();
+        string safeNote = string.IsNullOrWhiteSpace(note) ? $"{safeKind} report" : note.Trim();
+        Al.EntityId mintedFactId = _runHost.DeclareScandalFact(
+            author: senderSubj,
+            implicated: aboutSubjNew,
+            eventRef: $"alleg-{_nextScandalSeq++}",
+            label: $"Allegation ({safeKind})",
+            statement: new Al.Statement($"{senderFaction.Name} alleges {aboutFaction.Name}: {safeNote}"),
+            deliverTo: new[] { senderSubj, targetSubj },
+            confidence: Al.Confidence.Doubted);
+
+        _world.Galaxy.Standings.ApplyAllegationDelta(
+            targetFaction,
+            senderFaction,
+            aboutFaction,
+            hasVerifiedBacking: false);
+
+        return $"share_intel:ok:alleged:{mintedFactId.Value:D}";
+    }
+
+    internal string BroadcastAllegation(
+        int senderTeam,
+        int aboutTeam,
+        string claimKind,
+        string note,
+        string optionalFactIdStr)
+    {
+        if (_runHost == null || _world?.Galaxy?.Standings == null)
+            return "broadcast_allegation:refused:no_run_host";
+        if (senderTeam < 0 || senderTeam >= _options.TeamCount ||
+            aboutTeam < 0 || aboutTeam >= _options.TeamCount ||
+            senderTeam == aboutTeam)
+            return "broadcast_allegation:refused:invalid_team";
+
+        Faction senderFaction = _world.GetSideFaction(senderTeam);
+        Faction aboutFaction = _world.GetSideFaction(aboutTeam);
+        Al.SubjectId senderSubj = _runHost.LookupFaction(_world.Cache, senderFaction);
+        Al.SubjectId aboutSubj = _runHost.LookupFaction(_world.Cache, aboutFaction);
+        if (senderSubj.IsEmpty || aboutSubj.IsEmpty)
+            return "broadcast_allegation:refused:missing_subject";
+
+        var allFactionSubjs = new List<Al.SubjectId>(_options.TeamCount);
+        for (int s = 0; s < _options.TeamCount; s++)
+        {
+            Al.SubjectId subj = _runHost.LookupFaction(_world.Cache, _world.GetSideFaction(s));
+            if (!subj.IsEmpty) allFactionSubjs.Add(subj);
+        }
+
+        Al.EntityId channel = _runHost.EnsureDiplomaticBroadcastChannel(allFactionSubjs);
+
+        if (!string.IsNullOrWhiteSpace(optionalFactIdStr))
+        {
+            if (!Guid.TryParse(optionalFactIdStr, out Guid factGuid))
+                return "broadcast_allegation:refused:invalid_fact_id";
+
+            var existingFactId = new Al.EntityId(factGuid);
+            bool isVerified = _verifiedMismatchFacts.ContainsKey(existingFactId);
+            if (!_runHost.Observer.GetKnowledge(senderSubj).Knowledge.Any(k => k.Fact == existingFactId))
+                return "broadcast_allegation:refused:fact_not_held";
+
+            _runHost.SubmitPlay(Al.NarrativeCommand.CommunicateFact(senderSubj, existingFactId, Al.Audience.Channel(channel)));
+            for (int s = 0; s < _options.TeamCount; s++)
+            {
+                if (s == senderTeam) continue;
+                Faction listener = _world.GetSideFaction(s);
+                if (isVerified)
+                    TryApplyVerifiedMismatchFact(existingFactId, listener);
+                else
+                    _world.Galaxy.Standings.ApplyAllegationDelta(listener, senderFaction, aboutFaction, hasVerifiedBacking: false);
+            }
+
+            return isVerified
+                ? $"broadcast_allegation:ok:verified:{factGuid:D}"
+                : $"broadcast_allegation:ok:shared:{factGuid:D}";
+        }
+
+        string safeKind = string.IsNullOrWhiteSpace(claimKind) ? "allegation" : claimKind.Trim();
+        string safeNote = string.IsNullOrWhiteSpace(note) ? $"{safeKind} broadcast" : note.Trim();
+        Al.EntityId mintedFactId = _runHost.DeclareScandalFact(
+            author: senderSubj,
+            implicated: aboutSubj,
+            eventRef: $"bcast-{_nextScandalSeq++}",
+            label: $"Broadcast Allegation ({safeKind})",
+            statement: new Al.Statement($"{senderFaction.Name} broadcasts against {aboutFaction.Name}: {safeNote}"),
+            deliverTo: allFactionSubjs,
+            confidence: Al.Confidence.Doubted);
+
+        for (int s = 0; s < _options.TeamCount; s++)
+        {
+            if (s == senderTeam) continue;
+            _world.Galaxy.Standings.ApplyAllegationDelta(
+                _world.GetSideFaction(s),
+                senderFaction,
+                aboutFaction,
+                hasVerifiedBacking: false);
+        }
+
+        return $"broadcast_allegation:ok:doubted:{mintedFactId.Value:D}";
+    }
+
+    internal string SetDiplomacy(int senderTeam, int targetTeam, string stance, bool? explicitEmbargo)
+    {
+        if (_world?.Galaxy?.Standings == null)
+            return "set_diplomacy:refused:no_standings";
+        if (senderTeam < 0 || senderTeam >= _options.TeamCount ||
+            targetTeam < 0 || targetTeam >= _options.TeamCount ||
+            senderTeam == targetTeam)
+            return "set_diplomacy:refused:invalid_target";
+        if (string.IsNullOrWhiteSpace(stance))
+            return "set_diplomacy:refused:missing_stance";
+
+        Faction senderFaction = _world.GetSideFaction(senderTeam);
+        Faction targetFaction = _world.GetSideFaction(targetTeam);
+        var current = _world.Galaxy.Standings.Get(senderFaction, targetFaction);
+
+        string normalized = stance.Trim().ToLowerInvariant();
+        int targetScore;
+        bool embargoed;
+        switch (normalized)
+        {
+            case "embargo":
+                targetScore = Math.Min(current.Score, RuntimeFactionStandings.StanceEmbargoScore);
+                embargoed = explicitEmbargo ?? true;
+                break;
+            case "hostile":
+                targetScore = RuntimeFactionStandings.StanceHostileScore;
+                embargoed = explicitEmbargo ?? true;
+                break;
+            case "neutral":
+                targetScore = RuntimeFactionStandings.StanceNeutralScore;
+                embargoed = explicitEmbargo ?? false;
+                break;
+            case "truce":
+                targetScore = Math.Max(current.Score, RuntimeFactionStandings.StanceTruceScore);
+                embargoed = false;
+                break;
+            case "ally":
+                targetScore = RuntimeFactionStandings.StanceAllyScore;
+                embargoed = false;
+                break;
+            default:
+                return $"set_diplomacy:refused:invalid_stance:{normalized}";
+        }
+
+        _world.Galaxy.Standings.SetDiplomacy(senderFaction, targetFaction, targetScore, embargoed);
+        return $"set_diplomacy:ok:{targetTeam}:{normalized}:embargo={(embargoed ? "true" : "false")}";
     }
 
     internal bool ApplyVerifiedMismatchToFaction(string incidentId, Faction recipient, Faction claimed, Faction trueFaction)
@@ -982,7 +1319,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             }
         }
 
+        RefreshPoliticalViews();
         _driver.Step(_stepBrainsScratch);
+        ApplyAiHostileTargetOrders();
         _runHost?.FlushPendingNarrativeOutcomes();
 
         // Inspect LastTickFacts for team-scoped shortage_critical alerts.
@@ -1015,6 +1354,160 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             MatchEnded = true;
             WinnerTeamId = winnerSide;
         }
+    }
+
+    private void RefreshPoliticalViews()
+    {
+        if (_world?.Galaxy?.Standings == null || _aiOfficeBrains.Count == 0)
+            return;
+
+        PruneClosedBounties();
+
+        foreach (KeyValuePair<OfficeKey, IStrategicBrain> kv in _aiOfficeBrains)
+        {
+            if (!(kv.Value is StrategicSchemeBrain schemeBrain))
+                continue;
+
+            int teamId = -1;
+            for (int s = 0; s < _options.TeamCount; s++)
+            {
+                if (_world.GetSideActor(s) == kv.Key.Institution)
+                {
+                    teamId = s;
+                    break;
+                }
+            }
+            if (teamId < 0) continue;
+
+            Faction teamFaction = _world.GetSideFaction(teamId);
+            var view = new StrategicSchemeBrain.StrategicPoliticalView();
+            for (int other = 0; other < _options.TeamCount; other++)
+            {
+                if (other == teamId) continue;
+                Faction otherFaction = _world.GetSideFaction(other);
+                ActorKey otherActor = _world.GetSideActor(other);
+                var entry = _world.Galaxy.Standings.Get(teamFaction, otherFaction);
+                view.Standings[otherActor] = (entry.Score, entry.Trust, entry.Embargoed, entry.Relationship);
+            }
+
+            if (_runHost != null)
+            {
+                Al.SubjectId teamSubj = _runHost.LookupFaction(_world.Cache, teamFaction);
+                if (!teamSubj.IsEmpty)
+                {
+                    var verifiedBlamed = new List<ActorKey>();
+                    var rumorBlamed = new List<ActorKey>();
+                    Al.ObserverSnapshot snap = _runHost.Observer.GetKnowledge(teamSubj);
+                    for (int i = 0; i < snap.Knowledge.Count; i++)
+                    {
+                        Al.KnowledgeView k = snap.Knowledge[i];
+                        if (!_runHost.TryGetFactStanding(k.Fact, out Al.SubjectId? author, out _, out string recKey))
+                            continue;
+                        if (string.IsNullOrEmpty(recKey) || !recKey.StartsWith("scandal:", StringComparison.Ordinal))
+                            continue;
+                        if (!Al.Sifter.ParsedFactKey.TryParseAboutSubject(recKey, out Al.SubjectId aboutSubj))
+                            continue;
+                        if (!TryGetTeamIdForSubject(aboutSubj, out int aboutTeam) || aboutTeam == teamId)
+                            continue;
+
+                        ActorKey aboutActor = _world.GetSideActor(aboutTeam);
+                        if (_verifiedMismatchFacts.ContainsKey(k.Fact))
+                        {
+                            if (!verifiedBlamed.Contains(aboutActor))
+                                verifiedBlamed.Add(aboutActor);
+                        }
+                        else if (author.HasValue && TryGetTeamIdForSubject(author.Value, out int authorTeam))
+                        {
+                            Faction authorFaction = _world.GetSideFaction(authorTeam);
+                            if (authorTeam == teamId || _world.Galaxy.Standings.Get(teamFaction, authorFaction).Trust >= 25)
+                            {
+                                if (!rumorBlamed.Contains(aboutActor))
+                                    rumorBlamed.Add(aboutActor);
+                            }
+                        }
+                    }
+
+                    view.BlamedTargets.AddRange(verifiedBlamed);
+                    for (int i = 0; i < rumorBlamed.Count; i++)
+                    {
+                        if (!view.BlamedTargets.Contains(rumorBlamed[i]))
+                            view.BlamedTargets.Add(rumorBlamed[i]);
+                    }
+                }
+            }
+
+            for (int b = 0; b < _openBounties.Count; b++)
+            {
+                OpenBountyEntry bounty = _openBounties[b];
+                if (bounty.IssuerTeamId == teamId || bounty.TargetTeamId == teamId) continue;
+                view.OpenBounties.Add((
+                    _world.GetSideActor(bounty.IssuerTeamId),
+                    _world.GetSideActor(bounty.TargetTeamId),
+                    bounty.EscrowReward));
+            }
+
+            schemeBrain.SetPoliticalView(view);
+        }
+    }
+
+    private void ApplyAiHostileTargetOrders()
+    {
+        for (int teamId = 0; teamId < _options.TeamCount; teamId++)
+        {
+            StrategicSchemeBrain schemeBrain = GetAiSchemeBrainForTeam(teamId);
+            if (schemeBrain?.PreferredHostileTarget == null)
+                continue;
+
+            int targetTeam = -1;
+            for (int s = 0; s < _options.TeamCount; s++)
+            {
+                if (_world.GetSideActor(s) == schemeBrain.PreferredHostileTarget.Value)
+                {
+                    targetTeam = s;
+                    break;
+                }
+            }
+            if (targetTeam < 0 || targetTeam == teamId) continue;
+
+            Faction myFaction = _world.GetSideFaction(teamId);
+            Faction targetFaction = _world.GetSideFaction(targetTeam);
+
+            for (int z = 0; z < _world.Galaxy.Zones.Length; z++)
+            {
+                Zone zone = _world.Galaxy.Zones[z].Contents;
+                if (zone == null) continue;
+
+                Ship targetShip = null;
+                var myShips = new List<Ship>();
+                foreach (Entity e in zone.Entities)
+                {
+                    if (e is Ship s && IsShipAlive(s))
+                    {
+                        if (ReferenceEquals(s.Faction, targetFaction) && targetShip == null)
+                            targetShip = s;
+                        else if (ReferenceEquals(s.Faction, myFaction) && !IsShipControlledByTacticalSeat(s))
+                            myShips.Add(s);
+                    }
+                }
+
+                if (targetShip == null || myShips.Count == 0) continue;
+                var order = FleetOrder.FocusFire(new PilotView.ContactId(targetShip));
+                for (int i = 0; i < myShips.Count; i++)
+                {
+                    zone.IssueOrder(myShips[i], in order);
+                }
+            }
+        }
+    }
+
+    private bool IsShipControlledByTacticalSeat(Ship ship)
+    {
+        for (int i = 0; i < _tacticalSeats.Count; i++)
+        {
+            if (ReferenceEquals(_tacticalSeats[i].AssignedShip, ship))
+                return true;
+        }
+        return false;
     }
 
     public void OnSeatStatusChanged(string seatId, HamrSeatStatus status)

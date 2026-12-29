@@ -159,6 +159,31 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         }
     }
 
+    public sealed class StrategicPoliticalView
+    {
+        public Dictionary<ActorKey, (int Score, int Trust, bool Embargoed, FactionRelationship Relationship)> Standings { get; } =
+            new Dictionary<ActorKey, (int, int, bool, FactionRelationship)>();
+        public List<ActorKey> BlamedTargets { get; } = new List<ActorKey>();
+        public List<(ActorKey Issuer, ActorKey Target, long EscrowReward)> OpenBounties { get; } =
+            new List<(ActorKey, ActorKey, long)>();
+
+        public bool IsEmbargoedOrHostile(ActorKey actor)
+        {
+            if (!Standings.TryGetValue(actor, out var row)) return false;
+            return row.Embargoed || row.Relationship == FactionRelationship.Hostile || row.Relationship == FactionRelationship.Hated;
+        }
+
+        public bool IsTrusted(ActorKey actor)
+        {
+            return !Standings.TryGetValue(actor, out var row) || row.Trust >= 25;
+        }
+
+        public int ScoreOf(ActorKey actor)
+        {
+            return Standings.TryGetValue(actor, out var row) ? row.Score : 0;
+        }
+    }
+
     private sealed class SchemeKnowledgeReader
     {
         public SortedDictionary<PlaceCommodityKey, ObservedMarketEntry> OwnMarkets { get; } =
@@ -173,9 +198,15 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         public Dictionary<CommitmentKey, (DeliveryReceiptRecord Receipt, ActorKey? IssuerActor)> FulfilledDeliveries { get; } =
             new Dictionary<CommitmentKey, (DeliveryReceiptRecord, ActorKey?)>();
         private readonly HashSet<PlaceKey> _ownShortagePlaces = new HashSet<PlaceKey>();
+        private readonly StrategicPoliticalView _politicalView;
 
-        public SchemeKnowledgeReader(StrategicFactsView facts, int minConfidenceBps, long maxRecordAgeMinutes)
+        public SchemeKnowledgeReader(
+            StrategicFactsView facts,
+            int minConfidenceBps,
+            long maxRecordAgeMinutes,
+            StrategicPoliticalView politicalView = null)
         {
+            _politicalView = politicalView;
             var delegated = new HashSet<PlaceKey>(facts.DelegatedPlaces);
             var ownMarketTimes = new Dictionary<PlaceCommodityKey, long>();
             var rivalMarketTimes = new Dictionary<PlaceCommodityKey, long>();
@@ -290,6 +321,13 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
                     continue;
                 }
 
+                if (_politicalView != null &&
+                    kvp.Value.IssuerActor.HasValue &&
+                    _politicalView.IsEmbargoedOrHostile(kvp.Value.IssuerActor.Value))
+                {
+                    continue;
+                }
+
                 if (best == null || kvp.Value.Report.SellPrice < best.Report.SellPrice)
                 {
                     best = kvp.Value;
@@ -308,10 +346,22 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
     }
 
     private readonly Dictionary<OfficeKey, OfficeSchemeState> _officeStates = new Dictionary<OfficeKey, OfficeSchemeState>();
+    private StrategicPoliticalView _politicalView;
 
     public FactionStrategicProfile Profile { get; }
     public SchemeBrainConfig Config { get; }
     public string BrainKind => BrainKindValue;
+    public ActorKey? PreferredHostileTarget { get; private set; }
+
+    public void SetPoliticalView(StrategicPoliticalView view)
+    {
+        _politicalView = view;
+    }
+
+    public bool IsTradeAllowedWith(ActorKey actor)
+    {
+        return _politicalView == null || !_politicalView.IsEmbargoedOrHostile(actor);
+    }
 
     public StrategicSchemeBrain(FactionStrategicProfile profile, SchemeBrainConfig config)
     {
@@ -361,7 +411,8 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
             return Array.AsReadOnly(Array.Empty<StrategicOrderDraft>());
         }
 
-        var reader = new SchemeKnowledgeReader(facts, Config.MinConfidenceBps, Config.MaxRecordAgeMinutes);
+        var reader = new SchemeKnowledgeReader(facts, Config.MinConfidenceBps, Config.MaxRecordAgeMinutes, _politicalView);
+        PreferredHostileTarget = ComputePreferredHostileTarget(facts.Actor);
         var drafts = new List<StrategicOrderDraft>();
 
         if (state.Phase == SchemePhase.Cooldown)
@@ -425,8 +476,80 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         state.PendingAppliedToolingOptions.Clear();
     }
 
+    private ActorKey? ComputePreferredHostileTarget(ActorKey selfActor)
+    {
+        if (_politicalView == null)
+        {
+            return null;
+        }
+
+        // 1. Lowest-standing embargoed or hostile peer takes top priority.
+        ActorKey? worstHostile = null;
+        int worstScore = int.MaxValue;
+        foreach (var kv in _politicalView.Standings)
+        {
+            if (kv.Key == selfActor) continue;
+            if (!kv.Value.Embargoed &&
+                kv.Value.Relationship != FactionRelationship.Hostile &&
+                kv.Value.Relationship != FactionRelationship.Hated)
+            {
+                continue;
+            }
+
+            if (kv.Value.Score < worstScore ||
+                (kv.Value.Score == worstScore && worstHostile.HasValue && kv.Key.CompareTo(worstHostile.Value) < 0))
+            {
+                worstScore = kv.Value.Score;
+                worstHostile = kv.Key;
+            }
+        }
+        if (worstHostile.HasValue)
+        {
+            return worstHostile.Value;
+        }
+
+        // 2. Highest-priority blamed target from Aetherlight facts (verified proof sorted ahead of trusted rumor).
+        for (int i = 0; i < _politicalView.BlamedTargets.Count; i++)
+        {
+            ActorKey blamed = _politicalView.BlamedTargets[i];
+            if (blamed != selfActor)
+            {
+                return blamed;
+            }
+        }
+
+        // 3. Qualifying open bounty against a non-friendly actor (Score <= 0 or high reward >= 2 * MinEscrowReward).
+        long highRewardThreshold = Math.Max(1L, Config.MinEscrowReward) * 2L;
+        ActorKey? bestBountyTarget = null;
+        long bestBountyReward = -1L;
+        for (int i = 0; i < _politicalView.OpenBounties.Count; i++)
+        {
+            var bounty = _politicalView.OpenBounties[i];
+            if (bounty.Target == selfActor || bounty.Issuer == selfActor) continue;
+            if (bounty.EscrowReward < Config.MinEscrowReward) continue;
+            int score = _politicalView.ScoreOf(bounty.Target);
+            if (score <= 0 || bounty.EscrowReward >= highRewardThreshold)
+            {
+                if (bounty.EscrowReward > bestBountyReward)
+                {
+                    bestBountyReward = bounty.EscrowReward;
+                    bestBountyTarget = bounty.Target;
+                }
+            }
+        }
+
+        return bestBountyTarget;
+    }
+
     private StrategicSchemeKind SelectScheme(OfficeSchemeState state, SchemeKnowledgeReader reader)
     {
+        if (_politicalView != null && PreferredHostileTarget.HasValue)
+        {
+            return Profile.DominantAxis == StrategicDoctrineAxis.Covert
+                ? StrategicSchemeKind.FacilitySabotageContract
+                : StrategicSchemeKind.ReclamationRetaliation;
+        }
+
         return Profile.DominantAxis switch
         {
             StrategicDoctrineAxis.IndustrialMilitant => StrategicSchemeKind.ReclamationRetaliation,
@@ -462,6 +585,11 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         targetPlace = facts.DelegatedPlaces[0];
         targetCommodity = null;
         counterparty = reader.ObservedPeers.Count > 0 ? reader.ObservedPeers.Min : (ActorKey?)null;
+        if ((scheme == StrategicSchemeKind.ReclamationRetaliation || scheme == StrategicSchemeKind.FacilitySabotageContract) &&
+            PreferredHostileTarget.HasValue)
+        {
+            counterparty = PreferredHostileTarget.Value;
+        }
 
         var delegatedSet = new HashSet<PlaceKey>(facts.DelegatedPlaces);
 
@@ -1000,7 +1128,9 @@ public sealed class StrategicSchemeBrain : IStrategicBrain
         for (int i = 0; i < Config.EligibleConcessionRecipients.Count; i++)
         {
             ActorKey peer = Config.EligibleConcessionRecipients[i];
-            if (peer != facts.Actor && reader.ObservedPeers.Contains(peer))
+            if (peer != facts.Actor &&
+                reader.ObservedPeers.Contains(peer) &&
+                (_politicalView == null || !_politicalView.IsEmbargoedOrHostile(peer)))
             {
                 recipient = peer;
                 break;
