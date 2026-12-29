@@ -215,7 +215,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         if (!string.IsNullOrEmpty(op.CustomOp))
         {
-            _lastActionResult = ApplyCustomOp(op.CustomOp);
+            _lastActionResult = ApplyCustomOp(op.CustomOp, op.CustomPayload);
             AddEvent("custom_op:" + _lastActionResult);
         }
     }
@@ -253,7 +253,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             _pendingEvents.Add(AetheriaProfitsRisingHamrHost.SanitizeAscii(message));
     }
 
-    private string ApplyCustomOp(string raw)
+    private string ApplyCustomOp(string raw, string payload)
     {
         string verb;
         JsonElement root = default;
@@ -281,6 +281,21 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         else
         {
             verb = trimmed;
+            if (!string.IsNullOrWhiteSpace(payload))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                        return "error:invalid_json_object";
+                    root = doc.RootElement.Clone();
+                    hasJson = true;
+                }
+                catch (JsonException)
+                {
+                    return "error:malformed_json";
+                }
+            }
         }
 
         switch (verb)
