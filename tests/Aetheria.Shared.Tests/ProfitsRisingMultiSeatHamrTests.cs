@@ -575,13 +575,17 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.Equal("patrol", tact0.CurrentDirective.Kind);
         Assert.Equal("payload-ok", tact0.CurrentDirective.Note);
 
-        // Malformed and non-object CustomPayload fail cleanly instead of being silently ignored.
+        // Malformed, non-object, empty, and unknown-field set_alerts fail cleanly instead of returning ok.
         var stratEvents = new List<string>();
         strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{not-json" });
         strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "[]" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{}" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{\"enemy_contact\":true}" });
         strat.DrainEvents(stratEvents);
         Assert.Contains("custom_op:error:malformed_json", stratEvents);
         Assert.Contains("custom_op:error:invalid_json_object", stratEvents);
+        Assert.Contains("custom_op:set_alerts:missing_args", stratEvents);
+        Assert.Contains("custom_op:set_alerts:unknown_field:enemy_contact", stratEvents);
 
         var tactEvents = new List<string>();
         tact0.ApplyDevOp(new HamrDevOp { CustomOp = "ack_directive", CustomPayload = "{not-json" });

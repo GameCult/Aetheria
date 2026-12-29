@@ -899,6 +899,30 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "set_alerts:missing_args";
 
         StrategicAlertMask mask = _alertMask;
+        bool hasRecognized = false;
+        foreach (JsonProperty prop in root.EnumerateObject())
+        {
+            if (prop.Name == "op")
+                continue;
+
+            switch (prop.Name)
+            {
+                case "mask":
+                case "station_under_attack":
+                case "ship_destroyed":
+                case "convoy_raided":
+                case "shortage_critical":
+                case "economy_tick":
+                    hasRecognized = true;
+                    break;
+                default:
+                    return $"set_alerts:unknown_field:{prop.Name}";
+            }
+        }
+
+        if (!hasRecognized)
+            return "set_alerts:missing_args";
+
         if (TryReadInt(root, "mask", out int explicitMask))
         {
             mask = (StrategicAlertMask)(uint)explicitMask;
