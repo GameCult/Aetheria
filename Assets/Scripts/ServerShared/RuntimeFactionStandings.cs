@@ -54,8 +54,8 @@ public sealed class RuntimeFactionStandings
         new Dictionary<(Faction, Faction), StandingEntry>();
     private readonly Dictionary<string, List<IncidentPenalty>> _incidentPenalties =
         new Dictionary<string, List<IncidentPenalty>>(StringComparer.Ordinal);
-    private readonly HashSet<(string IncidentId, Faction Witness)> _reconciledIncidents =
-        new HashSet<(string, Faction)>();
+    private readonly HashSet<(string IncidentId, Faction Witness, Faction Claimed)> _reconciledIncidents =
+        new HashSet<(string, Faction, Faction)>();
 
     public static FactionRelationship ScoreToRelationship(int score)
     {
@@ -146,14 +146,16 @@ public sealed class RuntimeFactionStandings
         _entries[(regarding, regarded)] = new StandingEntry(targetScore, current.Trust, embargoed);
     }
 
-    private void AdjustScoreAndTrust(Faction regarding, Faction regarded, int scoreDelta, int trustDelta)
+    private int AdjustScoreAndTrust(Faction regarding, Faction regarded, int scoreDelta, int trustDelta)
     {
-        if (regarding == null || regarded == null || ReferenceEquals(regarding, regarded)) return;
+        if (regarding == null || regarded == null || ReferenceEquals(regarding, regarded)) return 0;
         var current = Get(regarding, regarded);
-        _entries[(regarding, regarded)] = new StandingEntry(
+        var updated = new StandingEntry(
             current.Score + scoreDelta,
             current.Trust + trustDelta,
             current.Embargoed);
+        _entries[(regarding, regarded)] = updated;
+        return updated.Score - current.Score;
     }
 
     public void RecordIncident(
@@ -183,14 +185,14 @@ public sealed class RuntimeFactionStandings
             delta = isKillOrStation ? KillOrStationWitnessDelta : AttackWitnessDelta;
         }
 
-        AdjustScoreAndTrust(witness, attributedPerp, delta, trustDelta: 0);
+        int appliedDelta = AdjustScoreAndTrust(witness, attributedPerp, delta, trustDelta: 0);
 
         if (!_incidentPenalties.TryGetValue(incidentId, out var list))
         {
             list = new List<IncidentPenalty>();
             _incidentPenalties[incidentId] = list;
         }
-        list.Add(new IncidentPenalty(witness, attributedPerp, delta));
+        list.Add(new IncidentPenalty(witness, attributedPerp, appliedDelta));
     }
 
     public bool ApplyVerifiedMismatch(
@@ -203,21 +205,41 @@ public sealed class RuntimeFactionStandings
             return false;
         if (claimedFaction != null && ReferenceEquals(claimedFaction, trueFaction))
             return false;
-        if (!_reconciledIncidents.Add((incidentId, witness)))
-            return false;
 
+        int matchedCount = 0;
         int reversedDelta = 0;
-        if (_incidentPenalties.TryGetValue(incidentId, out var penalties))
+        List<IncidentPenalty> matchingPenalties = null;
+        if (claimedFaction != null && _incidentPenalties.TryGetValue(incidentId, out var penalties))
         {
             for (int i = 0; i < penalties.Count; i++)
             {
                 var p = penalties[i];
                 if (!ReferenceEquals(p.Witness, witness)) continue;
-                if (claimedFaction == null || ReferenceEquals(p.AttributedPerp, claimedFaction))
+                if (ReferenceEquals(p.AttributedPerp, claimedFaction))
                 {
-                    AdjustScoreAndTrust(witness, p.AttributedPerp, -p.Delta, trustDelta: 0);
-                    reversedDelta += Math.Abs(p.Delta);
+                    matchingPenalties ??= new List<IncidentPenalty>();
+                    matchingPenalties.Add(p);
+                    matchedCount++;
                 }
+            }
+        }
+
+        // Do not let a Silent (null claim) or mismatched spoof lock out or reconcile unrelated penalties.
+        if (claimedFaction == null && _incidentPenalties.ContainsKey(incidentId))
+            return false;
+        if (claimedFaction != null && _incidentPenalties.ContainsKey(incidentId) && matchedCount == 0)
+            return false;
+
+        if (!_reconciledIncidents.Add((incidentId, witness, claimedFaction)))
+            return false;
+
+        if (matchingPenalties != null)
+        {
+            for (int i = 0; i < matchingPenalties.Count; i++)
+            {
+                var p = matchingPenalties[i];
+                AdjustScoreAndTrust(witness, p.AttributedPerp, -p.Delta, trustDelta: 0);
+                reversedDelta += Math.Abs(p.Delta);
             }
         }
 

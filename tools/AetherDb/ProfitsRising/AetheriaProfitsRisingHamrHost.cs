@@ -580,6 +580,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         bundle.ZoneSubs.Add(zone.ShotResolved.Subscribe(outcome => OnShotResolved(zoneIndex, outcome)));
         bundle.ZoneSubs.Add(zone.BlastDetonated.Subscribe(blast => OnBlastDetonated(zoneIndex, blast)));
         bundle.ZoneSubs.Add(zone.TransponderMismatchDetected.Subscribe(OnTransponderMismatch));
+        bundle.ZoneSubs.Add(zone.EntityDying.Subscribe(entity => OnEntityDying(entity, zoneIndex)));
 
         foreach (Entity entity in zone.Entities)
         {
@@ -788,12 +789,18 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             }
         }
 
-        // Reconcile any correlated incident caused by ev.Subject for the observer's own faction.
-        for (int i = 0; i < _incidentCorrelations.Count; i++)
+        // Reconcile correlated incidents for observer's own faction ONLY when the caught spoof matches the incident's attributed faction.
+        if (claimed != null)
         {
-            IncidentCorrelation corr = _incidentCorrelations[i];
-            if (ReferenceEquals(corr.Attacker, ev.Subject))
-                ApplyVerifiedMismatchToFaction(corr.IncidentId, observerFaction, claimed, trueFaction);
+            for (int i = 0; i < _incidentCorrelations.Count; i++)
+            {
+                IncidentCorrelation corr = _incidentCorrelations[i];
+                if (ReferenceEquals(corr.Attacker, ev.Subject) &&
+                    ReferenceEquals(corr.AttributedFaction, claimed))
+                {
+                    ApplyVerifiedMismatchToFaction(corr.IncidentId, observerFaction, claimed, trueFaction);
+                }
+            }
         }
 
         for (int i = 0; i < _tacticalSeats.Count; i++)
@@ -845,6 +852,22 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
     }
 
+    internal void SetLastAttackerForTest(Entity victim, Entity attacker)
+    {
+        if (victim != null && attacker != null)
+            _lastAttackerByEntity[victim] = attacker;
+    }
+
+    private void OnEntityDying(Entity entity, int zoneIndex)
+    {
+        if (_disposed || entity == null) return;
+        if (entity is Ship deadShip && _lastAttackerByEntity.TryGetValue(deadShip, out Entity killer))
+        {
+            RecordWitnessedIncident(killer, deadShip, isKillOrStation: true);
+            _lastAttackerByEntity.Remove(deadShip);
+        }
+    }
+
     private void OnEntityDeath(Entity entity, int zoneIndex)
     {
         if (entity == null) return;
@@ -853,11 +876,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         if (entity is Ship deadShip)
         {
             _deadShips.Add(deadShip);
-            if (_lastAttackerByEntity.TryGetValue(deadShip, out Entity killer))
-            {
-                RecordWitnessedIncident(killer, deadShip, isKillOrStation: true);
-                _lastAttackerByEntity.Remove(deadShip);
-            }
+            _lastAttackerByEntity.Remove(deadShip);
             if (TryGetTeamIdForFaction(deadShip.Faction, out int teamId) &&
                 _strategicSeatByTeam.TryGetValue(teamId, out ProfitsRisingStrategicSeat seat))
             {

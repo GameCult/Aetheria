@@ -417,6 +417,8 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                         claimed = ResolveFactionByKey(fk);
                         if (claimed == null)
                             return $"set_transponder:refused:unknown_faction:{fk}";
+                        if (ReferenceEquals(claimed, ship.Faction))
+                            return "set_transponder:refused:own_faction";
                         break;
                     default:
                         return $"set_transponder:refused:invalid_mode:{modeStr}";

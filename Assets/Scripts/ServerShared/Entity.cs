@@ -160,7 +160,7 @@ public abstract class Entity
                 ClaimedFaction = null;
                 break;
             case TransponderMode.Spoof:
-                if (claimedFaction == null) return false;
+                if (claimedFaction == null || ReferenceEquals(claimedFaction, Faction)) return false;
                 TransponderMode = TransponderMode.Spoof;
                 ClaimedFaction = claimedFaction;
                 break;
@@ -1442,6 +1442,8 @@ public abstract class Entity
         if (forensicVerified && subject.TransponderMode != TransponderMode.Normal)
         {
             var claimed = subject.TransponderMode == TransponderMode.Spoof ? subject.ClaimedFaction : null;
+            if (subject.TransponderMode == TransponderMode.Spoof && ReferenceEquals(claimed, subject.Faction))
+                return;
             Zone.TransponderMismatchDetected.OnNext(
                 new TransponderMismatchEvent(this, subject, claimed, subject.Faction, Zone.ExactTime));
         }

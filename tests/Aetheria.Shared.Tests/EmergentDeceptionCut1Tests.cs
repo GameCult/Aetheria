@@ -176,24 +176,149 @@ public sealed class EmergentDeceptionCut1Tests
             Assert.Equal(blueRef.Key.Value, distantIntel.Value.Faction.Key.Value);
             Assert.NotEqual(redRef.Key.Value, distantIntel.Value.Faction.Key.Value);
 
-            // Close scan (distance <= Range * 0.45f = 90m) proves transponder mismatch!
-            target.Position = scout.Position + float3(0f, 0f, 50f);
+            // Second consecutive distant hold (still > 0.45x range) triggers sustainedSecondHold forensic detection!
+            Hold(scout, 16, target);
+            Assert.Single(mismatchEvents);
+            var sustainedEv = mismatchEvents[0];
+            Assert.Same(scout, sustainedEv.Observer);
+            Assert.Same(target, sustainedEv.Subject);
+            Assert.Same(blue, sustainedEv.ClaimedFaction);
+            Assert.Same(red, sustainedEv.TrueFaction);
+        }
+
+        public void RunFirstHoldCloseRangeForensicCheck()
+        {
+            var red = new Faction { Name = "RedClose" };
+            var blue = new Faction { Name = "BlueClose" };
+            _openCache.Upsert(red);
+            _openCache.Upsert(blue);
+
+            // Close single hold (50m <= 200m * 0.45 = 90m) proves mismatch on the very first hold!
+            var (scout, target) = ScanOn(scanner: "Scanner", distance: 50f, info: 0.5f);
+            scout.Faction = blue;
+            target.Faction = red;
+            Assert.True(target.SetTransponder(TransponderMode.Spoof, blue));
+
+            var mismatchEvents = new List<TransponderMismatchEvent>();
+            using var sub = _zone.TransponderMismatchDetected.Subscribe(mismatchEvents.Add);
+
             Hold(scout, 16, target);
 
-            Assert.NotEmpty(mismatchEvents);
-            var ev = mismatchEvents[0];
-            Assert.Same(scout, ev.Observer);
-            Assert.Same(target, ev.Subject);
-            Assert.Same(blue, ev.ClaimedFaction);
-            Assert.Same(red, ev.TrueFaction);
+            Assert.Single(mismatchEvents);
+            Assert.Same(blue, mismatchEvents[0].ClaimedFaction);
+            Assert.Same(red, mismatchEvents[0].TrueFaction);
         }
     }
 
     [Fact]
     public void Scanner_Distant_Vs_Close_Forensic_Mismatch_And_Paint_Warning()
     {
-        using var fixture = new ForensicScannerFixture();
-        fixture.RunDistantVsCloseForensicCheck();
+        using var sustainedFixture = new ForensicScannerFixture();
+        sustainedFixture.RunDistantVsCloseForensicCheck();
+
+        using var closeFixture = new ForensicScannerFixture();
+        closeFixture.RunFirstHoldCloseRangeForensicCheck();
+    }
+
+    [Fact]
+    public void Spoof_Own_Faction_Is_Refused_Everywhere()
+    {
+        var (host, red, _, _) = CreateThreeTeamHost();
+        using var _ = host;
+
+        var redShip = FindTeamShip(host, red);
+        Assert.NotNull(redShip);
+        Assert.False(redShip.SetTransponder(TransponderMode.Spoof, red));
+        Assert.Equal(TransponderMode.Normal, redShip.TransponderMode);
+        Assert.Null(redShip.ClaimedFaction);
+
+        Assert.True(host.TryGetTacticalSeat("tact-red", out var redSeat));
+        var redKey = host.World.Cache.RefOf(red).Key.Value;
+        redSeat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_transponder\",\"mode\":\"spoof\",\"faction_key\":\"{redKey}\"}}"
+        });
+        Assert.Equal(TransponderMode.Normal, redShip.TransponderMode);
+        Assert.Null(redShip.ClaimedFaction);
+    }
+
+    [Fact]
+    public void Clamped_Score_Rehabilitation_Restores_Exact_PreIncident_Score()
+    {
+        var (host, red, blue, neutralC) = CreateThreeTeamHost();
+        using var _ = host;
+
+        var standings = host.World.Galaxy.Standings;
+        standings.SetDiplomacy(neutralC, blue, -90, embargoed: false);
+        standings.SetDiplomacy(neutralC, red, 0, embargoed: false);
+
+        standings.RecordIncident("inc-clamped", neutralC, neutralC, blue, isKillOrStation: true);
+        Assert.Equal(-100, standings.Get(neutralC, blue).Score);
+
+        Assert.True(standings.ApplyVerifiedMismatch("inc-clamped", neutralC, blue, red));
+        // Must restore exactly -90 (the 10 points actually deducted), NOT -55!
+        Assert.Equal(-90, standings.Get(neutralC, blue).Score);
+        // 1.5x of the 10-point applied delta = -15.
+        Assert.Equal(-15, standings.Get(neutralC, red).Score);
+    }
+
+    [Fact]
+    public void Lone_Victim_Real_Death_Event_Attributes_Kill_Blame_Before_Deactivate()
+    {
+        var (host, red, blue, neutralC) = CreateThreeTeamHost();
+        using var _ = host;
+
+        var redShip = FindTeamShip(host, red);
+        var neutralShip = FindTeamShip(host, neutralC);
+        Assert.NotNull(redShip);
+        Assert.NotNull(neutralShip);
+
+        Assert.True(redShip.SetTransponder(TransponderMode.Spoof, blue));
+        ForceSameZoneAndTrack(host, neutralShip, redShip, float3(40f, 0f, 0f));
+
+        // Remove any other ships in the zone so neutralShip is the lone victim.
+        var zone = neutralShip.Zone;
+        foreach (var e in zone.Entities.ToList())
+        {
+            if (e is Ship s && !ReferenceEquals(s, neutralShip) && !ReferenceEquals(s, redShip))
+                zone.Remove(s);
+        }
+
+        int blueBefore = host.World.Galaxy.Standings.Get(neutralC, blue).Score;
+        int redBefore = host.World.Galaxy.Standings.Get(neutralC, red).Score;
+
+        host.SetLastAttackerForTest(neutralShip, redShip);
+        neutralShip.Hull.Durability = 0f;
+        neutralShip.HullDamage.OnNext(1f);
+
+        int blueAfter = host.World.Galaxy.Standings.Get(neutralC, blue).Score;
+        int redAfter = host.World.Galaxy.Standings.Get(neutralC, red).Score;
+        Assert.Equal(blueBefore + RuntimeFactionStandings.KillOrStationVictimDelta, blueAfter);
+        Assert.Equal(redBefore, redAfter);
+    }
+
+    [Fact]
+    public void Cross_Spoof_And_Silent_Mismatch_Do_Not_Leak_Or_Lock_Out_Unrelated_Incidents()
+    {
+        var (host, red, blue, neutralC) = CreateThreeTeamHost();
+        using var _ = host;
+
+        var standings = host.World.Galaxy.Standings;
+        standings.SetDiplomacy(neutralC, blue, 0, embargoed: false);
+        standings.SetDiplomacy(neutralC, red, 0, embargoed: false);
+
+        standings.RecordIncident("inc-blue-spoof", neutralC, neutralC, blue, isKillOrStation: true);
+        int blueAfterIncident = standings.Get(neutralC, blue).Score;
+
+        // Silent (null claim) mismatch MUST NOT reconcile or lock out the Blue spoof penalty.
+        Assert.False(standings.ApplyVerifiedMismatch("inc-blue-spoof", neutralC, null, red));
+        Assert.Equal(blueAfterIncident, standings.Get(neutralC, blue).Score);
+        Assert.Equal(0, standings.Get(neutralC, red).Score);
+
+        // Correct Blue claim still reconciles afterward.
+        Assert.True(standings.ApplyVerifiedMismatch("inc-blue-spoof", neutralC, blue, red));
+        Assert.Equal(0, standings.Get(neutralC, blue).Score);
+        Assert.True(standings.Get(neutralC, red).Score < 0);
     }
 
     [Fact]

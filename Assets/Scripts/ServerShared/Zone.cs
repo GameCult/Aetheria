@@ -206,6 +206,8 @@ public class Zone
     public Subject<(Entity Observer, Entity Target)> InspectionCompleted = new Subject<(Entity, Entity)>();
     // Published by Entity.RecordInspection when a forensic scan proves a transponder mismatch or silent identity.
     public Subject<TransponderMismatchEvent> TransponderMismatchDetected = new Subject<TransponderMismatchEvent>();
+    // Published immediately before Zone removes and deactivates a dying entity (preserves pre-death telemetry/membership).
+    public Subject<Entity> EntityDying = new Subject<Entity>();
     // Published by PilotApplier.Apply after Entity.SetMessage delivers a pilot-commanded hail.
     public Subject<(Entity Speaker, string Message)> PilotHailed = new Subject<(Entity, string)>();
     private int _nextShotId;
@@ -451,7 +453,7 @@ public class Zone
     {
         if (_entities.Contains(entity)) throw new InvalidOperationException("entity: already a member of this zone");
         _entities.Add(entity);
-        _deathWatches.Add(entity, entity.Death.Subscribe(_ => { DropLoot(entity); Remove(entity); entity.Deactivate(); }));
+        _deathWatches.Add(entity, entity.Death.Subscribe(_ => { EntityDying.OnNext(entity); DropLoot(entity); Remove(entity); entity.Deactivate(); }));
         entity.Activate();
         if (piloted) Agents.Add(CreateAgent((Ship) entity, task));
     }
