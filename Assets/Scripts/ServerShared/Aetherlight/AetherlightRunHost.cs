@@ -1724,6 +1724,8 @@ namespace Aetheria.Aetherlight
         {
             if (_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry)
                 && entry.Key is ParsedFactKey.EconomyRecordKey econ
+                && econ.RecordId != null
+                && econ.RecordId.StartsWith("scandal:", StringComparison.Ordinal)
                 && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
             {
                 return aboutSubject;

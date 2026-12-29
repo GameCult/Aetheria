@@ -1834,6 +1834,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         long bestFillQty = 0L;
         bool found = false;
 
+        bool IsEmbargoedBetween(ActorKey a, ActorKey b)
+        {
+            if (_galaxy?.Standings == null) return false;
+            if (!_actorToFaction.TryGetValue(a, out Faction fa) || !_actorToFaction.TryGetValue(b, out Faction fb))
+                return false;
+            return _galaxy.Standings.IsEmbargoed(fa, fb) || _galaxy.Standings.IsEmbargoed(fb, fa);
+        }
+
         if (trade.Side == TradeSide.Buy)
         {
             long buyerSol = _ledger.GetBalance(placeCell, order.Actor, SolCurrency);
@@ -1845,6 +1853,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
+                if (IsEmbargoedBetween(order.Actor, qConfig.Operator)) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
                 if (qQuote.AskPrice <= 0L) continue;
                 if (qQuote.AskPrice > trade.LimitPrice) continue;
@@ -1897,6 +1906,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
+                if (IsEmbargoedBetween(order.Actor, qConfig.Operator)) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
                 if (qQuote.BidPrice <= 0L) continue;
                 if (qQuote.BidPrice < trade.LimitPrice) continue;

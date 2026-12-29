@@ -62,6 +62,11 @@ public sealed class RuntimeFactionStandings
         new Dictionary<string, List<IncidentPenalty>>(StringComparer.Ordinal);
     private readonly HashSet<(string IncidentId, Faction Witness, Faction Claimed)> _reconciledIncidents =
         new HashSet<(string, Faction, Faction)>();
+    private readonly HashSet<string> _appliedAllegationKeys =
+        new HashSet<string>(StringComparer.Ordinal);
+    private readonly Dictionary<(Faction Listener, Faction Speaker, Faction Accused), long> _lastFabricatedAllegationMinute =
+        new Dictionary<(Faction, Faction, Faction), long>();
+    public const long FabricatedAllegationCooldownMinutes = 5;
 
     public static FactionRelationship ScoreToRelationship(int score)
     {
@@ -157,10 +162,30 @@ public sealed class RuntimeFactionStandings
         return Get(regarding, regarded).Embargoed;
     }
 
-    public int ApplyAllegationDelta(Faction listener, Faction speaker, Faction accused, bool hasVerifiedBacking)
+    public int ApplyAllegationDelta(
+        Faction listener,
+        Faction speaker,
+        Faction accused,
+        bool hasVerifiedBacking,
+        string dedupKey = null,
+        long? economyMinute = null)
     {
         if (listener == null || speaker == null || accused == null) return 0;
         if (ReferenceEquals(listener, accused) || ReferenceEquals(listener, speaker)) return 0;
+
+        if (!string.IsNullOrEmpty(dedupKey) && !_appliedAllegationKeys.Add(dedupKey))
+            return 0;
+
+        if (!hasVerifiedBacking && economyMinute.HasValue)
+        {
+            var pair = (listener, speaker, accused);
+            if (_lastFabricatedAllegationMinute.TryGetValue(pair, out long lastMinute) &&
+                economyMinute.Value - lastMinute < FabricatedAllegationCooldownMinutes)
+            {
+                return 0;
+            }
+            _lastFabricatedAllegationMinute[pair] = economyMinute.Value;
+        }
 
         int trust = Get(listener, speaker).Trust;
         int delta;

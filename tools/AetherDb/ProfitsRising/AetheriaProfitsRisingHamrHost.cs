@@ -80,6 +80,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     private readonly Dictionary<Al.EntityId, (Entity Subject, Faction Claimed, Faction TrueFaction)> _verifiedMismatchFacts =
         new Dictionary<Al.EntityId, (Entity, Faction, Faction)>();
     private readonly List<OpenBountyEntry> _openBounties = new List<OpenBountyEntry>();
+    private readonly List<OpenBountyEntry> _pendingBounties = new List<OpenBountyEntry>();
 
     internal sealed class OpenBountyEntry
     {
@@ -88,6 +89,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         public int TargetTeamId;
         public long EscrowReward;
         public long DueAtMinute;
+        public long SubmittedAtMinute;
         public string Note;
         public Al.EntityId FactId;
     }
@@ -413,21 +415,82 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         return !factId.IsEmpty && _verifiedMismatchFacts.ContainsKey(factId);
     }
 
-    internal void RegisterBounty(OpenBountyEntry entry)
+    internal void StagePendingBounty(OpenBountyEntry entry)
     {
         if (entry != null)
-            _openBounties.Add(entry);
+            _pendingBounties.Add(entry);
     }
 
     internal IReadOnlyList<OpenBountyEntry> GetOpenBounties()
     {
-        PruneClosedBounties();
+        PromoteAndPruneBounties();
         return _openBounties;
     }
 
-    private void PruneClosedBounties()
+    private void PromoteAndPruneBounties()
     {
-        if (_openBounties.Count == 0) return;
+        long nowMinute = _driver.Now.Value;
+
+        // 1. Promote pending bounties ONLY once Njordr has locked them into GetOpenObligations.
+        for (int i = _pendingBounties.Count - 1; i >= 0; i--)
+        {
+            OpenBountyEntry p = _pendingBounties[i];
+            if (p.IssuerTeamId < 0 || p.IssuerTeamId >= _options.TeamCount)
+            {
+                _pendingBounties.RemoveAt(i);
+                continue;
+            }
+
+            ActorKey issuerActor = _world.GetSideActor(p.IssuerTeamId);
+            IReadOnlyList<AetheriaNjordrWorld.TrackedObligation> obs = _world.GetOpenObligations(issuerActor);
+            bool committed = false;
+            for (int j = 0; j < obs.Count; j++)
+            {
+                if (obs[j].Key == p.CommitmentKey)
+                {
+                    committed = true;
+                    break;
+                }
+            }
+
+            if (committed)
+            {
+                _pendingBounties.RemoveAt(i);
+                if (_runHost != null)
+                {
+                    Faction issuerFaction = _world.GetSideFaction(p.IssuerTeamId);
+                    Faction targetFaction = _world.GetSideFaction(p.TargetTeamId);
+                    Al.SubjectId issuerSubj = _runHost.LookupFaction(_world.Cache, issuerFaction);
+                    Al.SubjectId targetSubj = _runHost.LookupFaction(_world.Cache, targetFaction);
+                    if (!issuerSubj.IsEmpty && !targetSubj.IsEmpty)
+                    {
+                        var allFactions = new List<Al.SubjectId>(_options.TeamCount);
+                        for (int s = 0; s < _options.TeamCount; s++)
+                        {
+                            Al.SubjectId subj = _runHost.LookupFaction(_world.Cache, _world.GetSideFaction(s));
+                            if (!subj.IsEmpty) allFactions.Add(subj);
+                        }
+
+                        string commitmentTag = $"{p.CommitmentKey.CommandId}:{p.CommitmentKey.Index}";
+                        p.FactId = _runHost.DeclareBountyAnnouncement(
+                            issuerSubj,
+                            targetSubj,
+                            commitmentTag,
+                            p.EscrowReward,
+                            p.Note,
+                            allFactions);
+                    }
+                }
+                _openBounties.Add(p);
+            }
+            else if (nowMinute > p.SubmittedAtMinute + 1)
+            {
+                // Njordr stepped without locking this obligation (unfunded/rejected).
+                _pendingBounties.RemoveAt(i);
+            }
+        }
+
+        // 2. Immediately prune any open bounty whose Njordr obligation is no longer open (regardless of DueAtMinute).
         for (int i = _openBounties.Count - 1; i >= 0; i--)
         {
             OpenBountyEntry b = _openBounties[i];
@@ -449,7 +512,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 }
             }
 
-            if (!stillOpen && _driver.Now.Value > b.DueAtMinute)
+            if (!stillOpen)
             {
                 _openBounties.RemoveAt(i);
             }
@@ -911,6 +974,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         if (_world?.Galaxy?.Standings == null || recipient == null || factId.IsEmpty) return false;
         if (!_verifiedMismatchFacts.TryGetValue(factId, out var info)) return false;
 
+        bool matchedCorrelation = false;
         bool changed = false;
         if (info.Claimed != null)
         {
@@ -920,13 +984,14 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 if (ReferenceEquals(corr.Attacker, info.Subject) &&
                     ReferenceEquals(corr.AttributedFaction, info.Claimed))
                 {
+                    matchedCorrelation = true;
                     if (ApplyVerifiedMismatchToFaction(corr.IncidentId, recipient, info.Claimed, info.TrueFaction))
                         changed = true;
                 }
             }
         }
 
-        if (!changed)
+        if (!matchedCorrelation)
         {
             changed = _world.Galaxy.Standings.ApplyVerifiedMismatch(
                 $"fact:{factId.Value:N}",
@@ -986,7 +1051,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                     targetFaction,
                     senderFaction,
                     accusedFaction,
-                    hasVerifiedBacking: false);
+                    hasVerifiedBacking: false,
+                    dedupKey: $"{senderTeam}->{targetTeam}:{factGuid:D}");
             }
 
             return $"share_intel:ok:shared:{factGuid:D}";
@@ -1017,7 +1083,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             targetFaction,
             senderFaction,
             aboutFaction,
-            hasVerifiedBacking: false);
+            hasVerifiedBacking: false,
+            dedupKey: $"{senderTeam}->{targetTeam}:{mintedFactId.Value:D}",
+            economyMinute: _driver.Now.Value);
 
         return $"share_intel:ok:alleged:{mintedFactId.Value:D}";
     }
@@ -1062,6 +1130,18 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             if (!_runHost.Observer.GetKnowledge(senderSubj).Knowledge.Any(k => k.Fact == existingFactId))
                 return "broadcast_allegation:refused:fact_not_held";
 
+            if (!isVerified)
+            {
+                if (!_runHost.TryGetFactStanding(existingFactId, out _, out _, out string recKey) ||
+                    string.IsNullOrEmpty(recKey) ||
+                    !recKey.StartsWith("scandal:", StringComparison.Ordinal) ||
+                    !Al.Sifter.ParsedFactKey.TryParseAboutSubject(recKey, out Al.SubjectId factAboutSubj) ||
+                    factAboutSubj != aboutSubj)
+                {
+                    return "broadcast_allegation:refused:fact_about_mismatch";
+                }
+            }
+
             _runHost.SubmitPlay(Al.NarrativeCommand.CommunicateFact(senderSubj, existingFactId, Al.Audience.Channel(channel)));
             for (int s = 0; s < _options.TeamCount; s++)
             {
@@ -1070,7 +1150,12 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 if (isVerified)
                     TryApplyVerifiedMismatchFact(existingFactId, listener);
                 else
-                    _world.Galaxy.Standings.ApplyAllegationDelta(listener, senderFaction, aboutFaction, hasVerifiedBacking: false);
+                    _world.Galaxy.Standings.ApplyAllegationDelta(
+                        listener,
+                        senderFaction,
+                        aboutFaction,
+                        hasVerifiedBacking: false,
+                        dedupKey: $"{senderTeam}->{s}:{factGuid:D}");
             }
 
             return isVerified
@@ -1096,7 +1181,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 _world.GetSideFaction(s),
                 senderFaction,
                 aboutFaction,
-                hasVerifiedBacking: false);
+                hasVerifiedBacking: false,
+                dedupKey: $"{senderTeam}->{s}:{mintedFactId.Value:D}",
+                economyMinute: _driver.Now.Value);
         }
 
         return $"broadcast_allegation:ok:doubted:{mintedFactId.Value:D}";
@@ -1147,6 +1234,28 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
 
         _world.Galaxy.Standings.SetDiplomacy(senderFaction, targetFaction, targetScore, embargoed);
+
+        // Refresh warm-zone fleet orders for sender's AI ships when stance changes.
+        if (!embargoed &&
+            targetScore >= 0 &&
+            _world.Galaxy.Zones != null)
+        {
+            for (int z = 0; z < _world.Galaxy.Zones.Length; z++)
+            {
+                Zone zone = _world.Galaxy.Zones[z].Contents;
+                if (zone == null) continue;
+                foreach (Entity e in zone.Entities)
+                {
+                    if (e is Ship s &&
+                        ReferenceEquals(s.Faction, senderFaction) &&
+                        !IsShipControlledByTacticalSeat(s))
+                    {
+                        zone.ClearOrder(s);
+                    }
+                }
+            }
+        }
+
         return $"set_diplomacy:ok:{targetTeam}:{normalized}:embargo={(embargoed ? "true" : "false")}";
     }
 
@@ -1321,6 +1430,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
         RefreshPoliticalViews();
         _driver.Step(_stepBrainsScratch);
+        PromoteAndPruneBounties();
         ApplyAiHostileTargetOrders();
         _runHost?.FlushPendingNarrativeOutcomes();
 
@@ -1361,7 +1471,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         if (_world?.Galaxy?.Standings == null || _aiOfficeBrains.Count == 0)
             return;
 
-        PruneClosedBounties();
+        PromoteAndPruneBounties();
 
         foreach (KeyValuePair<OfficeKey, IStrategicBrain> kv in _aiOfficeBrains)
         {
@@ -1416,7 +1526,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                             if (!verifiedBlamed.Contains(aboutActor))
                                 verifiedBlamed.Add(aboutActor);
                         }
-                        else if (author.HasValue && TryGetTeamIdForSubject(author.Value, out int authorTeam))
+                        else if (k.Confidence >= Al.Confidence.Believed &&
+                                 author.HasValue &&
+                                 TryGetTeamIdForSubject(author.Value, out int authorTeam))
                         {
                             Faction authorFaction = _world.GetSideFaction(authorTeam);
                             if (authorTeam == teamId || _world.Galaxy.Standings.Get(teamFaction, authorFaction).Trust >= 25)
@@ -1477,24 +1589,38 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 Zone zone = _world.Galaxy.Zones[z].Contents;
                 if (zone == null) continue;
 
-                Ship targetShip = null;
-                var myShips = new List<Ship>();
                 foreach (Entity e in zone.Entities)
                 {
-                    if (e is Ship s && IsShipAlive(s))
-                    {
-                        if (ReferenceEquals(s.Faction, targetFaction) && targetShip == null)
-                            targetShip = s;
-                        else if (ReferenceEquals(s.Faction, myFaction) && !IsShipControlledByTacticalSeat(s))
-                            myShips.Add(s);
-                    }
-                }
+                    if (!(e is Ship aiShip) || !IsShipAlive(aiShip)) continue;
+                    if (!ReferenceEquals(aiShip.Faction, myFaction) || IsShipControlledByTacticalSeat(aiShip)) continue;
 
-                if (targetShip == null || myShips.Count == 0) continue;
-                var order = FleetOrder.FocusFire(new PilotView.ContactId(targetShip));
-                for (int i = 0; i < myShips.Count; i++)
-                {
-                    zone.IssueOrder(myShips[i], in order);
+                    // Strictly perceive target ships through aiShip's own VisibleEntities + telemetry (no raw Faction leak).
+                    Ship perceivedTarget = null;
+                    float bestDistSq = float.MaxValue;
+                    for (int v = 0; v < aiShip.VisibleEntities.Count; v++)
+                    {
+                        if (!(aiShip.VisibleEntities[v] is Ship candidate) || !IsShipAlive(candidate))
+                            continue;
+                        if (ReferenceEquals(candidate, aiShip)) continue;
+                        if (!aiShip.TryGetTelemetry(candidate, out Faction believed) || !ReferenceEquals(believed, targetFaction))
+                            continue;
+
+                        float dx = candidate.Position.x - aiShip.Position.x;
+                        float dy = candidate.Position.y - aiShip.Position.y;
+                        float dz = candidate.Position.z - aiShip.Position.z;
+                        float distSq = dx * dx + dy * dy + dz * dz;
+                        if (distSq < bestDistSq)
+                        {
+                            bestDistSq = distSq;
+                            perceivedTarget = candidate;
+                        }
+                    }
+
+                    if (perceivedTarget != null)
+                    {
+                        var order = FleetOrder.FocusFire(new PilotView.ContactId(perceivedTarget));
+                        zone.IssueOrder(aiShip, in order);
+                    }
                 }
             }
         }

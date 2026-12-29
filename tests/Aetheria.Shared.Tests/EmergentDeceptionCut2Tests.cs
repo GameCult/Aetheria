@@ -160,7 +160,7 @@ public sealed class EmergentDeceptionCut2Tests
         Assert.Equal(-6, standings.Get(neutralC, blue).Score);
         Assert.NotEqual(FactionRelationship.Hostile, standings.Get(neutralC, blue).Relationship);
 
-        // 2. Drop Neutral-C's trust in Red to 20 (via verified mismatch on an earlier scan), then fabricate again.
+        // 2. Drop Neutral-C's trust in Red below 25 (via verified mismatches), then fabricate again.
         var redShip = FindTeamShip(host, red);
         var blueShip = FindTeamShip(host, blue);
         var neutralShip = FindTeamShip(host, neutralC);
@@ -169,9 +169,9 @@ public sealed class EmergentDeceptionCut2Tests
         Assert.NotNull(neutralShip);
 
         standings.RecordIncident("inc-real-spoof", neutralC, neutralC, blue, isKillOrStation: true);
-        int scoreBeforeCatch = standings.Get(neutralC, blue).Score;
         standings.ApplyVerifiedMismatch("inc-fake-trust-drop", neutralC, null, red);
-        // Trust dropped from 50 to 25; drop once more to <= 20 via a second mismatch.
+        // Trust dropped from 50 to 25 (strictly positive trust drop proved non-vacuously!).
+        Assert.Equal(25, standings.Get(neutralC, red).Trust);
         standings.ApplyVerifiedMismatch("inc-fake-trust-drop-2", neutralC, null, red);
         Assert.True(standings.Get(neutralC, red).Trust < 25);
 
@@ -184,8 +184,9 @@ public sealed class EmergentDeceptionCut2Tests
         Assert.StartsWith("share_intel:ok:alleged:", fab2, StringComparison.Ordinal);
         Assert.Equal(blueBeforeLowTrust, standings.Get(neutralC, blue).Score);
 
-        // 3. Verified proof from Blue (even if Neutral-C's trust in Blue is low!) reverses blame and hammers Red.
+        // 3. Verified proof from Blue (even if Neutral-C's trust in Red is already low!) reverses blame and hammers Red.
         standings.SetDiplomacy(neutralC, red, 0, embargoed: false);
+        Assert.Equal(0, standings.Get(neutralC, red).Score);
         string proofFactId = TriggerRealForensicMismatch(host, blueShip, redShip, blue);
         ForceSameZoneAndTrack(neutralShip, redShip, float3(40f, 0f, 0f));
         host.RecordWitnessedIncident(redShip, neutralShip, isKillOrStation: true);
@@ -198,15 +199,27 @@ public sealed class EmergentDeceptionCut2Tests
             $"{{\"op\":\"share_intel\",\"target_team_id\":2,\"fact_id\":\"{proofFactId}\"}}");
         Assert.StartsWith("share_intel:ok:verified:", shareProof, StringComparison.Ordinal);
 
-        Assert.Equal(blueBeforeLowTrust, standings.Get(neutralC, blue).Score);
-        Assert.True(standings.Get(neutralC, red).Score < 0);
-        Assert.Equal(0, standings.Get(neutralC, red).Trust);
+        int blueAfterVerify = standings.Get(neutralC, blue).Score;
+        int redAfterVerify = standings.Get(neutralC, red).Score;
+        int redTrustAfterVerify = standings.Get(neutralC, red).Trust;
+        Assert.Equal(blueBeforeLowTrust, blueAfterVerify);
+        Assert.True(redAfterVerify < 0);
+
+        // P0 #2 regression check: replaying the same verified fact_id is strictly idempotent (no double penalty!).
+        string replayProof = ApplyStrategicOp(
+            host,
+            "strat-blue",
+            $"{{\"op\":\"share_intel\",\"target_team_id\":2,\"fact_id\":\"{proofFactId}\"}}");
+        Assert.StartsWith("share_intel:ok:verified:", replayProof, StringComparison.Ordinal);
+        Assert.Equal(blueAfterVerify, standings.Get(neutralC, blue).Score);
+        Assert.Equal(redAfterVerify, standings.Get(neutralC, red).Score);
+        Assert.Equal(redTrustAfterVerify, standings.Get(neutralC, red).Trust);
     }
 
     [Fact]
     public void BroadcastAllegation_Unbacked_Cannot_Forge_Certain_Confidence()
     {
-        var (host, red, blue, neutralC) = CreateThreeTeamStrategicHost();
+        var (host, red, blue, neutralC) = CreateThreeTeamStrategicHost(includeNeutralStrategicSeat: false);
         using var _host = host;
 
         var standings = host.World.Galaxy.Standings;
@@ -228,6 +241,27 @@ public sealed class EmergentDeceptionCut2Tests
 
         // Neutral-C starts at Trust=50 toward Red -> mild -6 delta, never Hostile.
         Assert.Equal(-6, standings.Get(neutralC, blue).Score);
+
+        // P0 #3 regression check: spamming another fabricated broadcast in the same minute moves score by 0.
+        string spamRes = ApplyStrategicOp(
+            host,
+            "strat-red",
+            "{\"op\":\"broadcast_allegation\",\"about_team_id\":1,\"claim_kind\":\"spoof\",\"note\":\"Spam claim\"}");
+        Assert.StartsWith("broadcast_allegation:ok:doubted:", spamRes, StringComparison.Ordinal);
+        Assert.Equal(-6, standings.Get(neutralC, blue).Score);
+
+        // P0 #3 regression check: redirecting an unverified scandal fact about Blue to accuse team 2 is refused.
+        string redirectRes = ApplyStrategicOp(
+            host,
+            "strat-red",
+            $"{{\"op\":\"broadcast_allegation\",\"about_team_id\":2,\"fact_id\":\"{factGuidStr}\"}}");
+        Assert.Equal("broadcast_allegation:refused:fact_about_mismatch", redirectRes);
+
+        // P0 #4 regression check: unverified Doubted rumor MUST NOT make Neutral-C AI target Blue!
+        host.AdvanceSimulationTick(RegionClock.Span + 0.1);
+        StrategicSchemeBrain neutralBrain = host.GetAiSchemeBrainForTeam(2);
+        Assert.NotNull(neutralBrain);
+        Assert.Null(neutralBrain.PreferredHostileTarget);
     }
 
     [Fact]
@@ -300,6 +334,20 @@ public sealed class EmergentDeceptionCut2Tests
         Assert.StartsWith("post_bounty:refused:", badStation, StringComparison.Ordinal);
         Assert.Empty(host.GetOpenBounties());
 
+        // P0 #1 regression check: unfunded bounty (escrow exceeds Sol balance) must NOT promote or announce!
+        string unfunded = ApplyStrategicOp(
+            host,
+            "strat-blue",
+            $"{{\"op\":\"post_bounty\",\"station_id\":\"{blueStation}\",\"target_team_id\":0,\"escrow_reward\":999999999,\"due_in_minutes\":15,\"note\":\"fake-rich\"}}");
+        Assert.StartsWith("post_bounty:queued:", unfunded, StringComparison.Ordinal);
+        host.AdvanceSimulationTick(RegionClock.Span + 0.1);
+        Assert.Empty(host.GetOpenBounties());
+        Al.SubjectId blueSubjCheck = host.RunHost.LookupFaction(host.World.Cache, blue);
+        Assert.DoesNotContain(host.RunHost.Observer.GetKnowledge(blueSubjCheck).Knowledge, k =>
+            host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
+            key != null &&
+            key.StartsWith("bounty:", StringComparison.Ordinal));
+
         // Positive: real Njordr PostObligationOrder escrow.
         string ok = ApplyStrategicOp(
             host,
@@ -307,9 +355,9 @@ public sealed class EmergentDeceptionCut2Tests
             $"{{\"op\":\"post_bounty\",\"station_id\":\"{blueStation}\",\"target_team_id\":0,\"escrow_reward\":200,\"due_in_minutes\":15,\"note\":\"raider-hunt\"}}");
         Assert.StartsWith("post_bounty:queued:", ok, StringComparison.Ordinal);
 
-        // Step 2 economy minutes so Njordr processes the order and Neutral-C AI reads the bounty.
+        // Step 3 economy minutes so Njordr locks escrow, promotes the bounty, and Neutral-C AI reads it.
         host.World.Galaxy.Standings.SetDiplomacy(neutralC, red, 0, embargoed: false);
-        host.AdvanceSimulationTick(RegionClock.Span * 2.0 + 0.1);
+        host.AdvanceSimulationTick(RegionClock.Span * 3.0 + 0.1);
 
         ActorKey blueActor = host.World.GetSideActor(1);
         ActorKey redActor = host.World.GetSideActor(0);
@@ -391,5 +439,11 @@ public sealed class EmergentDeceptionCut2Tests
         Assert.Equal(redActor, neutralBrain.PreferredHostileTarget);
         Assert.True(neutralBrain.IsTradeAllowedWith(blueActor));
         Assert.False(neutralBrain.IsTradeAllowedWith(redActor));
+
+        // P1 #6 regression check: when Red goes Silent (no telemetry/perception), AI FocusFire MUST NOT target Red via raw s.Faction!
+        neutralShip.Zone.ClearOrder(neutralShip);
+        Assert.True(redShip.SetTransponder(TransponderMode.Silent));
+        host.AdvanceSimulationTick(RegionClock.Span + 0.1);
+        Assert.Null(neutralShip.Zone.OrderOf(neutralShip));
     }
 }

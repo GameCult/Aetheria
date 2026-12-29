@@ -559,39 +559,15 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             ? parsedIdx
             : 0u;
 
-        Al.EntityId factId = default;
-        if (_host.RunHost != null)
-        {
-            Al.SubjectId issuerSubj = _host.RunHost.LookupFaction(_host.World.Cache, _teamFaction);
-            Al.SubjectId targetSubj = _host.RunHost.LookupFaction(_host.World.Cache, _host.World.GetSideFaction(targetTeam));
-            if (!issuerSubj.IsEmpty && !targetSubj.IsEmpty)
-            {
-                var allFactions = new List<Al.SubjectId>(_host.Options.TeamCount);
-                for (int s = 0; s < _host.Options.TeamCount; s++)
-                {
-                    Al.SubjectId subj = _host.RunHost.LookupFaction(_host.World.Cache, _host.World.GetSideFaction(s));
-                    if (!subj.IsEmpty) allFactions.Add(subj);
-                }
-
-                factId = _host.RunHost.DeclareBountyAnnouncement(
-                    issuerSubj,
-                    targetSubj,
-                    commitmentTag,
-                    escrowReward,
-                    safeNote,
-                    allFactions);
-            }
-        }
-
-        _host.RegisterBounty(new AetheriaProfitsRisingHamrHost.OpenBountyEntry
+        _host.StagePendingBounty(new AetheriaProfitsRisingHamrHost.OpenBountyEntry
         {
             CommitmentKey = new CommitmentKey(_teamActor, cmdId, idx),
             IssuerTeamId = TeamId,
             TargetTeamId = targetTeam,
             EscrowReward = escrowReward,
             DueAtMinute = dueMinute,
+            SubmittedAtMinute = currentMinute,
             Note = safeNote,
-            FactId = factId,
         });
 
         return enqueueResult;

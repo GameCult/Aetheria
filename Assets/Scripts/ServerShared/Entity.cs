@@ -751,8 +751,11 @@ public abstract class Entity
         // Cleanup visible entity subscriptions
         _subscriptions.Add(VisibleEntities.ObserveRemove().Subscribe(disappearingEntity =>
         {
-            foreach(var subscription in _watchedEntitySubscriptions[disappearingEntity.Value]) subscription.Dispose();
-            _watchedEntitySubscriptions.Remove(disappearingEntity.Value);
+            if (_watchedEntitySubscriptions.TryGetValue(disappearingEntity.Value, out var subs))
+            {
+                foreach (var subscription in subs) subscription.Dispose();
+                _watchedEntitySubscriptions.Remove(disappearingEntity.Value);
+            }
         }));
 
         // Cut 2 (docs/fire-control-cut.md): a Target change nulls the aim. Fires immediately on
