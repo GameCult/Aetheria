@@ -552,10 +552,22 @@ public sealed class AetheriaHamrHost : IHamrHost, IDisposable
             if (!_matchCompletedEmitted)
             {
                 _matchCompletedEmitted = true;
-                int winner = _tacticalHost.Objective?.WinnerSideId ?? -1;
-                string completedMsg = string.Format(CultureInfo.InvariantCulture, "match_completed:winner={0}", winner);
+                int winnerSide = _tacticalHost.Objective?.WinnerSideId ?? -1;
+                string winnerText = winnerSide >= 0
+                    ? (winnerSide + 1).ToString(CultureInfo.InvariantCulture)
+                    : "none";
                 for (int i = 0; i < _seats.Count; i++)
+                {
+                    string outcome = winnerSide < 0
+                        ? "draw"
+                        : (winnerSide == _seats[i].SideId ? "victory" : "defeat");
+                    string completedMsg = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "match_completed:winner={0},outcome={1}",
+                        winnerText,
+                        outcome);
                     _seats[i].AddEvent(completedMsg);
+                }
             }
         }
         else if (_tacticalHost.SimTime + 1e-6 >= _league.MaxSimSeconds)

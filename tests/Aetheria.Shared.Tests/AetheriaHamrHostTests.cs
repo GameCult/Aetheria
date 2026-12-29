@@ -496,7 +496,8 @@ policy ""hamr_test_kiter"":
             Assert.True(host.TacticalHost.IsCompleted);
             string[] events = s1.RootElement.GetProperty("events").EnumerateArray().Select(e => e.GetString()).ToArray();
             Assert.Contains(events, e => e.StartsWith("actor_destroyed:cause=", StringComparison.Ordinal));
-            Assert.Contains("match_completed:winner=1", events);
+            Assert.Equal(1u, s1.RootElement.GetProperty("observation_summary").GetProperty("team_id").GetUInt32());
+            Assert.Contains("match_completed:winner=2,outcome=defeat", events);
             Assert.Equal("blocked", s1.RootElement.GetProperty("execution_feedback").GetProperty("status").GetString());
             Assert.Equal("invalid_target", s1.RootElement.GetProperty("execution_feedback").GetProperty("failure_reason").GetString());
             Assert.True(s1.RootElement.GetProperty("execution_feedback").GetProperty("is_terminal").GetBoolean());
