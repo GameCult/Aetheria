@@ -488,7 +488,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         CommitmentKind kind = CommitmentKind.Obligation;
         if (TryReadString(root, "commitment_kind", out string kindRaw) &&
-            !Enum.TryParse(kindRaw, ignoreCase: true, out kind))
+            (!Enum.TryParse(kindRaw, ignoreCase: true, out kind) || !Enum.IsDefined(typeof(CommitmentKind), kind)))
             return "post_obligation:invalid_commitment_kind";
 
         CommodityKey? commodity = null;
@@ -509,9 +509,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "post_obligation:invalid_due";
 
         ActorKey? counterparty = null;
-        if (TryReadInt(root, "counterparty_team_id", out int cpTeam))
+        if (root.TryGetProperty("counterparty_team_id", out JsonElement cpElem) && cpElem.ValueKind != JsonValueKind.Null)
         {
-            if (cpTeam < 0 || cpTeam >= _host.Options.TeamCount || cpTeam == TeamId)
+            if (cpElem.ValueKind != JsonValueKind.Number || !cpElem.TryGetInt32(out int cpTeam) ||
+                cpTeam < 0 || cpTeam >= _host.Options.TeamCount || cpTeam == TeamId)
                 return "post_obligation:invalid_counterparty";
             counterparty = _host.World.GetSideActor(cpTeam);
         }
@@ -544,6 +545,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         if (!TryResolveOwnedPlace(stationId, out PlaceKey place, out _))
             return "settle_contract:refused:unauthorized_or_unknown_station";
         if (!Enum.TryParse(statusRaw, ignoreCase: true, out CommitmentStatus finalStatus) ||
+            !Enum.IsDefined(typeof(CommitmentStatus), finalStatus) ||
             finalStatus == CommitmentStatus.Active)
             return "settle_contract:invalid_status";
         if (paidAmount < 0)
@@ -552,9 +554,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         string reasonCode = TryReadString(root, "reason_code", out string rc) ? rc : "manual-settle";
 
         ActorKey? settledBy = null;
-        if (TryReadInt(root, "settled_by_team_id", out int settledTeam))
+        if (root.TryGetProperty("settled_by_team_id", out JsonElement sbElem) && sbElem.ValueKind != JsonValueKind.Null)
         {
-            if (settledTeam < 0 || settledTeam >= _host.Options.TeamCount)
+            if (sbElem.ValueKind != JsonValueKind.Number || !sbElem.TryGetInt32(out int settledTeam) ||
+                settledTeam < 0 || settledTeam >= _host.Options.TeamCount)
                 return "settle_contract:invalid_settled_by";
             settledBy = _host.World.GetSideActor(settledTeam);
         }

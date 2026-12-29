@@ -636,6 +636,34 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         string s1aId = team1Places[0].Import.Record;
         string s1bId = team1Places[1].Import.Record;
 
+        // Undefined numeric enum strings and wrong-typed team IDs are rejected rather than accepted or silently nulled.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "post_obligation",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"quantity\":1,\"escrow_reward\":0,\"commitment_kind\":\"999\"}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "post_obligation",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"quantity\":1,\"escrow_reward\":0,\"counterparty_team_id\":\"1\"}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "settle_contract",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"final_status\":\"999\",\"paid_amount\":0}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "settle_contract",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"final_status\":\"Discharged\",\"paid_amount\":0,\"settled_by_team_id\":\"0\"}}"
+        });
+        var valEvents = new List<string>();
+        strat0.DrainEvents(valEvents);
+        Assert.Contains("custom_op:post_obligation:invalid_commitment_kind", valEvents);
+        Assert.Contains("custom_op:post_obligation:invalid_counterparty", valEvents);
+        Assert.Contains("custom_op:settle_contract:invalid_status", valEvents);
+        Assert.Contains("custom_op:settle_contract:invalid_settled_by", valEvents);
+
         strat0.ApplyDevOp(new HamrDevOp
         {
             CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"t0-order\",\"from_station_id\":\"{s0Id}\",\"to_station_id\":\"{s0bId}\",\"goods\":[\"{commRec}\"]}}"
