@@ -103,7 +103,7 @@
 					waveNormal = normalize(lerp(oceanSphereNormal, waveNormal, waveStrength));
 					//return float4(oceanNormal * .5 + .5,1);
 					float diffuseLighting = saturate(dot(oceanSphereNormal, dirToSun));
-					float specularAngle = acos(dot(normalize(dirToSun - rayDir), waveNormal));
+					float specularAngle = acos(clamp(dot(normalize(dirToSun - rayDir), waveNormal), -1.0, 1.0));
 					float specularExponent = specularAngle / (1 - smoothness);
 					float specularHighlight = exp(-specularExponent * specularExponent);
 				
