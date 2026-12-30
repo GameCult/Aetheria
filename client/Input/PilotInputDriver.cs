@@ -113,11 +113,11 @@ public partial class PilotInputDriver : Node
         if (aimWorld.HasValue)
             cmd.Aim = SimCoord.ToFloat3(aimWorld.Value);
 
-        // Turn: Q/E manual rate, or FaceAim when Shift held / CapsLock toggled.
+        // Turn: Q = CCW / turn left (-1 in Sim CW convention), E = CW / turn right (+1 in Sim CW convention).
         var faceAim = FaceAimToggled || Godot.Input.IsKeyPressed(Key.Shift);
         var turnRate = 0f;
-        if (Godot.Input.IsKeyPressed(Key.Q)) turnRate += 1f;
-        if (Godot.Input.IsKeyPressed(Key.E)) turnRate -= 1f;
+        if (Godot.Input.IsKeyPressed(Key.Q)) turnRate -= 1f;
+        if (Godot.Input.IsKeyPressed(Key.E)) turnRate += 1f;
 
         if (Mathf.Abs(turnRate) > 0.01f)
         {

@@ -44,15 +44,24 @@ public partial class VisualProbe : Node3D
             // Place player at a clean hero framing near the camera focus while keeping real ZoneView alive.
             var focus = SimCoord.ToVector3(DrawAhead.Position(_session.PlayerShip, 0f));
 
-            // Stage real mod GLB showcase hulls in a wide crescent clear of the player's Longinus hull.
+            // Stage real mod GLB showcase hulls via SimCoord so:
+            //   - halcyon-cutwater (Sim -28 port)      -> Godot +28 (screen-left)
+            //   - scarab-corvette  (Sim +28 starboard) -> Godot -28 (screen-right)
+            //   - nakovalnya       (Sim   0 ahead)     -> Godot   0 (center ahead)
+            var simFocus = DrawAhead.Position(_session.PlayerShip, 0f);
             var showcaseRoot = new Node3D { Name = "ModGlbShowcase" };
             AddChild(showcaseRoot);
-            StageShowcaseShip(factory, showcaseRoot, "halcyon-cutwater", focus + new Vector3(-28f, 1f, 12f), 0.45f, new Color(0.32f, 0.78f, 0.96f), 14f);
-            StageShowcaseShip(factory, showcaseRoot, "scarab-corvette", focus + new Vector3(28f, 1f, 12f), -0.5f, new Color(0.96f, 0.48f, 0.26f), 14f);
-            StageShowcaseShip(factory, showcaseRoot, "nakovalnya", focus + new Vector3(0f, -1f, 42f), 0.25f, new Color(0.92f, 0.74f, 0.30f), 22f);
+            StageShowcaseShip(factory, showcaseRoot, "halcyon-cutwater",
+                SimCoord.ToVector3(simFocus + new CultMath.float3(-28f, 1f, 12f)), 0.45f, new Color(0.32f, 0.78f, 0.96f), 14f);
+            StageShowcaseShip(factory, showcaseRoot, "scarab-corvette",
+                SimCoord.ToVector3(simFocus + new CultMath.float3(28f, 1f, 12f)), -0.5f, new Color(0.96f, 0.48f, 0.26f), 14f);
+            StageShowcaseShip(factory, showcaseRoot, "nakovalnya",
+                SimCoord.ToVector3(simFocus + new CultMath.float3(0f, -1f, 42f)), 0.25f, new Color(0.92f, 0.74f, 0.30f), 22f);
 
-            // Frame hero view looking from stern-above across player ship and all 3 mod GLBs with clear margins.
-            _env.SetFixedView(focus + new Vector3(0f, 0f, 14f), new Vector3(-34f, 44f, -54f));
+            // Frame hero view from port-stern-above looking toward bow so port is screen-left and starboard is screen-right.
+            _env.SetFixedView(
+                SimCoord.ToVector3(simFocus + new CultMath.float3(0f, 0f, 14f)),
+                SimCoord.ToVector3(new CultMath.float3(-34f, 44f, -54f)));
 
             _hud = new TacticalHud { Name = "TacticalHud" };
             AddChild(_hud);

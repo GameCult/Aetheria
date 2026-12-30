@@ -19,7 +19,8 @@ public sealed class AetheriaSettingsTests
 
         using var cache = AetheriaStores.Open(catalogPath);
         var fromStore = AetheriaSettingsData.Load(cache);
-        var fromAsset = SettingsImportCommand.ReadFromAuthoredAsset(repoRoot, out _);
+        var fromAsset = SettingsImportCommand.ReadFromAuthoredAsset(repoRoot, out var unplaced);
+        Assert.Empty(unplaced);
 
         Assert.Equal("Longinus", fromStore.StartingHullName);
         Assert.NotNull(fromStore.GameplaySettings);

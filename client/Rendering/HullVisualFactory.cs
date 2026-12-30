@@ -100,7 +100,7 @@ public sealed class HullVisualFactory
             SetOwnerRecursive(root, root);
             var packed = new PackedScene();
             err = packed.Pack(root);
-            root.QueueFree();
+            root.Free();
             if (err != Error.Ok)
             {
                 GD.PushWarning($"[HullVisualFactory] PackedScene.Pack failed for '{glbPath}': {err}");
@@ -258,7 +258,8 @@ public sealed class HullVisualFactory
         for (var i = 0; i < cells.Count; i++)
         {
             var (cx, cy) = cells[i];
-            var pos = new Vector3((cx - centerX) * cellSize, 0f, (cy - centerY) * cellSize);
+            // Mirror X to match RH Godot/glTF (+X port, -X starboard).
+            var pos = new Vector3(-(cx - centerX) * cellSize, 0f, (cy - centerY) * cellSize);
             multiMesh.SetInstanceTransform(i, new Transform3D(Basis.Identity, pos));
         }
 
