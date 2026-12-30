@@ -184,6 +184,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
             _world.Galaxy.SeedStandings(_world.Cache);
 
+            if (!NarrativeCiCommand.EnsureNativeResolverRegistered(_root, out string nativeErr))
+                throw new InvalidOperationException(nativeErr);
+
             var voicesByImportKey = NarrativeCiCommand.BuildFactionVoicesByImportKey(_world);
             _runHost = Al.AetherlightRunHost.CreateForRun(
                 _world.Cache,
