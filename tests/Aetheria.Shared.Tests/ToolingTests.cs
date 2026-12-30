@@ -72,10 +72,13 @@ public sealed class ToolingTests : IClassFixture<ToolingRegionFixture>
             {
                 var catalog = demo.Cache;
                 var raw = GroundGoods(demo, faction);
-                // The entrance refinery's tooling is the scenario's (ruling demo-refinery-entrance-ore), not the deal's.
+                // The entrance refinery's tooling is the scenario's (ruling demo-refinery-entrance-ore), not the deal's,
+                // so only non-arena units are asserted; Tooling.Deal still counts the entrance refinery as a supplier in made.
+                var allUnits = Stations(_fixture).Where(entry => entry.Demo == demo && entry.Station.Faction == faction)
+                    .SelectMany(entry => Facilities(entry.Station).Where(unit => !Tooling.IsRawDesign(catalog, unit.EquippableItem.Data.Key)).Select(unit => unit.EquippableItem)).ToList();
                 var units = Stations(_fixture).Where(entry => entry.Demo == demo && entry.Station.Faction == faction && entry.Station.Zone != demo.Arena)
                     .SelectMany(entry => Facilities(entry.Station).Where(unit => !Tooling.IsRawDesign(catalog, unit.EquippableItem.Data.Key)).Select(unit => unit.EquippableItem)).ToList();
-                var made = units.Where(unit => unit.Tooling.IsSet()).Select(unit => catalog.Get<RecipeData>(unit.Tooling.Key).Output.Key).ToHashSet();
+                var made = allUnits.Where(unit => unit.Tooling.IsSet()).Select(unit => catalog.Get<RecipeData>(unit.Tooling.Key).Output.Key).ToHashSet();
                 foreach (var unit in units.Where(unit => unit.Tooling.IsSet()))
                 {
                     tooled++;
