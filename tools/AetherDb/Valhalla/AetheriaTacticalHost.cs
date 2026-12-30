@@ -331,6 +331,8 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                 for (int i = 0; i < living.Length; i++)
                 {
                     var ship = living[i];
+                    foreach (var item in ship.Equipment)
+                        item.UpdatePerformance();
                     int ord = _entityOrdinals[ship];
                     var adapter = new AetheriaEinheriAdapter(
                         ship,
