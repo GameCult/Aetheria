@@ -184,6 +184,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         new SortedDictionary<CommitmentKey, TrackedObligation>();
     private readonly SortedSet<CommitmentKey> _pendingContractSettlements = new SortedSet<CommitmentKey>();
     private readonly HashSet<PlaceKey> _sameTickOwnershipFlipped = new HashSet<PlaceKey>();
+    private readonly SortedDictionary<PlaceKey, ActorKey> _stalledGiftImmune = new SortedDictionary<PlaceKey, ActorKey>();
     private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
 
     private readonly bool _allowInstantHaulOrders;
@@ -2252,22 +2253,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        if (IsStationStalled(transfer.Place) && !HasOpenObligationForTransfer(transfer.Place, transfer.NewOwner))
-        {
-            _lastTickRejections.Add(new OrderExecutionRejection(
-                order.Id,
-                order.Payload.Kind,
-                transfer.Place,
-                StationCommandRefusal.InvalidOrder,
-                $"Cannot transfer stalled station {transfer.Place} to {transfer.NewOwner} without an active open obligation."));
-            factsOut.Add(CreateOriginRecord(
-                transfer.Place,
-                now,
-                order.Actor,
-                placeCell,
-                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "stalled-transfer-rejected")));
-            return;
-        }
+        bool stalledUnbackedGift = IsStationStalled(transfer.Place) &&
+            !HasOpenObligationForTransfer(transfer.Place, transfer.NewOwner);
 
         if (_configuredMarketsByPlace.TryGetValue(transfer.Place, out SortedSet<CommodityKey> configured) && configured.Count > 0)
         {
@@ -2301,6 +2288,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _stationOwners[transfer.Place] = transfer.NewOwner;
         _stationEntities[transfer.Place].Faction = targetFaction;
         _sameTickOwnershipFlipped.Add(transfer.Place);
+
+        _stalledGiftImmune.Remove(transfer.Place);
+        if (stalledUnbackedGift)
+        {
+            _stalledGiftImmune[transfer.Place] = transfer.NewOwner;
+        }
 
         factsOut.Add(CreateOriginRecord(
             transfer.Place,
@@ -2748,6 +2741,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             OrbitalEntity station = _stationEntities[kvp.Key];
 
             int stationTotal = 0;
+            int stationNonStalled = 0;
             foreach (EquippedItem unit in station.Equipment)
             {
                 foreach (Behavior behavior in unit.Behaviors)
@@ -2757,7 +2751,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         stationTotal++;
                         if (facility.Stall != Stall.Inputs && facility.Stall != Stall.Room)
                         {
-                            nonStalled[sideId]++;
+                            stationNonStalled++;
                         }
                     }
                     else if (behavior is Habitation habitation)
@@ -2765,12 +2759,24 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         stationTotal++;
                         if (habitation.BasicShortfall.Count == 0)
                         {
-                            nonStalled[sideId]++;
+                            stationNonStalled++;
                         }
                     }
                 }
             }
 
+            if (_stalledGiftImmune.TryGetValue(kvp.Key, out ActorKey immuneOwner) && immuneOwner == kvp.Value)
+            {
+                if (stationTotal > stationNonStalled)
+                {
+                    // Immune poison-gifted stalled station: do not depress receiver's welfare_ratio.
+                    continue;
+                }
+
+                _stalledGiftImmune.Remove(kvp.Key);
+            }
+
+            nonStalled[sideId] += stationNonStalled;
             int stationFloor = _stationGenesisWelfareUnits.TryGetValue(kvp.Key, out int genesisUnits)
                 ? genesisUnits
                 : 0;

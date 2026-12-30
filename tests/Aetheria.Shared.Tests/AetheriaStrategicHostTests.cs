@@ -2465,74 +2465,76 @@ public sealed class AetheriaStrategicHostTests
     }
 
     [Fact]
-    public void StrategicWorld_StalledTransferToRival_WithoutObligation_Rejected()
+    public void StrategicWorld_StalledTransferToRival_DoesNotDepressReceiverWelfare()
     {
-        VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 8);
-        using var host = new AetheriaStrategicHost(Root, cfg);
-        host.InitializeForFixture(CreateFixture(2, seed: 1), new IStrategicBrain[]
+        double RunScenario(bool giftStalledStation)
         {
-            PassiveBaselineBrain.Instance,
-            PassiveBaselineBrain.Instance
-        });
-        AetheriaNjordrWorld world = host.World;
-        ActorKey side0 = world.GetSideActor(0);
-        ActorKey side1 = world.GetSideActor(1);
-
-        // Drain cargo bays on a Side 0 station with a Facility/Habitation so the real sim stalls it.
-        PlaceKey stalledPlace = world.GetAllPlaces().First(p =>
-            world.GetStationOwner(p) == side0 &&
-            world.GetStationEntity(p).Equipment.Any(u => u.Behaviors.Any(b => b is Facility || b is Habitation)));
-        CellKey cell = world.GetPlaceCell(stalledPlace);
-        OrbitalEntity station = world.GetStationEntity(stalledPlace);
-        foreach (EquippedCargoBay bay in station.CargoBays)
-        {
-            foreach (ItemInstance item in bay.Cargo.Keys.ToList())
+            VerseConfig cfg = CreateShortConfig(sideCount: 2, maxTicks: 8);
+            using var host = new AetheriaStrategicHost(Root, cfg);
+            host.InitializeForFixture(CreateFixture(2, seed: 1), new IStrategicBrain[]
             {
-                if (item is ICommodityStack)
+                PassiveBaselineBrain.Instance,
+                PassiveBaselineBrain.Instance
+            });
+            AetheriaNjordrWorld world = host.World;
+            ActorKey side0 = world.GetSideActor(0);
+            ActorKey side1 = world.GetSideActor(1);
+
+            // Drain cargo bays on a Side 0 station with a Facility/Habitation so the real sim stalls it.
+            PlaceKey stalledPlace = world.GetAllPlaces().First(p =>
+                world.GetStationOwner(p) == side0 &&
+                world.GetStationEntity(p).Equipment.Any(u => u.Behaviors.Any(b => b is Facility || b is Habitation)));
+            CellKey cell = world.GetPlaceCell(stalledPlace);
+            OrbitalEntity station = world.GetStationEntity(stalledPlace);
+            foreach (EquippedCargoBay bay in station.CargoBays)
+            {
+                foreach (ItemInstance item in bay.Cargo.Keys.ToList())
                 {
-                    bay.Remove(item);
+                    if (item is ICommodityStack)
+                    {
+                        bay.Remove(item);
+                    }
                 }
             }
-        }
-        foreach (SimpleCommodityData sc in world.Cache.GetAll<SimpleCommodityData>())
-        {
-            CommodityKey ck = world.ToNjordrCommodity(world.Cache.RefOf(sc).Key);
-            long bal = world.Ledger.GetStock(stalledPlace, ck);
-            if (bal > 0L)
+            foreach (SimpleCommodityData sc in world.Cache.GetAll<SimpleCommodityData>())
             {
-                Assert.True(world.Ledger.TryCommit(new LedgerCommit("bug03-drain", new LedgerOp[]
+                CommodityKey ck = world.ToNjordrCommodity(world.Cache.RefOf(sc).Key);
+                long bal = world.Ledger.GetStock(stalledPlace, ck);
+                if (bal > 0L)
                 {
-                    new ConsumeStockOp(stalledPlace, ck, bal, StockSinkKind.Destruction, "bug03-drain")
-                })).Succeeded);
+                    Assert.True(world.Ledger.TryCommit(new LedgerCommit("bug03-drain", new LedgerOp[]
+                    {
+                        new ConsumeStockOp(stalledPlace, ck, bal, StockSinkKind.Destruction, "bug03-drain")
+                    })).Succeeded);
+                }
             }
+
+            IStrategicBrain side0Brain = giftStalledStation
+                ? new ScriptedBrain("bug03-stalled-xfer", f =>
+                {
+                    if (f.Tick != 2 || f.Cell != cell) return Array.Empty<StrategicOrderDraft>();
+                    return new[] { MakeDraft(f, 0u, new TransferOwnershipOrder(stalledPlace, side1, null), "bug03") };
+                })
+                : (IStrategicBrain)PassiveBaselineBrain.Instance;
+
+            LocalAuthorityGate gate = world.CreateInitialGate();
+            var driver = new NjordrTickDriver(world, gate, AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1)), TickMinutes.OneMinute, new NjordrMatchRules(cfg.MaxTicks, 0.75));
+            var brains = BuildOfficeBrainMap(world, gate, side0Brain, PassiveBaselineBrain.Instance);
+
+            driver.Step(brains); // tick 1: sim stalls the drained station
+            driver.Step(brains); // tick 2: admit TransferOwnershipOrder (if gift)
+            driver.Step(brains); // tick 3: transfer succeeds, stalled gift marked immune
+            driver.Step(brains); // tick 4: AccumulateWelfareRatios skips immune stalled station
+
+            Assert.Equal(giftStalledStation ? side1 : side0, world.GetStationOwner(stalledPlace));
+            return world.GetSideMetrics(1)["welfare_ratio"];
         }
 
-        OrderId xferId = default;
-        var xferBrain = new ScriptedBrain("bug03-stalled-xfer", f =>
-        {
-            if (f.Tick != 2 || f.Cell != cell) return Array.Empty<StrategicOrderDraft>();
-            var draft = MakeDraft(f, 0u, new TransferOwnershipOrder(stalledPlace, side1, null), "bug03");
-            xferId = draft.Id;
-            return new[] { draft };
-        });
-
-        LocalAuthorityGate gate = world.CreateInitialGate();
-        var driver = new NjordrTickDriver(world, gate, AetheriaStrategicHost.DeriveRootSeed(CreateFixture(2, seed: 1)), TickMinutes.OneMinute, new NjordrMatchRules(cfg.MaxTicks, 0.75));
-        var brains = BuildOfficeBrainMap(world, gate, xferBrain, PassiveBaselineBrain.Instance);
-
-        driver.Step(brains); // tick 1: sim stalls the drained station
-        driver.Step(brains); // tick 2: admit TransferOwnershipOrder
-        NjordrTickResult tick3 = driver.Step(brains); // tick 3: reject
-
-        Assert.Equal(side0, world.GetStationOwner(stalledPlace));
-        Assert.Contains(world.LastTickRejections, r => r.OrderId == xferId && r.Refusal == StationCommandRefusal.InvalidOrder);
-        DeliveryReceiptRecord receipt = tick3.FactsOut
-            .Select(r => r.Payload)
-            .OfType<DeliveryReceiptRecord>()
-            .FirstOrDefault(r => r.Order == xferId);
-        Assert.NotNull(receipt);
-        Assert.False(receipt.Succeeded);
-        Assert.Equal("stalled-transfer-rejected", receipt.ReasonCode);
+        double controlWelfare = RunScenario(giftStalledStation: false);
+        double giftWelfare = RunScenario(giftStalledStation: true);
+        Assert.True(
+            giftWelfare >= controlWelfare,
+            $"Receiver welfare_ratio dropped from control {controlWelfare} to {giftWelfare} after receiving an unbacked stalled station gift.");
     }
 
     [Fact]
