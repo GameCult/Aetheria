@@ -55,8 +55,9 @@ The demo is a public build, announced to players and Patreon, with a scenario na
 from `master`, and the operator has played that build and called it. A ticked list
 without the operator's call is not a release.
 
-1. **One run, start to finish.** New Game starts the demo in a hull made by the
-   Pirates, at a station near the entrance of one region with a fixed cast: the
+1. **One run, start to finish.** New Game starts the demo in the authored Longinus
+   of Starter (ruling `demo-start-hull-longinus`, which superseded the Pirate-made
+   starter hull), at a station near the entrance of one region with a fixed cast: the
    Pirates allied, Zhestokost hostile, Lucent and AU neutral. The Zhestokost home
    zone holds the region's one gate, guarded by its boss. The gate stays sealed
    while the boss lives. Passing it after the boss dies ends the run as won. Death

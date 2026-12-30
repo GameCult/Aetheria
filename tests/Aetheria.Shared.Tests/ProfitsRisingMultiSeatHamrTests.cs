@@ -573,9 +573,19 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.NotNull(tact0.CurrentDirective);
         Assert.Equal("escort", tact0.CurrentDirective.Kind);
 
+        // Tactical seat rejects malformed, null, or mismatched directive_id before accepting omitted or matching id.
+        long expectedDirectiveId = tact0.CurrentDirective.DirectiveId;
+        Assert.NotEqual(expectedDirectiveId, tact0.AckedDirectiveId);
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"ack_directive\",\"directive_id\":\"bad\"}" });
+        Assert.NotEqual(expectedDirectiveId, tact0.AckedDirectiveId);
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"ack_directive\",\"directive_id\":null}" });
+        Assert.NotEqual(expectedDirectiveId, tact0.AckedDirectiveId);
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"ack_directive\",\"directive_id\":{expectedDirectiveId + 1}}}" });
+        Assert.NotEqual(expectedDirectiveId, tact0.AckedDirectiveId);
+
         // Tactical seat acknowledges directive.
-        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "{\"op\":\"ack_directive\"}" });
-        Assert.Equal(tact0.CurrentDirective.DirectiveId, tact0.AckedDirectiveId);
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"ack_directive\",\"directive_id\":{expectedDirectiveId}}}" });
+        Assert.Equal(expectedDirectiveId, tact0.AckedDirectiveId);
     }
 
     [Fact]

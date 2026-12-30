@@ -340,8 +340,13 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         {
             if (_currentDirective == null)
                 return "ack_directive:no_directive";
-            if (hasJson && TryReadLong(root, "directive_id", out long id) && id != _currentDirective.DirectiveId)
-                return "ack_directive:id_mismatch";
+            if (hasJson && root.TryGetProperty("directive_id", out JsonElement idProp))
+            {
+                if (idProp.ValueKind != JsonValueKind.Number || !idProp.TryGetInt64(out long id))
+                    return "ack_directive:invalid_directive_id";
+                if (id != _currentDirective.DirectiveId)
+                    return "ack_directive:id_mismatch";
+            }
             _ackedDirectiveId = _currentDirective.DirectiveId;
             return $"ack_directive:ok:{_ackedDirectiveId}";
         }
@@ -615,13 +620,5 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         return root.TryGetProperty(name, out JsonElement prop) &&
                prop.ValueKind == JsonValueKind.Number &&
                prop.TryGetUInt64(out value);
-    }
-
-    private static bool TryReadLong(JsonElement root, string name, out long value)
-    {
-        value = 0;
-        return root.TryGetProperty(name, out JsonElement prop) &&
-               prop.ValueKind == JsonValueKind.Number &&
-               prop.TryGetInt64(out value);
     }
 }
