@@ -61,12 +61,14 @@ public sealed class AprFoundationTests : IDisposable
         public readonly Dictionary<CultRecordKey, int> Stock = new Dictionary<CultRecordKey, int>();
         public int TakeCalls;
         public bool FailTryTake;
+        public bool ThrowTryTake;
 
         public int Held(CultRecordKey design) => Stock.TryGetValue(design, out var units) ? units : 0;
 
         public bool TryTake(IReadOnlyList<(CultRecordKey design, int units)> units)
         {
             TakeCalls++;
+            if (ThrowTryTake) throw new InvalidOperationException("Simulated TryTake failure.");
             if (FailTryTake) return false;
             foreach (var (design, count) in units)
                 if (Held(design) < count) return false;
@@ -513,6 +515,15 @@ public sealed class AprFoundationTests : IDisposable
         Assert.Equal(rngBeforeBlocked, items.Random);
         hold.FailTryTake = false;
 
+        hold.ThrowTryTake = true;
+        Assert.Throws<InvalidOperationException>(() =>
+            StationCommands.InstallStationGear(cache, items, station, weaponKey, 0, new int2(2, 0), hold, resolvedBill));
+        Assert.Equal(countBeforeRollback, station.Equipment.Count);
+        Assert.True(station.Active);
+        Assert.Equal(lotBeforeBlocked, items.Lots.NextLot);
+        Assert.Equal(rngBeforeBlocked, items.Random);
+        hold.ThrowTryTake = false;
+
         // Install second live weapon on slot (2, 0); rival product must NOT be selected for station's faction.
         Assert.True(StationCommands.InstallStationGear(cache, items, station, weaponKey, 0, new int2(2, 0), hold, resolvedBill).Succeeded);
         Assert.True(station.Active);
@@ -736,6 +747,14 @@ public sealed class AprFoundationTests : IDisposable
         Assert.Equal(lotBefore, items.Lots.NextLot);
         Assert.Equal(rngBefore, items.Random);
         hold.FailTryTake = false;
+
+        hold.ThrowTryTake = true;
+        Assert.Throws<InvalidOperationException>(() =>
+            StationCommands.BuildShip(items, zone, yard, shipHullKey, cache.Get(maker), loadout, hold, bill, Choose, float2.zero, new float2(1, 0), true, out res));
+        Assert.Equal(entityCountBefore, zone.Entities.Count);
+        Assert.Equal(lotBefore, items.Lots.NextLot);
+        Assert.Equal(rngBefore, items.Random);
+        hold.ThrowTryTake = false;
         hold.TakeCalls = 0;
 
         var built = StationCommands.BuildShip(items, zone, yard, shipHullKey, cache.Get(maker), loadout, hold, bill, Choose, new float2(25, -10), new float2(0, -1), true, out res);
