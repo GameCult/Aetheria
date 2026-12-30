@@ -437,6 +437,71 @@ public sealed class WarmZoneResidencyTests : IDisposable
     }
 
     [Fact]
+    public void TryPut_FailedMultiChunkWrite_RollsBackExactOutputBaysWithoutTouchingNonOutputBay()
+    {
+        using var world = CreateWorld(activeZoneIndex: 0);
+        ActorKey side0 = world.GetSideActor(0);
+        OrbitalEntity station = world.GetAllPlaces()
+            .Where(p => world.GetStationOwner(p) == side0)
+            .Select(p => world.GetStationEntity(p))
+            .First(s =>
+            {
+                var c = world.Cache.GetAll<SimpleCommodityData>()
+                    .OrderBy(x => world.Cache.RefOf(x).Key.Value, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (c == null) return false;
+                var key = world.Cache.RefOf(c).Key;
+                var outs = StationWants.OutputBays(s, key).ToHashSet();
+                if (outs.Count == 0) return false;
+                var firstOutIdx = s.CargoBays.ToList().FindIndex(b => outs.Contains(b));
+                return firstOutIdx > 0 && s.CargoBays.Take(firstOutIdx).Any(b => !outs.Contains(b));
+            });
+
+        SimpleCommodityData commodity = world.Cache.GetAll<SimpleCommodityData>()
+            .OrderBy(c => world.Cache.RefOf(c).Key.Value, StringComparer.Ordinal)
+            .First(c => StationWants.OutputBays(station, world.Cache.RefOf(c).Key).Any());
+        CultRecordKey commodityKey = world.Cache.RefOf(commodity).Key;
+        int maxStack = Math.Max(1, commodity.MaxStack);
+
+        var outputBays = StationWants.OutputBays(station, commodityKey).ToArray();
+        var outputSet = outputBays.ToHashSet();
+        int firstOutputIndex = station.CargoBays.ToList().FindIndex(b => outputSet.Contains(b));
+        EquippedCargoBay nonOutputBay = station.CargoBays.Take(firstOutputIndex).First(b => !outputSet.Contains(b));
+
+        // Ensure a full stack of the same commodity sits in a non-output bay (clear it first if occupied).
+        var fillerKey = world.Cache.GetAll<SimpleCommodityData>()
+            .Select(c => world.Cache.RefOf(c).Key)
+            .First(k => !k.Equals(commodityKey));
+        var fillerData = world.Cache.Get<SimpleCommodityData>(fillerKey);
+        int fillerMax = Math.Max(1, fillerData.MaxStack);
+
+        // Fill every output bay with filler stacks, leaving exactly one full stack slot of commodityKey room.
+        foreach (var bay in outputBays)
+        {
+            foreach (var held in bay.Cargo.Keys.ToArray()) bay.Remove(held);
+            while (bay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(fillerKey), Quantity = fillerMax })) { }
+        }
+        // Make room for exactly 1 stack of commodityKey in the first output bay.
+        var lastFiller = outputBays[0].Cargo.Keys.First();
+        outputBays[0].Remove(lastFiller);
+
+        // Clear non-output bay and place a full stack of commodityKey in it.
+        foreach (var held in nonOutputBay.Cargo.Keys.ToArray()) nonOutputBay.Remove(held);
+        Assert.True(nonOutputBay.TryStore(new SimpleCommodity { Data = new CultRecordRef<ItemData>(commodityKey), Quantity = maxStack }));
+
+        int nonOutputBefore = nonOutputBay.Count(commodityKey);
+        int outputBefore = outputBays.Sum(b => b.Count(commodityKey));
+        var hold = new EntityHold(station);
+
+        // Request 2 full stacks when only 1 stack fits in output bays.
+        Assert.False(hold.TryPut(commodityKey, maxStack + 1));
+
+        // Non-output bay must not lose units, and output bays must not retain the partial first chunk.
+        Assert.Equal(nonOutputBefore, nonOutputBay.Count(commodityKey));
+        Assert.Equal(outputBefore, outputBays.Sum(b => b.Count(commodityKey)));
+    }
+
+    [Fact]
     public void WarmOnly_Vs_CoolAndRewarm_ProductionAndIndustrialOutputConverge()
     {
         // Pick a zone that has at least one side-owned station with facilities.

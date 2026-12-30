@@ -484,21 +484,56 @@ public sealed class EntityHold : IGradedProductionHold
 
     public bool TryPut(CultRecordKey design, int units)
     {
+        if (units <= 0) return true;
         var data = _entity.ItemManager.ItemData.Get<SimpleCommodityData>(design);
-        var stored = 0;
-        for (var left = units; left > 0;)
+        var maxStack = Math.Max(1, data.MaxStack);
+        var bays = StationWants.OutputBays(_entity, design).ToArray();
+        var added = new List<(EquippedCargoBay bay, SimpleCommodity stack, int qty)>();
+        var left = units;
+        foreach (var bay in bays)
         {
-            var chunk = Math.Min(left, data.MaxStack);
-            var part = new SimpleCommodity { Data = new CultRecordRef<ItemData>(design), Quantity = chunk };
-            if (!StationWants.OutputBays(_entity, design).Any(bay => bay.TryStore(part)))
+            if (left == 0) break;
+            foreach (var held in bay.Cargo.Keys.OfType<SimpleCommodity>().Where(c => c.Data.Key.Equals(design)).ToArray())
             {
-                if (stored > 0) TryTake(new[] { (design, stored) });
+                if (left == 0) break;
+                var free = maxStack - held.Quantity;
+                if (free <= 0) continue;
+                var chunk = Math.Min(left, free);
+                var part = new SimpleCommodity { Data = new CultRecordRef<ItemData>(design), Quantity = chunk };
+                if (bay.TryStore(part, bay.Cargo[held]))
+                {
+                    added.Add((bay, held, chunk));
+                    left -= chunk;
+                }
+            }
+        }
+        while (left > 0)
+        {
+            var chunk = Math.Min(left, maxStack);
+            var part = new SimpleCommodity { Data = new CultRecordRef<ItemData>(design), Quantity = chunk };
+            var stored = false;
+            foreach (var bay in bays)
+            {
+                foreach (var coord in bay.Data.InteriorShape.Coordinates)
+                {
+                    if (!bay.ItemFits(part, coord)) continue;
+                    if (bay.TryStore(part, coord))
+                    {
+                        added.Add((bay, part, chunk));
+                        left -= chunk;
+                        stored = true;
+                        break;
+                    }
+                }
+                if (stored) break;
+            }
+            if (!stored)
+            {
+                for (var i = added.Count - 1; i >= 0; i--) added[i].bay.Remove(added[i].stack, added[i].qty);
                 return false;
             }
-            stored += chunk;
-            left -= chunk;
         }
-        if (stored > 0) _entity.RecordProducedCommodityUnits(stored);
+        _entity.RecordProducedCommodityUnits(units);
         return true;
     }
 
