@@ -752,4 +752,71 @@ public sealed class ConsumerDemandTests : IDisposable
         var only = Assert.Single(shortages);
         Assert.Equal("facility-inputs", only.ReasonCode);
     }
+
+    [Fact]
+    public void SubUnitBasicHabitationShortfallDoesNotOscillateAcrossTicks()
+    {
+        var dir = NextDir("njordr-subunit-oscillation");
+        var cache = TestCatalog.OpenCopy(dir, withRunStore: false);
+        var catalogPath = Path.Combine(dir, "Aetheria.cc");
+        var runPath = Path.Combine(dir, "run.cc");
+
+        var oxygen = cache.GetAll<SimpleCommodityData>().First(c => c.Name == "Oxygen");
+        var oxygenRef = new CultRecordRef<ItemData>(cache.RefOf<ItemData>(oxygen).Key);
+
+        var cq = cache.GetAll<GearData>().Single(g => g.Name == "Crew Quarters");
+        var hab = cq.Behaviors.OfType<HabitationData>().Single();
+        hab.Capacity = 20;
+        hab.Table.Clear();
+        // 20 * 1.5 * 60 / 3600 = 0.5 units/min: Upkeep.AdvanceDetailed only crosses a whole unit on even ticks.
+        hab.Table.Add(new HabitationRow { Commodity = oxygenRef, PerOccupantHour = 1.5f, Basic = true });
+        cache.Upsert(cq);
+        cache.FlushAsync().Wait();
+        cache.Dispose();
+
+        var root = TestCatalog.FindRepoRoot();
+        var fixture = new MatchFixture(
+            0,
+            "demo-terminus",
+            1,
+            string.Empty,
+            new[]
+            {
+                new SideSpec("contender", 1),
+                new SideSpec("contender", 1),
+                new SideSpec("contender", 1),
+                new SideSpec("contender", 1)
+            },
+            new[] { "p0", "p1", "p2", "p3" });
+
+        using var world = new AetheriaNjordrWorld(root, catalogPath, runPath, fixture, 1UL);
+        var side2 = world.GetSideActor(2);
+        var side2Places = world.GetAllPlaces().Where(p => world.GetStationOwner(p) == side2).ToArray();
+        Assert.NotEmpty(side2Places);
+        var oxygenNjordr = world.ToNjordrCommodity(oxygenRef.Key);
+
+        double? firstWelfare = null;
+        for (var tick = 1L; tick <= 4L; tick++)
+        {
+            var result = world.Step(
+                tick,
+                new FictionalMinutes(tick),
+                new TickMinutes(1),
+                Array.AsReadOnly(Array.Empty<StrategicOrder>()),
+                0UL);
+            var welfare = world.GetSideMetrics(2)["welfare_ratio"];
+            Assert.True(welfare < 1.0, $"Tick {tick}: dry sub-unit Crew Quarters must stay stalled in welfare_ratio (got {welfare}).");
+            firstWelfare ??= welfare;
+            Assert.Equal(firstWelfare.Value, welfare, 6);
+
+            var shortagePlaces = result.FactsOut
+                .Where(r => side2Places.Contains(r.Id.IssuerPlace)
+                            && r.Payload is ShortageRecord sr
+                            && sr.Commodity == oxygenNjordr
+                            && sr.ReasonCode == "habitation-shortfall")
+                .Select(r => r.Id.IssuerPlace)
+                .ToHashSet();
+            Assert.Equal(side2Places.Length, shortagePlaces.Count);
+        }
+    }
 }
