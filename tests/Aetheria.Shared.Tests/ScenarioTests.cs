@@ -500,6 +500,49 @@ public sealed class ScenarioTests : RunStartFixture
         Assert.True(player.EntityHostility.ContainsKey(station), "an undocked ship is active");
     }
 
+    // TryDock refuses null or already-parented ships so a docked ship cannot occupy two bays or double-count Children/Mass.
+    [Fact]
+    public void TryDock_RefusesNullOrAlreadyParentedShip()
+    {
+        var zone = Arena(true);
+        var player = Stage(zone, new Scripted(false, stage => stage.Player(stage.Generated(stage.StartingHull), float2(0, 0)))).Player;
+        var stations = zone.Entities.Where(entity => entity is OrbitalEntity && entity.DockingBays.Count > 0).ToArray();
+        var station = stations[0];
+        var initialMass = station.Mass;
+        var initialChildren = station.Children.Count;
+
+        Assert.Null(station.TryDock(null));
+        Assert.False(station.TryUndock(null));
+
+        var bay = station.TryDock(player);
+        Assert.NotNull(bay);
+        Assert.Equal(1, station.DockingBays.Count(b => ReferenceEquals(b.DockedShip, player)));
+        Assert.Equal(initialChildren + 1, station.Children.Count);
+        Assert.Equal(initialMass + player.Mass, station.Mass, precision: 3);
+
+        // Second dock at the same station must fail without adding a duplicate bay entry, child, or mass.
+        Assert.Null(station.TryDock(player));
+        Assert.Equal(1, station.DockingBays.Count(b => ReferenceEquals(b.DockedShip, player)));
+        Assert.Equal(initialChildren + 1, station.Children.Count);
+        Assert.Equal(initialMass + player.Mass, station.Mass, precision: 3);
+
+        if (stations.Length > 1)
+        {
+            var other = stations[1];
+            var otherMass = other.Mass;
+            var otherChildren = other.Children.Count;
+            Assert.Null(other.TryDock(player));
+            Assert.Same(station, player.Parent);
+            Assert.Equal(otherChildren, other.Children.Count);
+            Assert.Equal(otherMass, other.Mass, precision: 3);
+        }
+
+        Assert.True(station.TryUndock(player));
+        Assert.Null(player.Parent);
+        Assert.Equal(initialChildren, station.Children.Count);
+        Assert.Equal(initialMass, station.Mass, precision: 3);
+    }
+
     // Ambient false keeps the stations and drops every generated ship and turret; ambient keeps them. The arena is the
     // galaxy's entrance pack. The entrance holds a story station, placed as the narrative would place one, so a story
     // station's own turrets are dropped too.
