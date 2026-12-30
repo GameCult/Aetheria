@@ -130,7 +130,7 @@ public class LockWeapon : InstantWeapon
             DirectionImpact = Evaluate(_data.DirectionImpact);
             Decay = Evaluate(_data.Decay);
 
-            var degrees = acos(dot(normalize(target.Position - Entity.Position), normalize(Entity.Aim))) * 57.2958f;
+            var degrees = acos(clamp(dot(normalize(target.Position - Entity.Position), normalize(Entity.Aim)), -1f, 1f)) * 57.2958f;
             if (degrees < LockAngle && Entity.EntityInfoGathered.TryGetValue(target, out var info))
             {
                 var lerp = 1 - unlerp(0, 90, degrees);
