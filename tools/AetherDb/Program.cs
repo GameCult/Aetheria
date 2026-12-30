@@ -40,6 +40,7 @@ public static class Program
             case "dangling": return Dangling(args.Skip(1).ToArray());
             case "settings": return Settings();
             case "settings-dump": return SettingsDump();
+            case "settings-import": return SettingsImportCommand.Run(args.Contains("apply"));
             case "weapon-ammo": return WeaponAmmo();
             case "range-falloff": return RangeFalloff(args.Skip(1).ToArray());
             case "ship-authoring": return ShipAuthoringCommands.Run(args.Skip(1).ToArray());
@@ -88,7 +89,7 @@ public static class Program
             case "narrative": return NarrativeCiCommand.Run(args.Skip(1).ToArray(), Console.Out, Console.Error);
             case "hull-metagame": return HullMetagameCommand.Run(args.Skip(1).ToArray());
             default:
-                Console.WriteLine("commands: census, factions, station-fit, hardpoint-fit, loadout [seed], loadout-commit <name> <hull product> [<x>,<y>,<rotation>,<design>[@<product>]]... [--group <i>,<j>...]... [--replace] [--boss-of <faction>], save, settings, settings-dump, dangling [clear <Type.Member>]... [apply], range-falloff [apply] [--effective <fraction>] [--end <multiplier>], ship-authoring create|inspect|validate|compose, verse-grammar [apply], minor-power-factions [apply], place-names [apply], product-lines weapons|minor-powers|gear|world-expansion|hull-metagame|tiers [apply], hull-metagame [apply] [--replace], doctrine-catalog [apply], shield-catalog [apply], station-kinds [hull \"<name>\" <kind> | facilities \"<hull>\" <x>,<y>:<footprint>...] [apply], economy report|prices|author <batch>... [apply]|balance, valhalla tactical|strategic|verify|leaderboard, hamr, narrative ci [--seeds <csv>] [--ticks <n>] [--format text|json] [--strict-storylets] | narrative soak [--seeds <csv>] [--ticks <n>] [--format text|json] [--reload-at <t>]");
+                Console.WriteLine("commands: census, factions, station-fit, hardpoint-fit, loadout [seed], loadout-commit <name> <hull product> [<x>,<y>,<rotation>,<design>[@<product>]]... [--group <i>,<j>...]... [--replace] [--boss-of <faction>], save, settings, settings-dump, settings-import [apply], dangling [clear <Type.Member>]... [apply], range-falloff [apply] [--effective <fraction>] [--end <multiplier>], ship-authoring create|inspect|validate|compose, verse-grammar [apply], minor-power-factions [apply], place-names [apply], product-lines weapons|minor-powers|gear|world-expansion|hull-metagame|tiers [apply], hull-metagame [apply] [--replace], doctrine-catalog [apply], shield-catalog [apply], station-kinds [hull \"<name>\" <kind> | facilities \"<hull>\" <x>,<y>:<footprint>...] [apply], economy report|prices|author <batch>... [apply]|balance, valhalla tactical|strategic|verify|leaderboard, hamr, narrative ci [--seeds <csv>] [--ticks <n>] [--format text|json] [--strict-storylets] | narrative soak [--seeds <csv>] [--ticks <n>] [--format text|json] [--reload-at <t>]");
                 return 1;
         }
     }
