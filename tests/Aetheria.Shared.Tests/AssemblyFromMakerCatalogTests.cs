@@ -22,7 +22,9 @@ public sealed class AssemblyFromMakerCatalogTests
             Assert.InRange(assembly.Mean, .01f, 1f);
         }
 
-        Assert.All(cache.GetAll<FactionProductData>(), p => Assert.Null(p.Assembly));
+        // Roled products use their maker's Assembly; only NotOffered station-plant products (e.g. product:facility:workshop
+        // in Workshops.cs) may carry an explicit product-level Assembly override.
+        Assert.All(cache.GetAll<FactionProductData>().Where(p => p.Roles.Count > 0 || !p.NotOffered), p => Assert.Null(p.Assembly));
     }
 
     // 16 is reserved for Relations, 17 is Doctrine, 18 is reserved for Livery, 20 for the place-names pass.
