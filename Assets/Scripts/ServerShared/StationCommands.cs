@@ -532,7 +532,18 @@ public static class StationCommands
             return null;
         }
 
-        if (!costHold.TryTake(bill.Lines))
+        bool took;
+        try
+        {
+            took = costHold.TryTake(bill.Lines);
+        }
+        catch
+        {
+            itemManager.Rewind(mark);
+            throw;
+        }
+
+        if (!took)
         {
             itemManager.Rewind(mark);
             result = StationCommandResult.Refuse(StationCommandRefusal.InsufficientMaterials,

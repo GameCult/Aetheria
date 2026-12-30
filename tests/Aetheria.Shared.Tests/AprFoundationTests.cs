@@ -747,6 +747,14 @@ public sealed class AprFoundationTests : IDisposable
         Assert.Equal(lotBefore, items.Lots.NextLot);
         Assert.Equal(rngBefore, items.Random);
         hold.FailTryTake = false;
+
+        hold.ThrowTryTake = true;
+        Assert.Throws<InvalidOperationException>(() =>
+            StationCommands.BuildShip(items, zone, yard, shipHullKey, cache.Get(maker), loadout, hold, bill, Choose, float2.zero, new float2(1, 0), true, out res));
+        Assert.Equal(entityCountBefore, zone.Entities.Count);
+        Assert.Equal(lotBefore, items.Lots.NextLot);
+        Assert.Equal(rngBefore, items.Random);
+        hold.ThrowTryTake = false;
         hold.TakeCalls = 0;
 
         var built = StationCommands.BuildShip(items, zone, yard, shipHullKey, cache.Get(maker), loadout, hold, bill, Choose, new float2(25, -10), new float2(0, -1), true, out res);
