@@ -364,6 +364,8 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                     return "scan_target:missing_handle_id";
                 if (ship.Parent is OrbitalEntity)
                     return "scan_target:docked";
+                if (!ship.GetBehaviors<Scanner>().Any(s => s.Item != null && s.Item.Active.Value))
+                    return "scan_target:no_scanner";
                 adapter.Observe();
                 return adapter.SetScanTarget(handleId) ? "scan_target:ok" : "scan_target:invalid_handle";
             }

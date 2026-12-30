@@ -249,6 +249,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             entry.Kind != TargetKind.Station)
             return false;
 
+        var scanner = _ship.GetBehaviors<Scanner>().FirstOrDefault(s => s.Item != null && s.Item.Active.Value);
+        if (scanner == null) return false;
+
         var contact = entry.Contact;
         _scanTarget = contact;
         _scanTargetHandle = handle;

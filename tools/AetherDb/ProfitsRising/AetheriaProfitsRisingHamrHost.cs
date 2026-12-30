@@ -81,8 +81,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         new Dictionary<Al.EntityId, (Entity, Faction, Faction)>();
     private readonly List<OpenBountyEntry> _openBounties = new List<OpenBountyEntry>();
     private readonly List<OpenBountyEntry> _pendingBounties = new List<OpenBountyEntry>();
-    private readonly HashSet<(Entity Attacker, Entity Victim, long EconomyMinute)> _coalescedHitIncidents =
-        new HashSet<(Entity Attacker, Entity Victim, long EconomyMinute)>();
+    private readonly HashSet<(Faction AttributedFaction, Entity Victim, long EconomyMinute)> _coalescedHitIncidents =
+        new HashSet<(Faction AttributedFaction, Entity Victim, long EconomyMinute)>();
     private long _coalescedHitMinute = long.MinValue;
     private IReadOnlyList<DeniedOrder> _lastDeniedOrders = Array.Empty<DeniedOrder>();
 
@@ -758,9 +758,65 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
         // Detach Einherjar Minion/driver authority so the tactical seat has sole command.
         targetShip.Zone.DetachAgent(targetShip);
+        EnsureShipHasScanner(targetShip);
         GetOrAssignShipId(targetShip);
         seat.AttachShip(targetShip, _options.Seed);
         return true;
+    }
+
+    private void EnsureShipHasScanner(Ship ship)
+    {
+        if (ship == null || _world?.Cache == null || _world.Items == null)
+            return;
+        if (ship.GetBehaviors<Scanner>().Any())
+            return;
+
+        GearData scannerDesign = _world.Cache.GetAll<GearData>()
+            .FirstOrDefault(g => g.Name == "Inspection Scanner")
+            ?? _world.Cache.GetAll<GearData>()
+                .FirstOrDefault(g => g.Behaviors != null && g.Behaviors.Any(b => b is ScannerData));
+        if (scannerDesign == null)
+            return;
+
+        var designKey = _world.Cache.RefOf(scannerDesign).Key;
+        var products = _world.Cache.GetAll<FactionProductData>()
+            .Where(p => p.Design.Key.Equals(designKey))
+            .OrderBy(p => p.Name, StringComparer.Ordinal)
+            .ToArray();
+        var product = products.FirstOrDefault(p => _world.Cache.Get(p.Manufacturer) == ship.Faction)
+            ?? products.FirstOrDefault();
+        if (product == null)
+            return;
+
+        if (_world.Items.CreateInstance(product) is EquippableItem scannerItem)
+        {
+            bool wasActive = ship.Active;
+            TransponderMode prevMode = ship.TransponderMode;
+            Faction prevClaimed = ship.ClaimedFaction;
+            if (wasActive)
+                ship.Deactivate();
+            try
+            {
+                if (ship.TryEquip(scannerItem))
+                {
+                    var equipped = ship.Equipment.FirstOrDefault(e => ReferenceEquals(e.EquippableItem, scannerItem));
+                    if (equipped != null)
+                    {
+                        equipped.Enabled.Value = true;
+                        equipped.UpdatePerformance();
+                    }
+                }
+            }
+            finally
+            {
+                if (wasActive)
+                {
+                    ship.Activate();
+                    if (prevMode != TransponderMode.Normal)
+                        ship.SetTransponder(prevMode, prevClaimed);
+                }
+            }
+        }
     }
 
     private void OnZoneWarmed(int zoneIndex, Zone zone)
@@ -931,16 +987,31 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
         if (validWitnesses.Count == 0) return;
 
-        // Coalesce non-kill / non-station hits per (attacker, victim, economyMinute) so rapid-fire
-        // turrets do not flood held_evidence with duplicate entries.
+        // Coalesce non-kill / non-station hits per (attributedFaction, victim, economyMinute) so
+        // rapid-fire turrets and multi-ship attacks from the same attributed faction do not flood held_evidence.
         long econMinute = _driver.Now.Value;
         if (econMinute != _coalescedHitMinute)
         {
             _coalescedHitIncidents.Clear();
             _coalescedHitMinute = econMinute;
         }
-        if (!isKillOrStation && !_coalescedHitIncidents.Add((attacker, victim, econMinute)))
-            return;
+        if (!isKillOrStation)
+        {
+            var newlyEmitted = new HashSet<Faction>(ReferenceIdentityComparer.Instance);
+            validWitnesses.RemoveAll(v =>
+            {
+                if (newlyEmitted.Contains(v.AttributedFaction))
+                    return false;
+                if (_coalescedHitIncidents.Add((v.AttributedFaction, victim, econMinute)))
+                {
+                    newlyEmitted.Add(v.AttributedFaction);
+                    return false;
+                }
+                return true;
+            });
+            if (validWitnesses.Count == 0)
+                return;
+        }
 
         string incidentId = $"inc-{_nextIncidentSeq++}";
         string victimLabel = victim is Ship vs ? GetOrAssignShipId(vs) : victim.Name ?? "station";
@@ -957,10 +1028,12 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             Al.SubjectId attributedSubj = _runHost.LookupFaction(_world.Cache, attributed);
             if (!witnessSubj.IsEmpty && !attributedSubj.IsEmpty && witnessSubj != attributedSubj)
             {
+                // Unique eventRef per witness avoids duplicate scandal ImportKeys when multiple
+                // witness factions observe the same incident with the same attributed faction.
                 _runHost.DeclareScandalFact(
                     author: witnessSubj,
                     implicated: attributedSubj,
-                    eventRef: incidentId,
+                    eventRef: $"{incidentId}-w{w}",
                     label: actLabel,
                     statement: new Al.Statement($"{witnessFaction.Name} witnessed {attributed.Name}-transponder craft attack {victimLabel}."),
                     deliverTo: new[] { witnessSubj },

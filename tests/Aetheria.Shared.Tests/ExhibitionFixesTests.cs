@@ -402,4 +402,240 @@ public sealed class ExhibitionFixesTests
             host.AdvanceSimulationTick(5.0);
         }
     }
+
+    [Fact]
+    public void PatchMismatch_ToString_Prints_Fields_And_MultiWitness_Incident_Does_Not_Collide()
+    {
+        var mismatch = new Al.PatchMismatch(
+            kind: "duplicate_import_key",
+            handle: new Al.DraftHandle("fact:0"),
+            position: 2u,
+            expected: Al.PatchRefKind.Entity(Al.EntityKind.Fact),
+            actual: Al.PatchRefKind.Subject(Al.SubjectKind.Institution),
+            detailJson: "{\"key\":\"scandal:inc-1\"}");
+        string formatted = mismatch.ToString();
+        Assert.DoesNotContain("Aetheria.Aetherlight.PatchMismatch", formatted);
+        Assert.Contains("Kind=duplicate_import_key", formatted);
+        Assert.Contains("Handle=fact:0", formatted);
+        Assert.Contains("Position=2", formatted);
+        Assert.Contains("Expected=Entity(Fact)", formatted);
+        Assert.Contains("Actual=Subject(Institution)", formatted);
+        Assert.Contains("Detail={\"key\":\"scandal:inc-1\"}", formatted);
+
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("strat-1", 1, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact-0", 0, ProfitsRisingSeatRole.Tactical, 0),
+            new ProfitsRisingSeatSpec("tact-1", 1, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(
+            seed: 77,
+            seatSpecs: seats,
+            teamCount: 6,
+            scenarioId: "main-galaxy",
+            aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        var s0 = FindTeamShip(host, host.World.GetSideFaction(0));
+        var s1 = FindTeamShip(host, host.World.GetSideFaction(1));
+        var s2 = FindTeamShip(host, host.World.GetSideFaction(2));
+        var s3 = FindTeamShip(host, host.World.GetSideFaction(3));
+        Assert.NotNull(s0);
+        Assert.NotNull(s1);
+        Assert.NotNull(s2);
+        Assert.NotNull(s3);
+
+        // Keep victim (s3) in its own zone so s3.Zone is the shared zone for all witnesses (s0, s1) and attacker (s2).
+        ForceSameZoneAndTrack(s3, s0, float3(10f, 0f, 20f));
+        ForceSameZoneAndTrack(s3, s1, float3(-10f, 0f, 20f));
+        ForceSameZoneAndTrack(s3, s2, float3(40f, 0f, 0f));
+        ForceSameZoneAndTrack(s0, s2, float3(30f, 0f, -20f));
+        ForceSameZoneAndTrack(s1, s2, float3(50f, 0f, -20f));
+        Assert.True(s2.SetTransponder(TransponderMode.Normal));
+        host.AdvanceSimulationTick(0.5);
+
+        // Ensure both team 0 and team 1 witnesses hold telemetry for s2 before triggering incident.
+        Assert.True(s0.TryGetTelemetry(s2, out Faction s0Attr) && ReferenceEquals(s0Attr, s2.Faction));
+        Assert.True(s1.TryGetTelemetry(s2, out Faction s1Attr) && ReferenceEquals(s1Attr, s2.Faction));
+
+        // Previously threw AetherlightException: patch rejected (1 mismatch(es)) due to reused eventRef across witnesses.
+        host.RecordWitnessedIncident(s2, s3, isKillOrStation: false);
+
+        Al.SubjectId subj0 = host.RunHost.LookupFaction(host.World.Cache, host.World.GetSideFaction(0));
+        Al.SubjectId subj1 = host.RunHost.LookupFaction(host.World.Cache, host.World.GetSideFaction(1));
+        int count0 = host.RunHost.Observer.GetKnowledge(subj0).Knowledge.Count(k =>
+            host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
+            key != null &&
+            key.StartsWith("scandal:inc-", StringComparison.Ordinal));
+        int count1 = host.RunHost.Observer.GetKnowledge(subj1).Knowledge.Count(k =>
+            host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
+            key != null &&
+            key.StartsWith("scandal:inc-", StringComparison.Ordinal));
+        Assert.Equal(1, count0);
+        Assert.Equal(1, count1);
+    }
+
+    [Fact]
+    public void ScanTarget_LiveTacticalStep_Populates_LastScan_Without_Direct_RecordInspection()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0),
+            new ProfitsRisingSeatSpec("tact-1a", 1, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(
+            seed: 77,
+            seatSpecs: seats,
+            teamCount: 6,
+            scenarioId: "main-galaxy",
+            aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        Assert.True(host.TryGetTacticalSeat("tact-0a", out var tact0));
+        var observer = tact0.AssignedShip;
+        var target = FindTeamShip(host, host.World.GetSideFaction(1));
+        Assert.NotNull(observer);
+        Assert.NotNull(target);
+        Assert.True(observer.GetBehaviors<Scanner>().Any(s => s.Item != null && s.Item.Active.Value),
+            "Expected tactical seat ship to have an active Scanner equipped.");
+
+        ForceSameZoneAndTrack(observer, target, float3(50f, 0f, 0f));
+        host.AdvanceSimulationTick(0.2);
+        tact0.Actor.Observe();
+        Assert.True(tact0.Adapter.TryGetContactHandle(new PilotView.ContactId(target), out ulong handle));
+
+        // Issue scan_target through the live custom_op path.
+        tact0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"scan_target\",\"handle_id\":{handle}}}"
+        });
+        using (var issuedDoc = ReadTacticalState(tact0, out _))
+        {
+            Assert.Equal("scan_target:ok", issuedDoc.RootElement.GetProperty("last_action_result").GetString());
+        }
+
+        // Run a real 30s tactical physics loop with Hold intent (NO direct RecordInspection call).
+        var holdIntent = new GameCult.Einherjar.TacticalIntent(
+            GameCult.Einherjar.TacticalIntentKind.Hold,
+            targetHandle: handle);
+        var collectedEvents = new List<string>();
+        for (int i = 0; i < 300; i++)
+        {
+            tact0.Actor.Execute(in holdIntent);
+            host.AdvanceSimulationTick(0.1);
+            tact0.Actor.Observe();
+            using var stepDoc = ReadTacticalState(tact0, out var stepEvents);
+            collectedEvents.AddRange(stepEvents);
+            if (stepDoc.RootElement.GetProperty("last_scan").ValueKind == JsonValueKind.Object)
+                break;
+        }
+
+        using var finalDoc = ReadTacticalState(tact0, out var events);
+        collectedEvents.AddRange(events);
+        var lastScan = finalDoc.RootElement.GetProperty("last_scan");
+        Assert.Equal(JsonValueKind.Object, lastScan.ValueKind);
+        Assert.Equal(handle, lastScan.GetProperty("target_handle_id").GetUInt64());
+        Assert.True(lastScan.GetProperty("forensic_verified").GetBoolean());
+        Assert.Contains(collectedEvents, e => e == $"scan_completed:{handle}");
+    }
+
+    [Fact]
+    public void ScanTarget_Refuses_When_Ship_Has_No_Active_Scanner()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(
+            seed: 77,
+            seatSpecs: seats,
+            teamCount: 3,
+            aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        Assert.True(host.TryGetTacticalSeat("tact-0a", out var tact0));
+        var observer = tact0.AssignedShip;
+        var target = FindTeamShip(host, host.World.GetSideFaction(1));
+        Assert.NotNull(observer);
+        Assert.NotNull(target);
+
+        foreach (var scanner in observer.GetBehaviors<Scanner>())
+        {
+            if (scanner.Item != null)
+            {
+                scanner.Item.Enabled.Value = false;
+            }
+        }
+
+        ForceSameZoneAndTrack(observer, target, float3(50f, 0f, 0f));
+        host.AdvanceSimulationTick(0.1);
+        tact0.Actor.Observe();
+        Assert.True(tact0.Adapter.TryGetContactHandle(new PilotView.ContactId(target), out ulong handle));
+
+        tact0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"scan_target\",\"handle_id\":{handle}}}"
+        });
+
+        using var doc = ReadTacticalState(tact0, out _);
+        Assert.Equal("scan_target:no_scanner", doc.RootElement.GetProperty("last_action_result").GetString());
+    }
+
+    [Fact]
+    public void HeldEvidence_Coalesces_MultiShip_Hits_From_Same_Attributed_Faction()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(
+            seed: 77,
+            seatSpecs: seats,
+            teamCount: 6,
+            scenarioId: "main-galaxy",
+            aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        var victim = FindTeamShip(host, host.World.GetSideFaction(0));
+        var attackers = new List<Ship>();
+        var team2Faction = host.World.GetSideFaction(2);
+        for (int z = 0; z < host.World.Galaxy.Zones.Length && attackers.Count < 3; z++)
+        {
+            var zone = host.World.Galaxy.Zones[z].Contents;
+            if (zone == null) continue;
+            foreach (var e in zone.Entities)
+            {
+                if (e is Ship s && ReferenceEquals(s.Faction, team2Faction) && host.IsShipAlive(s) && !attackers.Contains(s))
+                {
+                    attackers.Add(s);
+                    if (attackers.Count >= 3) break;
+                }
+            }
+        }
+        Assert.NotNull(victim);
+        Assert.True(attackers.Count >= 2, $"Expected at least 2 ships for team 2, found {attackers.Count}");
+
+        for (int i = 0; i < attackers.Count; i++)
+        {
+            ForceSameZoneAndTrack(victim, attackers[i], float3(40f + i * 10f, 0f, 0f));
+            Assert.True(attackers[i].SetTransponder(TransponderMode.Normal));
+        }
+        host.AdvanceSimulationTick(0.2);
+
+        // Multiple distinct ships from team 2 hitting the same victim in the same economy minute must coalesce to 1 scandal fact.
+        for (int i = 0; i < attackers.Count; i++)
+        {
+            host.RecordWitnessedIncident(attackers[i], victim, isKillOrStation: false);
+        }
+
+        Al.SubjectId victimSubj = host.RunHost.LookupFaction(host.World.Cache, victim.Faction);
+        int scandalCount = host.RunHost.Observer.GetKnowledge(victimSubj).Knowledge.Count(k =>
+            host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
+            key != null &&
+            key.StartsWith("scandal:", StringComparison.Ordinal));
+        Assert.Equal(1, scandalCount);
+    }
 }
