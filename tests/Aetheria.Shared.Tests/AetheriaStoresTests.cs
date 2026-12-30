@@ -259,11 +259,11 @@ public sealed class AetheriaStoresTests : IDisposable
     // --- F7 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): "there are at least four [write bypasses]."
     // --- tools/AetherDb/Program.cs's Dangling, ShieldMigrate and BrownoutMigrate commands repair an existing
     // --- record in place through `cache.Commit(batch => batch.Upsert(document.GetType(), document, key))` --
-    // --- CultCache's own batch API, keyed explicitly to preserve identity -- because CultRecordRefs.Upsert's own
-    // --- cache.UpsertAsync(document) cannot take a caller-supplied key. That is real, not an excuse to skip
-    // --- validation: all three now call CultRecordRefs.Validate(document) directly, immediately before their own
-    // --- commit. This pins that the extracted method actually refuses what Upsert would have, proving the tools'
-    // --- direct call is wired to the same rule rather than a hollow copy. ---
+    // --- CultCache's own batch API, keyed explicitly to preserve identity (their change lists are typed as
+    // --- `object`, not a generic T, so they do not call the typed CultRecordRefs.Upsert(cache, document, key)
+    // --- overload directly). All three call CultRecordRefs.Validate(document) directly, immediately before
+    // --- their own commit. This pins that the extracted method actually refuses what Upsert would have,
+    // --- proving the tools' direct call is wired to the same rule rather than a hollow copy. ---
     [Fact]
     public void ValidateRefusesAnEquippableItemWithAZeroSpanHeatRangeTheSameWayUpsertWould()
     {
@@ -347,6 +347,15 @@ public sealed class AetheriaStoresTests : IDisposable
             readOnly.FlushAsync().Wait();
         }
         Assert.Equal(before, Hash(Run));
+    }
+
+    [Fact]
+    public void UpsertWithExplicitKeyRejectsEmptyAndWhitespaceKeys()
+    {
+        using var cache = AetheriaStores.Open(Catalog, Run);
+        Assert.Throws<ArgumentException>(() => cache.Upsert(new OrbitData { Distance = 10f }, default));
+        Assert.Throws<ArgumentException>(() => cache.Upsert(new OrbitData { Distance = 10f }, new CultRecordKey("")));
+        Assert.Throws<ArgumentException>(() => cache.Upsert(new OrbitData { Distance = 10f }, new CultRecordKey("   ")));
     }
 
     private static string Hash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));

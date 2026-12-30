@@ -97,7 +97,7 @@ public sealed class DemoTerminus : Scenario
         var metallic = catalog.GetAll<FieldKindData>()
             .FirstOrDefault(k => string.Equals(k.Name, "Metallic", System.StringComparison.OrdinalIgnoreCase));
         var kindRef = metallic != null ? catalog.RefOf(metallic) : default;
-        ZoneGenerator.PlaceSunLitBelt(catalog, pack, galaxy.Entrance, zoneSettings, planetSettings, kindRef);
+        ZoneGenerator.PlaceSunLitBelt(catalog, pack, galaxy.Seed, galaxy.Entrance, zoneSettings, planetSettings, kindRef);
     }
 
     private static Deposits.SortieRig? StarterRig(ItemManager itemManager, Zone probeZone)
