@@ -2225,6 +2225,9 @@ public abstract class Entity
 
     public EquippedDockingBay TryDock(Ship ship)
     {
+        if (ship == null || ship.Parent != null)
+            return null;
+
         //if (!IsDockingPermitted(ship.GetFactionRelationship(Faction), CurrentSecurityLevel.Value)) return null;
         
         var bay = DockingBays.FirstOrDefault(x => x.DockedShip == null);
@@ -2243,6 +2246,9 @@ public abstract class Entity
 
     public bool TryUndock(Ship ship, bool piloted = false)
     {
+        if (ship == null)
+            return false;
+
         var bay = DockingBays.FirstOrDefault(x => x.DockedShip == ship);
         if (bay == null)
         {
