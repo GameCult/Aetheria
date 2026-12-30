@@ -1448,6 +1448,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
                 w.WriteStartObject();
                 w.WriteString("kind", rec.Payload.Kind.ToString());
+                w.WriteString("place", rec.Id.IssuerPlace.ToString());
                 w.WriteString("cell", rec.Cell.Value);
                 w.WriteString("issuer", rec.IssuerActor.ToString());
                 if (rec.Payload is MarketReportRecord mr)

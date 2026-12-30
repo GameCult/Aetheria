@@ -899,15 +899,27 @@ public sealed class ProfitsRisingMultiSeatHamrTests
                 r.OrderKind == OrderKind.Haul && r.Refusal == StationCommandRefusal.UnsupportedTarget);
         }
 
-        // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 stations/obligations/pins and NO warm_zone_indices.
+        // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 owned records
+        //    (stations/ships/pins/haul_orders/open_obligations/non-MarketReport facts) and NO warm_zone_indices.
+        //    MarketReport rows in a shared cell are intentionally visible via HasTeamPresenceInCell and carry place.
         var s1Events = new List<string>();
         strat1.DrainEvents(s1Events);
         string s1Json = s1Events.Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
             .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
         using var s1Doc = JsonDocument.Parse(s1Json);
         Assert.False(s1Doc.RootElement.TryGetProperty("warm_zone_indices", out _));
-        Assert.DoesNotContain(s0Id, s1Json, StringComparison.Ordinal);
         Assert.DoesNotContain("explicit-ob", s1Json, StringComparison.Ordinal);
+        foreach (string privateArray in new[] { "tactical_pins", "stations", "ships", "haul_orders", "open_obligations" })
+        {
+            Assert.DoesNotContain(s0Id, s1Doc.RootElement.GetProperty(privateArray).GetRawText(), StringComparison.Ordinal);
+        }
+        foreach (JsonElement fact in s1Doc.RootElement.GetProperty("last_tick_facts").EnumerateArray())
+        {
+            if (fact.GetProperty("kind").GetString() != nameof(RecordPayloadKind.MarketReport))
+            {
+                Assert.DoesNotContain(s0Id, fact.GetRawText(), StringComparison.Ordinal);
+            }
+        }
     }
 
     [Fact]
@@ -1011,5 +1023,62 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.False(host.IsShipAlive(dockedShip));
         Assert.True(strat.TryConsumeWakeAlert(out string alert));
         Assert.Equal("ship_destroyed", alert);
+    }
+
+    [Fact]
+    public void StrategicState_LastTickFacts_IncludeTypedMarketReportAndShortageFields()
+    {
+        using var dir = new TempSessionDir();
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 1, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+        var session = CreateSession(host, dir.Path);
+        AdvanceUntilIdle(session, host);
+
+        // Advance to t=60s so the first economy tick populates last_tick_facts.
+        WriteCommand(dir, "strat0", 1, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":60.0}");
+        StepOnceToPickUpCommands(session, host);
+
+        using JsonDocument s1 = ReadState(dir, "strat0", 1);
+        string stateJson = ExtractPrefixedEventPayload(s1, ProfitsRisingStrategicSeat.StateEventPrefix);
+        Assert.NotNull(stateJson);
+
+        using JsonDocument doc = JsonDocument.Parse(stateJson);
+        Assert.True(doc.RootElement.GetProperty("economy_tick").GetInt64() >= 1, "Expected at least one economy tick by t=60s.");
+        JsonElement facts = doc.RootElement.GetProperty("last_tick_facts");
+        Assert.True(facts.GetArrayLength() > 0, "Expected non-empty last_tick_facts after economy tick 1.");
+
+        int marketCount = 0;
+        int shortageCount = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (JsonElement fact in facts.EnumerateArray())
+        {
+            Assert.False(string.IsNullOrEmpty(fact.GetProperty("place").GetString()));
+            Assert.True(seen.Add(fact.GetRawText()), $"Expected distinct last_tick_facts entry, got duplicate: {fact.GetRawText()}");
+            string kind = fact.GetProperty("kind").GetString();
+            if (kind == nameof(RecordPayloadKind.MarketReport))
+            {
+                marketCount++;
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("commodity").GetString()));
+                Assert.True(fact.TryGetProperty("reported_stock", out _));
+                Assert.True(fact.TryGetProperty("buy_price", out _));
+                Assert.True(fact.TryGetProperty("sell_price", out _));
+                Assert.True(fact.TryGetProperty("settled_volume", out _));
+            }
+            else if (kind == nameof(RecordPayloadKind.Shortage))
+            {
+                shortageCount++;
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("commodity").GetString()));
+                Assert.True(fact.TryGetProperty("slot_ordinal", out _));
+                Assert.True(fact.GetProperty("missing_units").GetInt64() > 0);
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("reason_code").GetString()));
+            }
+        }
+
+        Assert.True(marketCount > 0, "Expected at least one MarketReport fact with typed fields.");
+        Assert.True(shortageCount > 0, "Expected at least one Shortage fact with typed fields.");
     }
 }
