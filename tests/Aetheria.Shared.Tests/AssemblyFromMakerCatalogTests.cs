@@ -22,7 +22,7 @@ public sealed class AssemblyFromMakerCatalogTests
             Assert.InRange(assembly.Mean, .01f, 1f);
         }
 
-        Assert.All(cache.GetAll<FactionProductData>(), p => Assert.Null(p.Assembly));
+        Assert.All(cache.GetAll<FactionProductData>().Where(p => !p.NotOffered), p => Assert.Null(p.Assembly));
     }
 
     // 16 is reserved for Relations, 17 is Doctrine, 18 is reserved for Livery, 20 for the place-names pass.

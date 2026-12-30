@@ -35,10 +35,19 @@ namespace Aetheria.Aetherlight
                     AlStatus parsedStatus = Enum.IsDefined(typeof(AlStatus), dto.Status)
                         ? (AlStatus)dto.Status
                         : result.Status;
+                    string detailMessage = dto.Message;
+                    if (dto.PatchMismatches != null && dto.PatchMismatches.Count > 0)
+                    {
+                        detailMessage = $"{dto.Message} [{string.Join(", ", dto.PatchMismatches)}]";
+                    }
+                    else if (dto.ActionMismatches != null && dto.ActionMismatches.Count > 0)
+                    {
+                        detailMessage = $"{dto.Message} [{string.Join(", ", dto.ActionMismatches)}]";
+                    }
                     return new AetherlightException(
                         parsedStatus,
                         dto.Code,
-                        dto.Message,
+                        detailMessage,
                         dto.PatchMismatches,
                         dto.ActionMismatches);
                 }
