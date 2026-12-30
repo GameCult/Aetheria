@@ -119,13 +119,16 @@ public static class ZoneGenerator
 
         // Every orbit is a record; parents link to records, so each orbit holds its key before any child names it
         var orbitMap = new Dictionary<GeneratorPlanet, OrbitData>();
-        foreach (var planet in planets)
+        for (var i = 0; i < planets.Count; i++)
+        {
+            var planet = planets[i];
             cache.Upsert(orbitMap[planet] = new OrbitData
             {
 	            FixedPosition = planet.FixedPosition,
                 Distance = planet.Distance,
                 Phase = planet.Phase
-            });
+            }, new CultRecordKey($"orbit:{seed}:planet:{i}"));
+        }
         foreach (var planet in planets.Where(p => p.Parent != null))
         {
             orbitMap[planet].Parent = cache.RefOf(orbitMap[planet.Parent]);
@@ -244,7 +247,7 @@ public static class ZoneGenerator
             swarmHosts.Add(host);
             var hostOrbit = orbitMap[host];
             var rail = new OrbitData { Parent = hostOrbit.Parent, Distance = hostOrbit.Distance, Phase = hostOrbit.Phase };
-            pack.Orbits.Add(cache.Upsert(rail));
+            pack.Orbits.Add(cache.Upsert(rail, new CultRecordKey($"orbit:{seed}:swarm:{swarmHosts.Count}")));
             var swarm = new AsteroidBeltData
             {
                 Orbit = cache.RefOf(rail), RidesRail = true,
@@ -273,7 +276,7 @@ public static class ZoneGenerator
             shaped.Add(host.Parent);
             var hostOrbit = orbitMap[host];
             var rail = new OrbitData { Parent = hostOrbit.Parent, Distance = hostOrbit.Distance, Phase = hostOrbit.Phase };
-            pack.Orbits.Add(cache.Upsert(rail));
+            pack.Orbits.Add(cache.Upsert(rail, new CultRecordKey($"orbit:{seed}:lane:{shaped.Count}")));
             var laned = new AsteroidBeltData
             {
                 Orbit = cache.RefOf(rail),
@@ -322,7 +325,7 @@ public static class ZoneGenerator
 		if (sun == null)
 		{
 			var sunOrbit = new OrbitData { FixedPosition = float2.zero, Distance = 0f, Phase = 0f };
-			pack.Orbits.Add(cache.Upsert(sunOrbit));
+			pack.Orbits.Add(cache.Upsert(sunOrbit, new CultRecordKey($"orbit:{seed}:fallback-sun:1")));
 			var hueDraw = random.NextFloat();
 			float primary = ColorMath.HueOutsideBand(hueDraw, zoneSettings.SunHueExcludedStart, zoneSettings.SunHueExcludedEnd);
 			float secondary = ColorMath.SecondaryHueOutsideBand(hueDraw, random.NextFloat() > .5f, zoneSettings.SunSecondaryColorDistance,
@@ -355,7 +358,7 @@ public static class ZoneGenerator
 		var distance = clamp(bestLight * 0.12f, sunRadius * 2.5f, max(sunRadius * 3f, bestLight * 0.25f));
 		var halfWidth = clamp(distance * 0.08f, 20f, distance * 0.2f);
 		var rail = new OrbitData { Parent = sun.Orbit, Distance = distance, Phase = random.NextFloat() };
-		pack.Orbits.Add(cache.Upsert(rail));
+		pack.Orbits.Add(cache.Upsert(rail, new CultRecordKey($"orbit:{seed}:fallback-belt:1")));
 
 		var beltMass = max(zoneSettings.PlanetMass * 0.5f, 1f);
 		var rockCount = max(24, (int) zoneSettings.AsteroidCount.Evaluate(beltMass * distance));
@@ -529,7 +532,7 @@ public static class ZoneGenerator
 	        for (var k = 0; k < shortfall; k++)
 	        {
 		        var direct = new OrbitData { Parent = cache.RefOf(orbitMap[rootNode]), Distance = distance, Phase = phase + (float) k / shortfall };
-		        pack.Orbits.Add(cache.Upsert(direct));
+		        pack.Orbits.Add(cache.Upsert(direct, new CultRecordKey($"orbit:{seed}:direct:{k}")));
 		        withDirect.Add((orbit: direct, extent: float.NegativeInfinity, direct: true));
 	        }
 	        sources = withDirect.ToArray();
@@ -547,6 +550,7 @@ public static class ZoneGenerator
         }
 
         // L4 or L5: 60 degrees (one sixth of a turn) ahead of or behind the planet on its orbit. Phase is in turns.
+        var lagrangeCount = 0;
         OrbitData CreateLagrangeOrbit(OrbitData baseOrbit)
         {
 	        if (sources.First(x => x.orbit == baseOrbit).direct) return baseOrbit;
@@ -556,7 +560,7 @@ public static class ZoneGenerator
 		        Distance = baseOrbit.Distance,
 		        Phase = baseOrbit.Phase + sign(random.NextFloat() - .5f) / 6f,
 	        };
-	        pack.Orbits.Add(cache.Upsert(lagrangeOrbit));
+	        pack.Orbits.Add(cache.Upsert(lagrangeOrbit, new CultRecordKey($"orbit:{seed}:lagrange:{lagrangeCount++}")));
 	        return lagrangeOrbit;
         }
 
@@ -565,6 +569,7 @@ public static class ZoneGenerator
         // body's. Every body's reach counts, so turrets of differing reach clear each other. Phase is in turns, so the
         // arc length divides by the orbit's circumference. Returns where the turret sits (signed arc from the station)
         // and its reach, or null when there is no turret hull to generate, before any orbit is created.
+        var turretCount = 0;
         (float arc, float reach, bool placed)? PlaceTurret(OrbitData orbit, LoadoutGenerator loadoutGenerator, float side, float innerArc, float innerReach,
 	        OrbitData baseOrbit)
         {
@@ -587,7 +592,7 @@ public static class ZoneGenerator
 		        Phase = phase
 
 	        };
-	        pack.Orbits.Add(cache.Upsert(turretOrbit));
+	        pack.Orbits.Add(cache.Upsert(turretOrbit, new CultRecordKey($"orbit:{seed}:turret:{turretCount++}")));
 	        turret.Orbit = cache.RefOf(turretOrbit);
 	        pack.Entities.Add(turret);
 	        return (arc, turretReach, true);

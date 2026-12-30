@@ -136,4 +136,10 @@ public static class CultRecordRefs
         Validate(document);
         return new CultRecordRef<T>(cache.UpsertAsync(document).Result.Key);
     }
+
+    public static CultRecordRef<T> Upsert<T>(this CultCache cache, T document, CultRecordKey key) where T : class
+    {
+        Validate(document);
+        return new CultRecordRef<T>(cache.UpsertAsync(document, new CultRecordHandle<T>(key)).Result.Key);
+    }
 }
