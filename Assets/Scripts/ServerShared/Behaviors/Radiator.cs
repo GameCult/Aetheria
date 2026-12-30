@@ -71,8 +71,10 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
     {
         var pumpedHeat = EvaluateNominalPower(_data.PumpedHeat);
         var wasteHeat = EvaluateNominalPower(_data.WasteHeat);
-        var tempRatio = max(RadiatorTemperature / Temperature, 1);
-        if (tempRatio > pumpedHeat / wasteHeat) return 0f;
+        if (pumpedHeat <= 0f) return 0f;
+        var itemTemperature = Temperature;
+        var tempRatio = itemTemperature > 0f ? max(RadiatorTemperature / itemTemperature, 1) : 1f;
+        if (wasteHeat > 0f && tempRatio > pumpedHeat / wasteHeat) return 0f;
         return EvaluateNominalPower(_data.EnergyUsage) * tempRatio * dt;
     }
 
@@ -87,10 +89,10 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         EnergyUsage = Evaluate(_data.EnergyUsage);
 
         var itemTemperature = Temperature;
-        var tempRatio = max(RadiatorTemperature / itemTemperature, 1);
+        var tempRatio = itemTemperature > 0f ? max(RadiatorTemperature / itemTemperature, 1) : 1f;
 
         // Temperature ratio would cause more waste heat than pump capacity, stop executing
-        if (tempRatio > PumpedHeat / WasteHeat) return true;
+        if (PumpedHeat <= 0f || (WasteHeat > 0f && tempRatio > PumpedHeat / WasteHeat)) return true;
 
         // Cut 7 (docs/stats-and-power-target.md): no separate power gate at all. PumpedHeat above is already a
         // plain Evaluate() read, so a PumpedHeat stat carrying a PowerSupply term already pumps less under a
@@ -108,7 +110,11 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         var wasteHeat = WasteHeat * tempRatio;
         
         AddHeat((wasteHeat - pumpedHeat) * dt);
-        RadiatorTemperature += pumpedHeat / Evaluate(_data.ThermalMass) * dt;
+        var thermalMass = Evaluate(_data.ThermalMass);
+        if (thermalMass > 0f)
+        {
+            RadiatorTemperature += pumpedHeat / thermalMass * dt;
+        }
 
         return true;
     }
@@ -116,8 +122,8 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
     public void Update(float delta)
     {
         Emissivity = Evaluate(_data.Emissivity);
-        var rad = pow(RadiatorTemperature, ItemManager.GameplaySettings.HeatRadiationExponent) * ItemManager.GameplaySettings.HeatRadiationMultiplier * Emissivity;
-        RadiatorTemperature -= rad * delta;
+        var rad = pow(max(RadiatorTemperature, 0f), ItemManager.GameplaySettings.HeatRadiationExponent) * ItemManager.GameplaySettings.HeatRadiationMultiplier * Emissivity;
+        RadiatorTemperature = max(RadiatorTemperature - rad * delta, 0f);
         Entity.SetSignature(this, Spectrum.Band(SpectralBand.ThermalHigh, rad), Item);
     }
 

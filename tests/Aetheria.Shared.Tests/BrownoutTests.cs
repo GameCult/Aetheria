@@ -293,6 +293,24 @@ public sealed class BrownoutTests : IDisposable
         Assert.Equal(0f, zero, 4);
     }
 
+    [Fact]
+    public void RadiatorRadiationOvershootClampsAtZeroWithoutNan()
+    {
+        using var cache = OpenCatalog(new RadiatorData
+        {
+            Emissivity = Constant(1e6f), PumpedHeat = Constant(0f), TemperatureFloor = 0,
+            WasteHeat = Constant(0f), EnergyUsage = Constant(0f), ThermalMass = Constant(0f)
+        });
+        var ship = BuildShip(cache, reactorCharge: 100);
+        var radiator = ship.GetBehavior<Radiator>();
+        ship.Update(10f);
+        ship.Update(1f);
+
+        Assert.True(float.IsFinite(radiator.RadiatorTemperature), $"RadiatorTemperature={radiator.RadiatorTemperature}");
+        Assert.True(radiator.RadiatorTemperature >= 0f, $"RadiatorTemperature={radiator.RadiatorTemperature}");
+        Assert.True(float.IsFinite(radiator.PowerRequest(1f)));
+    }
+
     // --- ConstantWeapon: the exact bug the ruling names -- a partial grant used to safe the weapon off
     // --- entirely (_firing = false), not merely fire it for less. base.Execute(dt) re-reads Damage through
     // --- Evaluate() every tick regardless of _firing, so a curved Damage stat already degrades; this proves the
