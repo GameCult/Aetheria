@@ -1211,6 +1211,25 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 w.WriteString("kind", rec.Payload.Kind.ToString());
                 w.WriteString("cell", rec.Cell.Value);
                 w.WriteString("issuer", rec.IssuerActor.ToString());
+                switch (rec.Payload)
+                {
+                    case MarketReportRecord market:
+                        w.WriteString("commodity", market.Commodity.Import.Record);
+                        w.WriteNumber("reported_stock", market.ReportedStock);
+                        w.WriteNumber("buy_price", market.BuyPrice);
+                        w.WriteNumber("sell_price", market.SellPrice);
+                        w.WriteNumber("settled_volume", market.SettledVolume);
+                        break;
+                    case ShortageRecord shortage:
+                        w.WriteString("commodity", shortage.Commodity.Import.Record);
+                        if (shortage.SlotOrdinal.HasValue)
+                            w.WriteNumber("slot_ordinal", shortage.SlotOrdinal.Value);
+                        else
+                            w.WriteNull("slot_ordinal");
+                        w.WriteNumber("missing_units", shortage.MissingUnits);
+                        w.WriteString("reason_code", shortage.ReasonCode);
+                        break;
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray();

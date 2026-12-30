@@ -888,4 +888,58 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.True(cliTask.Wait(TimeSpan.FromSeconds(15)));
         Assert.Equal(0, cliTask.Result);
     }
+
+    [Fact]
+    public void StrategicState_LastTickFacts_IncludeTypedMarketReportAndShortageFields()
+    {
+        using var dir = new TempSessionDir();
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 1, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+        var session = CreateSession(host, dir.Path);
+        AdvanceUntilIdle(session, host);
+
+        // Advance to t=60s so the first economy tick populates last_tick_facts.
+        WriteCommand(dir, "strat0", 1, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":60.0}");
+        StepOnceToPickUpCommands(session, host);
+
+        using JsonDocument s1 = ReadState(dir, "strat0", 1);
+        string stateJson = ExtractPrefixedEventPayload(s1, ProfitsRisingStrategicSeat.StateEventPrefix);
+        Assert.NotNull(stateJson);
+
+        using JsonDocument doc = JsonDocument.Parse(stateJson);
+        Assert.True(doc.RootElement.GetProperty("economy_tick").GetInt64() >= 1, "Expected at least one economy tick by t=60s.");
+        JsonElement facts = doc.RootElement.GetProperty("last_tick_facts");
+        Assert.True(facts.GetArrayLength() > 0, "Expected non-empty last_tick_facts after economy tick 1.");
+
+        int marketCount = 0;
+        int shortageCount = 0;
+        foreach (JsonElement fact in facts.EnumerateArray())
+        {
+            string kind = fact.GetProperty("kind").GetString();
+            if (kind == nameof(RecordPayloadKind.MarketReport))
+            {
+                marketCount++;
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("commodity").GetString()));
+                Assert.True(fact.TryGetProperty("reported_stock", out _));
+                Assert.True(fact.TryGetProperty("buy_price", out _));
+                Assert.True(fact.TryGetProperty("sell_price", out _));
+                Assert.True(fact.TryGetProperty("settled_volume", out _));
+            }
+            else if (kind == nameof(RecordPayloadKind.Shortage))
+            {
+                shortageCount++;
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("commodity").GetString()));
+                Assert.True(fact.TryGetProperty("slot_ordinal", out _));
+                Assert.True(fact.GetProperty("missing_units").GetInt64() > 0);
+                Assert.False(string.IsNullOrEmpty(fact.GetProperty("reason_code").GetString()));
+            }
+        }
+
+        Assert.True(marketCount > 0, "Expected at least one MarketReport fact with typed fields.");
+        Assert.True(shortageCount > 0, "Expected at least one Shortage fact with typed fields.");
+    }
 }
