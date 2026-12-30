@@ -249,12 +249,12 @@ Shader "Aetheria/Field"
 			{
 				float3 disp = 0;
 
-				float vertical = acos(dot(normal,float3(0,1,0)))/UNITY_PI;
+				float vertical = acos(clamp(dot(normal,float3(0,1,0)), -1.0, 1.0))/UNITY_PI;
 				float angle = atan2(normal.z,normal.x) / UNITY_PI;
 				
 				if(_Push > EPSILON)
 				{
-					float waveRange = acos(dot(_PushDirection,normal)) / UNITY_PI;
+					float waveRange = acos(clamp(dot(_PushDirection,normal), -1.0, 1.0)) / UNITY_PI;
 					float pushwave = pow((sin(pow(waveRange, _PushFrequencyExponent)*_WaveFrequency-_WaveOffset)+1)/2, _WaveExponent);
 					if(_WaveMagnitude<0) pushwave = 1-pushwave;
 					//if(_CellExponent > 0) pushwave *= pow(cells(float2(waveRange * _CellTiling, vertical * _CellTiling)), _CellExponent);
@@ -304,7 +304,7 @@ Shader "Aetheria/Field"
 				{
 					normal.y *= _MeleeFlattening;
 					normal = normalize(normal);
-					disp += _MeleeDirection * (pow(saturate(1 - acos(dot(normal,_MeleeDirection))/(UNITY_PI/2)),_MeleeShape) * _MeleeDisplacement);
+					disp += _MeleeDirection * (pow(saturate(1 - acos(clamp(dot(normal,_MeleeDirection), -1.0, 1.0))/(UNITY_PI/2)),_MeleeShape) * _MeleeDisplacement);
 				}
 
 				if(_TendrilInfluence > EPSILON)
