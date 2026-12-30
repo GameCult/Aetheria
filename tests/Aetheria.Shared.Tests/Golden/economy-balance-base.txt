@@ -1,4 +1,4 @@
-median implied wage 0.00722 per worker-second, spread 2, 167 links, 0 unpriced
+median implied wage 0.00722 per worker-second, spread 2, 171 links, 0 unpriced
 0 faults
 
 Links by wage over the median (output | station kind | labour | price | derived cost | wage | ratio)
@@ -30,6 +30,7 @@ Links by wage over the median (output | station kind | labour | price | derived 
   commodity:tungsten (Tungsten) | Processing Station | 16800 | 301 | 277.33 | 0.0072 | 1x
   8ac84e31-f0cf-43b2-8611-3316adfa4010 (Cluster Cannon) | Fabrication Station | 108000 | 9942 | 9239.39 | 0.0072 | 1x
   13116166-f0c8-43cf-a35f-8fd448bc630c (Autocannon) | Fabrication Station | 72000 | 4856 | 4288.56 | 0.00721 | 1x
+  2c0fa0b192c7557881139cac2f4d052b (Bastion Shield Projector) | Fabrication Station | 198000 | 7021 | 6286.51 | 0.00722 | 1x
   01702b62ba07d3e22ede3c3b59950794 (Light Shield Projector) | Fabrication Station | 81000 | 4574 | 3858.98 | 0.00722 | 1x
   0271bb97-4ce8-4d64-97c3-8bfd3f76b2c6 (Light Machine Gun) | Fabrication Station | 54000 | 2756 | 2497.08 | 0.00722 | 1x
   03a842b2-295e-4cf7-9faa-ecc4bc54eb76 (Heavy Beam Laser) | Fabrication Station | 144000 | 2726 | 2571.54 | 0.00722 | 1x
@@ -45,6 +46,7 @@ Links by wage over the median (output | station kind | labour | price | derived 
   20e9f41a-6bd2-4f6c-9740-7b707614509c (Cryogenic Heat Pump) | Fabrication Station | 86400 | 2422 | 2315.95 | 0.00722 | 1x
   2933c4ce-bf41-459c-b0d6-9583466b393d (Long Laser) | Fabrication Station | 72000 | 2206 | 2051.54 | 0.00722 | 1x
   2935b4d4-2ad5-4b90-8416-a85bbb38171b (Adaptive Radiator) | Fabrication Station | 64800 | 2266 | 2159.95 | 0.00722 | 1x
+  29bfbac77c42ad38c23adba889fce4c6 (Long-Range Search Array) | Fabrication Station | 153000 | 5501 | 5018.14 | 0.00722 | 1x
   2b44ac34c3c8e60db2973ca35f3267e9 (Precision Sensor Pod) | Fabrication Station | 72000 | 3775 | 3321.21 | 0.00722 | 1x
   2c911da4-fad0-4a38-be5b-5e327c0c9e43 (Industrial Thermostatic Heater) | Fabrication Station | 50400 | 827 | 837.2 | 0.00722 | 1x
   2e4c7753e0a24c13849818ac1dcfdba0 (Passive Array) | Fabrication Station | 50400 | 1766 | 1370.78 | 0.00722 | 1x
@@ -113,6 +115,7 @@ Links by wage over the median (output | station kind | labour | price | derived 
   commodity:tracking-feed (Tracking Feed) | Fabrication Station | 36000 | 3498 | 2533.92 | 0.00722 | 1x
   d02bcf71f2c8420b878f036cd1a33bea (Point Defense Gun) | Fabrication Station | 54000 | 4890 | 3928.53 | 0.00722 | 1x
   d706ff66-c98c-4e60-a8e5-5dceb8dc3742 (Rugged Drive) | Fabrication Station | 64800 | 1800 | 1785.15 | 0.00722 | 1x
+  ea17646807a9b565f1a1ba7140c14767 (Skirmish Shield Projector) | Fabrication Station | 75600 | 4535 | 3819.98 | 0.00722 | 1x
   ebfb35b5-3905-4510-a8cf-c09528f27172 (High-Thrust Drive) | Fabrication Station | 100800 | 2060 | 2045.15 | 0.00722 | 1x
   ef0f782e-9fa8-4059-bb8c-f16e1d3de100 (Medium Drive) | Fabrication Station | 57600 | 1748 | 1733.15 | 0.00722 | 1x
   fa568d572eec4969aad07599444a3892 (Point Defense Laser) | Fabrication Station | 54000 | 2076 | 1921.54 | 0.00722 | 1x
@@ -126,6 +129,7 @@ Links by wage over the median (output | station kind | labour | price | derived 
   394612a6-9198-4797-a69b-c70cd0ee3273 (High-Yield Reactor) | Fabrication Station | 144000 | 4637 | 3897.11 | 0.00723 | 1x
   3aa1ac05-6d55-4569-8a4b-e1c3c6e07c61 (Charged Scattergun) | Fabrication Station | 144000 | 29221 | 25342.06 | 0.00723 | 1x
   3baa2c43-b389-4438-94cb-fbb04489cd77 (Heavy Reactor) | Fabrication Station | 126000 | 4507 | 3767.11 | 0.00723 | 1x
+  e6f1d0b2078b925ad70080015257e167 (Silent Listening Sensor) | Fabrication Station | 86400 | 5994 | 5114.49 | 0.00723 | 1x
   f8a0a827eafff6c0d73328aa79a2cf66 (Heavy Railgun) | Fabrication Station | 162000 | 33620 | 28334.94 | 0.00723 | 1x
   commodity:lined-barrel (Lined Barrel) | Fabrication Station | 51000 | 1609 | 1563.61 | 0.00724 | 1x
   4bc1fe6f-347a-425e-be1b-997920175bee (Compact Reactor) | Fabrication Station | 72000 | 4117 | 3377.11 | 0.00724 | 1x
