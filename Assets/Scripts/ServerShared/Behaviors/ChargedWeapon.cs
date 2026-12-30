@@ -145,12 +145,26 @@ public class ChargedWeapon : InstantWeapon
     {
         if (_charging)
         {
-            _charge += dt / ChargeTime;
-            if (!_charged)
+            if (ChargeTime > 0f)
             {
-                AddHeat(ChargeHeat * (dt / ChargeTime));
-                if(_charge > 1)
+                var step = dt / ChargeTime;
+                _charge += step;
+                if (!_charged)
                 {
+                    AddHeat(ChargeHeat * step);
+                    if (_charge > 1)
+                    {
+                        _charged = true;
+                        OnCharged?.Invoke();
+                    }
+                }
+            }
+            else
+            {
+                _charge = 1f;
+                if (!_charged)
+                {
+                    AddHeat(ChargeHeat);
                     _charged = true;
                     OnCharged?.Invoke();
                 }

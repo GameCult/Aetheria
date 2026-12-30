@@ -357,6 +357,26 @@ public sealed class WeaponAndPilotControlTests : CombatFixture
     }
 
     [Fact]
+    public void ChargedWeaponWithZeroChargeTimeCompletesChargeWithoutNonFiniteHeat()
+    {
+        var r = BuildRig(charged: true, fuse: WeaponFuse.Proximity, blast: 30f, range: 40f, chargeTime: 0f);
+        r.Shooter.SetTarget(TargetRef.None);
+        Aim(r, float2(0, 1));
+        var weapon = (ChargedWeapon) r.Gun.Weapon;
+        var chargedCount = 0;
+        weapon.OnCharged += () => chargedCount++;
+
+        weapon.Activate();
+        r.Zone.Update(0.1f);
+        r.Zone.Update(0.1f);
+
+        Assert.Equal(1, chargedCount);
+        Assert.True(float.IsFinite(weapon.Progress));
+        Assert.Equal(1f, weapon.Progress);
+        Assert.True(float.IsFinite(r.Gun.Item.Temperature));
+    }
+
+    [Fact]
     public void ATriggeredBurstIsNotReadyBeforeItsFirstRound()
     {
         var r = BuildRig(range: 100f);
