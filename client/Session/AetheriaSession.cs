@@ -1,0 +1,230 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using GameCult.Caching;
+using Godot;
+
+namespace Aetheria.Client.Session;
+
+// Owns a single booted Aetheria simulation session (CultCache, composed mods catalog,
+// AetheriaSettingsData loaded exclusively from GameData/Aetheria.cc, Galaxy, Zone, PlayerShip, SimClock).
+// Zero Unity / Assets / YamlDotNet coupling.
+public sealed class AetheriaSession : IDisposable
+{
+    public const uint DefaultSeed = 42u;
+
+    public string DataRoot { get; }
+    public string ModsRoot { get; }
+    public string CatalogPath { get; }
+    public string TempRoot { get; }
+    public ShipModCatalog.Exclusion[] ExcludedMods { get; }
+    public CultCache Cache { get; }
+    public AetheriaSettingsData Settings { get; }
+    public ItemManager Items { get; }
+    public Galaxy Galaxy { get; }
+    public Zone Zone { get; }
+    public Ship PlayerShip { get; }
+    public int Credits { get; set; }
+    public SimClock Clock { get; }
+    public uint Seed { get; }
+
+    private bool _disposed;
+
+    private AetheriaSession(
+        string dataRoot,
+        string modsRoot,
+        string catalogPath,
+        string tempRoot,
+        ShipModCatalog.Exclusion[] excludedMods,
+        CultCache cache,
+        AetheriaSettingsData settings,
+        ItemManager items,
+        Galaxy galaxy,
+        Zone zone,
+        Ship playerShip,
+        int credits,
+        uint seed)
+    {
+        DataRoot = dataRoot;
+        ModsRoot = modsRoot;
+        CatalogPath = catalogPath;
+        TempRoot = tempRoot;
+        ExcludedMods = excludedMods;
+        Cache = cache;
+        Settings = settings;
+        Items = items;
+        Galaxy = galaxy;
+        Zone = zone;
+        PlayerShip = playerShip;
+        Credits = credits;
+        Clock = SimClock.ForGame();
+        Seed = seed;
+    }
+
+    public static AetheriaSession BootDemoTerminus(string dataRootOverride = null, uint? seedOverride = null)
+    {
+        var dataRoot = ResolveDataRoot(dataRootOverride);
+        var seed = seedOverride ?? ParseSeedArg() ?? DefaultSeed;
+        if (seed == 0u) seed = DefaultSeed;
+
+        var shippedCatalog = Path.Combine(dataRoot, "GameData", "Aetheria.cc");
+        var modsRoot = Path.Combine(dataRoot, "GameData", "Mods");
+        if (!File.Exists(shippedCatalog))
+            throw new FileNotFoundException($"Shipped catalog not found at '{shippedCatalog}'.", shippedCatalog);
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "aetheria-godot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+
+        CultCache cache = null;
+        try
+        {
+            var derivedCatalog = Path.Combine(tempRoot, "derived.cc");
+            var runPath = Path.Combine(tempRoot, "run.cc");
+
+            var (composedCatalog, excluded) = ShipModCatalog.ResolveCatalog(
+                shippedCatalog, derivedCatalog, modsRoot);
+
+            cache = AetheriaStores.Open(
+                composedCatalog,
+                runPath: runPath,
+                playerPath: null,
+                catalogWritable: false);
+
+            var settings = AetheriaSettingsData.Load(cache);
+            var lots = new ProvenanceLedger();
+            var items = new ItemManager(seed, cache, lots, settings.GameplaySettings, msg => GD.Print($"[Items] {msg}"), modsRoot);
+
+            var scenario = Scenarios.Terminus;
+            var stage = new GalaxyStage(
+                settings.SectorGenerationSettings,
+                settings.SectorBackgroundSettings,
+                settings.CastBackgroundSettings,
+                cache,
+                msg => GD.Print($"[Galaxy] {msg}"),
+                progress: null,
+                clock: () => seed);
+
+            var galaxy = RunStart.Generate(scenario, stage);
+            var failures = new List<string>();
+            Zone entranceZone = null;
+            var staged = RunStart.Begin(
+                items,
+                settings.ZoneSettings,
+                settings.PlanetSettings,
+                galaxy,
+                scenario,
+                settings.StartingHullName,
+                failures,
+                enter: () => entranceZone = galaxy.Entrance.Contents);
+
+            if (staged == null)
+            {
+                var detail = failures.Count > 0 ? string.Join("; ", failures) : "unknown failure";
+                throw new InvalidOperationException($"DemoTerminus failed to start: {detail}");
+            }
+
+            entranceZone ??= galaxy.Entrance.Contents;
+            if (entranceZone == null)
+                throw new InvalidOperationException("DemoTerminus produced no live entrance Zone.");
+
+            return new AetheriaSession(
+                dataRoot,
+                modsRoot,
+                composedCatalog,
+                tempRoot,
+                excluded ?? Array.Empty<ShipModCatalog.Exclusion>(),
+                cache,
+                settings,
+                items,
+                galaxy,
+                entranceZone,
+                staged.Player,
+                staged.Credits,
+                seed);
+        }
+        catch
+        {
+            cache?.Dispose();
+            TryDeleteDirectory(tempRoot);
+            throw;
+        }
+    }
+
+    public static string ResolveDataRoot(string explicitRoot = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitRoot))
+        {
+            var full = Path.GetFullPath(explicitRoot);
+            if (File.Exists(Path.Combine(full, "GameData", "Aetheria.cc")))
+                return full;
+            throw new DirectoryNotFoundException($"--data-root='{explicitRoot}' does not contain GameData/Aetheria.cc.");
+        }
+
+        var argRoot = ParseStringArg("--data-root=");
+        if (!string.IsNullOrWhiteSpace(argRoot))
+        {
+            var full = Path.GetFullPath(argRoot);
+            if (File.Exists(Path.Combine(full, "GameData", "Aetheria.cc")))
+                return full;
+            throw new DirectoryNotFoundException($"--data-root='{argRoot}' does not contain GameData/Aetheria.cc.");
+        }
+
+        var start = ProjectSettings.GlobalizePath("res://");
+        var dir = new DirectoryInfo(start);
+        for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "GameData", "Aetheria.cc")))
+                return dir.FullName;
+        }
+
+        throw new DirectoryNotFoundException(
+            $"Could not locate GameData/Aetheria.cc walking up from '{start}'. Pass --data-root=<path>.");
+    }
+
+    private static string ParseStringArg(string prefix)
+    {
+        foreach (var arg in EnumerateArgs())
+        {
+            if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return arg.Substring(prefix.Length).Trim('"');
+        }
+        return null;
+    }
+
+    private static uint? ParseSeedArg()
+    {
+        var raw = ParseStringArg("--seed=");
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return uint.TryParse(raw, out var value) && value != 0u ? value : null;
+    }
+
+    private static IEnumerable<string> EnumerateArgs() =>
+        OS.GetCmdlineUserArgs().Concat(OS.GetCmdlineArgs());
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { Cache?.Dispose(); } catch { /* ignore on shutdown */ }
+        TryDeleteDirectory(TempRoot);
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
+            // Best-effort temp cleanup; never block exit.
+        }
+    }
+}
