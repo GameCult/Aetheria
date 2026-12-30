@@ -152,6 +152,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
     private readonly List<CellKey> _allCells = new List<CellKey>();
     private readonly List<CellKey> _contestedCells = new List<CellKey>();
+    private readonly bool[] _genesisContestedDominanceSides;
 
     private readonly List<CommodityEntry> _commodities = new List<CommodityEntry>();
     private readonly Dictionary<CultRecordKey, CommodityEntry> _commodityByRecord = new Dictionary<CultRecordKey, CommodityEntry>();
@@ -598,6 +599,19 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 }
             }
 
+            _genesisContestedDominanceSides = new bool[_sideCount];
+            if (_contestedCells.Count > 0 && _sideCount >= 2)
+            {
+                long genesisRequiredZones = (_contestedCells.Count * (long)_dominationZoneBps + 9999L) / 10000L;
+                for (int s = 0; s < _sideCount; s++)
+                {
+                    if (CountRivalCapitals(s) > 0 && CountControlledContestedZones(s) >= genesisRequiredZones)
+                    {
+                        _genesisContestedDominanceSides[s] = true;
+                    }
+                }
+            }
+
             _ledger = new NjordrLedger(_placeCells, _allCells);
             InitializeGenesisLedger();
 
@@ -1015,11 +1029,25 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         long requiredZones = (contested * (long)_dominationZoneBps + 9999L) / 10000L;
+        long totalTransfers = 0L;
+        for (int s = 0; s < _sideCount; s++)
+        {
+            totalTransfers += _transfersAppliedBySide[s];
+        }
 
-        // Reason 1: >= 75% contested zones controlled with strict plurality
+        // Reason 1: >= 75% contested zones controlled with strict plurality.
+        // BUG-14 guard: if a side already started at/above threshold at genesis (tick 0),
+        // or on tick 1 with zero ownership changes, Reason 1 must not fire until a real
+        // ownership transfer or rival capital capture occurs.
         for (int s = 0; s < _sideCount; s++)
         {
             if (CountRivalCapitals(s) <= 0) continue;
+            bool genesisDominant = _genesisContestedDominanceSides != null
+                && s < _genesisContestedDominanceSides.Length
+                && _genesisContestedDominanceSides[s];
+            if (totalTransfers <= 0L && (genesisDominant || _tickCount <= 1))
+                continue;
+
             int controlled = CountControlledContestedZones(s);
             if (controlled >= requiredZones)
             {

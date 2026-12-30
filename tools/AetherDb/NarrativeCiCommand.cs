@@ -1323,7 +1323,14 @@ public static class NarrativeCiCommand
         _resolvedNativePath = resolvedPath;
         if (Interlocked.Exchange(ref _resolverRegistered, 1) == 0)
         {
-            NativeLibrary.SetDllImportResolver(typeof(Al.AetherlightSystemBridge).Assembly, ResolveAetherlightCli);
+            try
+            {
+                NativeLibrary.SetDllImportResolver(typeof(Al.AetherlightSystemBridge).Assembly, ResolveAetherlightCli);
+            }
+            catch (InvalidOperationException)
+            {
+                // Another host/test harness already registered a resolver on this assembly.
+            }
         }
 
         error = null;
