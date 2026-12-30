@@ -598,6 +598,26 @@ public sealed class SimRateCadenceTests : ContactRevealFixture
             Assert.True(abs(rounds.Count - 90f) <= 3.01f, $"dt {dt}: {rounds.Count} rounds in 33 s, expected 90 +-3");
         }
     }
+
+    [Fact]
+    public void ZeroReloadTimeMagazineKeepsFiniteProgress()
+    {
+        var name = "MagazineZeroReload";
+        var gun = Armed(new InstantWeaponData { Count = Const(1), BurstTime = Const(0), Cooldown = Const(.1f), ReloadTime = 0f }, 2);
+        _openCache.Upsert(new WeaponItemData
+        {
+            Name = name, Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 1,
+            MinimumTemperature = -1000, MaximumTemperature = 1000, OptimalTemperature = 0, PlateauWidth = 2000,
+            Fuse = WeaponFuse.Proximity, BlastRadius = 30f,
+            Behaviors = { gun }
+        });
+        var ship = Add(float3(0, 0, 0), new[] { name }, new[] { "Targeting", "Reactor" });
+        var weapon = Guns(ship)[0];
+        var behavior = weapon.Behaviors.OfType<InstantWeapon>().Single();
+        var rounds = HoldTrigger(ship, weapon, 0.05f, 1f);
+        Assert.True(rounds.Count > 0, "expected magazine weapon with zero ReloadTime to keep firing");
+        Assert.True(float.IsFinite(behavior.Progress), $"Progress={behavior.Progress}");
+    }
 }
 
 public sealed class SimRateEquivalenceTests : EvasionFixture
