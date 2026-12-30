@@ -814,15 +814,27 @@ public sealed class ProfitsRisingMultiSeatHamrTests
                 r.OrderKind == OrderKind.Haul && r.Refusal == StationCommandRefusal.UnsupportedTarget);
         }
 
-        // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 stations/obligations/pins and NO warm_zone_indices.
+        // 4. Fog-of-war check: Team 1's profits_rising_state JSON must contain ZERO Team 0 owned records
+        //    (stations/ships/pins/haul_orders/open_obligations/non-MarketReport facts) and NO warm_zone_indices.
+        //    MarketReport rows in a shared cell are intentionally visible via HasTeamPresenceInCell and carry place.
         var s1Events = new List<string>();
         strat1.DrainEvents(s1Events);
         string s1Json = s1Events.Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
             .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
         using var s1Doc = JsonDocument.Parse(s1Json);
         Assert.False(s1Doc.RootElement.TryGetProperty("warm_zone_indices", out _));
-        Assert.DoesNotContain(s0Id, s1Json, StringComparison.Ordinal);
         Assert.DoesNotContain("explicit-ob", s1Json, StringComparison.Ordinal);
+        foreach (string privateArray in new[] { "tactical_pins", "stations", "ships", "haul_orders", "open_obligations" })
+        {
+            Assert.DoesNotContain(s0Id, s1Doc.RootElement.GetProperty(privateArray).GetRawText(), StringComparison.Ordinal);
+        }
+        foreach (JsonElement fact in s1Doc.RootElement.GetProperty("last_tick_facts").EnumerateArray())
+        {
+            if (fact.GetProperty("kind").GetString() != nameof(RecordPayloadKind.MarketReport))
+            {
+                Assert.DoesNotContain(s0Id, fact.GetRawText(), StringComparison.Ordinal);
+            }
+        }
     }
 
     [Fact]
@@ -917,8 +929,11 @@ public sealed class ProfitsRisingMultiSeatHamrTests
 
         int marketCount = 0;
         int shortageCount = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonElement fact in facts.EnumerateArray())
         {
+            Assert.False(string.IsNullOrEmpty(fact.GetProperty("place").GetString()));
+            Assert.True(seen.Add(fact.GetRawText()), $"Expected distinct last_tick_facts entry, got duplicate: {fact.GetRawText()}");
             string kind = fact.GetProperty("kind").GetString();
             if (kind == nameof(RecordPayloadKind.MarketReport))
             {
