@@ -184,13 +184,13 @@ public sealed class RestoredHullsTests
         var ships = LoadoutGenerator.SoldHulls(cache).Where(h => h.HullType == HullType.Ship).OrderBy(h => h.Name, StringComparer.Ordinal).ToArray();
         Assert.Equal(new[]
         {
-            "Aegis Escort",
             "Barnacle Leech",
             "Bullhead Ordnance Tender",
             "Conch Relay",
             "Djinni",
             "Halcyon Cutwater",
             "Longinus",
+            "Magen Escort",
             "Naga-Vayu",
             "Nautilus Dredger",
             "Scarab Heavy Corvette",

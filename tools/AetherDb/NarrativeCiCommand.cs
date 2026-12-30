@@ -1323,7 +1323,14 @@ public static class NarrativeCiCommand
         _resolvedNativePath = resolvedPath;
         if (Interlocked.Exchange(ref _resolverRegistered, 1) == 0)
         {
-            NativeLibrary.SetDllImportResolver(typeof(Al.AetherlightSystemBridge).Assembly, ResolveAetherlightCli);
+            try
+            {
+                NativeLibrary.SetDllImportResolver(typeof(Al.AetherlightSystemBridge).Assembly, ResolveAetherlightCli);
+            }
+            catch (InvalidOperationException)
+            {
+                // Another host/test harness already registered a resolver on this assembly.
+            }
         }
 
         error = null;
@@ -1546,7 +1553,7 @@ public static class NarrativeCiCommand
         return MapDoctrineAxisToVoice(FactionStrategicProfile.FromFaction(faction).DominantAxis);
     }
 
-    private static Dictionary<Al.ImportKey, Alw.FactionVoiceTag> BuildFactionVoicesByImportKey(AetheriaNjordrWorld world)
+    internal static Dictionary<Al.ImportKey, Alw.FactionVoiceTag> BuildFactionVoicesByImportKey(AetheriaNjordrWorld world)
     {
         var voices = new Dictionary<Al.ImportKey, Alw.FactionVoiceTag>();
         for (int i = 0; i < world.Galaxy.Factions.Length; i++)

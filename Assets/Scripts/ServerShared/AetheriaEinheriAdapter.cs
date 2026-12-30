@@ -114,8 +114,39 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly Func<Entity, bool> _isPriorityObjective;
     private readonly IDisposable _grabSub;
 
+    internal readonly struct ScanCompletionReadout
+    {
+        public readonly ulong TargetHandleId;
+        public readonly string ClaimedFaction;
+        public readonly IReadOnlyList<string> MakerTells;
+        public readonly IReadOnlyList<string> LotTags;
+        public readonly bool ForensicVerified;
+        public readonly bool Mismatch;
+        public readonly double SimTimeS;
+
+        public ScanCompletionReadout(
+            ulong targetHandleId,
+            string claimedFaction,
+            IReadOnlyList<string> makerTells,
+            IReadOnlyList<string> lotTags,
+            bool forensicVerified,
+            bool mismatch,
+            double simTimeS)
+        {
+            TargetHandleId = targetHandleId;
+            ClaimedFaction = claimedFaction;
+            MakerTells = makerTells ?? Array.Empty<string>();
+            LotTags = lotTags ?? Array.Empty<string>();
+            ForensicVerified = forensicVerified;
+            Mismatch = mismatch;
+            SimTimeS = simTimeS;
+        }
+    }
+
     private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
     private readonly Queue<ulong> _pendingScanCompleted = new Queue<ulong>();
+    private readonly Queue<ScanCompletionReadout> _pendingScanReadouts = new Queue<ScanCompletionReadout>();
+    private readonly HashSet<ulong> _mismatchedHandles = new HashSet<ulong>();
 
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
@@ -138,7 +169,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         int? matchSeedOverride = null,
         bool livingZone = false,
         AetheriaNarrativeBinding narrativeBinding = null,
-        Func<Entity, bool> isPriorityObjective = null)
+        Func<Entity, bool> isPriorityObjective = null,
+        uint? explicitTeamId = null)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
@@ -159,7 +191,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             _actorId = agent != null && agent.Id > 0 ? agent.Id : 1u;
         }
 
-        _teamId = teamId != 0 ? teamId : StableTeamId(ship.Faction);
+        _teamId = explicitTeamId ?? (teamId != 0 ? teamId : StableTeamId(ship.Faction));
         _grabSub = _ship.Capabilities.Grab.Subscribe(OnGrabEvent);
     }
 
@@ -197,6 +229,17 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public bool TryGetContactHandle(PilotView.ContactId contact, out ulong handle) =>
         _contactHandles.TryGetValue(contact, out handle);
 
+    public bool TryGetClaimedFactionKey(ulong handleId, out string factionKey)
+    {
+        factionKey = null;
+        if (!TryResolveContact(handleId, out var contact)) return false;
+        if (!_view.TryGetClaimedFaction(_ship, contact, out var faction) || faction == null) return false;
+        var key = _ship.ItemManager?.ItemData?.TryGetHandle(faction)?.Key;
+        if (key == null) return false;
+        factionKey = key.Value.Value;
+        return true;
+    }
+
     internal bool SetScanTarget(ulong handle)
     {
         if (!_livingZone) return false;
@@ -206,6 +249,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             entry.Kind != TargetKind.NeutralShip &&
             entry.Kind != TargetKind.Station)
             return false;
+
+        var scanner = _ship.GetBehaviors<Scanner>().FirstOrDefault(s => s.Item != null && s.Item.Active.Value);
+        if (scanner == null) return false;
 
         var contact = entry.Contact;
         _scanTarget = contact;
@@ -277,6 +323,25 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (destination == null || _pendingScanCompleted.Count == 0) return;
         while (_pendingScanCompleted.Count > 0)
             destination.Add(_pendingScanCompleted.Dequeue());
+    }
+
+    internal void ConsumeScanReadouts(List<ScanCompletionReadout> destination)
+    {
+        if (destination == null || _pendingScanReadouts.Count == 0) return;
+        while (_pendingScanReadouts.Count > 0)
+            destination.Add(_pendingScanReadouts.Dequeue());
+    }
+
+    internal ulong MarkMismatchForSubject(Entity subject)
+    {
+        if (subject == null) return 0UL;
+        if (TryGetContactHandle(new PilotView.ContactId(subject), out ulong handle) ||
+            TryGetHandle(subject, out handle))
+        {
+            _mismatchedHandles.Add(handle);
+            return handle;
+        }
+        return 0UL;
     }
 
     public EinheriObservation Observe()
@@ -646,6 +711,18 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.PreconditionNotMet);
         }
 
+        if (intent.Kind == TacticalIntentKind.OrbitOrFlank &&
+            intent.TargetHandle != 0 &&
+            _targets.TryGetValue(intent.TargetHandle, out var orbitEntry) &&
+            (orbitEntry.Kind == TargetKind.NeutralShip ||
+             orbitEntry.Kind == TargetKind.AlliedShip ||
+             orbitEntry.Kind == TargetKind.Station))
+        {
+            return TryResolveNonHostileOrbitTarget(in orbitEntry, out _, out _)
+                ? EinheriAffordanceEstimate.Full
+                : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+        }
+
         return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
     }
 
@@ -796,10 +873,47 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _ship.Command.Tractor = 0f;
         ResetActiveLootState();
 
-        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.HostileContact)
+        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry))
         {
             StopAllActuators();
             return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+        }
+
+        bool isOrbitOrFlank = intent.Kind == TacticalIntentKind.OrbitOrFlank;
+        if (entry.Kind != TargetKind.HostileContact)
+        {
+            if (!isOrbitOrFlank ||
+                (entry.Kind != TargetKind.NeutralShip &&
+                 entry.Kind != TargetKind.AlliedShip &&
+                 entry.Kind != TargetKind.Station))
+            {
+                StopAllActuators();
+                return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+            }
+
+            if (!TryResolveNonHostileOrbitTarget(in entry, out var targetPos, out var targetVel))
+            {
+                StopAllActuators();
+                return EinheriExecutionFeedback.Blocked(
+                    intent.Kind,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.InvalidTarget,
+                    isTerminal: true);
+            }
+
+            var nhMoveGoal = intent.TargetPosition;
+            var nhAimPos = intent.SecondaryPosition;
+            if (!IsFinite(nhMoveGoal)) nhMoveGoal = AetheriaEinheriMotionModel.ToVector3(targetPos.xz, _ship.LayerHeight);
+            if (!IsFinite(nhAimPos)) nhAimPos = AetheriaEinheriMotionModel.ToVector3(targetPos.xz, _ship.LayerHeight);
+
+            CommandOrbitalVelocity(XzOf(nhMoveGoal), targetVel, intent.SpeedScale, matchTargetVelocity: false, faceTarget: XzOf(nhAimPos));
+
+            var nhToAim = new float3(nhAimPos.X - _ship.Position.x, targetPos.y - _ship.Position.y, nhAimPos.Z - _ship.Position.z);
+            if (TryNormalize(nhToAim, out var nhUnitAim))
+                _ship.Command.Aim = nhUnitAim;
+
+            ReleaseAllWeapons();
+            return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
         }
 
         if (!_view.Sees(_ship, entry.Contact))
@@ -845,6 +959,41 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         ApplyWeaponFirePolicy(entry.Contact, intent.FirePolicy);
 
         return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private bool TryResolveNonHostileOrbitTarget(in TargetEntry entry, out float3 targetPos, out float2 targetVel)
+    {
+        if (entry.Kind == TargetKind.AlliedShip)
+        {
+            if (entry.AlliedShip != null && _ship.VisibleEntities.Contains(entry.AlliedShip))
+            {
+                targetPos = entry.AlliedShip.Position;
+                targetVel = entry.AlliedShip.Velocity;
+                return true;
+            }
+            targetPos = default;
+            targetVel = default;
+            return false;
+        }
+
+        var nonHostileTrack = _view.TrackOf(_ship, entry.Contact);
+        if (nonHostileTrack.HasValue)
+        {
+            targetPos = nonHostileTrack.Value.Position;
+            targetVel = nonHostileTrack.Value.Velocity;
+            return true;
+        }
+
+        if (entry.Station != null && _ship.VisibleEntities.Contains(entry.Station))
+        {
+            targetPos = entry.Station.Position;
+            targetVel = entry.Station.Velocity;
+            return true;
+        }
+
+        targetPos = default;
+        targetVel = default;
+        return false;
     }
 
     private EinheriExecutionFeedback ExecuteLoot(in TacticalIntent intent)
@@ -1332,10 +1481,10 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         foreach (var weapon in _ship.Weapons)
         {
-            if (weapon.Item == null || !weapon.Item.Active.Value) continue;
+            if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
+            float range = ReadEffectiveWeaponRange(weapon, _ship.ItemManager);
             canFire = true;
-            if (weapon.Range <= 0f) weapon.Rate();
-            if (weapon.Range > maxRange) maxRange = weapon.Range;
+            if (range > maxRange) maxRange = range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
             {
                 speedSum += weapon.Velocity;
@@ -1345,6 +1494,28 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         preferredRange = maxRange > 0f ? maxRange * 0.65f : 0f;
         projectileSpeed = speedCount > 0 ? speedSum / speedCount : 250f;
+    }
+
+    /// <summary>
+    /// Single read-only owner for a weapon's effective range: uses the live tick-evaluated
+    /// <see cref="Weapon.Range"/> when available, otherwise evaluates <see cref="WeaponData.Range"/>
+    /// against the equipped item's lot quality and durability without mutating state.
+    /// </summary>
+    public static float ReadEffectiveWeaponRange(Weapon weapon, ItemManager itemManager)
+    {
+        if (weapon == null) return 0f;
+        if (weapon.Range > 0f) return weapon.Range;
+
+        var rangeStat = weapon.WeaponData?.Range;
+        var equipped = weapon.Item;
+        var item = equipped?.EquippableItem;
+        if (rangeStat != null && item != null && itemManager != null &&
+            equipped.Data is EquippableItemData eqData && eqData.Durability > 0f && item.Durability > 0f)
+        {
+            return itemManager.Evaluate(rangeStat, item);
+        }
+
+        return weapon.WeaponData?.RatedRange ?? 0f;
     }
 
     private static float HullRatioOf(Entity entity)
@@ -1454,8 +1625,63 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         completedHandle = _scanTargetHandle;
         _pendingScanCompleted.Enqueue(completedHandle);
+        _pendingScanReadouts.Enqueue(BuildScanReadout(completedHandle, contact));
         ClearScanTarget();
         return true;
+    }
+
+    private ScanCompletionReadout BuildScanReadout(ulong handle, PilotView.ContactId contact)
+    {
+        string claimedKey = null;
+        if (_view.TryGetClaimedFaction(_ship, contact, out var claimedFaction) && claimedFaction != null)
+        {
+            var key = _ship.ItemManager?.ItemData?.TryGetHandle(claimedFaction)?.Key;
+            claimedKey = key.HasValue && key.Value.IsSet() ? key.Value.Value : claimedFaction.Name;
+        }
+
+        var makerTells = new List<string>();
+        var lotTags = new List<string>();
+        var seenMakers = new HashSet<string>(StringComparer.Ordinal);
+        var seenLots = new HashSet<string>(StringComparer.Ordinal);
+
+        void CollectItems(IReadOnlyList<ObservedItemIntel> items)
+        {
+            if (items == null) return;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.Maker.IsSet() && !string.IsNullOrWhiteSpace(item.Maker.Key.Value) && seenMakers.Add(item.Maker.Key.Value))
+                    makerTells.Add(item.Maker.Key.Value);
+                if (!string.IsNullOrWhiteSpace(item.LotTag) && seenLots.Add(item.LotTag))
+                    lotTags.Add(item.LotTag);
+            }
+        }
+
+        bool isStation = _view.TryGetOrbitalEntity(contact, out _);
+        bool forensicVerified = false;
+        if (isStation)
+        {
+            var stIntel = _view.ObservedStationIntel(_ship, contact);
+            if (stIntel.HasValue)
+            {
+                CollectItems(stIntel.Value.Offered);
+                forensicVerified = stIntel.Value.LastScannedAt.HasValue;
+            }
+        }
+        else
+        {
+            var shIntel = _view.ObservedShipIntel(_ship, contact);
+            if (shIntel.HasValue)
+            {
+                CollectItems(shIntel.Value.Gear);
+                CollectItems(shIntel.Value.Cargo);
+                forensicVerified = shIntel.Value.ObservedAt > 0.0;
+            }
+        }
+
+        bool isMismatch = _mismatchedHandles.Contains(handle);
+        double simTime = _ship.Zone != null ? _ship.Zone.ExactTime : 0.0;
+        return new ScanCompletionReadout(handle, claimedKey, makerTells, lotTags, forensicVerified, mismatch: isMismatch, simTime);
     }
 
     private EinheriExecutionFeedback ExecuteScanHold(in TacticalIntent intent)

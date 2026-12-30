@@ -152,6 +152,25 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
     private readonly List<CellKey> _allCells = new List<CellKey>();
     private readonly List<CellKey> _contestedCells = new List<CellKey>();
+    public const long StalledGiftGraceTicks = 5L;
+
+    private readonly struct StalledGiftImmunity
+    {
+        public readonly ActorKey Owner;
+        public readonly long GraceUntilTick;
+        public readonly bool StalledDuringGrace;
+
+        public StalledGiftImmunity(ActorKey owner, long graceUntilTick, bool stalledDuringGrace)
+        {
+            Owner = owner;
+            GraceUntilTick = graceUntilTick;
+            StalledDuringGrace = stalledDuringGrace;
+        }
+    }
+
+    private readonly bool[] _genesisContestedDominanceSides;
+    private readonly int[] _genesisContestedZones;
+    private readonly bool[] _sideGainedStation;
 
     private readonly List<CommodityEntry> _commodities = new List<CommodityEntry>();
     private readonly Dictionary<CultRecordKey, CommodityEntry> _commodityByRecord = new Dictionary<CultRecordKey, CommodityEntry>();
@@ -184,6 +203,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         new SortedDictionary<CommitmentKey, TrackedObligation>();
     private readonly SortedSet<CommitmentKey> _pendingContractSettlements = new SortedSet<CommitmentKey>();
     private readonly HashSet<PlaceKey> _sameTickOwnershipFlipped = new HashSet<PlaceKey>();
+    private readonly SortedDictionary<PlaceKey, StalledGiftImmunity> _stalledGiftImmune = new SortedDictionary<PlaceKey, StalledGiftImmunity>();
     private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
 
     private readonly bool _allowInstantHaulOrders;
@@ -594,6 +614,22 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (contestedCellSet.Contains(_allCells[z]))
                 {
                     _contestedCells.Add(_allCells[z]);
+                }
+            }
+
+            _genesisContestedDominanceSides = new bool[_sideCount];
+            _genesisContestedZones = new int[_sideCount];
+            _sideGainedStation = new bool[_sideCount];
+            long genesisRequiredZones = (_contestedCells.Count > 0 && _sideCount >= 2)
+                ? (_contestedCells.Count * (long)_dominationZoneBps + 9999L) / 10000L
+                : long.MaxValue;
+            for (int s = 0; s < _sideCount; s++)
+            {
+                _genesisContestedZones[s] = CountControlledContestedZones(s);
+                if (_contestedCells.Count > 0 && _sideCount >= 2 &&
+                    CountRivalCapitals(s) > 0 && _genesisContestedZones[s] >= genesisRequiredZones)
+                {
+                    _genesisContestedDominanceSides[s] = true;
                 }
             }
 
@@ -1015,11 +1051,35 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         long requiredZones = (contested * (long)_dominationZoneBps + 9999L) / 10000L;
 
-        // Reason 1: >= 75% contested zones controlled with strict plurality
+        // Reason 1: >= 75% contested zones controlled with strict plurality.
+        // BUG-14 & BUG-16 guards: a side that started at/above threshold at genesis (tick 0)
+        // cannot win Reason 1 until it receives a non-stalled station AND strictly increases
+        // its contested-zone count beyond its genesis contested-zone count. A non-genesis-dominant
+        // side on tick 1 still requires gaining a station via ExecuteTransferOwnershipOrder.
         for (int s = 0; s < _sideCount; s++)
         {
             if (CountRivalCapitals(s) <= 0) continue;
-            int controlled = CountControlledContestedZones(s);
+            bool gainedStation = _sideGainedStation != null
+                && s < _sideGainedStation.Length
+                && _sideGainedStation[s];
+            bool genesisDominant = _genesisContestedDominanceSides != null
+                && s < _genesisContestedDominanceSides.Length
+                && _genesisContestedDominanceSides[s];
+
+            int controlled = CountControlledContestedZones(s, excludeStalledImmune: true);
+            if (genesisDominant)
+            {
+                int genesisZones = (_genesisContestedZones != null && s < _genesisContestedZones.Length)
+                    ? _genesisContestedZones[s]
+                    : 0;
+                if (!gainedStation || controlled <= genesisZones)
+                    continue;
+            }
+            else if (!gainedStation && _tickCount <= 1)
+            {
+                continue;
+            }
+
             if (controlled >= requiredZones)
             {
                 winnerSide = s;
@@ -1085,6 +1145,15 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         foreach (CommitmentKey ck in _openObligations.Keys)
         {
             ck.WriteTo(ref digest);
+        }
+
+        digest.WriteInt32(_stalledGiftImmune.Count);
+        foreach (KeyValuePair<PlaceKey, StalledGiftImmunity> kvp in _stalledGiftImmune)
+        {
+            kvp.Key.WriteTo(ref digest);
+            kvp.Value.Owner.WriteTo(ref digest);
+            digest.WriteInt64(kvp.Value.GraceUntilTick);
+            digest.WriteBool(kvp.Value.StalledDuringGrace);
         }
 
         return digest.Finish();
@@ -1614,16 +1683,34 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     {
         if (!_stationOwners.TryGetValue(bandOrder.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"PriceBandOrder target {bandOrder.Place} is unknown or not owned by {order.Actor}."));
             return;
         }
 
         if (!IsStationLive(bandOrder.Place))
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.UnsupportedTarget,
+                $"PriceBandOrder target {bandOrder.Place} is not live."));
             return;
         }
 
         if (!_ledger.TryGetMarketConfig(bandOrder.Place, bandOrder.Commodity, out _))
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"PriceBandOrder target {bandOrder.Place} has no market config for {bandOrder.Commodity}."));
             return;
         }
 
@@ -1728,6 +1815,40 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
+        if (!_stationOwners.TryGetValue(haul.Destination, out ActorKey destOwner))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Destination,
+                StationCommandRefusal.InvalidOrder,
+                $"Haul destination {haul.Destination} is unknown."));
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "unowned-destination")));
+            return;
+        }
+
+        if (destOwner != order.Actor)
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Destination,
+                StationCommandRefusal.InvalidOrder,
+                $"Haul destination {haul.Destination} is not owned by {order.Actor}."));
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "unowned-destination")));
+            return;
+        }
+
         if (!_stationEntities.TryGetValue(haul.Origin, out OrbitalEntity originStation) ||
             !_stationEntities.TryGetValue(haul.Destination, out OrbitalEntity destStation) ||
             !_commodityByNjordr.TryGetValue(haul.Commodity.Value, out CommodityEntry entry))
@@ -1796,6 +1917,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         PublishChangedQuotes(haul.Origin, haul.Commodity.Value);
         PublishChangedQuotes(haul.Destination, haul.Commodity.Value);
 
+        factsOut.Add(CreateOriginRecord(
+            haul.Origin,
+            now,
+            order.Actor,
+            originCell,
+            new DeliveryReceiptRecord(order.Id, order.Commitment, haul.Commodity.Value, moveQty, 0L, succeeded: true, "haul-settled")));
+
         if (_actorToSide.TryGetValue(order.Actor, out int sideId))
         {
             _haulsSettledBySide[sideId]++;
@@ -1834,6 +1962,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         long bestFillQty = 0L;
         bool found = false;
 
+        bool IsEmbargoedBetween(ActorKey a, ActorKey b)
+        {
+            if (_galaxy?.Standings == null) return false;
+            if (!_actorToFaction.TryGetValue(a, out Faction fa) || !_actorToFaction.TryGetValue(b, out Faction fb))
+                return false;
+            return _galaxy.Standings.IsEmbargoed(fa, fb) || _galaxy.Standings.IsEmbargoed(fb, fa);
+        }
+
         if (trade.Side == TradeSide.Buy)
         {
             long buyerSol = _ledger.GetBalance(placeCell, order.Actor, SolCurrency);
@@ -1845,6 +1981,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
+                if (IsEmbargoedBetween(order.Actor, qConfig.Operator)) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
                 if (qQuote.AskPrice <= 0L) continue;
                 if (qQuote.AskPrice > trade.LimitPrice) continue;
@@ -1897,6 +2034,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 if (!IsStationLive(q)) continue;
                 if (!_ledger.TryGetMarketConfig(q, trade.Commodity, out MarketBandConfig qConfig) || qConfig == null) continue;
                 if (qConfig.Operator == order.Actor) continue;
+                if (IsEmbargoedBetween(order.Actor, qConfig.Operator)) continue;
                 if (!_ledger.TryQuoteBand(q, trade.Commodity, out PriceQuote qQuote)) continue;
                 if (qQuote.BidPrice <= 0L) continue;
                 if (qQuote.BidPrice < trade.LimitPrice) continue;
@@ -1977,9 +2115,21 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         PublishChangedQuotes(bestPeer, trade.Commodity);
         PublishChangedQuotes(trade.Place, trade.Commodity);
 
-        var pc = new PlaceCommodityKey(bestPeer, trade.Commodity);
-        tickSettledVolume.TryGetValue(pc, out long prevVol);
-        tickSettledVolume[pc] = prevVol + bestFillQty;
+        var peerPc = new PlaceCommodityKey(bestPeer, trade.Commodity);
+        tickSettledVolume.TryGetValue(peerPc, out long prevPeerVol);
+        tickSettledVolume[peerPc] = prevPeerVol + bestFillQty;
+
+        var placePc = new PlaceCommodityKey(trade.Place, trade.Commodity);
+        tickSettledVolume.TryGetValue(placePc, out long prevPlaceVol);
+        tickSettledVolume[placePc] = prevPlaceVol + bestFillQty;
+
+        long settledPrice = bestPrice * bestFillQty;
+        factsOut.Add(CreateOriginRecord(
+            trade.Place,
+            now,
+            order.Actor,
+            placeCell,
+            new DeliveryReceiptRecord(order.Id, order.Commitment, trade.Commodity, bestFillQty, settledPrice, succeeded: true, "trade-settled")));
 
         if (_actorToSide.TryGetValue(order.Actor, out int sideId))
         {
@@ -2187,6 +2337,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
+        bool stalledOnTransfer = IsStationStalled(transfer.Place);
+
         if (_configuredMarketsByPlace.TryGetValue(transfer.Place, out SortedSet<CommodityKey> configured) && configured.Count > 0)
         {
             var ops = new List<LedgerOp>(configured.Count);
@@ -2216,9 +2368,45 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
+        int newOwnerControlledBefore = -1;
+        bool hasNewOwnerSide = _actorToSide.TryGetValue(transfer.NewOwner, out int newOwnerSide) &&
+            newOwnerSide >= 0 && newOwnerSide < _sideGainedStation.Length;
+        if (hasNewOwnerSide)
+        {
+            newOwnerControlledBefore = CountControlledContestedZones(newOwnerSide, excludeStalledImmune: true);
+        }
+
         _stationOwners[transfer.Place] = transfer.NewOwner;
         _stationEntities[transfer.Place].Faction = targetFaction;
         _sameTickOwnershipFlipped.Add(transfer.Place);
+
+        // BUG-15 guard: any unsolicited incoming transfer carries a bounded grace window so
+        // near-stalled poison gifts (1 tick of inputs remaining) cannot bypass immunity and
+        // depress the receiver's welfare_ratio on the following tick.
+        _stalledGiftImmune[transfer.Place] = new StalledGiftImmunity(
+            transfer.NewOwner,
+            _tickCount + StalledGiftGraceTicks,
+            stalledOnTransfer);
+
+        if (!stalledOnTransfer && hasNewOwnerSide)
+        {
+            bool genesisDominant = _genesisContestedDominanceSides != null
+                && newOwnerSide < _genesisContestedDominanceSides.Length
+                && _genesisContestedDominanceSides[newOwnerSide];
+            if (genesisDominant)
+            {
+                int controlledAfter = CountControlledContestedZones(newOwnerSide, excludeStalledImmune: true);
+                if (controlledAfter > newOwnerControlledBefore &&
+                    controlledAfter > _genesisContestedZones[newOwnerSide])
+                {
+                    _sideGainedStation[newOwnerSide] = true;
+                }
+            }
+            else
+            {
+                _sideGainedStation[newOwnerSide] = true;
+            }
+        }
 
         factsOut.Add(CreateOriginRecord(
             transfer.Place,
@@ -2596,6 +2784,30 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return anyCommitted;
     }
 
+    private bool IsStationStalled(PlaceKey place)
+    {
+        if (!_stationEntities.TryGetValue(place, out OrbitalEntity station))
+            return false;
+
+        foreach (EquippedItem unit in station.Equipment)
+        {
+            foreach (Behavior behavior in unit.Behaviors)
+            {
+                if (behavior is Facility facility &&
+                    (facility.Stall == Stall.Inputs || facility.Stall == Stall.Room))
+                {
+                    return true;
+                }
+                if (behavior is Habitation habitation && habitation.BasicShortfall.Count > 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private void AccumulateWelfareRatios()
     {
         var nonStalled = new int[_sideCount];
@@ -2608,6 +2820,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             OrbitalEntity station = _stationEntities[kvp.Key];
 
             int stationTotal = 0;
+            int stationNonStalled = 0;
             foreach (EquippedItem unit in station.Equipment)
             {
                 foreach (Behavior behavior in unit.Behaviors)
@@ -2617,7 +2830,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         stationTotal++;
                         if (facility.Stall != Stall.Inputs && facility.Stall != Stall.Room)
                         {
-                            nonStalled[sideId]++;
+                            stationNonStalled++;
                         }
                     }
                     else if (behavior is Habitation habitation)
@@ -2625,12 +2838,47 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                         stationTotal++;
                         if (habitation.BasicShortfall.Count == 0)
                         {
-                            nonStalled[sideId]++;
+                            stationNonStalled++;
                         }
                     }
                 }
             }
 
+            if (_stalledGiftImmune.TryGetValue(kvp.Key, out StalledGiftImmunity immunity) && immunity.Owner == kvp.Value)
+            {
+                bool isStalled = stationTotal > stationNonStalled;
+                if (_tickCount <= immunity.GraceUntilTick)
+                {
+                    if (isStalled)
+                    {
+                        if (!immunity.StalledDuringGrace)
+                        {
+                            _stalledGiftImmune[kvp.Key] = new StalledGiftImmunity(
+                                immunity.Owner,
+                                immunity.GraceUntilTick,
+                                stalledDuringGrace: true);
+                        }
+                        // Immune poison-gifted or near-stalled station: do not depress receiver's welfare_ratio.
+                        continue;
+                    }
+                }
+                else if (!immunity.StalledDuringGrace)
+                {
+                    // Expiry-before-skip: station ran healthy through T..T+5, so a first stall on T+6 is NOT immune.
+                    _stalledGiftImmune.Remove(kvp.Key);
+                }
+                else if (isStalled)
+                {
+                    // Stalled during grace and still stalled: keep immune until it runs unstalled.
+                    continue;
+                }
+                else
+                {
+                    _stalledGiftImmune.Remove(kvp.Key);
+                }
+            }
+
+            nonStalled[sideId] += stationNonStalled;
             int stationFloor = _stationGenesisWelfareUnits.TryGetValue(kvp.Key, out int genesisUnits)
                 ? genesisUnits
                 : 0;
@@ -2939,7 +3187,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
     }
 
-    private int CountControlledContestedZones(int sideId)
+    private int CountControlledContestedZones(int sideId, bool excludeStalledImmune = false)
     {
         int controlled = 0;
         var counts = new int[_sideCount];
@@ -2950,7 +3198,16 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             List<PlaceKey> places = _placesByCell[_contestedCells[z]];
             for (int p = 0; p < places.Count; p++)
             {
-                if (_actorToSide.TryGetValue(_stationOwners[places[p]], out int ownerSide))
+                PlaceKey place = places[p];
+                ActorKey owner = _stationOwners[place];
+                if (excludeStalledImmune &&
+                    _stalledGiftImmune.TryGetValue(place, out StalledGiftImmunity immunity) &&
+                    immunity.Owner == owner &&
+                    (immunity.StalledDuringGrace || IsStationStalled(place)))
+                {
+                    continue;
+                }
+                if (_actorToSide.TryGetValue(owner, out int ownerSide))
                 {
                     counts[ownerSide]++;
                 }
@@ -3294,6 +3551,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             string.Equals(scenarioId, "demo-terminus", StringComparison.OrdinalIgnoreCase))
         {
             return new DemoTerminus();
+        }
+        if (string.Equals(scenarioId, "main-galaxy", StringComparison.OrdinalIgnoreCase))
+        {
+            return new MainGalaxy();
+        }
+        if (string.Equals(scenarioId, "profits-rising", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ProfitsRising();
         }
 
         throw new ArgumentException($"Unsupported strategic scenario '{scenarioId}'.", nameof(scenarioId));

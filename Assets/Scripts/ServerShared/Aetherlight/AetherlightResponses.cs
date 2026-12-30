@@ -178,6 +178,17 @@ namespace Aetheria.Aetherlight
 
         public static ActionMismatch NotCommitted(uint precondition) =>
             new ActionMismatch(ActionMismatchKind.NotCommitted, precondition: precondition);
+
+        public override string ToString()
+        {
+            var parts = new List<string> { $"Kind={Kind}" };
+            if (Role.HasValue) parts.Add($"Role={Role.Value}");
+            if (Expected != null) parts.Add($"Expected={Expected}");
+            if (Actual != null) parts.Add($"Actual={Actual}");
+            if (Precondition.HasValue) parts.Add($"Precondition={Precondition.Value}");
+            if (Slot.HasValue) parts.Add($"Slot={Slot.Value}");
+            return $"ActionMismatch({string.Join(", ", parts)})";
+        }
     }
 
     public abstract class PatchSite
@@ -191,12 +202,14 @@ namespace Aetheria.Aetherlight
         {
             public DraftHandle At { get; }
             public DeclarationSite(DraftHandle at) { At = at; }
+            public override string ToString() => $"Declaration({At})";
         }
 
         public sealed class OperationSite : PatchSite
         {
             public uint At { get; }
             public OperationSite(uint at) { At = at; }
+            public override string ToString() => $"Operation({At})";
         }
     }
 
@@ -213,21 +226,27 @@ namespace Aetheria.Aetherlight
         {
             public SubjectKind? Kind { get; }
             public SubjectRefKind(SubjectKind? kind) { Kind = kind; }
+            public override string ToString() => Kind.HasValue ? $"Subject({Kind.Value})" : "Subject";
         }
 
         public sealed class EntityRefKind : PatchRefKind
         {
             public EntityKind Kind { get; }
             public EntityRefKind(EntityKind kind) { Kind = kind; }
+            public override string ToString() => $"Entity({Kind})";
         }
 
         public sealed class EdgeRefKind : PatchRefKind
         {
             public EdgeKind Kind { get; }
             public EdgeRefKind(EdgeKind kind) { Kind = kind; }
+            public override string ToString() => $"Edge({Kind})";
         }
 
-        public sealed class AffordanceRefKind : PatchRefKind { }
+        public sealed class AffordanceRefKind : PatchRefKind
+        {
+            public override string ToString() => "Affordance";
+        }
     }
 
     public abstract class PatchRefName
@@ -243,24 +262,28 @@ namespace Aetheria.Aetherlight
         {
             public Ref<SubjectId> Ref { get; }
             public SubjectRef(Ref<SubjectId> target) { Ref = target ?? throw new ArgumentNullException(nameof(target)); }
+            public override string ToString() => $"Subject({Ref})";
         }
 
         public sealed class EntityRef : PatchRefName
         {
             public Ref<EntityId> Ref { get; }
             public EntityRef(Ref<EntityId> target) { Ref = target ?? throw new ArgumentNullException(nameof(target)); }
+            public override string ToString() => $"Entity({Ref})";
         }
 
         public sealed class EdgeRef : PatchRefName
         {
             public Ref<EdgeId> Ref { get; }
             public EdgeRef(Ref<EdgeId> target) { Ref = target ?? throw new ArgumentNullException(nameof(target)); }
+            public override string ToString() => $"Edge({Ref})";
         }
 
         public sealed class AffordanceRef : PatchRefName
         {
             public Ref<AffordanceId> Ref { get; }
             public AffordanceRef(Ref<AffordanceId> target) { Ref = target ?? throw new ArgumentNullException(nameof(target)); }
+            public override string ToString() => $"Affordance({Ref})";
         }
     }
 
@@ -275,12 +298,14 @@ namespace Aetheria.Aetherlight
         {
             public DraftHandle Handle { get; }
             public DraftReferent(DraftHandle handle) { Handle = handle; }
+            public override string ToString() => $"Draft({Handle})";
         }
 
         public sealed class CanonicalReferent : PatchReferent
         {
             public PatchRefName Name { get; }
             public CanonicalReferent(PatchRefName name) { Name = name ?? throw new ArgumentNullException(nameof(name)); }
+            public override string ToString() => $"Canonical({Name})";
         }
     }
 
@@ -328,6 +353,24 @@ namespace Aetheria.Aetherlight
             Expected = expected;
             Actual = actual;
             DetailJson = detailJson ?? "{}";
+        }
+
+        public override string ToString()
+        {
+            var parts = new List<string> { $"Kind={Kind}" };
+            if (Handle.HasValue) parts.Add($"Handle={Handle.Value}");
+            if (Position.HasValue) parts.Add($"Position={Position.Value}");
+            if (Operation.HasValue) parts.Add($"Operation={Operation.Value}");
+            if (Site != null) parts.Add($"Site={Site}");
+            if (Role.HasValue) parts.Add($"Role={Role.Value}");
+            if (Slot.HasValue) parts.Add($"Slot={Slot.Value}");
+            if (Band.HasValue) parts.Add($"Band={Band.Value}");
+            if (Referent != null) parts.Add($"Referent={Referent}");
+            if (Resource != null) parts.Add($"Resource={Resource}");
+            if (Expected != null) parts.Add($"Expected={Expected}");
+            if (Actual != null) parts.Add($"Actual={Actual}");
+            if (!string.IsNullOrEmpty(DetailJson) && DetailJson != "{}") parts.Add($"Detail={DetailJson}");
+            return $"PatchMismatch({string.Join(", ", parts)})";
         }
     }
 

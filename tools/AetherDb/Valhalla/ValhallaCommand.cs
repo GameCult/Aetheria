@@ -420,9 +420,11 @@ public static class ValhallaCommand
             stderr.WriteLine("Missing required --seeds <N> flag.");
             return 2;
         }
-        if (!string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal))
+        if (!string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal) &&
+            !string.Equals(scenarioId, "main-galaxy", StringComparison.Ordinal) &&
+            !string.Equals(scenarioId, "profits-rising", StringComparison.Ordinal))
         {
-            stderr.WriteLine($"Unsupported strategic --scenario '{scenarioId}'. Only '{StrategicScenarioId}' is supported.");
+            stderr.WriteLine($"Unsupported strategic --scenario '{scenarioId}'. Expected '{StrategicScenarioId}', 'main-galaxy', or 'profits-rising'.");
             return 2;
         }
         int maxStrategicSides = GetStrategicMaxSides(scenarioId);
@@ -974,6 +976,10 @@ public static class ValhallaCommand
 
     private static int GetStrategicMaxSides(string scenarioId)
     {
+        if (string.Equals(scenarioId, "main-galaxy", StringComparison.Ordinal))
+        {
+            return 6;
+        }
         if (string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal))
         {
             int count = 0;
