@@ -1093,4 +1093,39 @@ public sealed class ShipRigTests : IDisposable
         Assert.Equal(45f, MathF.Abs(aPose), 2);
         Assert.Equal(-aPose, bPose, 2);
     }
+
+    [Fact]
+    public void ComputePartTransforms_ZeroLengthAxisLeavesTransformsFinite()
+    {
+        var identity = System.Numerics.Matrix4x4.Identity;
+        var joint = new ShipJoint
+        {
+            Id = "j0",
+            Axes = new[] { 0f, 0f, 0f },
+            Min = new[] { -45f },
+            Max = new[] { 45f }
+        };
+        var part = new HullHitModel.PartVolume(
+            partIndex: 0,
+            id: "p0",
+            bvh: null,
+            frame: default,
+            shape: null,
+            jointId: "j0",
+            jointIndex: 0,
+            restPartToJointGlb: identity,
+            restPartToShipSim: identity);
+        var model = new HullHitModel(
+            is3DPosed: true,
+            parts: new[] { part },
+            mounts: Array.Empty<HullHitModel.MountVolume>(),
+            joints: new[] { new HullHitModel.JointNode("j0", parentIndex: -1, identity, joint) });
+
+        var toShip = new System.Numerics.Matrix4x4[1];
+        var toPart = new System.Numerics.Matrix4x4[1];
+        model.ComputePartTransforms(new Dictionary<string, float[]> { ["j0"] = new[] { 30f } }, toShip, toPart);
+
+        Assert.Equal(identity, toShip[0]);
+        Assert.Equal(identity, toPart[0]);
+    }
 }

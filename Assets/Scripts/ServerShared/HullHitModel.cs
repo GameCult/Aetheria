@@ -822,7 +822,9 @@ public sealed class HullHitModel
                     var deg = Math.Clamp(angles[d], node.Joint.Min[d], node.Joint.Max[d]);
                     if (MathF.Abs(deg) <= 1e-6f) continue;
                     var axis = new Vector3(node.Joint.Axes[3 * d], node.Joint.Axes[3 * d + 1], node.Joint.Axes[3 * d + 2]);
-                    rotGlb *= Matrix4x4.CreateFromAxisAngle(Vector3.Normalize(axis), deg * (MathF.PI / 180f));
+                    var axisLenSq = axis.LengthSquared();
+                    if (!float.IsFinite(axisLenSq) || axisLenSq <= 1e-12f) continue;
+                    rotGlb *= Matrix4x4.CreateFromAxisAngle(axis / MathF.Sqrt(axisLenSq), deg * (MathF.PI / 180f));
                 }
             }
             var localPosed = rotGlb * node.RestLocalGlb;
