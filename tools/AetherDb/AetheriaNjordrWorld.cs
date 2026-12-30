@@ -2623,7 +2623,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                     else if (behavior is Habitation habitation)
                     {
                         stationTotal++;
-                        if (habitation.BasicShortfall.Count == 0)
+                        if (!HasBasicHabitationShortfall(station, unit, habitation))
                         {
                             nonStalled[sideId]++;
                         }
@@ -2802,6 +2802,30 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                             discretionaryShortages.ContainsKey(entry.Key)) continue;
 
                         discretionaryShortages[entry.Key] = MissingUnitsFor(entry.Key);
+                    }
+
+                    // Upkeep.AdvanceDetailed only flags shortfalls on ticks where accrued demand crosses a whole unit.
+                    // At sub-unit per-tick rates (e.g. Crew Quarters Oxygen at 0.5/min), a dry station would otherwise
+                    // oscillate between starved and healthy every other minute in both welfare and ShortageRecords.
+                    if (habitation.Data is HabitationData habData && habData.Table != null)
+                    {
+                        for (int i = 0; i < habData.Table.Count; i++)
+                        {
+                            HabitationRow row = habData.Table[i];
+                            if (!IsActiveHabitationRowShort(station, unit, habitation, row)) continue;
+                            if (!_commodityByRecord.TryGetValue(row.Commodity.Key, out CommodityEntry entry)) continue;
+                            if (facilityShortages.ContainsKey(entry.Key) || basicHabShortages.ContainsKey(entry.Key)) continue;
+
+                            if (row.Basic)
+                            {
+                                discretionaryShortages.Remove(entry.Key);
+                                basicHabShortages[entry.Key] = MissingUnitsFor(entry.Key);
+                            }
+                            else if (!discretionaryShortages.ContainsKey(entry.Key))
+                            {
+                                discretionaryShortages[entry.Key] = MissingUnitsFor(entry.Key);
+                            }
+                        }
                     }
                 }
             }
@@ -3037,6 +3061,37 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             total += station.CargoBays[i].Count(commodityKey);
         }
         return total;
+    }
+
+    private static bool IsActiveHabitationRowShort(
+        OrbitalEntity station,
+        EquippedItem unit,
+        Habitation habitation,
+        HabitationRow row)
+    {
+        if (!row.Commodity.IsSet() || !(row.PerOccupantHour > 0f)) return false;
+        if (!unit.Enabled.Value || unit.EquippableItem == null || unit.EquippableItem.IsDestroyed) return false;
+        if (!(habitation.Data is HabitationData data)) return false;
+        double size = unit.EquippableItem.Habitants?.Size ?? data.Capacity;
+        return size > 0 && CountStationStock(station, row.Commodity.Key) <= 0;
+    }
+
+    private static bool HasBasicHabitationShortfall(
+        OrbitalEntity station,
+        EquippedItem unit,
+        Habitation habitation)
+    {
+        if (habitation.BasicShortfall.Count > 0) return true;
+        if (!(habitation.Data is HabitationData data) || data.Table == null) return false;
+        for (int i = 0; i < data.Table.Count; i++)
+        {
+            HabitationRow row = data.Table[i];
+            if (row.Basic && IsActiveHabitationRowShort(station, unit, habitation, row))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int CountProductsStock(Entity station, CultRecordKey commodityKey)
