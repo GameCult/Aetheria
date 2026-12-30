@@ -888,4 +888,43 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         Assert.True(cliTask.Wait(TimeSpan.FromSeconds(15)));
         Assert.Equal(0, cliTask.Result);
     }
+
+    [Fact]
+    public void StationDeath_LatchesNonTacticalDockedShipsAndRaisesShipDestroyed()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact0", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 14, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(_root, options);
+
+        var strat = (ProfitsRisingStrategicSeat)host.Seats[0];
+        var tact = (ProfitsRisingTacticalSeat)host.Seats[1];
+        Faction team0Faction = host.World.GetSideFaction(0);
+
+        Ship dockedShip = host.World.Galaxy.Zones
+            .Where(z => z.Contents != null)
+            .SelectMany(z => z.Contents.Entities.OfType<Ship>())
+            .First(s => ReferenceEquals(s.Faction, team0Faction) && !ReferenceEquals(s, tact.AssignedShip));
+        OrbitalEntity station = dockedShip.Zone.Entities.OfType<OrbitalEntity>()
+            .First(s => s.DockingBays.Count > 0);
+        int zoneIdx = host.FindZoneIndex(station.Zone);
+        host.World.WarmZones.Touch(zoneIdx);
+
+        dockedShip.Position = station.Position;
+        EquippedDockingBay bay = station.TryDock(dockedShip);
+        Assert.NotNull(bay);
+        Assert.Same(station, dockedShip.Parent);
+        Assert.True(host.IsShipAlive(dockedShip));
+
+        host.World.WarmZones.AdvanceClockTo(30.0);
+        station.Hull.Durability = 0f;
+        station.HullDamage.OnNext(100f);
+
+        Assert.False(host.IsShipAlive(dockedShip));
+        Assert.True(strat.TryConsumeWakeAlert(out string alert));
+        Assert.Equal("ship_destroyed", alert);
+    }
 }

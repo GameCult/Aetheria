@@ -653,14 +653,29 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
         else if (entity is OrbitalEntity deadStation)
         {
-            // Latch any ships docked inside the destroyed station as dead as well.
+            // Latch all ships docked inside the destroyed station (tactical and non-tactical) as dead as well.
+            if (deadStation.Children != null)
+            {
+                for (int i = 0; i < deadStation.Children.Count; i++)
+                {
+                    if (deadStation.Children[i] is Ship docked && _deadShips.Add(docked))
+                    {
+                        _deadEntities.Add(docked);
+                        if (TryGetTeamIdForFaction(docked.Faction, out int teamId) &&
+                            _strategicSeatByTeam.TryGetValue(teamId, out ProfitsRisingStrategicSeat seat))
+                        {
+                            seat.RaiseAlert(StrategicAlertMask.ShipDestroyed, "ship_destroyed", _world.SimTime);
+                        }
+                    }
+                }
+            }
+
             for (int i = 0; i < _tacticalSeats.Count; i++)
             {
                 Ship docked = _tacticalSeats[i].AssignedShip;
-                if (docked != null && ReferenceEquals(docked.Parent, deadStation))
+                if (docked != null && ReferenceEquals(docked.Parent, deadStation) && _deadShips.Add(docked))
                 {
                     _deadEntities.Add(docked);
-                    _deadShips.Add(docked);
                     if (TryGetTeamIdForFaction(docked.Faction, out int teamId) &&
                         _strategicSeatByTeam.TryGetValue(teamId, out ProfitsRisingStrategicSeat seat))
                     {
