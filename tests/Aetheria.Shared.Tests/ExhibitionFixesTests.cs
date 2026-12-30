@@ -904,11 +904,144 @@ public sealed class ExhibitionFixesTests
             speedScale: 1f,
             firePolicy: GameCult.Einherjar.EinheriFirePolicy.FireAtWill);
 
+        var est = tact0.Actor.EstimateAffordance(in orbitIntent);
+        Assert.True(est.IsExecutable, $"Expected EstimateAffordance IsExecutable=true for OrbitOrFlank on Unknown contact, got reason={est.Reason}, conf={est.Confidence}");
+        Assert.Equal(GameCult.Einherjar.EinheriFailureReason.None, est.Reason);
+        Assert.Equal(1f, est.Confidence);
+
         var fb = tact0.Actor.Execute(in orbitIntent);
         Assert.Equal(GameCult.Einherjar.EinheriIntentStatus.InProgress, fb.Status);
         Assert.Equal(GameCult.Einherjar.EinheriFailureReason.None, fb.FailureReason);
         Assert.Equal(handle, fb.TargetHandle);
         // Must not designate or fire on non-hostile unknown contact.
         Assert.Equal(TargetRef.None, observer.Target.Value);
+    }
+
+    [Fact]
+    public void SetHaulOrder_Accepts_NumericOrderId_And_ObjectGoods_And_Reports_Specific_Refusals()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("strat-1", 1, ProfitsRisingSeatRole.Strategic, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 19, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        var strat0 = (ProfitsRisingStrategicSeat)host.Seats[0];
+        var team0Actor = host.World.GetSideActor(0);
+        var team1Actor = host.World.GetSideActor(1);
+        var team0Places = host.World.GetAllPlaces().Where(p => host.World.GetStationOwner(p) == team0Actor).ToList();
+        var team1Places = host.World.GetAllPlaces().Where(p => host.World.GetStationOwner(p) == team1Actor).ToList();
+        Assert.True(team0Places.Count >= 2);
+        Assert.True(team1Places.Count >= 1);
+
+        string s0a = team0Places[0].Import.Record;
+        string s0b = team0Places[1].Import.Record;
+        string s1a = team1Places[0].Import.Record;
+        string commRec = host.World.Cache.GetAll<ItemData>()
+            .Where(Recipes.IsCommodity)
+            .Select(d => host.World.Cache.RefOf(d).Key.Value)
+            .First(k => !string.IsNullOrWhiteSpace(k));
+
+        // 1. Numeric order_id + object goods with "commodity" + "quantity" succeeds.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":1,\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\",\"quantity\":5}}]}}"
+        });
+        Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("1")));
+
+        // 2. String order_id + object goods with "commodity_key" + "units" succeeds.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"obj-order\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity_key\":\"{commRec}\",\"units\":2}}]}}"
+        });
+        Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("obj-order")));
+
+        // 3. Specific refusal reasons.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-from\",\"from_station_id\":\"no-such-station\",\"to_station_id\":\"{s0b}\",\"goods\":[\"{commRec}\"]}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-to\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"no-such-station\",\"goods\":[\"{commRec}\"]}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"unauth-st\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s1a}\",\"goods\":[\"{commRec}\"]}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-qty\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\",\"quantity\":0}}]}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-comm\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"not_a_real_commodity\",\"quantity\":1}}]}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"empty-goods\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[]}}"
+        });
+
+        var ev = new List<string>();
+        strat0.DrainEvents(ev);
+        Assert.Contains(ev, e => e.Contains("set_haul_order:ok:1"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:ok:obj-order"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_from_station"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_to_station"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:unauthorized_station"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:non_positive_quantity"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:unknown_commodity:not_a_real_commodity"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_goods"));
+    }
+
+    [Fact]
+    public void TryConsumeWakeAlert_Drains_All_Pending_SameTick_Alerts()
+    {
+        var specs = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 21, seatSpecs: specs, teamCount: 2);
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+        var strat0 = (ProfitsRisingStrategicSeat)host.Seats[0];
+
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "{\"op\":\"set_alerts\",\"shortage_critical\":true,\"economy_tick\":true}"
+        });
+        strat0.RaiseAlert(StrategicAlertMask.EconomyTick, "economy_tick", simTime: 120.0);
+        strat0.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 120.0);
+
+        // Higher-priority shortage_critical wins AND economy_tick from the same tick is drained.
+        Assert.True(strat0.TryConsumeWakeAlert(out string alertName));
+        Assert.Equal("shortage_critical", alertName);
+        Assert.False(strat0.TryConsumeWakeAlert(out _));
+    }
+
+    [Fact]
+    public void MaxWeaponRange_At_Tick0_Uses_Quality_Evaluated_Range_Not_RatedMax()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0)
+        };
+        var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 3, aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+        Assert.True(host.TryGetTacticalSeat("tact-0a", out var tact0));
+        var ship = tact0.AssignedShip;
+        Assert.NotNull(ship);
+
+        float t0Range = tact0.Actor.Observe().Self.MaxWeaponRange;
+        host.AdvanceSimulationTick(1.0 / 30.0);
+        float t1Range = tact0.Actor.Observe().Self.MaxWeaponRange;
+
+        Assert.True(t0Range > 0f, "Expected positive max_weapon_range at t=0.");
+        Assert.True(t1Range > 0f, "Expected positive max_weapon_range after first tick.");
+        // Before first tick, weapon.Range == 0 must not fall back to un-qualified RatedRange (Range.Max).
+        // Quality and durability match t=1; only ThermalPerformance (cold-start deviation from optimal plateau) can differ slightly.
+        float relDiff = System.MathF.Abs(t0Range - t1Range) / System.MathF.Max(t0Range, t1Range);
+        Assert.True(relDiff < 0.15f, $"Expected t=0 max_weapon_range ({t0Range:F1}) to match tick-1 evaluated range ({t1Range:F1}) within 15%, got {relDiff:P1}.");
     }
 }

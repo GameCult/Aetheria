@@ -237,10 +237,10 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         strat.RaiseAlert(StrategicAlertMask.ShipDestroyed, "ship_destroyed", simTime: 5.0);
         strat.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", simTime: 5.0);
         // Priority order: station_under_attack > ship_destroyed.
+        // Consuming the wake drains lower-priority pending alerts so they do not trigger a redundant 1-tick-later wake.
         Assert.True(strat.TryConsumeWakeAlert(out string p1));
         Assert.Equal("station_under_attack", p1);
-        Assert.True(strat.TryConsumeWakeAlert(out string p2));
-        Assert.Equal("ship_destroyed", p2);
+        Assert.False(strat.TryConsumeWakeAlert(out _));
 
         // 3. Same-kind alert fires again once >= 15s has elapsed.
         strat.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 17.5);
@@ -631,7 +631,7 @@ public sealed class ProfitsRisingMultiSeatHamrTests
 
         var ev1 = new List<string>();
         strat1.DrainEvents(ev1);
-        Assert.Contains(ev1, e => e.Contains("set_haul_order:refused:unauthorized_or_invalid"));
+        Assert.Contains(ev1, e => e.Contains("set_haul_order:refused:unauthorized_order"));
         Assert.Contains(ev1, e => e.Contains("cancel_haul_order:refused:unauthorized_or_unknown"));
 
         // Pin haul-key-double-prefix: read a RegionLegs-seeded "haul-order:..." order_key directly from strat0 profits_rising_state

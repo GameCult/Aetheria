@@ -194,7 +194,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 StrategicAlertMask mask = AlertPriorityOrder[i].Mask;
                 if (_pendingAlerts.TryGetValue(mask, out string name))
                 {
-                    _pendingAlerts.Remove(mask);
+                    // Drain all pending alerts queued up to this wake so lower-priority same-tick alerts
+                    // do not trigger a redundant 1-tick-later wake after the seat handles this wake.
+                    // RaiseAlert already updated _lastAlertFiredAt[kind] when each alert was queued.
+                    _pendingAlerts.Clear();
                     alertName = string.IsNullOrWhiteSpace(name) ? AlertPriorityOrder[i].Name : name;
                     _lastAlertName = alertName;
                     return true;
@@ -814,7 +817,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private string HandleSetHaulOrder(bool hasJson, JsonElement root)
     {
         if (!hasJson ||
-            !TryReadString(root, "order_id", out string rawOrderId) ||
+            !TryReadStringOrNumber(root, "order_id", out string rawOrderId) ||
             !TryReadString(root, "from_station_id", out string fromId) ||
             !TryReadString(root, "to_station_id", out string toId) ||
             !root.TryGetProperty("goods", out JsonElement goodsElem) ||
@@ -822,34 +825,92 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "set_haul_order:missing_args";
 
         if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+            return "set_haul_order:refused:invalid_order_id";
 
-        // Uniform refusal on any ownership violation (From, To, or pre-existing orderId owned by another team).
-        if (!TryResolveOwnedPlace(fromId, out _, out OrbitalEntity fromStation) ||
-            !TryResolveOwnedPlace(toId, out _, out OrbitalEntity toStation))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+        if (!_host.World.TryGetPlaceById(fromId, out PlaceKey fromPlace))
+            return "set_haul_order:refused:invalid_from_station";
+        if (_host.World.GetStationOwner(fromPlace) != _teamActor)
+            return "set_haul_order:refused:unauthorized_station";
+        OrbitalEntity fromStation = _host.World.GetStationEntity(fromPlace);
+        if (fromStation == null)
+            return "set_haul_order:refused:invalid_from_station";
+
+        if (!_host.World.TryGetPlaceById(toId, out PlaceKey toPlace))
+            return "set_haul_order:refused:invalid_to_station";
+        if (_host.World.GetStationOwner(toPlace) != _teamActor)
+            return "set_haul_order:refused:unauthorized_station";
+        OrbitalEntity toStation = _host.World.GetStationEntity(toPlace);
+        if (toStation == null)
+            return "set_haul_order:refused:invalid_to_station";
 
         CultCache cache = _host.World.Cache;
         HaulOrderData existingOrder = cache.Get<HaulOrderData>(orderKey);
         if (existingOrder != null && !IsHaulOrderOwnedByTeam(existingOrder))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+            return "set_haul_order:refused:unauthorized_order";
 
         var goods = new List<CultRecordKey>();
         foreach (JsonElement elem in goodsElem.EnumerateArray())
         {
-            if (elem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(elem.GetString()))
-                return "set_haul_order:refused:unauthorized_or_invalid";
-            goods.Add(new CultRecordKey(elem.GetString().Trim()));
+            string commodityRaw = null;
+            if (elem.ValueKind == JsonValueKind.String)
+            {
+                commodityRaw = elem.GetString();
+            }
+            else if (elem.ValueKind == JsonValueKind.Object)
+            {
+                if (!TryReadString(elem, "commodity", out commodityRaw) &&
+                    !TryReadString(elem, "commodity_key", out commodityRaw))
+                    return "set_haul_order:refused:invalid_goods";
+
+                if (!ValidateOptionalPositiveQuantity(elem, "quantity", out string qtyErr) ||
+                    !ValidateOptionalPositiveQuantity(elem, "amount", out qtyErr) ||
+                    !ValidateOptionalPositiveQuantity(elem, "units", out qtyErr))
+                    return $"set_haul_order:refused:{qtyErr}";
+            }
+            else
+            {
+                return "set_haul_order:refused:invalid_goods";
+            }
+
+            if (string.IsNullOrWhiteSpace(commodityRaw))
+                return "set_haul_order:refused:invalid_goods";
+
+            var goodKey = new CultRecordKey(commodityRaw.Trim());
+            var item = cache.Get<ItemData>(goodKey);
+            if (item == null || !Recipes.IsCommodity(item))
+                return $"set_haul_order:refused:unknown_commodity:{goodKey.Value}";
+            goods.Add(goodKey);
         }
+
+        if (goods.Count == 0)
+            return "set_haul_order:refused:invalid_goods";
 
         string commitment = TryReadString(root, "commitment", out string c) ? c : $"seat:{SeatId}";
         var res = StationCommands.SetHaulOrder(cache, fromStation, toStation, goods, orderId, commitment);
         return res.Succeeded ? $"set_haul_order:ok:{orderId}" : $"set_haul_order:refused:{res.Refusal}";
     }
 
+    private static bool ValidateOptionalPositiveQuantity(JsonElement obj, string propName, out string error)
+    {
+        error = null;
+        if (!obj.TryGetProperty(propName, out JsonElement qtyElem) || qtyElem.ValueKind == JsonValueKind.Null)
+            return true;
+        if (qtyElem.ValueKind != JsonValueKind.Number || !qtyElem.TryGetDouble(out double qty) || !double.IsFinite(qty))
+        {
+            error = "invalid_goods";
+            return false;
+        }
+        if (qty <= 0)
+        {
+            error = "non_positive_quantity";
+            return false;
+        }
+        return true;
+    }
+
     private string HandleCancelHaulOrder(bool hasJson, JsonElement root)
     {
-        if (!hasJson || !TryReadString(root, "order_id", out string rawOrderId))
+        if (!hasJson || !TryReadStringOrNumber(root, "order_id", out string rawOrderId))
             return "cancel_haul_order:missing_args";
 
         if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
@@ -879,13 +940,13 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         CultRecordKey orderKey = default;
         if (root.TryGetProperty("order_id", out JsonElement orderElem) && orderElem.ValueKind != JsonValueKind.Null)
         {
-            if (orderElem.ValueKind != JsonValueKind.String ||
-                !TryNormalizeHaulOrderId(orderElem.GetString(), out _, out orderKey))
-                return "assign_ship_haul:refused:unauthorized_or_invalid";
+            if (!TryReadStringOrNumber(root, "order_id", out string rawOrderId) ||
+                !TryNormalizeHaulOrderId(rawOrderId, out _, out orderKey))
+                return "assign_ship_haul:refused:invalid_order_id";
 
             HaulOrderData orderData = _host.World.Cache.Get<HaulOrderData>(orderKey);
             if (orderData == null || !IsHaulOrderOwnedByTeam(orderData))
-                return "assign_ship_haul:refused:unauthorized_or_invalid";
+                return "assign_ship_haul:refused:unauthorized_or_unknown_order";
         }
 
         var res = StationCommands.AssignShipHaul(_host.World.Cache, ship.Zone, ship, orderKey);
@@ -1566,6 +1627,26 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         if (string.IsNullOrWhiteSpace(s)) return false;
         value = s.Trim();
         return true;
+    }
+
+    private static bool TryReadStringOrNumber(JsonElement root, string name, out string value)
+    {
+        value = null;
+        if (!root.TryGetProperty(name, out JsonElement prop))
+            return false;
+        if (prop.ValueKind == JsonValueKind.String)
+        {
+            string s = prop.GetString();
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            value = s.Trim();
+            return true;
+        }
+        if (prop.ValueKind == JsonValueKind.Number)
+        {
+            value = prop.GetRawText().Trim();
+            return !string.IsNullOrWhiteSpace(value);
+        }
+        return false;
     }
 
     private static bool TryReadInt(JsonElement root, string name, out int value)

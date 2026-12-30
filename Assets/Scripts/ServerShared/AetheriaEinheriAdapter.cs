@@ -711,6 +711,18 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.PreconditionNotMet);
         }
 
+        if (intent.Kind == TacticalIntentKind.OrbitOrFlank &&
+            intent.TargetHandle != 0 &&
+            _targets.TryGetValue(intent.TargetHandle, out var orbitEntry) &&
+            (orbitEntry.Kind == TargetKind.NeutralShip ||
+             orbitEntry.Kind == TargetKind.AlliedShip ||
+             orbitEntry.Kind == TargetKind.Station))
+        {
+            return TryResolveNonHostileOrbitTarget(in orbitEntry, out _, out _)
+                ? EinheriAffordanceEstimate.Full
+                : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+        }
+
         return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
     }
 
@@ -879,44 +891,14 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
                 return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
             }
 
-            float3 targetPos;
-            float2 targetVel;
-            if (entry.Kind == TargetKind.AlliedShip)
+            if (!TryResolveNonHostileOrbitTarget(in entry, out var targetPos, out var targetVel))
             {
-                if (entry.AlliedShip == null || !_ship.VisibleEntities.Contains(entry.AlliedShip))
-                {
-                    StopAllActuators();
-                    return EinheriExecutionFeedback.Blocked(
-                        intent.Kind,
-                        intent.TargetHandle,
-                        failureReason: EinheriFailureReason.InvalidTarget,
-                        isTerminal: true);
-                }
-                targetPos = entry.AlliedShip.Position;
-                targetVel = entry.AlliedShip.Velocity;
-            }
-            else
-            {
-                var nonHostileTrack = _view.TrackOf(_ship, entry.Contact);
-                if (nonHostileTrack.HasValue)
-                {
-                    targetPos = nonHostileTrack.Value.Position;
-                    targetVel = nonHostileTrack.Value.Velocity;
-                }
-                else if (entry.Station != null && _ship.VisibleEntities.Contains(entry.Station))
-                {
-                    targetPos = entry.Station.Position;
-                    targetVel = entry.Station.Velocity;
-                }
-                else
-                {
-                    StopAllActuators();
-                    return EinheriExecutionFeedback.Blocked(
-                        intent.Kind,
-                        intent.TargetHandle,
-                        failureReason: EinheriFailureReason.InvalidTarget,
-                        isTerminal: true);
-                }
+                StopAllActuators();
+                return EinheriExecutionFeedback.Blocked(
+                    intent.Kind,
+                    intent.TargetHandle,
+                    failureReason: EinheriFailureReason.InvalidTarget,
+                    isTerminal: true);
             }
 
             var nhMoveGoal = intent.TargetPosition;
@@ -977,6 +959,41 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         ApplyWeaponFirePolicy(entry.Contact, intent.FirePolicy);
 
         return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
+    }
+
+    private bool TryResolveNonHostileOrbitTarget(in TargetEntry entry, out float3 targetPos, out float2 targetVel)
+    {
+        if (entry.Kind == TargetKind.AlliedShip)
+        {
+            if (entry.AlliedShip != null && _ship.VisibleEntities.Contains(entry.AlliedShip))
+            {
+                targetPos = entry.AlliedShip.Position;
+                targetVel = entry.AlliedShip.Velocity;
+                return true;
+            }
+            targetPos = default;
+            targetVel = default;
+            return false;
+        }
+
+        var nonHostileTrack = _view.TrackOf(_ship, entry.Contact);
+        if (nonHostileTrack.HasValue)
+        {
+            targetPos = nonHostileTrack.Value.Position;
+            targetVel = nonHostileTrack.Value.Velocity;
+            return true;
+        }
+
+        if (entry.Station != null && _ship.VisibleEntities.Contains(entry.Station))
+        {
+            targetPos = entry.Station.Position;
+            targetVel = entry.Station.Velocity;
+            return true;
+        }
+
+        targetPos = default;
+        targetVel = default;
+        return false;
     }
 
     private EinheriExecutionFeedback ExecuteLoot(in TacticalIntent intent)
@@ -1465,7 +1482,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         foreach (var weapon in _ship.Weapons)
         {
             if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
-            float range = weapon.Range > 0f ? weapon.Range : (weapon.WeaponData?.RatedRange ?? 0f);
+            float range = weapon.Range > 0f ? weapon.Range : EvaluateInitialWeaponRange(weapon);
             canFire = true;
             if (range > maxRange) maxRange = range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
@@ -1477,6 +1494,15 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         preferredRange = maxRange > 0f ? maxRange * 0.65f : 0f;
         projectileSpeed = speedCount > 0 ? speedSum / speedCount : 250f;
+    }
+
+    private float EvaluateInitialWeaponRange(Weapon weapon)
+    {
+        var rangeStat = weapon.WeaponData?.Range;
+        var item = weapon.Item?.EquippableItem;
+        if (rangeStat != null && item != null && _ship.ItemManager != null)
+            return _ship.ItemManager.Evaluate(rangeStat, item);
+        return weapon.WeaponData?.RatedRange ?? 0f;
     }
 
     private static float HullRatioOf(Entity entity)
