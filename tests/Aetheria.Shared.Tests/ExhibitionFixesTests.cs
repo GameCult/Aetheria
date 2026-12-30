@@ -944,28 +944,24 @@ public sealed class ExhibitionFixesTests
             .Select(d => host.World.Cache.RefOf(d).Key.Value)
             .First(k => !string.IsNullOrWhiteSpace(k));
 
-        // 1. Numeric order_id + object goods with "commodity" + "quantity" succeeds.
+        // 1. Numeric order_id + object goods with "commodity" (no quantity) succeeds.
         strat0.ApplyDevOp(new HamrDevOp
         {
-            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":1,\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\",\"quantity\":5}}]}}"
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":1,\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\"}}]}}"
         });
         Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("1")));
 
-        // 2. String order_id + object goods with "commodity_key" + "units" succeeds.
+        // 2. String order_id + object goods with "commodity_key" (no quantity) succeeds.
         strat0.ApplyDevOp(new HamrDevOp
         {
-            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"obj-order\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity_key\":\"{commRec}\",\"units\":2}}]}}"
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"obj-order\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity_key\":\"{commRec}\"}}]}}"
         });
         Assert.NotNull(host.World.Cache.Get<HaulOrderData>(HaulOrderData.KeyOf("obj-order")));
 
-        // 3. Specific refusal reasons.
+        // 3. FoW non-oracle refusal for stations + honest schema refusals (including quantity_unsupported).
         strat0.ApplyDevOp(new HamrDevOp
         {
             CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-from\",\"from_station_id\":\"no-such-station\",\"to_station_id\":\"{s0b}\",\"goods\":[\"{commRec}\"]}}"
-        });
-        strat0.ApplyDevOp(new HamrDevOp
-        {
-            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-to\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"no-such-station\",\"goods\":[\"{commRec}\"]}}"
         });
         strat0.ApplyDevOp(new HamrDevOp
         {
@@ -973,11 +969,11 @@ public sealed class ExhibitionFixesTests
         });
         strat0.ApplyDevOp(new HamrDevOp
         {
-            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-qty\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\",\"quantity\":0}}]}}"
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"qty-order\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"{commRec}\",\"quantity\":5}}]}}"
         });
         strat0.ApplyDevOp(new HamrDevOp
         {
-            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-comm\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"not_a_real_commodity\",\"quantity\":1}}]}}"
+            CustomOp = $"{{\"op\":\"set_haul_order\",\"order_id\":\"bad-comm\",\"from_station_id\":\"{s0a}\",\"to_station_id\":\"{s0b}\",\"goods\":[{{\"commodity\":\"not_a_real_commodity\"}}]}}"
         });
         strat0.ApplyDevOp(new HamrDevOp
         {
@@ -988,10 +984,8 @@ public sealed class ExhibitionFixesTests
         strat0.DrainEvents(ev);
         Assert.Contains(ev, e => e.Contains("set_haul_order:ok:1"));
         Assert.Contains(ev, e => e.Contains("set_haul_order:ok:obj-order"));
-        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_from_station"));
-        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_to_station"));
-        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:unauthorized_station"));
-        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:non_positive_quantity"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:unauthorized_or_invalid_station"));
+        Assert.Contains(ev, e => e.Contains("set_haul_order:refused:quantity_unsupported"));
         Assert.Contains(ev, e => e.Contains("set_haul_order:refused:unknown_commodity:not_a_real_commodity"));
         Assert.Contains(ev, e => e.Contains("set_haul_order:refused:invalid_goods"));
     }
@@ -1014,10 +1008,26 @@ public sealed class ExhibitionFixesTests
         strat0.RaiseAlert(StrategicAlertMask.EconomyTick, "economy_tick", simTime: 120.0);
         strat0.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 120.0);
 
-        // Higher-priority shortage_critical wins AND economy_tick from the same tick is drained.
+        // Higher-priority shortage_critical wins AND economy_tick from the same tick is drained without double-waking.
+        // Both drained names are preserved in alert_names (priority-ordered) and cleared on paused DrainEvents.
         Assert.True(strat0.TryConsumeWakeAlert(out string alertName));
         Assert.Equal("shortage_critical", alertName);
         Assert.False(strat0.TryConsumeWakeAlert(out _));
+
+        // Host starts paused: first DrainEvents emits both drained names (priority-ordered) and clears them atomically.
+        using (var doc = ReadStrategicState(strat0, out _))
+        {
+            Assert.Equal("shortage_critical", doc.RootElement.GetProperty("alert_name").GetString());
+            var alertNames = doc.RootElement.GetProperty("alert_names").EnumerateArray().Select(e => e.GetString()).ToList();
+            Assert.Equal(new[] { "shortage_critical", "economy_tick" }, alertNames);
+        }
+
+        // Next paused DrainEvents sees both alert_name and alert_names cleared.
+        using (var docCleared = ReadStrategicState(strat0, out _))
+        {
+            Assert.Equal(JsonValueKind.Null, docCleared.RootElement.GetProperty("alert_name").ValueKind);
+            Assert.Empty(docCleared.RootElement.GetProperty("alert_names").EnumerateArray());
+        }
     }
 
     [Fact]
@@ -1025,15 +1035,24 @@ public sealed class ExhibitionFixesTests
     {
         var seats = new[]
         {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
             new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0)
         };
         var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 3, aiStrategicKind: "scheme");
         using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
         Assert.True(host.TryGetTacticalSeat("tact-0a", out var tact0));
+        var strat0 = (ProfitsRisingStrategicSeat)host.Seats[0];
         var ship = tact0.AssignedShip;
         Assert.NotNull(ship);
 
         float t0Range = tact0.Actor.Observe().Self.MaxWeaponRange;
+        using (var stratDoc = ReadStrategicState(strat0, out _))
+        {
+            float stratRange = stratDoc.RootElement.GetProperty("ships").EnumerateArray()
+                .First(s => s.GetProperty("tactical_seat_id").GetString() == "tact-0a")
+                .GetProperty("max_weapon_range").GetSingle();
+            Assert.Equal(t0Range, stratRange, precision: 3);
+        }
         host.AdvanceSimulationTick(1.0 / 30.0);
         float t1Range = tact0.Actor.Observe().Self.MaxWeaponRange;
 

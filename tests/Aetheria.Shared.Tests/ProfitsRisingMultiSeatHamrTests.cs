@@ -237,10 +237,22 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         strat.RaiseAlert(StrategicAlertMask.ShipDestroyed, "ship_destroyed", simTime: 5.0);
         strat.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", simTime: 5.0);
         // Priority order: station_under_attack > ship_destroyed.
-        // Consuming the wake drains lower-priority pending alerts so they do not trigger a redundant 1-tick-later wake.
+        // Consuming the wake drains lower-priority pending alerts so they do not trigger a redundant 1-tick-later wake,
+        // while preserving all drained names in alert_names.
         Assert.True(strat.TryConsumeWakeAlert(out string p1));
         Assert.Equal("station_under_attack", p1);
         Assert.False(strat.TryConsumeWakeAlert(out _));
+        var wakeEv = new List<string>();
+        strat.DrainEvents(wakeEv);
+        string wakeJson = wakeEv
+            .Last(e => e.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
+            .Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length);
+        using (var wakeDoc = System.Text.Json.JsonDocument.Parse(wakeJson))
+        {
+            Assert.Equal("station_under_attack", wakeDoc.RootElement.GetProperty("alert_name").GetString());
+            var names = wakeDoc.RootElement.GetProperty("alert_names").EnumerateArray().Select(e => e.GetString()).ToList();
+            Assert.Equal(new[] { "station_under_attack", "ship_destroyed" }, names);
+        }
 
         // 3. Same-kind alert fires again once >= 15s has elapsed.
         strat.RaiseAlert(StrategicAlertMask.ShortageCritical, "shortage_critical", simTime: 17.5);
@@ -631,7 +643,7 @@ public sealed class ProfitsRisingMultiSeatHamrTests
 
         var ev1 = new List<string>();
         strat1.DrainEvents(ev1);
-        Assert.Contains(ev1, e => e.Contains("set_haul_order:refused:unauthorized_order"));
+        Assert.Contains(ev1, e => e.Contains("set_haul_order:refused:unauthorized_or_invalid_order"));
         Assert.Contains(ev1, e => e.Contains("cancel_haul_order:refused:unauthorized_or_unknown"));
 
         // Pin haul-key-double-prefix: read a RegionLegs-seeded "haul-order:..." order_key directly from strat0 profits_rising_state

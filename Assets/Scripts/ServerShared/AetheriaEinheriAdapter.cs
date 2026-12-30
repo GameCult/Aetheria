@@ -1482,7 +1482,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         foreach (var weapon in _ship.Weapons)
         {
             if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
-            float range = weapon.Range > 0f ? weapon.Range : EvaluateInitialWeaponRange(weapon);
+            float range = ReadEffectiveWeaponRange(weapon, _ship.ItemManager);
             canFire = true;
             if (range > maxRange) maxRange = range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
@@ -1496,12 +1496,25 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         projectileSpeed = speedCount > 0 ? speedSum / speedCount : 250f;
     }
 
-    private float EvaluateInitialWeaponRange(Weapon weapon)
+    /// <summary>
+    /// Single read-only owner for a weapon's effective range: uses the live tick-evaluated
+    /// <see cref="Weapon.Range"/> when available, otherwise evaluates <see cref="WeaponData.Range"/>
+    /// against the equipped item's lot quality and durability without mutating state.
+    /// </summary>
+    public static float ReadEffectiveWeaponRange(Weapon weapon, ItemManager itemManager)
     {
+        if (weapon == null) return 0f;
+        if (weapon.Range > 0f) return weapon.Range;
+
         var rangeStat = weapon.WeaponData?.Range;
-        var item = weapon.Item?.EquippableItem;
-        if (rangeStat != null && item != null && _ship.ItemManager != null)
-            return _ship.ItemManager.Evaluate(rangeStat, item);
+        var equipped = weapon.Item;
+        var item = equipped?.EquippableItem;
+        if (rangeStat != null && item != null && itemManager != null &&
+            equipped.Data is EquippableItemData eqData && eqData.Durability > 0f && item.Durability > 0f)
+        {
+            return itemManager.Evaluate(rangeStat, item);
+        }
+
         return weapon.WeaponData?.RatedRange ?? 0f;
     }
 

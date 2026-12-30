@@ -138,6 +138,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private long _orderSeq = 1L;
     private string _lastActionResult = "ready";
     private string _lastAlertName;
+    private readonly List<string> _lastAlertNames = new List<string>();
 
     public string SeatId => _spec.SeatId;
     public int TeamId => _spec.TeamId;
@@ -189,19 +190,25 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     {
         if (_pendingAlerts.Count > 0)
         {
+            _lastAlertNames.Clear();
             for (int i = 0; i < AlertPriorityOrder.Length; i++)
             {
                 StrategicAlertMask mask = AlertPriorityOrder[i].Mask;
                 if (_pendingAlerts.TryGetValue(mask, out string name))
                 {
-                    // Drain all pending alerts queued up to this wake so lower-priority same-tick alerts
-                    // do not trigger a redundant 1-tick-later wake after the seat handles this wake.
-                    // RaiseAlert already updated _lastAlertFiredAt[kind] when each alert was queued.
-                    _pendingAlerts.Clear();
-                    alertName = string.IsNullOrWhiteSpace(name) ? AlertPriorityOrder[i].Name : name;
-                    _lastAlertName = alertName;
-                    return true;
+                    _lastAlertNames.Add(string.IsNullOrWhiteSpace(name) ? AlertPriorityOrder[i].Name : name);
                 }
+            }
+
+            if (_lastAlertNames.Count > 0)
+            {
+                // Drain all pending alerts queued up to this wake so lower-priority same-tick alerts
+                // do not trigger a redundant 1-tick-later wake after the seat handles this wake.
+                // All drained names are preserved in _lastAlertNames (priority-ordered) for profits_rising_state.
+                _pendingAlerts.Clear();
+                alertName = _lastAlertNames[0];
+                _lastAlertName = alertName;
+                return true;
             }
         }
 
@@ -256,6 +263,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 StateEventPrefix,
                 BuildStrategicStateJson());
             _lastAlertName = null;
+            _lastAlertNames.Clear();
         }
     }
 
@@ -827,26 +835,15 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
             return "set_haul_order:refused:invalid_order_id";
 
-        if (!_host.World.TryGetPlaceById(fromId, out PlaceKey fromPlace))
-            return "set_haul_order:refused:invalid_from_station";
-        if (_host.World.GetStationOwner(fromPlace) != _teamActor)
-            return "set_haul_order:refused:unauthorized_station";
-        OrbitalEntity fromStation = _host.World.GetStationEntity(fromPlace);
-        if (fromStation == null)
-            return "set_haul_order:refused:invalid_from_station";
-
-        if (!_host.World.TryGetPlaceById(toId, out PlaceKey toPlace))
-            return "set_haul_order:refused:invalid_to_station";
-        if (_host.World.GetStationOwner(toPlace) != _teamActor)
-            return "set_haul_order:refused:unauthorized_station";
-        OrbitalEntity toStation = _host.World.GetStationEntity(toPlace);
-        if (toStation == null)
-            return "set_haul_order:refused:invalid_to_station";
+        // FoW non-oracle refusal: do not distinguish unknown vs enemy-owned stations or orders.
+        if (!TryResolveOwnedPlace(fromId, out _, out OrbitalEntity fromStation) ||
+            !TryResolveOwnedPlace(toId, out _, out OrbitalEntity toStation))
+            return "set_haul_order:refused:unauthorized_or_invalid_station";
 
         CultCache cache = _host.World.Cache;
         HaulOrderData existingOrder = cache.Get<HaulOrderData>(orderKey);
         if (existingOrder != null && !IsHaulOrderOwnedByTeam(existingOrder))
-            return "set_haul_order:refused:unauthorized_order";
+            return "set_haul_order:refused:unauthorized_or_invalid_order";
 
         var goods = new List<CultRecordKey>();
         foreach (JsonElement elem in goodsElem.EnumerateArray())
@@ -858,14 +855,14 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             }
             else if (elem.ValueKind == JsonValueKind.Object)
             {
+                if (elem.TryGetProperty("quantity", out _) ||
+                    elem.TryGetProperty("amount", out _) ||
+                    elem.TryGetProperty("units", out _))
+                    return "set_haul_order:refused:quantity_unsupported";
+
                 if (!TryReadString(elem, "commodity", out commodityRaw) &&
                     !TryReadString(elem, "commodity_key", out commodityRaw))
                     return "set_haul_order:refused:invalid_goods";
-
-                if (!ValidateOptionalPositiveQuantity(elem, "quantity", out string qtyErr) ||
-                    !ValidateOptionalPositiveQuantity(elem, "amount", out qtyErr) ||
-                    !ValidateOptionalPositiveQuantity(elem, "units", out qtyErr))
-                    return $"set_haul_order:refused:{qtyErr}";
             }
             else
             {
@@ -888,24 +885,6 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         string commitment = TryReadString(root, "commitment", out string c) ? c : $"seat:{SeatId}";
         var res = StationCommands.SetHaulOrder(cache, fromStation, toStation, goods, orderId, commitment);
         return res.Succeeded ? $"set_haul_order:ok:{orderId}" : $"set_haul_order:refused:{res.Refusal}";
-    }
-
-    private static bool ValidateOptionalPositiveQuantity(JsonElement obj, string propName, out string error)
-    {
-        error = null;
-        if (!obj.TryGetProperty(propName, out JsonElement qtyElem) || qtyElem.ValueKind == JsonValueKind.Null)
-            return true;
-        if (qtyElem.ValueKind != JsonValueKind.Number || !qtyElem.TryGetDouble(out double qty) || !double.IsFinite(qty))
-        {
-            error = "invalid_goods";
-            return false;
-        }
-        if (qty <= 0)
-        {
-            error = "non_positive_quantity";
-            return false;
-        }
-        return true;
     }
 
     private string HandleCancelHaulOrder(bool hasJson, JsonElement root)
@@ -1272,6 +1251,11 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             else
                 w.WriteNull("alert_name");
 
+            w.WriteStartArray("alert_names");
+            for (int i = 0; i < _lastAlertNames.Count; i++)
+                w.WriteStringValue(_lastAlertNames[i]);
+            w.WriteEndArray();
+
             // Warm-zone telemetry: strictly own focused_zone_index and own team's tactical_pins only.
             if (_focusedZoneIndex.HasValue)
                 w.WriteNumber("focused_zone_index", _focusedZoneIndex.Value);
@@ -1582,7 +1566,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             foreach (var weapon in ship.Weapons)
             {
                 if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
-                float range = weapon.Range > 0f ? weapon.Range : (weapon.WeaponData?.RatedRange ?? 0f);
+                float range = AetheriaEinheriAdapter.ReadEffectiveWeaponRange(weapon, ship.ItemManager);
                 canFire = true;
                 if (range > maxWeaponRange) maxWeaponRange = range;
             }
