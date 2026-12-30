@@ -126,7 +126,8 @@ public partial class PilotInputDriver : Node
         else if (faceAim && aimWorld.HasValue)
         {
             var shipPos = _ship.Position.xz;
-            var toAim = new float2(aimWorld.Value.X - shipPos.x, aimWorld.Value.Z - shipPos.y);
+            var aimSim = SimCoord.ToFloat2(aimWorld.Value);
+            var toAim = new float2(aimSim.x - shipPos.x, aimSim.y - shipPos.y);
             cmd.Turn = TurnCommand.Toward(toAim);
         }
         else
