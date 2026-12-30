@@ -85,7 +85,7 @@ public class Reactor : Behavior
         {
             // Surplus the bus could not absorb into any capacitor (all full): throttle to reduce heat generation.
             CurrentLoadRatio = (share + charge) / max(charge, .01f);
-            heat -= share / efficiency * (1 - 1 / Evaluate(_data.ThrottlingFactor));
+            heat += share / efficiency * (1 - 1 / Evaluate(_data.ThrottlingFactor));
             Draw = 0;
         }
         else
