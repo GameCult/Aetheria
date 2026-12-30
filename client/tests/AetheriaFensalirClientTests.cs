@@ -113,6 +113,64 @@ public sealed class AetheriaFensalirClientTests
         Assert.True(hudBrightPixels > 120, $"Expected visible Thing HUD pixels in top bar, got {hudBrightPixels}.");
     }
 
+    [Fact]
+    public void Resize_MidSession_AndSwapchainBarrierTransition_ZeroGbvErrors()
+    {
+        var dataRoot = FindAetheriaRoot();
+        using var session = AetheriaSession.BootDemoTerminus(dataRootOverride: dataRoot, seedOverride: 42u);
+        using var device = FensalirDevice.CreateHeadless(
+            Width,
+            Height,
+            enableDebugLayer: true,
+            enableGpuBasedValidation: true);
+        using var renderer = new AetheriaSceneRenderer(device, session, Width, Height);
+
+        // Render initial frame at 1280x720.
+        renderer.RenderFrame(session, lead: 0f, tickCount: 1, fps: 60f, paused: false);
+
+        // Ignore minimized dimensions.
+        renderer.Resize(0, 0);
+        Assert.Equal(Width, renderer.Width);
+        Assert.Equal(Height, renderer.Height);
+
+        // Resize mid-session to 640x360 and render another frame cleanly.
+        renderer.Resize(640, 360);
+        Assert.Equal(640u, renderer.Width);
+        Assert.Equal(360u, renderer.Height);
+        renderer.RenderFrame(session, lead: 0f, tickCount: 2, fps: 60f, paused: false);
+        device.WaitForIdle();
+
+        // Exercise Present -> RenderTarget -> Present barrier helper on a Present-initialized RT.
+        using var presentRt = device.Device.CreateCommittedResource(
+            Vortice.Direct3D12.HeapType.Default,
+            Vortice.Direct3D12.ResourceDescription.Texture2D(
+                FensalirDevice.BackBufferFormat,
+                64,
+                64,
+                arraySize: 1,
+                mipLevels: 1,
+                sampleCount: 1,
+                sampleQuality: 0,
+                flags: Vortice.Direct3D12.ResourceFlags.AllowRenderTarget),
+            Vortice.Direct3D12.ResourceStates.Present);
+        var slot = renderer.FrameRing.BeginFrame();
+        using (var cmd = device.Device.CreateCommandList<Vortice.Direct3D12.ID3D12GraphicsCommandList>(
+            Vortice.Direct3D12.CommandListType.Direct, slot.DirectAllocator))
+        {
+            AetheriaSceneRenderer.TransitionPresentToRenderTarget(cmd, presentRt);
+            AetheriaSceneRenderer.TransitionRenderTargetToPresent(cmd, presentRt);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        renderer.FrameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var validationErrors = device.DrainValidationErrors();
+        Assert.True(
+            validationErrors.Count == 0,
+            $"Expected 0 D3D12 GBV validation errors after resize & barrier test, got {validationErrors.Count}:\n{string.Join("\n", validationErrors)}");
+    }
+
     private static string FindAetheriaRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

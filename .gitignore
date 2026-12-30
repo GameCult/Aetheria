@@ -115,8 +115,10 @@ tests/_scratch_*
 StrykerOutput/
 native/aetherlight/target/
 
-# Godot 4.7.2 client caches, build output, and probe artifacts
+# Fensalir v2 client build output
 /client/.godot/
 /client/bin/
 /client/obj/
+/client/tests/bin/
+/client/tests/obj/
 /artifacts/

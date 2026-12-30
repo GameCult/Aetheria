@@ -19,25 +19,30 @@ namespace Aetheria.Client.Rendering;
 //   -> ThingOverlayPass (Thing 2.1 GPU ABI v2 HUD).
 public sealed class AetheriaSceneRenderer : IDisposable
 {
-    public uint Width { get; }
-    public uint Height { get; }
+    public uint Width { get; private set; }
+    public uint Height { get; private set; }
     public float CameraDistance { get; set; } = 32.0f;
     public float CameraHeightRatio { get; set; } = 0.62f;
 
     public FensalirDevice Device { get; }
-    public BindlessHeap Bindless { get; }
-    public FrameRing FrameRing { get; }
-    public AetheriaAssetCache Assets { get; }
-    public ThingOverlayPass ThingPass { get; }
+    public BindlessHeap Bindless { get; private set; }
+    public FrameRing FrameRing { get; private set; }
+    public AetheriaAssetCache Assets { get; private set; }
+    public ThingOverlayPass ThingPass { get; private set; }
 
-    private readonly IblResources _ibl;
-    private readonly ShadowPass _shadowPass;
-    private readonly PbrMeshPass _pbrPass;
-    private readonly LightClusterPass _lightClusterPass;
-    private readonly TaaPass _taaPass;
-    private readonly PostPass _postPass;
+    private IblResources _ibl;
+    private ShadowPass _shadowPass;
+    private PbrMeshPass _pbrPass;
+    private LightClusterPass _lightClusterPass;
+    private TaaPass _taaPass;
+    private PostPass _postPass;
 
     private readonly Dictionary<Entity, Matrix4x4> _prevWorldByEntity = new();
+    private readonly Dictionary<string, Matrix4x4> _prevWorldByKey = new(StringComparer.Ordinal);
+    private readonly HashSet<Entity> _liveEntitiesScratch = new();
+    private readonly HashSet<string> _liveKeysScratch = new(StringComparer.Ordinal);
+    private readonly List<Entity> _staleEntitiesScratch = new();
+    private readonly List<string> _staleKeysScratch = new();
     private readonly List<PbrMeshPass.DrawItem> _drawItems = new(256);
     private readonly List<PunctualLightGpu> _lights = new(LightClusterPass.MaxLights);
 
@@ -52,8 +57,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
 
     public uint LastDrawItemCount { get; private set; }
     public uint LastLightCount { get; private set; }
-    public uint LastThingBatchCount => ThingPass.LastBatchCount;
-    public uint LastThingInstanceCount => ThingPass.LastInstanceCount;
+    public uint LastThingBatchCount => ThingPass?.LastBatchCount ?? 0u;
+    public uint LastThingInstanceCount => ThingPass?.LastInstanceCount ?? 0u;
 
     public AetheriaSceneRenderer(
         FensalirDevice device,
@@ -67,32 +72,79 @@ public sealed class AetheriaSceneRenderer : IDisposable
         Width = Math.Max(1u, width);
         Height = Math.Max(1u, height);
 
-        Bindless = new BindlessHeap(device.Device);
-        FrameRing = new FrameRing(device.Device);
-        Assets = new AetheriaAssetCache(device, Bindless, session.ModsRoot, session.Cache);
+        try
+        {
+            Bindless = new BindlessHeap(device.Device);
+            FrameRing = new FrameRing(device.Device);
+            Assets = new AetheriaAssetCache(device, Bindless, session.ModsRoot, session.Cache);
 
-        var texDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Textures");
-        var irrPath = Path.Combine(texDir, "studio3_irradiance.dds");
-        var pmremPath = Path.Combine(texDir, "studio3_pmrem.dds");
-        _ibl = IblResources.LoadAndBake(device, Bindless, irrPath, pmremPath);
+            var texDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Textures");
+            var irrPath = Path.Combine(texDir, "studio3_irradiance.dds");
+            var pmremPath = Path.Combine(texDir, "studio3_pmrem.dds");
+            _ibl = IblResources.LoadAndBake(device, Bindless, irrPath, pmremPath);
 
-        _shadowPass = new ShadowPass(device, Bindless, shadowMapSize: 2048, frameCount: FrameRing.FrameCount);
-        _pbrPass = new PbrMeshPass(device, Bindless, Width, Height, frameCount: FrameRing.FrameCount);
-        _lightClusterPass = new LightClusterPass(device, Bindless, Width, Height, frameCount: FrameRing.FrameCount);
-        _taaPass = new TaaPass(device, Bindless, Width, Height);
-        _postPass = new PostPass(device, Bindless, Width, Height);
+            _shadowPass = new ShadowPass(device, Bindless, shadowMapSize: 2048, frameCount: FrameRing.FrameCount);
+            CreateSizeDependentPasses(Width, Height);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    private void CreateSizeDependentPasses(uint width, uint height)
+    {
+        _pbrPass = new PbrMeshPass(Device, Bindless, width, height, frameCount: FrameRing.FrameCount);
+        _lightClusterPass = new LightClusterPass(Device, Bindless, width, height, frameCount: FrameRing.FrameCount);
+        _taaPass = new TaaPass(Device, Bindless, width, height);
+        _postPass = new PostPass(Device, Bindless, width, height);
 
         var fontPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
         ThingPass = new ThingOverlayPass(
-            device,
+            Device,
             Bindless,
-            Width,
-            Height,
+            width,
+            height,
             clientName: AetheriaHudBuilder.ProviderId,
             fontPath: File.Exists(fontPath) ? fontPath : null,
             frameCount: FrameRing.FrameCount);
-
         ThingPass.SetThemeColors(AetheriaHudBuilder.DefaultThemeColors);
+    }
+
+    public void Resize(int width, int height)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AetheriaSceneRenderer));
+        if (width <= 0 || height <= 0) return;
+
+        var uw = (uint)width;
+        var uh = (uint)height;
+        if (uw == Width && uh == Height) return;
+
+        Device.WaitForIdle();
+        Device.Resize(uw, uh);
+
+        ThingPass?.Dispose();
+        ThingPass = null;
+        _postPass?.Dispose();
+        _postPass = null;
+        _taaPass?.Dispose();
+        _taaPass = null;
+        _lightClusterPass?.Dispose();
+        _lightClusterPass = null;
+        _pbrPass?.Dispose();
+        _pbrPass = null;
+
+        Width = uw;
+        Height = uh;
+        _hudVersion = 0;
+        _lastHudUpdateMs = -1000;
+        _hasPrevFrame = false;
+        _prevJitterNdc = Vector2.Zero;
+        _prevViewProjUnjittered = Matrix4x4.Identity;
+
+        CreateSizeDependentPasses(uw, uh);
+        _taaPass.ResetHistory();
     }
 
     public void RenderFrame(
@@ -232,6 +284,12 @@ public sealed class AetheriaSceneRenderer : IDisposable
             (uint)(_frameId - 1));
 
         // 6. HDR Bloom + ACES 2.0 tonemap -> B8G8R8A8_UNorm backbuffer.
+        // In windowed mode DXGI swapchain buffers start in Present state and must return to Present before Present().
+        var useSwapchainBarriers = presentSwapchain || !Device.IsHeadless;
+        var backBuffer = useSwapchainBarriers ? Device.GetCurrentRenderTargetResource() : null;
+        if (backBuffer is not null)
+            TransitionPresentToRenderTarget(cmd, backBuffer);
+
         var rtv = Device.GetCurrentRtv();
         _postPass.Record(
             cmd,
@@ -250,6 +308,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
             completedFrameId: _completedFrameId,
             dstRtv: rtv,
             scale: 1.0f);
+
+        if (backBuffer is not null)
+            TransitionRenderTargetToPresent(cmd, backBuffer);
 
         if (captureReadback)
             Device.RecordCopyHeadlessToReadback(cmd);
@@ -290,13 +351,14 @@ public sealed class AetheriaSceneRenderer : IDisposable
         var cellSize = session.Settings?.GameplaySettings?.SchematicCellSize ?? 1.0f;
         if (cellSize <= 0.01f) cellSize = 1.0f;
 
-        // Track live entities to prune stale PrevWorld entries.
-        var liveEntities = new HashSet<Entity>();
+        // Track live entities and world keys to prune stale PrevWorld entries unconditionally.
+        _liveEntitiesScratch.Clear();
+        _liveKeysScratch.Clear();
 
         foreach (var entity in zone.Entities)
         {
             if (entity == null) continue;
-            liveEntities.Add(entity);
+            _liveEntitiesScratch.Add(entity);
 
             var pos = DrawAhead.Position(entity, lead);
             Matrix4x4 world;
@@ -346,11 +408,22 @@ public sealed class AetheriaSceneRenderer : IDisposable
             }
         }
 
-        // Prune removed entities.
-        if (_prevWorldByEntity.Count > liveEntities.Count)
+        // Prune removed entities unconditionally (even when another entity had a non-finite transform).
+        _staleEntitiesScratch.Clear();
+        foreach (var e in _prevWorldByEntity.Keys)
         {
-            var stale = _prevWorldByEntity.Keys.Where(e => !liveEntities.Contains(e)).ToList();
-            foreach (var e in stale) _prevWorldByEntity.Remove(e);
+            if (!_liveEntitiesScratch.Contains(e))
+                _staleEntitiesScratch.Add(e);
+        }
+        foreach (var e in _staleEntitiesScratch)
+            _prevWorldByEntity.Remove(e);
+
+        Matrix4x4 TrackWorld(string key, Matrix4x4 world)
+        {
+            _liveKeysScratch.Add(key);
+            var prev = _prevWorldByKey.TryGetValue(key, out var p) ? p : world;
+            _prevWorldByKey[key] = world;
+            return prev;
         }
 
         // Asteroid belts (nearby chunks only to keep frame crisp & fast).
@@ -370,7 +443,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
                     if (Vector3.DistanceSquared(wp, playerPos) > 260f * 260f) continue;
                     var r = Math.Clamp(pose.w, 0.7f, 6.0f);
                     var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(wp);
-                    _drawItems.Add(new PbrMeshPass.DrawItem(asteroidMesh, m, m));
+                    var prev = TrackWorld($"ast:{key.Value}:{i}", m);
+                    _drawItems.Add(new PbrMeshPass.DrawItem(asteroidMesh, m, prev));
                     added++;
                 }
             }
@@ -388,13 +462,15 @@ public sealed class AetheriaSceneRenderer : IDisposable
 
                     var r = Math.Clamp(MathF.Max(18f, sd.BodyRadiusMultiplier * 28f), 18f, 80f);
                     var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(sp);
-                    _drawItems.Add(new PbrMeshPass.DrawItem(Assets.SunMesh, m, m));
+                    var prev = TrackWorld($"sun:{key.Value}", m);
+                    _drawItems.Add(new PbrMeshPass.DrawItem(Assets.SunMesh, m, prev));
                 }
                 else
                 {
                     var r = Math.Clamp(MathF.Max(8f, body.BodyRadiusMultiplier * 14f), 8f, 45f);
                     var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(SimCoord.ToVector3(pos2, -32f));
-                    _drawItems.Add(new PbrMeshPass.DrawItem(Assets.PlanetMesh, m, m));
+                    var prev = TrackWorld($"planet:{key.Value}", m);
+                    _drawItems.Add(new PbrMeshPass.DrawItem(Assets.PlanetMesh, m, prev));
                 }
             }
         }
@@ -407,10 +483,21 @@ public sealed class AetheriaSceneRenderer : IDisposable
             var wp = SimCoord.ToVector3(p, y);
             if (Vector3.DistanceSquared(wp, playerPos) > 220f * 220f) continue;
             var m = Matrix4x4.CreateTranslation(wp);
-            _drawItems.Add(new PbrMeshPass.DrawItem(Assets.MineMesh, m, m));
+            var prev = TrackWorld($"mine:{mine.Id.Value}", m);
+            _drawItems.Add(new PbrMeshPass.DrawItem(Assets.MineMesh, m, prev));
             if (_lights.Count < LightClusterPass.MaxLights)
                 _lights.Add(PunctualLightGpu.CreatePoint(wp, 10f, new Vector3(1.0f, 0.25f, 0.12f), 8f));
         }
+
+        // Prune removed world objects.
+        _staleKeysScratch.Clear();
+        foreach (var k in _prevWorldByKey.Keys)
+        {
+            if (!_liveKeysScratch.Contains(k))
+                _staleKeysScratch.Add(k);
+        }
+        foreach (var k in _staleKeysScratch)
+            _prevWorldByKey.Remove(k);
 
         // Guarantee at least one light around the player so tiled cluster shader stays warm and the hero ship pops.
         if (_lights.Count < LightClusterPass.MaxLights)
@@ -419,21 +506,43 @@ public sealed class AetheriaSceneRenderer : IDisposable
         }
     }
 
+    public static void TransitionPresentToRenderTarget(ID3D12GraphicsCommandList commandList, ID3D12Resource backBuffer)
+    {
+        commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
+            backBuffer, ResourceStates.Present, ResourceStates.RenderTarget));
+    }
+
+    public static void TransitionRenderTargetToPresent(ID3D12GraphicsCommandList commandList, ID3D12Resource backBuffer)
+    {
+        commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
+            backBuffer, ResourceStates.RenderTarget, ResourceStates.Present));
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        try { Device.WaitForIdle(); } catch { /* ignore on shutdown */ }
+        try { Device?.WaitForIdle(); } catch { /* ignore on shutdown */ }
 
         ThingPass?.Dispose();
+        ThingPass = null;
         _postPass?.Dispose();
+        _postPass = null;
         _taaPass?.Dispose();
+        _taaPass = null;
         _lightClusterPass?.Dispose();
+        _lightClusterPass = null;
         _pbrPass?.Dispose();
+        _pbrPass = null;
         _shadowPass?.Dispose();
+        _shadowPass = null;
         _ibl?.Dispose();
+        _ibl = null;
         Assets?.Dispose();
+        Assets = null;
         FrameRing?.Dispose();
+        FrameRing = null;
         Bindless?.Dispose();
+        Bindless = null;
     }
 }

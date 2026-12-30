@@ -30,6 +30,7 @@ public sealed class PilotInputDriver
     private const int VK_T = 0x54;
     private const int VK_W = 0x57;
 
+    private readonly nint _windowHandle;
     private Ship _ship;
     private bool _firing;
     private bool _scripted;
@@ -42,6 +43,11 @@ public sealed class PilotInputDriver
     private bool _prevG;
     private bool _prevH;
     private bool _prevP;
+
+    public PilotInputDriver(nint windowHandle = 0)
+    {
+        _windowHandle = windowHandle;
+    }
 
     public bool Paused { get; private set; }
     public bool QuitRequested { get; private set; }
@@ -76,6 +82,21 @@ public sealed class PilotInputDriver
             cmd.Movement = _scriptedMove;
             cmd.Turn = TurnCommand.OfRate(_scriptedTurn);
             ApplyFire(_scriptedFire, cmd);
+            return;
+        }
+
+        // Gate global Win32 key polling on foreground window focus so typing in another app
+        // never drives the ship or quits the client with Esc.
+        if (_windowHandle != 0 && GetForegroundWindow() != _windowHandle)
+        {
+            _prevTab = false;
+            _prevT = false;
+            _prevG = false;
+            _prevH = false;
+            _prevP = false;
+            cmd.Movement = float2.zero;
+            cmd.Turn = TurnCommand.OfRate(0f);
+            ApplyFire(false, cmd);
             return;
         }
 
@@ -152,4 +173,7 @@ public sealed class PilotInputDriver
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
 }

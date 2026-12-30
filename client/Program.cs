@@ -131,7 +131,7 @@ public static class Program
         using var device = FensalirDevice.CreateWindowed(window.Handle, DefaultWidth, DefaultHeight, enableDebugLayer: false);
         using var renderer = new AetheriaSceneRenderer(device, session, DefaultWidth, DefaultHeight);
 
-        var pilot = new PilotInputDriver();
+        var pilot = new PilotInputDriver(window.Handle);
         pilot.Bind(session.PlayerShip);
 
         var clock = Stopwatch.StartNew();
@@ -159,6 +159,18 @@ public static class Program
                 var ran = session.Clock.Advance(dt, stepDt => session.Zone.Update(stepDt));
                 ticks += (ulong)ran;
                 lead = session.Clock.Lead;
+            }
+
+            if (window.ClientWidth <= 0 || window.ClientHeight <= 0)
+            {
+                input.BeginFrame();
+                Thread.Sleep(16);
+                continue;
+            }
+
+            if ((uint)window.ClientWidth != renderer.Width || (uint)window.ClientHeight != renderer.Height)
+            {
+                renderer.Resize(window.ClientWidth, window.ClientHeight);
             }
 
             renderer.RenderFrame(
