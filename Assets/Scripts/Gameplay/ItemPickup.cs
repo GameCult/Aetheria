@@ -57,7 +57,7 @@ public class ItemPickup : MonoBehaviour
 
         var diff = transform.position.ToCultMath() - ViewOrigin;
         var toThis = normalize(diff);
-        var viewAngle = acos(dot(toThis, ViewDirection)) * Mathf.Rad2Deg;
+        var viewAngle = acos(clamp(dot(toThis, ViewDirection), -1f, 1f)) * Mathf.Rad2Deg;
         if (length(diff) < LabelDisplayMaxDistance && viewAngle < LabelDisplayAngle)
             _displayTime = Time.time;
         if (_floating?.Holder != null) _displayTime = Time.time;
