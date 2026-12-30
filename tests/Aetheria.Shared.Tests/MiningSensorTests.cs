@@ -569,4 +569,25 @@ public sealed class MiningSensorTests : MiningFixture
         }
         return (nearTrace, farTrace);
     }
+
+    // Regression for aetheria-arena:finding:cut-v3b.s2.sensor-acos-unclamped-nan:
+    // antiparallel unit vectors can dot to -1.0000001f in float32; without clamping, acos returns NaN
+    // and SensitivityCurve.Evaluate(NaN) jumps from rear blind spot (0) to full forward gain.
+    [Fact]
+    public void AntiparallelRearBearingNeverProducesNanOrForwardGain()
+    {
+        var s = BuildScene(sensitivity: 2f, curve: Falloff());
+        var observer = SpawnShip(s, float2(0f, 0f), sensor: true);
+        // Sweep headings known to produce dot(forward, normalize(diff)) < -1f in float32.
+        for (var i = 1; i < 360; i++)
+        {
+            var rad = i * (PI / 180f);
+            var forward = float2(cos(rad), sin(rad));
+            observer.Direction = float3(forward.x, 0f, forward.y);
+            var behind = -forward * 100f;
+            var rate = observer.Sensor.PassiveRate(100f, behind);
+            Assert.False(float.IsNaN(rate), $"PassiveRate returned NaN at {i} deg");
+            Assert.Equal(0f, rate, 5);
+        }
+    }
 }
