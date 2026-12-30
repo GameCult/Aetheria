@@ -250,7 +250,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
 
         if (!string.IsNullOrEmpty(op.CustomOp))
         {
-            seat.LastActionResult = ApplyCustomOp(seat, op.CustomOp, out bool sharedWorldMutated);
+            seat.LastActionResult = ApplyCustomOp(seat, op.CustomOp, op.CustomPayload, out bool sharedWorldMutated);
             seat.AddEvent("custom_op:" + seat.LastActionResult);
             if (sharedWorldMutated)
             {
@@ -335,7 +335,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         seat.StateDirty = true;
     }
 
-    private string ApplyCustomOp(SandboxSeat seat, string raw, out bool sharedWorldMutated)
+    private string ApplyCustomOp(SandboxSeat seat, string raw, string payload, out bool sharedWorldMutated)
     {
         sharedWorldMutated = false;
         if (!IsSeatAlive(seat))
@@ -367,6 +367,21 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         else
         {
             verb = trimmed;
+            if (!string.IsNullOrWhiteSpace(payload))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                        return "error:invalid_json_object";
+                    root = doc.RootElement.Clone();
+                    hasJson = true;
+                }
+                catch (JsonException)
+                {
+                    return "error:malformed_json";
+                }
+            }
         }
 
         var player = seat.Player;
@@ -1421,7 +1436,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                         Point = new[]
                         {
                             float.IsFinite(ev.Point.x) ? ev.Point.x : 0f,
-                            0f,
+                            float.IsFinite(ship.LayerHeight) ? ship.LayerHeight : 0f,
                             float.IsFinite(ev.Point.y) ? ev.Point.y : 0f
                         },
                         SimTimeS = zone.ExactTime

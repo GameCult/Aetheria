@@ -555,7 +555,7 @@ public static class ShipAuthoringPush
             target.FiringArc = row.Arc;
             if (row.Face != null)
             {
-                if (!Enum.TryParse<PartFace>(row.Face, ignoreCase: false, out var parsedFace))
+                if (!Enum.TryParse<PartFace>(row.Face, ignoreCase: false, out var parsedFace) || !Enum.IsDefined(typeof(PartFace), parsedFace))
                     throw new InvalidOperationException($"layout: {row.Mount}: face {row.Face} is not a PartFace (Outer, Inner).");
                 target.Face = parsedFace;
             }
@@ -715,7 +715,7 @@ public static class ShipAuthoringPush
                 hpTarget.FiringArc = hpRow.Arc;
                 if (hpRow.Face != null)
                 {
-                    if (!Enum.TryParse<PartFace>(hpRow.Face, ignoreCase: false, out var parsedFace))
+                    if (!Enum.TryParse<PartFace>(hpRow.Face, ignoreCase: false, out var parsedFace) || !Enum.IsDefined(typeof(PartFace), parsedFace))
                         throw new InvalidOperationException($"parts.{row.Id}: {hpRow.Mount}: face {hpRow.Face} is not a PartFace (Outer, Inner).");
                     hpTarget.Face = parsedFace;
                 }

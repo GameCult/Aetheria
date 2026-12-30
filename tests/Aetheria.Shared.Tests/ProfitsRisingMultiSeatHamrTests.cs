@@ -586,6 +586,41 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         // Tactical seat acknowledges directive.
         tact0.ApplyDevOp(new HamrDevOp { CustomOp = $"{{\"op\":\"ack_directive\",\"directive_id\":{expectedDirectiveId}}}" });
         Assert.Equal(expectedDirectiveId, tact0.AckedDirectiveId);
+
+        // Plain CustomOp verb + CustomPayload (the wire shape emitted by hamr_step.py).
+        strat.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "assign_tactical_seat",
+            CustomPayload = $"{{\"seat_id\":\"tact0\",\"directive\":{{\"kind\":\"patrol\",\"note\":\"payload-ok\"}}}}"
+        });
+        Assert.NotNull(tact0.CurrentDirective);
+        Assert.Equal("patrol", tact0.CurrentDirective.Kind);
+        Assert.Equal("payload-ok", tact0.CurrentDirective.Note);
+
+        // Malformed, non-object, empty, unknown-field, and wrong-typed payloads fail cleanly instead of returning ok.
+        var stratEvents = new List<string>();
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{not-json" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "[]" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{}" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{\"enemy_contact\":true}" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{\"mask\":\"all\"}" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "set_alerts", CustomPayload = "{\"station_under_attack\":\"yes\"}" });
+        strat.ApplyDevOp(new HamrDevOp { CustomOp = "assign_tactical_seat", CustomPayload = "{\"seat_id\":\"tact0\",\"directive\":\"patrol\"}" });
+        strat.DrainEvents(stratEvents);
+        Assert.Contains("custom_op:error:malformed_json", stratEvents);
+        Assert.Contains("custom_op:error:invalid_json_object", stratEvents);
+        Assert.Contains("custom_op:set_alerts:missing_args", stratEvents);
+        Assert.Contains("custom_op:set_alerts:unknown_field:enemy_contact", stratEvents);
+        Assert.Contains("custom_op:set_alerts:invalid_value:mask", stratEvents);
+        Assert.Contains("custom_op:set_alerts:invalid_value:station_under_attack", stratEvents);
+        Assert.Contains("custom_op:assign_tactical_seat:refused:invalid_directive", stratEvents);
+
+        var tactEvents = new List<string>();
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "ack_directive", CustomPayload = "{not-json" });
+        tact0.ApplyDevOp(new HamrDevOp { CustomOp = "ack_directive" });
+        tact0.DrainEvents(tactEvents);
+        Assert.Contains("custom_op:error:malformed_json", tactEvents);
+        Assert.Equal(tact0.CurrentDirective.DirectiveId, tact0.AckedDirectiveId);
     }
 
     [Fact]
@@ -622,6 +657,34 @@ public sealed class ProfitsRisingMultiSeatHamrTests
         string s0bId = team0Places[1].Import.Record;
         string s1aId = team1Places[0].Import.Record;
         string s1bId = team1Places[1].Import.Record;
+
+        // Undefined numeric enum strings and wrong-typed team IDs are rejected rather than accepted or silently nulled.
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "post_obligation",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"quantity\":1,\"escrow_reward\":0,\"commitment_kind\":\"999\"}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "post_obligation",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"quantity\":1,\"escrow_reward\":0,\"counterparty_team_id\":\"1\"}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "settle_contract",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"final_status\":\"999\",\"paid_amount\":0}}"
+        });
+        strat0.ApplyDevOp(new HamrDevOp
+        {
+            CustomOp = "settle_contract",
+            CustomPayload = $"{{\"station_id\":\"{s0Id}\",\"final_status\":\"Discharged\",\"paid_amount\":0,\"settled_by_team_id\":\"0\"}}"
+        });
+        var valEvents = new List<string>();
+        strat0.DrainEvents(valEvents);
+        Assert.Contains("custom_op:post_obligation:invalid_commitment_kind", valEvents);
+        Assert.Contains("custom_op:post_obligation:invalid_counterparty", valEvents);
+        Assert.Contains("custom_op:settle_contract:invalid_status", valEvents);
+        Assert.Contains("custom_op:settle_contract:invalid_settled_by", valEvents);
 
         strat0.ApplyDevOp(new HamrDevOp
         {

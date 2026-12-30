@@ -233,7 +233,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         if (!string.IsNullOrEmpty(op.CustomOp))
         {
-            _lastActionResult = ApplyCustomOp(op.CustomOp);
+            _lastActionResult = ApplyCustomOp(op.CustomOp, op.CustomPayload);
             AddEvent("custom_op:" + _lastActionResult);
         }
     }
@@ -273,7 +273,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             _pendingEvents.Add(AetheriaProfitsRisingHamrHost.SanitizeAscii(message));
     }
 
-    private string ApplyCustomOp(string raw)
+    private string ApplyCustomOp(string raw, string payload)
     {
         string verb;
         JsonElement root = default;
@@ -301,6 +301,21 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         else
         {
             verb = trimmed;
+            if (!string.IsNullOrWhiteSpace(payload))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                        return "error:invalid_json_object";
+                    root = doc.RootElement.Clone();
+                    hasJson = true;
+                }
+                catch (JsonException)
+                {
+                    return "error:malformed_json";
+                }
+            }
         }
 
         switch (verb)
@@ -610,7 +625,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         CommitmentKind kind = CommitmentKind.Obligation;
         if (TryReadString(root, "commitment_kind", out string kindRaw) &&
-            !Enum.TryParse(kindRaw, ignoreCase: true, out kind))
+            (!Enum.TryParse(kindRaw, ignoreCase: true, out kind) || !Enum.IsDefined(typeof(CommitmentKind), kind)))
             return "post_obligation:invalid_commitment_kind";
 
         CommodityKey? commodity = null;
@@ -631,9 +646,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "post_obligation:invalid_due";
 
         ActorKey? counterparty = null;
-        if (TryReadInt(root, "counterparty_team_id", out int cpTeam))
+        if (root.TryGetProperty("counterparty_team_id", out JsonElement cpElem) && cpElem.ValueKind != JsonValueKind.Null)
         {
-            if (cpTeam < 0 || cpTeam >= _host.Options.TeamCount || cpTeam == TeamId)
+            if (cpElem.ValueKind != JsonValueKind.Number || !cpElem.TryGetInt32(out int cpTeam) ||
+                cpTeam < 0 || cpTeam >= _host.Options.TeamCount || cpTeam == TeamId)
                 return "post_obligation:invalid_counterparty";
             counterparty = _host.World.GetSideActor(cpTeam);
         }
@@ -666,6 +682,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         if (!TryResolveOwnedPlace(stationId, out PlaceKey place, out _))
             return "settle_contract:refused:unauthorized_or_unknown_station";
         if (!Enum.TryParse(statusRaw, ignoreCase: true, out CommitmentStatus finalStatus) ||
+            !Enum.IsDefined(typeof(CommitmentStatus), finalStatus) ||
             finalStatus == CommitmentStatus.Active)
             return "settle_contract:invalid_status";
         if (paidAmount < 0)
@@ -674,9 +691,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         string reasonCode = TryReadString(root, "reason_code", out string rc) ? rc : "manual-settle";
 
         ActorKey? settledBy = null;
-        if (TryReadInt(root, "settled_by_team_id", out int settledTeam))
+        if (root.TryGetProperty("settled_by_team_id", out JsonElement sbElem) && sbElem.ValueKind != JsonValueKind.Null)
         {
-            if (settledTeam < 0 || settledTeam >= _host.Options.TeamCount)
+            if (sbElem.ValueKind != JsonValueKind.Number || !sbElem.TryGetInt32(out int settledTeam) ||
+                settledTeam < 0 || settledTeam >= _host.Options.TeamCount)
                 return "settle_contract:invalid_settled_by";
             settledBy = _host.World.GetSideActor(settledTeam);
         }
@@ -1018,8 +1036,11 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 return $"assign_tactical_seat:refused:{error}";
         }
 
-        if (root.TryGetProperty("directive", out JsonElement dirElem) && dirElem.ValueKind == JsonValueKind.Object)
+        if (root.TryGetProperty("directive", out JsonElement dirElem) && dirElem.ValueKind != JsonValueKind.Null)
         {
+            if (dirElem.ValueKind != JsonValueKind.Object)
+                return "assign_tactical_seat:refused:invalid_directive";
+
             string kind = TryReadString(dirElem, "kind", out string k) ? k : "task";
             int? targetZone = TryReadInt(dirElem, "target_zone_index", out int tz) ? (int?)tz : null;
             string targetStation = TryReadString(dirElem, "target_station_id", out string ts) ? ts : null;
@@ -1050,6 +1071,36 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "set_alerts:missing_args";
 
         StrategicAlertMask mask = _alertMask;
+        bool hasRecognized = false;
+        foreach (JsonProperty prop in root.EnumerateObject())
+        {
+            if (prop.Name == "op")
+                continue;
+
+            switch (prop.Name)
+            {
+                case "mask":
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out _))
+                        return "set_alerts:invalid_value:mask";
+                    hasRecognized = true;
+                    break;
+                case "station_under_attack":
+                case "ship_destroyed":
+                case "convoy_raided":
+                case "shortage_critical":
+                case "economy_tick":
+                    if (prop.Value.ValueKind != JsonValueKind.True && prop.Value.ValueKind != JsonValueKind.False)
+                        return $"set_alerts:invalid_value:{prop.Name}";
+                    hasRecognized = true;
+                    break;
+                default:
+                    return $"set_alerts:unknown_field:{prop.Name}";
+            }
+        }
+
+        if (!hasRecognized)
+            return "set_alerts:missing_args";
+
         if (TryReadInt(root, "mask", out int explicitMask))
         {
             mask = (StrategicAlertMask)(uint)explicitMask;

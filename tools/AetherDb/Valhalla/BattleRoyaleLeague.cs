@@ -14,12 +14,12 @@ public sealed class BattleRoyaleOptions
     public int SideCount { get; set; } = 4;
     public double MaxSimSeconds { get; set; } = 120.0;
     public double FixedDt { get; set; } = SimClock.GameStep;
-    public float InitialSafeRadius { get; set; } = 500f;
+    public float InitialSafeRadius { get; set; } = 900f;
     public float FinalSafeRadius { get; set; } = 50f;
     public double ShrinkStartSec { get; set; } = 15.0;
     public double ShrinkEndSec { get; set; } = 95.0;
     public double StormDeathWindowSec { get; set; } = 25.0;
-    public float SpawnRingFraction { get; set; } = 0.70f;
+    public float SpawnRingFraction { get; set; } = 0.85f;
     public int LootCount { get; set; } = 8;
     public int MineCount { get; set; } = 4;
     public float MineArmingDelaySec { get; set; } = 0f;

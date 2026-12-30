@@ -217,7 +217,11 @@ policy ""hamr_test_kiter"":
             using JsonDocument state0 = ReadPureAsciiJson(state0Path);
             Assert.Equal(0, state0.RootElement.GetProperty("step").GetInt32());
             Assert.Equal(0u, state0.RootElement.GetProperty("tick_index").GetUInt32());
-            Assert.True(state0.RootElement.GetProperty("observation_summary").GetProperty("self").GetProperty("health_ratio").GetSingle() > 0f);
+            JsonElement self0 = state0.RootElement.GetProperty("observation_summary").GetProperty("self");
+            Assert.True(self0.GetProperty("health_ratio").GetSingle() > 0f);
+            Assert.True(self0.GetProperty("can_fire").GetBoolean(), $"{league.LeagueId} side {side}: expected can_fire at t=0.");
+            Assert.True(self0.GetProperty("max_weapon_range").GetSingle() > 0f, $"{league.LeagueId} side {side}: expected max_weapon_range > 0 at t=0.");
+            Assert.True(self0.GetProperty("preferred_range").GetSingle() > 0f, $"{league.LeagueId} side {side}: expected preferred_range > 0 at t=0.");
         }
 
         // UnitCount != 1 fail-fast guard.
@@ -414,6 +418,7 @@ policy ""hamr_test_kiter"":
             Assert.Contains("shot_resolved:target:Hit", events);
             Assert.Equal(1, s6.RootElement.GetProperty("collision_events").GetArrayLength());
             Assert.Equal("ship_contact", s6.RootElement.GetProperty("collision_events")[0].GetProperty("kind").GetString());
+            Assert.Equal(newShip.LayerHeight, s6.RootElement.GetProperty("collision_events")[0].GetProperty("point")[1].GetSingle());
         }
     }
 
@@ -491,7 +496,8 @@ policy ""hamr_test_kiter"":
             Assert.True(host.TacticalHost.IsCompleted);
             string[] events = s1.RootElement.GetProperty("events").EnumerateArray().Select(e => e.GetString()).ToArray();
             Assert.Contains(events, e => e.StartsWith("actor_destroyed:cause=", StringComparison.Ordinal));
-            Assert.Contains("match_completed:winner=1", events);
+            Assert.Equal(1u, s1.RootElement.GetProperty("observation_summary").GetProperty("team_id").GetUInt32());
+            Assert.Contains("match_completed:winner=2,outcome=defeat", events);
             Assert.Equal("blocked", s1.RootElement.GetProperty("execution_feedback").GetProperty("status").GetString());
             Assert.Equal("invalid_target", s1.RootElement.GetProperty("execution_feedback").GetProperty("failure_reason").GetString());
             Assert.True(s1.RootElement.GetProperty("execution_feedback").GetProperty("is_terminal").GetBoolean());
@@ -660,6 +666,7 @@ policy ""hamr_test_kiter"":
         Assert.True(collisions.GetArrayLength() >= 1);
         Assert.Equal(0UL, collisions[0].GetProperty("other_handle").GetUInt64());
         Assert.Equal("ship_contact", collisions[0].GetProperty("kind").GetString());
+        Assert.Equal(host.PrimaryShip.LayerHeight, collisions[0].GetProperty("point")[1].GetSingle());
     }
 
     [Fact]

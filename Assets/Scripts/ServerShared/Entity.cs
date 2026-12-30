@@ -707,8 +707,8 @@ public abstract class Entity
         // 
         _subscriptions.Add(EntityInfoGathered.ObserveReplace().Subscribe(replace =>
         {
-            if (replace.OldValue < ItemManager.GameplaySettings.TargetDetectionInfoThreshold &&
-                replace.NewValue > ItemManager.GameplaySettings.TargetDetectionInfoThreshold)
+            float threshold = ItemManager.GameplaySettings.TargetDetectionInfoThreshold;
+            if (replace.OldValue <= threshold && replace.NewValue > threshold)
             {
                 // Tracked: the contact's telemetry arrives with the track and the stance is rated on it before the contact is filed.
                 ReceiveTelemetry(replace.Key);
@@ -718,8 +718,7 @@ public abstract class Entity
                     VisibleEnemies.Add(replace.Key);
                 else VisibleFriendlies.Add(replace.Key);
             }
-            if (replace.OldValue > ItemManager.GameplaySettings.TargetDetectionInfoThreshold &&
-                replace.NewValue < ItemManager.GameplaySettings.TargetDetectionInfoThreshold)
+            if (replace.OldValue > threshold && replace.NewValue <= threshold)
             {
                 VisibleEntities.Remove(replace.Key);
                 VisibleEnemies.Remove(replace.Key);
