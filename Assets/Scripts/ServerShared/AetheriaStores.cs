@@ -92,13 +92,12 @@ public static class CultRecordRefs
 
     // F7 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): the validation body itself, pulled out of Upsert
     // below so it has exactly one owner. Every catalog write in this repository was supposed to go through
-    // Upsert, but three of tools/AetherDb/Program.cs's own migration commands (Dangling, ShieldMigrate,
-    // BrownoutMigrate) cannot: they repair an EXISTING record in place and must preserve its key, which Upsert's
-    // own cache.UpsertAsync(document) does not support (Upsert mints or resolves a key from the document itself,
-    // not from a caller-supplied one). Rather than leave those three writing raw and unvalidated -- as they did
-    // before this fix -- they call this method directly, immediately before their own identity-preserving
-    // batch.Upsert(document.GetType(), document, key) commit, so the same rules run either way. Takes `object`
-    // (not a generic T) because that is what those three tools' own (Document, Key) change lists are typed as.
+    // Upsert; three of tools/AetherDb/Program.cs's own migration commands (Dangling, ShieldMigrate,
+    // BrownoutMigrate) repair an EXISTING record in place and must preserve its key, committing through their own
+    // batch.Upsert(document.GetType(), document, key) path (their change lists are typed as `object`, not a
+    // generic T, so they cannot call the typed Upsert(cache, document, key) overload directly). Rather than leave
+    // those three writing raw and unvalidated -- as they did before this fix -- they call this method directly,
+    // immediately before that commit, so the same rules run either way.
     public static void Validate(object document)
     {
         if (document is EquippableItemData data)
@@ -135,5 +134,13 @@ public static class CultRecordRefs
     {
         Validate(document);
         return new CultRecordRef<T>(cache.UpsertAsync(document).Result.Key);
+    }
+
+    public static CultRecordRef<T> Upsert<T>(this CultCache cache, T document, CultRecordKey key) where T : class
+    {
+        if (string.IsNullOrWhiteSpace(key.Value))
+            throw new ArgumentException("CultRecordKey must not be empty or whitespace.", nameof(key));
+        Validate(document);
+        return new CultRecordRef<T>(cache.UpsertAsync(document, new CultRecordHandle<T>(key)).Result.Key);
     }
 }

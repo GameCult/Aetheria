@@ -884,13 +884,13 @@ public class PerformanceStat
 //   exposes no per-document validation hook to attach to yet. Still open -- Studio is not this repository's to
 //   patch from here.
 // - tools/AetherDb/Program.cs's Dangling, ShieldMigrate and BrownoutMigrate commands each repair existing
-//   records in place and so cannot go through Upsert (its cache.UpsertAsync(document) does not accept a
-//   caller-supplied key -- see AetheriaStores.cs's own Validate comment); each lands its changes through
-//   `db.Cache.Commit(batch => batch.Upsert(document.GetType(), document, key))`, CultCache's own batch API,
-//   keyed explicitly to preserve the record's existing identity. `brownout-migrate apply` is how the shipped
+//   records in place and land their changes through `db.Cache.Commit(batch => batch.Upsert(document.GetType(), document, key))`,
+//   CultCache's own batch API, keyed explicitly to preserve the record's existing identity (their change lists
+//   are typed as `object`, not a generic T, so they do not call the typed CultRecordRefs.Upsert(cache, document, key)
+//   overload directly -- see AetheriaStores.cs's own Validate comment). `brownout-migrate apply` is how the shipped
 //   catalog's PowerSupply terms were actually written (Cut 7), and all three now call
 //   `AetheriaStores.Validate(document)` immediately before that commit -- the same checks Upsert runs, just
-//   invoked directly since the identity-preserving write path cannot call Upsert itself. Closed: a dangling-ref
+//   invoked directly. Closed: a dangling-ref
 //   fixup, a shield migration or a brownout migration can no longer land an EquippableItemData or
 //   ConsumableItemData with an invalid heat response, an unresolvable stat modifier reference, or a power
 //   request that depends on its own supply.

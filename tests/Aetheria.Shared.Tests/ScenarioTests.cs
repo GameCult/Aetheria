@@ -865,4 +865,29 @@ public sealed class ScenarioTests : RunStartFixture
         Assert.Equal(!hated, Intact(zheShip));
         if (!hated) Assert.True(Intact(lucShip));
     }
+
+    [Fact]
+    public void OrbitKeysAreDeterministicIncludeGalaxySeedAndDoNotOverwriteOnSharedCacheRegen()
+    {
+        var firstPack = new ZonePack();
+        var secondPack = new ZonePack();
+        var otherSeedPack = new ZonePack();
+
+        ZoneGenerator.PlaceSunLitBelt(_cache, firstPack, 100u, _galaxy.Entrance, _zoneSettings, _planetSettings);
+        ZoneGenerator.PlaceSunLitBelt(_cache, secondPack, 100u, _galaxy.Entrance, _zoneSettings, _planetSettings);
+        ZoneGenerator.PlaceSunLitBelt(_cache, otherSeedPack, 101u, _galaxy.Entrance, _zoneSettings, _planetSettings);
+
+        var firstKeys = firstPack.Orbits.Select(o => o.Key.Value).ToArray();
+        var secondKeys = secondPack.Orbits.Select(o => o.Key.Value).ToArray();
+        var otherKeys = otherSeedPack.Orbits.Select(o => o.Key.Value).ToArray();
+
+        Assert.NotEmpty(firstKeys);
+        Assert.Equal(firstKeys.Length, secondKeys.Length);
+        Assert.All(firstKeys, key => Assert.DoesNotContain(":r", key));
+        Assert.All(secondKeys, key => Assert.EndsWith(":r1", key));
+        Assert.Empty(firstKeys.Intersect(secondKeys));
+        Assert.Empty(firstKeys.Intersect(otherKeys));
+        Assert.All(otherKeys, key => Assert.DoesNotContain(":r", key));
+        Assert.All(firstPack.Orbits.Concat(secondPack.Orbits), o => Assert.NotNull(_cache.Get(o)));
+    }
 }
