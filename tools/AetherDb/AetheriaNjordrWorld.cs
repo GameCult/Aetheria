@@ -1088,6 +1088,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             ck.WriteTo(ref digest);
         }
 
+        digest.WriteInt32(_stalledGiftImmune.Count);
+        foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stalledGiftImmune)
+        {
+            kvp.Key.WriteTo(ref digest);
+            kvp.Value.WriteTo(ref digest);
+        }
+
         return digest.Finish();
     }
 
@@ -1747,15 +1754,33 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
-        if (!_stationOwners.TryGetValue(haul.Destination, out ActorKey destOwner) ||
-            (destOwner != order.Actor && !HasOpenObligationTargeting(haul.Destination, haul.Commodity.Value, order.Actor)))
+        if (!_stationOwners.TryGetValue(haul.Destination, out ActorKey destOwner))
         {
             _lastTickRejections.Add(new OrderExecutionRejection(
                 order.Id,
                 order.Payload.Kind,
                 haul.Destination,
                 StationCommandRefusal.InvalidOrder,
-                $"Haul destination {haul.Destination} is not owned by {order.Actor} and has no active matching obligation."));
+                $"Haul destination {haul.Destination} is unknown."));
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "unowned-destination")));
+            return;
+        }
+
+        long obligationCap = long.MaxValue;
+        if (destOwner != order.Actor &&
+            !TryGetRemainingObligationCap(order.Commitment, haul.Destination, haul.Commodity.Value, order.Actor, out obligationCap))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Destination,
+                StationCommandRefusal.InvalidOrder,
+                $"Haul destination {haul.Destination} is not owned by {order.Actor} and has no active matching obligation with remaining quantity."));
             factsOut.Add(CreateOriginRecord(
                 haul.Origin,
                 now,
@@ -1774,7 +1799,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         long prodAvail = CountProductsStock(originStation, entry.RecordKey);
         long ledgerAvail = _ledger.GetStock(haul.Origin, haul.Commodity.Value);
-        long maxSend = Math.Min(haul.Quantity, Math.Min(prodAvail, ledgerAvail));
+        long maxSend = Math.Min(haul.Quantity, Math.Min(obligationCap, Math.Min(prodAvail, ledgerAvail)));
         if (maxSend <= 0L)
         {
             factsOut.Add(CreateOriginRecord(
@@ -2253,8 +2278,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        bool stalledUnbackedGift = IsStationStalled(transfer.Place) &&
-            !HasOpenObligationForTransfer(transfer.Place, transfer.NewOwner);
+        bool stalledOnTransfer = IsStationStalled(transfer.Place);
 
         if (_configuredMarketsByPlace.TryGetValue(transfer.Place, out SortedSet<CommodityKey> configured) && configured.Count > 0)
         {
@@ -2290,7 +2314,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _sameTickOwnershipFlipped.Add(transfer.Place);
 
         _stalledGiftImmune.Remove(transfer.Place);
-        if (stalledUnbackedGift)
+        if (stalledOnTransfer)
         {
             _stalledGiftImmune[transfer.Place] = transfer.NewOwner;
         }
@@ -2671,38 +2695,32 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return anyCommitted;
     }
 
-    private bool HasOpenObligationTargeting(PlaceKey place, CommodityKey commodity, ActorKey fulfiller)
+    private bool TryGetRemainingObligationCap(
+        CommitmentKey commitment,
+        PlaceKey place,
+        CommodityKey commodity,
+        ActorKey fulfiller,
+        out long remainingQty)
     {
-        foreach (TrackedObligation ob in _openObligations.Values)
+        remainingQty = 0L;
+        if (commitment.IsEmpty || !_openObligations.TryGetValue(commitment, out TrackedObligation ob))
         {
-            if (ob.IssuingPlace != place) continue;
-            if (ob.Commodity != commodity) continue;
-            if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
-            {
-                if (rec.Status != CommitmentStatus.Active) continue;
-                if (rec.Counterparty.HasValue && rec.Counterparty.Value != fulfiller) continue;
-            }
-            return true;
+            return false;
         }
-        return false;
-    }
+        if (ob.IssuingPlace != place || ob.Commodity != commodity)
+        {
+            return false;
+        }
+        if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
+        {
+            if (rec.Status != CommitmentStatus.Active) return false;
+            if (rec.Counterparty.HasValue && rec.Counterparty.Value != fulfiller) return false;
+        }
 
-    private bool HasOpenObligationForTransfer(PlaceKey place, ActorKey newOwner)
-    {
-        foreach (TrackedObligation ob in _openObligations.Values)
-        {
-            if (ob.IssuingPlace != place) continue;
-            if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
-            {
-                if (rec.Status != CommitmentStatus.Active) continue;
-                if (rec.Counterparty == newOwner) return true;
-            }
-            else if (ob.Key.Promisor == newOwner)
-            {
-                return true;
-            }
-        }
-        return false;
+        long destStock = _ledger.GetStock(place, commodity);
+        long delivered = Math.Max(0L, destStock - ob.BaselineStock);
+        remainingQty = Math.Max(0L, ob.Quantity - delivered);
+        return remainingQty > 0L;
     }
 
     private bool IsStationStalled(PlaceKey place)

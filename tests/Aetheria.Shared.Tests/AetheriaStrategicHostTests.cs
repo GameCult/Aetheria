@@ -491,9 +491,22 @@ public sealed class AetheriaStrategicHostTests
         d2.Step(map2); // tick 2 -> seller flips to side0, peerQ2b flips to npcActor
         d2.Step(map2); // tick 3 -> gate ingests OwnershipChanged & grants seller to side0; side0 emits Buy(wantComm)
         long q2BeforeBuy = w2.Ledger.GetStock(peerQ2b, wantComm);
-        d2.Step(map2); // tick 4 -> Buy executes! peerQ1b skipped (empty), peerQ2b fills! side0 emits Sell(wantComm)
+        NjordrTickResult buyTick = d2.Step(map2); // tick 4 -> Buy executes! peerQ1b skipped (empty), peerQ2b fills! side0 emits Sell(wantComm)
         Assert.True(w2.Ledger.GetStock(peerQ2b, wantComm) < q2BeforeBuy);
         Assert.Equal(1.0, w2.GetSideMetrics(0)["trades_settled"]);
+        DeliveryReceiptRecord tradeReceipt = buyTick.FactsOut
+            .Select(r => r.Payload)
+            .OfType<DeliveryReceiptRecord>()
+            .FirstOrDefault(r => r.Succeeded && r.ReasonCode == "trade-settled");
+        Assert.NotNull(tradeReceipt);
+        Assert.Equal(wantComm, tradeReceipt.Commodity);
+        Assert.Equal(2L, tradeReceipt.DeliveredUnits);
+        var buyReports = buyTick.FactsOut
+            .Where(r => r.Payload is MarketReportRecord mr && mr.Commodity == wantComm && mr.SettledVolume > 0L)
+            .Select(r => (Place: r.Id.IssuerPlace, Report: (MarketReportRecord)r.Payload))
+            .ToList();
+        Assert.Contains(buyReports, x => x.Place == peerQ2b && x.Report.SettledVolume == 2L);
+        Assert.Contains(buyReports, x => x.Place == seller && x.Report.SettledVolume == 2L);
 
         // Seed seller Products bay right before tick 5 and reconfigure peerQ1b to high Bid (90L) while still full Landing!
         EquippedCargoBay sellerProd = StationWants.RoleBays(sellerEnt, BayRole.Products).First();
@@ -2523,6 +2536,11 @@ public sealed class AetheriaStrategicHostTests
 
             driver.Step(brains); // tick 1: sim stalls the drained station
             driver.Step(brains); // tick 2: admit TransferOwnershipOrder (if gift)
+            bool isStalledBeforeTransfer = station.Equipment
+                .SelectMany(u => u.Behaviors)
+                .Any(b => (b is Facility fac && (fac.Stall == Stall.Inputs || fac.Stall == Stall.Room))
+                       || (b is Habitation hab && hab.BasicShortfall.Count > 0));
+            Assert.True(isStalledBeforeTransfer, "Expected drained station to be genuinely stalled before transfer.");
             driver.Step(brains); // tick 3: transfer succeeds, stalled gift marked immune
             driver.Step(brains); // tick 4: AccumulateWelfareRatios skips immune stalled station
 
