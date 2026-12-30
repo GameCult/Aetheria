@@ -609,4 +609,25 @@ public sealed class MiningSensorTests : MiningFixture
             Assert.Equal(0f, info, 5);
         }
     }
+
+    [Fact]
+    public void CoLocatedTargetProducesFinitePositivePassiveRateAndInfo()
+    {
+        var s = BuildScene();
+        var observer = SpawnShip(s, float2(10f, 10f), sensor: true);
+        var target = SpawnShip(s, float2(10f, 10f), crossSection: 1f);
+        target.Update(Dt);
+        Assert.True(target.Visibility > 0f);
+
+        var rate = observer.Sensor.PassiveRate(target.Visibility, observer.Position.xz);
+        Assert.True(float.IsFinite(rate) && rate > 0f, $"co-located PassiveRate={rate}");
+
+        observer.EntityInfoGathered.Clear();
+        Assert.True(observer.Sensor.Execute(Dt));
+        var info = observer.EntityInfoGathered[target];
+        Assert.True(float.IsFinite(info) && info > 0f, $"co-located Sensor.Execute info={info}");
+
+        var darkRate = observer.Sensor.PassiveRate(0f, observer.Position.xz);
+        Assert.True(float.IsFinite(darkRate) && darkRate == 0f, $"co-located dark PassiveRate={darkRate}");
+    }
 }
