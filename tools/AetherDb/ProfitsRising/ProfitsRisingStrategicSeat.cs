@@ -206,11 +206,6 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         return false;
     }
 
-    internal void ClearLastAlertName()
-    {
-        _lastAlertName = null;
-    }
-
     internal void RecordHostEvent(string message)
     {
         AddEvent(message);
@@ -257,6 +252,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 destination,
                 StateEventPrefix,
                 BuildStrategicStateJson());
+            _lastAlertName = null;
         }
     }
 

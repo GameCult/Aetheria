@@ -648,32 +648,104 @@ public sealed class ExhibitionFixesTests
         };
         var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 2, aiStrategicKind: "scheme");
         using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
-
         var strat0 = host.Seats.OfType<ProfitsRisingStrategicSeat>().First(s => s.SeatId == "strat-0");
 
-        // Alert window: raise + consume -> alert_name persists while paused.
-        host.SyncPauseState(paused: false);
-        strat0.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", host.World.SimTime + 20.0);
-        Assert.True(strat0.TryConsumeWakeAlert(out string alertName));
-        Assert.Equal("station_under_attack", alertName);
-        host.SyncPauseState(paused: true);
-        using (var doc1 = ReadStrategicState(strat0, out _))
+        string sessionDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "aeth-ex3-alert-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(sessionDir);
+        try
         {
-            Assert.Equal("station_under_attack", doc1.RootElement.GetProperty("alert_name").GetString());
-        }
-        // Reading twice while paused must keep the alert_name.
-        using (var doc1b = ReadStrategicState(strat0, out _))
-        {
-            Assert.Equal("station_under_attack", doc1b.RootElement.GetProperty("alert_name").GetString());
-        }
+            var hamrOpts = new HamrSessionOptions(sessionDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                EnableVideoEncoding = false,
+                IdleTimeoutSec = 60.0,
+                DefaultCaptureFps = 10.0,
+                DefaultCaptureMode = HamrCaptureMode.None,
+            };
+            var session = new HamrSession(host, hamrOpts, GameCult.Einherjar.EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
 
-        // Next non-alert window: SyncPauseState(false) clears alert_name.
-        host.SyncPauseState(paused: false);
-        Assert.False(strat0.TryConsumeWakeAlert(out _));
-        host.SyncPauseState(paused: true);
-        using (var doc2 = ReadStrategicState(strat0, out _))
+            string seatDir = System.IO.Path.Combine(sessionDir, "seats", "strat-0");
+            const double fixedDt = 0.1;
+            void PumpUntilIdle()
+            {
+                int guard = 0;
+                while (!host.ExitRequested && session.Phase != HamrSessionPhase.IdleWaitingForCommand && session.Phase != HamrSessionPhase.Done)
+                {
+                    Assert.True(++guard <= 5000, $"HamrSession failed to return to idle (phase={session.Phase}).");
+                    session.StepProcessFrame(fixedDt);
+                }
+            }
+
+            JsonDocument RunStep(int stepIdx, string cmdJson)
+            {
+                PumpUntilIdle();
+                System.IO.File.WriteAllText(System.IO.Path.Combine(seatDir, $"cmd_{stepIdx:D4}.json"), cmdJson);
+                int guard = 0;
+                while (!host.ExitRequested && session.NextStepIndex == stepIdx && session.Phase != HamrSessionPhase.Done)
+                {
+                    Assert.True(++guard <= 5000, $"HamrSession step {stepIdx} timed out (phase={session.Phase}).");
+                    if (session.Phase == HamrSessionPhase.RunningWindow)
+                    {
+                        session.StepProcessFrame(fixedDt);
+                        if (session.Phase == HamrSessionPhase.RunningWindow)
+                            session.StepSimulationTick(fixedDt);
+                    }
+                    else
+                    {
+                        session.StepProcessFrame(0.02);
+                    }
+                }
+                string statePath = System.IO.Path.Combine(seatDir, $"state_{stepIdx:D4}.json");
+                Assert.True(System.IO.File.Exists(statePath), $"Missing {statePath}");
+                return JsonDocument.Parse(System.IO.File.ReadAllText(statePath));
+            }
+
+            string ReadRoleStateAlertName(JsonDocument stepDoc)
+            {
+                foreach (var ev in stepDoc.RootElement.GetProperty("events").EnumerateArray())
+                {
+                    string s = ev.GetString();
+                    if (s != null && s.StartsWith(ProfitsRisingStrategicSeat.StateEventPrefix, StringComparison.Ordinal))
+                    {
+                        using var roleDoc = JsonDocument.Parse(s.Substring(ProfitsRisingStrategicSeat.StateEventPrefix.Length));
+                        var prop = roleDoc.RootElement.GetProperty("alert_name");
+                        return prop.ValueKind == JsonValueKind.Null ? null : prop.GetString();
+                    }
+                }
+                Assert.Fail("Missing profits_rising_state event in step state.");
+                return null;
+            }
+
+            // Step 1: host_alert wake -> alert_name must be populated.
+            strat0.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", host.World.SimTime + 20.0);
+            using (var doc1 = RunStep(1, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":5.0}"))
+            {
+                Assert.Equal("host_alert", doc1.RootElement.GetProperty("window_end_reason").GetString());
+                Assert.Equal("station_under_attack", doc1.RootElement.GetProperty("alert_triggered").GetString());
+                Assert.Equal("station_under_attack", ReadRoleStateAlertName(doc1));
+            }
+
+            // Step 2: immediate zero_duration step -> alert_name must be null (no stale leak).
+            using (var doc2 = RunStep(2, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":0.0}"))
+            {
+                Assert.Equal("zero_duration", doc2.RootElement.GetProperty("window_end_reason").GetString());
+                Assert.True(!doc2.RootElement.TryGetProperty("alert_triggered", out var at2) || at2.ValueKind == JsonValueKind.Null);
+                Assert.Null(ReadRoleStateAlertName(doc2));
+            }
+
+            // Step 3: subsequent duration_elapsed step -> alert_name must remain null.
+            using (var doc3 = RunStep(3, "{\"mode\":\"intent\",\"intent\":{\"kind\":\"hold\"},\"duration_s\":0.5}"))
+            {
+                Assert.Equal("duration_elapsed", doc3.RootElement.GetProperty("window_end_reason").GetString());
+                Assert.True(!doc3.RootElement.TryGetProperty("alert_triggered", out var at3) || at3.ValueKind == JsonValueKind.Null);
+                Assert.Null(ReadRoleStateAlertName(doc3));
+            }
+        }
+        finally
         {
-            Assert.Equal(JsonValueKind.Null, doc2.RootElement.GetProperty("alert_name").ValueKind);
+            try { if (System.IO.Directory.Exists(sessionDir)) System.IO.Directory.Delete(sessionDir, recursive: true); } catch { }
         }
     }
 

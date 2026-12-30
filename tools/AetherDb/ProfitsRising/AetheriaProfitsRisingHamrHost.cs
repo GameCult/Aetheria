@@ -1600,13 +1600,6 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
     public void SyncPauseState(bool paused)
     {
-        if (_isPaused && !paused)
-        {
-            foreach (ProfitsRisingStrategicSeat seat in _strategicSeatByTeam.Values)
-            {
-                seat.ClearLastAlertName();
-            }
-        }
         _isPaused = paused;
     }
 
