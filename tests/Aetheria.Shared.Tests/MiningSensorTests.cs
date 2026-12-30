@@ -588,6 +588,8 @@ public sealed class MiningSensorTests : MiningFixture
 
         var observer = SpawnShip(s, float2(0f, 0f), sensor: true);
         var target = SpawnShip(s, float2(0f, -100f), crossSection: 1f);
+        target.Update(Dt);
+        Assert.True(target.Visibility > 0f, "Target must have non-zero visibility so Sensor.Execute gain is non-vacuous");
         // Sweep headings known to produce dot(forward, normalize(diff)) < -1f in float32.
         for (var i = 1; i < 360; i++)
         {
