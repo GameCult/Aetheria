@@ -292,6 +292,14 @@ public sealed class PilotView
     public bool ObserveDockedStation(Ship member) =>
         Holds(member) && member.ObserveDockedStation();
 
+    public bool TryGetClaimedFaction(Ship member, ContactId contact, out Faction faction)
+    {
+        faction = null;
+        var subject = Subject(contact);
+        if (!Tracks(member, subject)) return false;
+        return member.TryGetTelemetry(subject, out faction);
+    }
+
     public string OwnLotTag(Ship member, CraftedItemInstance item)
     {
         if (!Holds(member) || item == null || item.Lot <= 0) return "";

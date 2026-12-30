@@ -47,7 +47,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                 (float)SimClock.GameStep,
                 (float)_seat._host.World.SimTime,
                 _seat._actorId,
-                (uint)(_seat.TeamId + 1),
+                (uint)_seat.TeamId,
                 _seat._host.Options.Seed);
 
             EinheriSelfState prev = _seat._lastKnownSelf;
@@ -114,6 +114,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
     private readonly TacticalActorProxy _actorProxy;
     private readonly List<string> _pendingEvents = new List<string>();
     private readonly List<ulong> _scanHandleScratch = new List<ulong>();
+    private readonly List<AetheriaEinheriAdapter.ScanCompletionReadout> _scanReadoutScratch = new List<AetheriaEinheriAdapter.ScanCompletionReadout>();
 
     private Ship _assignedShip;
     private PilotView _view;
@@ -123,6 +124,16 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
     private StrategicDirective _currentDirective;
     private long _ackedDirectiveId;
     private string _lastActionResult = "ready";
+    private MismatchNotice _lastMismatch;
+    private AetheriaEinheriAdapter.ScanCompletionReadout? _lastScan;
+
+    private sealed class MismatchNotice
+    {
+        public string ShipId;
+        public string ClaimedFactionKey;
+        public string TrueFactionKey;
+        public string FactId;
+    }
 
     public string SeatId => _spec.SeatId;
     public int TeamId => _spec.TeamId;
@@ -154,9 +165,10 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             ship,
             _view,
             actorId: _actorId,
-            teamId: (uint)(TeamId + 1),
+            teamId: (uint)TeamId,
             matchSeedOverride: matchSeed,
-            livingZone: true);
+            livingZone: true,
+            explicitTeamId: (uint)TeamId);
         EinheriObservation initial = _adapter.Observe();
         _lastKnownSelf = initial.Self;
         _cachedCapabilities = _adapter.Capabilities;
@@ -198,6 +210,31 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             AddEvent($"directive_received:{directive.DirectiveId}:{directive.Kind}");
     }
 
+    internal void RecordMismatchNotice(string shipId, string claimedFactionKey, string trueFactionKey, string factId, Entity subject = null)
+    {
+        _lastMismatch = new MismatchNotice
+        {
+            ShipId = shipId,
+            ClaimedFactionKey = claimedFactionKey,
+            TrueFactionKey = trueFactionKey,
+            FactId = factId,
+        };
+        ulong mismatchedHandle = subject != null ? (_adapter?.MarkMismatchForSubject(subject) ?? 0UL) : 0UL;
+        if (mismatchedHandle != 0UL && _lastScan.HasValue && _lastScan.Value.TargetHandleId == mismatchedHandle)
+        {
+            var ls = _lastScan.Value;
+            _lastScan = new AetheriaEinheriAdapter.ScanCompletionReadout(
+                ls.TargetHandleId,
+                ls.ClaimedFaction,
+                ls.MakerTells,
+                ls.LotTags,
+                ls.ForensicVerified,
+                mismatch: true,
+                ls.SimTimeS);
+        }
+        AddEvent($"mismatch_detected:{shipId}:{trueFactionKey}:{factId}");
+    }
+
     private AetheriaEinheriAdapter GetLiveAdapter()
     {
         if (_adapter == null || _assignedShip == null) return null;
@@ -212,6 +249,11 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         _adapter.ConsumeScanCompletedHandles(_scanHandleScratch);
         for (int i = 0; i < _scanHandleScratch.Count; i++)
             AddEvent($"scan_completed:{_scanHandleScratch[i]}");
+
+        _scanReadoutScratch.Clear();
+        _adapter.ConsumeScanReadouts(_scanReadoutScratch);
+        for (int i = 0; i < _scanReadoutScratch.Count; i++)
+            _lastScan = _scanReadoutScratch[i];
     }
 
     public void ApplyDevOp(HamrDevOp op)
@@ -298,8 +340,13 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         {
             if (_currentDirective == null)
                 return "ack_directive:no_directive";
-            if (hasJson && TryReadLong(root, "directive_id", out long id) && id != _currentDirective.DirectiveId)
-                return "ack_directive:id_mismatch";
+            if (hasJson && root.TryGetProperty("directive_id", out JsonElement idProp))
+            {
+                if (idProp.ValueKind != JsonValueKind.Number || !idProp.TryGetInt64(out long id))
+                    return "ack_directive:invalid_directive_id";
+                if (id != _currentDirective.DirectiveId)
+                    return "ack_directive:id_mismatch";
+            }
             _ackedDirectiveId = _currentDirective.DirectiveId;
             return $"ack_directive:ok:{_ackedDirectiveId}";
         }
@@ -323,6 +370,8 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                     return "scan_target:missing_handle_id";
                 if (ship.Parent is OrbitalEntity)
                     return "scan_target:docked";
+                if (!ship.GetBehaviors<Scanner>().Any(s => s.Item != null && s.Item.Active.Value))
+                    return "scan_target:no_scanner";
                 adapter.Observe();
                 return adapter.SetScanTarget(handleId) ? "scan_target:ok" : "scan_target:invalid_handle";
             }
@@ -373,9 +422,59 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                 return ok ? "undock:ok" : "undock:failed";
             }
 
+            case "set_transponder":
+            {
+                if (!hasJson || !root.TryGetProperty("mode", out var modeProp) || modeProp.ValueKind != JsonValueKind.String)
+                    return "set_transponder:missing_mode";
+                string modeStr = (modeProp.GetString() ?? string.Empty).Trim().ToLowerInvariant();
+                TransponderMode mode;
+                Faction claimed = null;
+                switch (modeStr)
+                {
+                    case "normal":
+                        mode = TransponderMode.Normal;
+                        break;
+                    case "silent":
+                        mode = TransponderMode.Silent;
+                        break;
+                    case "spoof":
+                        mode = TransponderMode.Spoof;
+                        if (!root.TryGetProperty("faction_key", out var fkProp) || fkProp.ValueKind != JsonValueKind.String)
+                            return "set_transponder:missing_faction_key";
+                        string fk = (fkProp.GetString() ?? string.Empty).Trim();
+                        claimed = ResolveFactionByKey(fk);
+                        if (claimed == null)
+                            return $"set_transponder:refused:unknown_faction:{fk}";
+                        if (ReferenceEquals(claimed, ship.Faction))
+                            return "set_transponder:refused:own_faction";
+                        break;
+                    default:
+                        return $"set_transponder:refused:invalid_mode:{modeStr}";
+                }
+                return ship.SetTransponder(mode, claimed)
+                    ? $"set_transponder:ok:{modeStr}"
+                    : $"set_transponder:refused:{modeStr}";
+            }
+
             default:
                 return $"error:unknown_op:{verb}";
         }
+    }
+
+    private Faction ResolveFactionByKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return null;
+        var galaxy = _host.World.Galaxy;
+        var cache = _host.World.Cache;
+        for (int i = 0; i < galaxy.Factions.Length; i++)
+        {
+            var f = galaxy.Factions[i];
+            if (f == null) continue;
+            var handle = cache.TryGetHandle(f);
+            if (handle.HasValue && handle.Value.Key.IsSet() && string.Equals(handle.Value.Key.Value, key, StringComparison.Ordinal))
+                return f;
+        }
+        return null;
     }
 
     private string BuildTacticalStateJson()
@@ -418,6 +517,68 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
 
             w.WriteString("last_action_result", _lastActionResult ?? string.Empty);
 
+            if (_assignedShip != null)
+            {
+                string modeName = _assignedShip.TransponderMode switch
+                {
+                    TransponderMode.Silent => "silent",
+                    TransponderMode.Spoof => "spoof",
+                    _ => "normal",
+                };
+                w.WriteString("transponder_mode", modeName);
+                string claimedKey = null;
+                if (_assignedShip.TransponderMode == TransponderMode.Spoof && _assignedShip.ClaimedFaction != null)
+                {
+                    var handle = world.Cache.TryGetHandle(_assignedShip.ClaimedFaction);
+                    claimedKey = handle.HasValue && handle.Value.Key.IsSet() ? handle.Value.Key.Value : null;
+                }
+                if (claimedKey != null)
+                    w.WriteString("claimed_faction_key", claimedKey);
+                else
+                    w.WriteNull("claimed_faction_key");
+            }
+            else
+            {
+                w.WriteString("transponder_mode", "normal");
+                w.WriteNull("claimed_faction_key");
+            }
+
+            if (_lastMismatch != null)
+            {
+                w.WriteStartObject("last_mismatch");
+                if (_lastMismatch.ShipId != null) w.WriteString("ship_id", _lastMismatch.ShipId); else w.WriteNull("ship_id");
+                if (_lastMismatch.ClaimedFactionKey != null) w.WriteString("claimed_faction_key", _lastMismatch.ClaimedFactionKey); else w.WriteNull("claimed_faction_key");
+                if (_lastMismatch.TrueFactionKey != null) w.WriteString("true_faction_key", _lastMismatch.TrueFactionKey); else w.WriteNull("true_faction_key");
+                if (_lastMismatch.FactId != null) w.WriteString("aetherlight_fact_id", _lastMismatch.FactId); else w.WriteNull("aetherlight_fact_id");
+                w.WriteEndObject();
+            }
+            else
+            {
+                w.WriteNull("last_mismatch");
+            }
+
+            if (_lastScan.HasValue)
+            {
+                var ls = _lastScan.Value;
+                w.WriteStartObject("last_scan");
+                w.WriteNumber("target_handle_id", ls.TargetHandleId);
+                if (ls.ClaimedFaction != null) w.WriteString("claimed_faction", ls.ClaimedFaction); else w.WriteNull("claimed_faction");
+                w.WriteStartArray("maker_tells");
+                for (int i = 0; i < ls.MakerTells.Count; i++) w.WriteStringValue(ls.MakerTells[i]);
+                w.WriteEndArray();
+                w.WriteStartArray("lot_tags");
+                for (int i = 0; i < ls.LotTags.Count; i++) w.WriteStringValue(ls.LotTags[i]);
+                w.WriteEndArray();
+                w.WriteBoolean("forensic_verified", ls.ForensicVerified);
+                w.WriteBoolean("mismatch", ls.Mismatch);
+                w.WriteNumber("sim_time_s", ls.SimTimeS);
+                w.WriteEndObject();
+            }
+            else
+            {
+                w.WriteNull("last_scan");
+            }
+
             if (_currentDirective != null)
             {
                 w.WriteStartObject("directive");
@@ -459,13 +620,5 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         return root.TryGetProperty(name, out JsonElement prop) &&
                prop.ValueKind == JsonValueKind.Number &&
                prop.TryGetUInt64(out value);
-    }
-
-    private static bool TryReadLong(JsonElement root, string name, out long value)
-    {
-        value = 0;
-        return root.TryGetProperty(name, out JsonElement prop) &&
-               prop.ValueKind == JsonValueKind.Number &&
-               prop.TryGetInt64(out value);
     }
 }

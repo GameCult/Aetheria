@@ -42,6 +42,8 @@ public class Galaxy
         foreach (var adjacent in Entrance.AdjacentZones) DiscoveredZones.Add(adjacent);
     }
     public Dictionary<Faction, FactionRelationship> FactionRelationships { get; } = new Dictionary<Faction, FactionRelationship>();
+    public RuntimeFactionStandings Standings { get; private set; }
+    public void SeedStandings(CultCache cache) => Standings = RuntimeFactionStandings.SeedFrom(Factions, cache);
     private Action<string> Log { get; }
 
     // How far each faction's authored InfluenceDistance reaches in this galaxy (InfluenceOf): the cast's InfluenceScale,

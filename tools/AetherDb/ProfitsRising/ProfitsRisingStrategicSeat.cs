@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text.Json;
+using Al = Aetheria.Aetherlight;
 using CultMath;
 using GameCult.Caching;
 using GameCult.Einherjar;
@@ -79,7 +80,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 (float)SimClock.GameStep,
                 (float)world.SimTime,
                 _seat._actorId,
-                (uint)(_seat.TeamId + 1),
+                (uint)_seat.TeamId,
                 _seat._host.Options.Seed);
             var self = new EinheriSelfState(
                 position: Vector3.Zero,
@@ -136,6 +137,8 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private int? _focusedZoneIndex;
     private long _orderSeq = 1L;
     private string _lastActionResult = "ready";
+    private string _lastAlertName;
+    private readonly List<string> _lastAlertNames = new List<string>();
 
     public string SeatId => _spec.SeatId;
     public int TeamId => _spec.TeamId;
@@ -187,20 +190,35 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     {
         if (_pendingAlerts.Count > 0)
         {
+            _lastAlertNames.Clear();
             for (int i = 0; i < AlertPriorityOrder.Length; i++)
             {
                 StrategicAlertMask mask = AlertPriorityOrder[i].Mask;
                 if (_pendingAlerts.TryGetValue(mask, out string name))
                 {
-                    _pendingAlerts.Remove(mask);
-                    alertName = name;
-                    return true;
+                    _lastAlertNames.Add(string.IsNullOrWhiteSpace(name) ? AlertPriorityOrder[i].Name : name);
                 }
+            }
+
+            if (_lastAlertNames.Count > 0)
+            {
+                // Drain all pending alerts queued up to this wake so lower-priority same-tick alerts
+                // do not trigger a redundant 1-tick-later wake after the seat handles this wake.
+                // All drained names are preserved in _lastAlertNames (priority-ordered) for profits_rising_state.
+                _pendingAlerts.Clear();
+                alertName = _lastAlertNames[0];
+                _lastAlertName = alertName;
+                return true;
             }
         }
 
         alertName = null;
         return false;
+    }
+
+    internal void RecordHostEvent(string message)
+    {
+        AddEvent(message);
     }
 
     public void ApplyDevOp(HamrDevOp op)
@@ -244,6 +262,8 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 destination,
                 StateEventPrefix,
                 BuildStrategicStateJson());
+            _lastAlertName = null;
+            _lastAlertNames.Clear();
         }
     }
 
@@ -301,6 +321,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             case "issue_fleet_order": return HandleIssueFleetOrder(hasJson, root);
             case "assign_tactical_seat": return HandleAssignTacticalSeat(hasJson, root);
             case "set_alerts": return HandleSetAlerts(hasJson, root);
+            case "share_intel": return HandleShareIntel(hasJson, root);
+            case "broadcast_allegation": return HandleBroadcastAllegation(hasJson, root);
+            case "set_diplomacy": return HandleSetDiplomacy(hasJson, root);
+            case "post_bounty": return HandlePostBounty(hasJson, root);
             default:
                 return $"error:unknown_op:{verb}";
         }
@@ -456,6 +480,119 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         var payload = new TradeOrder(place, tradeSide, commodity, quantity, limitPrice);
         return EnqueueNjordrOrder("trade", place, root, payload, requireExplicitCommitment: false);
+    }
+
+    private string HandleShareIntel(bool hasJson, JsonElement root)
+    {
+        if (!hasJson || !TryReadInt(root, "target_team_id", out int targetTeam))
+            return "share_intel:refused:missing_target_team_id";
+
+        TryReadString(root, "fact_id", out string factIdStr);
+        int? aboutTeam = TryReadInt(root, "about_team_id", out int parsedAbout) ? parsedAbout : (int?)null;
+        TryReadString(root, "claim_kind", out string claimKind);
+        TryReadString(root, "note", out string note);
+
+        return _host.ShareIntel(TeamId, targetTeam, factIdStr, aboutTeam, claimKind, note);
+    }
+
+    private string HandleBroadcastAllegation(bool hasJson, JsonElement root)
+    {
+        if (!hasJson || !TryReadInt(root, "about_team_id", out int aboutTeam))
+            return "broadcast_allegation:refused:missing_about_team_id";
+
+        TryReadString(root, "claim_kind", out string claimKind);
+        TryReadString(root, "note", out string note);
+        TryReadString(root, "fact_id", out string optionalFactId);
+
+        return _host.BroadcastAllegation(TeamId, aboutTeam, claimKind, note, optionalFactId);
+    }
+
+    private string HandleSetDiplomacy(bool hasJson, JsonElement root)
+    {
+        if (!hasJson ||
+            !TryReadInt(root, "target_team_id", out int targetTeam) ||
+            !TryReadString(root, "stance", out string stance))
+            return "set_diplomacy:refused:missing_args";
+
+        bool? explicitEmbargo = TryReadBool(root, "embargo", out bool parsedEmbargo) ? parsedEmbargo : (bool?)null;
+        return _host.SetDiplomacy(TeamId, targetTeam, stance, explicitEmbargo);
+    }
+
+    private string HandlePostBounty(bool hasJson, JsonElement root)
+    {
+        if (!hasJson ||
+            (!TryReadString(root, "station_id", out string stationId) &&
+             !TryReadString(root, "place_key", out stationId) &&
+             !TryReadString(root, "orbit_key", out stationId)) ||
+            !TryReadInt(root, "target_team_id", out int targetTeam) ||
+            !TryReadLong(root, "escrow_reward", out long escrowReward))
+            return "post_bounty:refused:missing_args";
+
+        if (!TryResolveOwnedPlace(stationId, out PlaceKey place, out _))
+            return "post_bounty:refused:unauthorized_or_unknown_station";
+        if (targetTeam < 0 || targetTeam >= _host.Options.TeamCount || targetTeam == TeamId)
+            return "post_bounty:refused:invalid_target";
+        if (escrowReward <= 0L)
+            return "post_bounty:refused:invalid_escrow_reward";
+
+        long currentMinute = _host.Driver.Now.Value;
+        long dueMinute = currentMinute + 15L;
+        if (TryReadLong(root, "due_at_minute", out long explicitDue))
+            dueMinute = explicitDue;
+        else if (TryReadLong(root, "due_in_minutes", out long dueIn))
+            dueMinute = currentMinute + Math.Max(1L, dueIn);
+        if (dueMinute < 0)
+            return "post_bounty:refused:invalid_due";
+
+        ActorKey? counterparty = null;
+        if (TryReadInt(root, "counterparty_team_id", out int cpTeam))
+        {
+            if (cpTeam < 0 || cpTeam >= _host.Options.TeamCount || cpTeam == TeamId)
+                return "post_bounty:refused:invalid_counterparty";
+            counterparty = _host.World.GetSideActor(cpTeam);
+        }
+
+        TryReadString(root, "note", out string note);
+        string safeNote = string.IsNullOrWhiteSpace(note) ? $"bounty-team-{targetTeam}" : note.Trim();
+
+        CellKey placeCell = _host.World.GetPlaceCell(place);
+        var payload = new PostObligationOrder(
+            issuingPlace: place,
+            commitmentKind: CommitmentKind.Obligation,
+            counterparty: counterparty,
+            dueAt: new FictionalMinutes(dueMinute),
+            period: null,
+            dormancy: DormancyPolicy.CancelOrDefault,
+            dormancyRecipient: null,
+            commodity: null,
+            quantity: 0L,
+            escrowReward: escrowReward,
+            escrowCell: placeCell);
+
+        string enqueueResult = EnqueueNjordrOrder("post_bounty", place, root, payload, requireExplicitCommitment: false, out OrderId? queuedOrderId);
+        if (!enqueueResult.StartsWith("post_bounty:queued:", StringComparison.Ordinal))
+            return enqueueResult;
+
+        string commitmentTag = enqueueResult.Substring("post_bounty:queued:".Length);
+        int lastColon = commitmentTag.LastIndexOf(':');
+        string cmdId = lastColon > 0 ? commitmentTag.Substring(0, lastColon) : commitmentTag;
+        uint idx = (lastColon > 0 && uint.TryParse(commitmentTag.Substring(lastColon + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parsedIdx))
+            ? parsedIdx
+            : 0u;
+
+        _host.StagePendingBounty(new AetheriaProfitsRisingHamrHost.OpenBountyEntry
+        {
+            OrderId = queuedOrderId,
+            CommitmentKey = new CommitmentKey(_teamActor, cmdId, idx),
+            IssuerTeamId = TeamId,
+            TargetTeamId = targetTeam,
+            EscrowReward = escrowReward,
+            DueAtMinute = dueMinute,
+            SubmittedAtMinute = currentMinute,
+            Note = safeNote,
+        });
+
+        return enqueueResult;
     }
 
     private string HandlePostObligation(bool hasJson, JsonElement root)
@@ -688,7 +825,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private string HandleSetHaulOrder(bool hasJson, JsonElement root)
     {
         if (!hasJson ||
-            !TryReadString(root, "order_id", out string rawOrderId) ||
+            !TryReadStringOrNumber(root, "order_id", out string rawOrderId) ||
             !TryReadString(root, "from_station_id", out string fromId) ||
             !TryReadString(root, "to_station_id", out string toId) ||
             !root.TryGetProperty("goods", out JsonElement goodsElem) ||
@@ -696,25 +833,54 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             return "set_haul_order:missing_args";
 
         if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+            return "set_haul_order:refused:invalid_order_id";
 
-        // Uniform refusal on any ownership violation (From, To, or pre-existing orderId owned by another team).
+        // FoW non-oracle refusal: do not distinguish unknown vs enemy-owned stations or orders.
         if (!TryResolveOwnedPlace(fromId, out _, out OrbitalEntity fromStation) ||
             !TryResolveOwnedPlace(toId, out _, out OrbitalEntity toStation))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+            return "set_haul_order:refused:unauthorized_or_invalid_station";
 
         CultCache cache = _host.World.Cache;
         HaulOrderData existingOrder = cache.Get<HaulOrderData>(orderKey);
         if (existingOrder != null && !IsHaulOrderOwnedByTeam(existingOrder))
-            return "set_haul_order:refused:unauthorized_or_invalid";
+            return "set_haul_order:refused:unauthorized_or_invalid_order";
 
         var goods = new List<CultRecordKey>();
         foreach (JsonElement elem in goodsElem.EnumerateArray())
         {
-            if (elem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(elem.GetString()))
-                return "set_haul_order:refused:unauthorized_or_invalid";
-            goods.Add(new CultRecordKey(elem.GetString().Trim()));
+            string commodityRaw = null;
+            if (elem.ValueKind == JsonValueKind.String)
+            {
+                commodityRaw = elem.GetString();
+            }
+            else if (elem.ValueKind == JsonValueKind.Object)
+            {
+                if (elem.TryGetProperty("quantity", out _) ||
+                    elem.TryGetProperty("amount", out _) ||
+                    elem.TryGetProperty("units", out _))
+                    return "set_haul_order:refused:quantity_unsupported";
+
+                if (!TryReadString(elem, "commodity", out commodityRaw) &&
+                    !TryReadString(elem, "commodity_key", out commodityRaw))
+                    return "set_haul_order:refused:invalid_goods";
+            }
+            else
+            {
+                return "set_haul_order:refused:invalid_goods";
+            }
+
+            if (string.IsNullOrWhiteSpace(commodityRaw))
+                return "set_haul_order:refused:invalid_goods";
+
+            var goodKey = new CultRecordKey(commodityRaw.Trim());
+            var item = cache.Get<ItemData>(goodKey);
+            if (item == null || !Recipes.IsCommodity(item))
+                return $"set_haul_order:refused:unknown_commodity:{goodKey.Value}";
+            goods.Add(goodKey);
         }
+
+        if (goods.Count == 0)
+            return "set_haul_order:refused:invalid_goods";
 
         string commitment = TryReadString(root, "commitment", out string c) ? c : $"seat:{SeatId}";
         var res = StationCommands.SetHaulOrder(cache, fromStation, toStation, goods, orderId, commitment);
@@ -723,7 +889,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
     private string HandleCancelHaulOrder(bool hasJson, JsonElement root)
     {
-        if (!hasJson || !TryReadString(root, "order_id", out string rawOrderId))
+        if (!hasJson || !TryReadStringOrNumber(root, "order_id", out string rawOrderId))
             return "cancel_haul_order:missing_args";
 
         if (!TryNormalizeHaulOrderId(rawOrderId, out string orderId, out CultRecordKey orderKey))
@@ -753,13 +919,13 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         CultRecordKey orderKey = default;
         if (root.TryGetProperty("order_id", out JsonElement orderElem) && orderElem.ValueKind != JsonValueKind.Null)
         {
-            if (orderElem.ValueKind != JsonValueKind.String ||
-                !TryNormalizeHaulOrderId(orderElem.GetString(), out _, out orderKey))
-                return "assign_ship_haul:refused:unauthorized_or_invalid";
+            if (!TryReadStringOrNumber(root, "order_id", out string rawOrderId) ||
+                !TryNormalizeHaulOrderId(rawOrderId, out _, out orderKey))
+                return "assign_ship_haul:refused:invalid_order_id";
 
             HaulOrderData orderData = _host.World.Cache.Get<HaulOrderData>(orderKey);
             if (orderData == null || !IsHaulOrderOwnedByTeam(orderData))
-                return "assign_ship_haul:refused:unauthorized_or_invalid";
+                return "assign_ship_haul:refused:unauthorized_or_unknown_order";
         }
 
         var res = StationCommands.AssignShipHaul(_host.World.Cache, ship.Zone, ship, orderKey);
@@ -917,6 +1083,18 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         StrategicOrderPayload payload,
         bool requireExplicitCommitment)
     {
+        return EnqueueNjordrOrder(verb, place, root, payload, requireExplicitCommitment, out _);
+    }
+
+    private string EnqueueNjordrOrder(
+        string verb,
+        PlaceKey place,
+        JsonElement root,
+        StrategicOrderPayload payload,
+        bool requireExplicitCommitment,
+        out OrderId? queuedOrderId)
+    {
+        queuedOrderId = null;
         CellKey cell = _host.World.GetPlaceCell(place);
         OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(_teamActor, cell);
         if (!_officeBrains.TryGetValue(office, out QueuedOfficeBrain brain))
@@ -945,6 +1123,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         {
             var draft = new StrategicOrderDraft(orderId, commitment, payload);
             brain.Enqueue(draft);
+            queuedOrderId = orderId;
             return $"{verb}:queued:{commitment.CommandId}:{commitment.Index}";
         }
         catch (ArgumentException ex)
@@ -1067,6 +1246,15 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 w.WriteNull("winner_team_id");
             w.WriteString("last_action_result", _lastActionResult ?? string.Empty);
             w.WriteNumber("alert_mask", (uint)_alertMask);
+            if (!string.IsNullOrWhiteSpace(_lastAlertName))
+                w.WriteString("alert_name", _lastAlertName);
+            else
+                w.WriteNull("alert_name");
+
+            w.WriteStartArray("alert_names");
+            for (int i = 0; i < _lastAlertNames.Count; i++)
+                w.WriteStringValue(_lastAlertNames[i]);
+            w.WriteEndArray();
 
             // Warm-zone telemetry: strictly own focused_zone_index and own team's tactical_pins only.
             if (_focusedZoneIndex.HasValue)
@@ -1211,6 +1399,138 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 w.WriteString("kind", rec.Payload.Kind.ToString());
                 w.WriteString("cell", rec.Cell.Value);
                 w.WriteString("issuer", rec.IssuerActor.ToString());
+                if (rec.Payload is MarketReportRecord mr)
+                {
+                    w.WriteString("commodity", mr.Commodity.IsImport ? mr.Commodity.Import.Record : mr.Commodity.ToString());
+                    w.WriteNumber("reported_stock", mr.ReportedStock);
+                    w.WriteNumber("buy_price", mr.BuyPrice);
+                    w.WriteNumber("sell_price", mr.SellPrice);
+                    w.WriteNumber("settled_volume", mr.SettledVolume);
+                }
+                else if (rec.Payload is ShortageRecord sr)
+                {
+                    w.WriteString("commodity", sr.Commodity.IsImport ? sr.Commodity.Import.Record : sr.Commodity.ToString());
+                    if (sr.SlotOrdinal.HasValue)
+                        w.WriteNumber("slot_ordinal", sr.SlotOrdinal.Value);
+                    else
+                        w.WriteNull("slot_ordinal");
+                    w.WriteNumber("missing_units", sr.MissingUnits);
+                    w.WriteString("reason_code", sr.ReasonCode);
+                }
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+
+            // Directed standings & diplomacy state (own row + incoming stance only).
+            var embargoedIds = new List<int>();
+            var hostileIds = new List<int>();
+            var alliedIds = new List<int>();
+            w.WriteStartArray("standings");
+            if (world.Galaxy.Standings != null)
+            {
+                for (int other = 0; other < _host.Options.TeamCount; other++)
+                {
+                    if (other == TeamId) continue;
+                    Faction otherFaction = world.GetSideFaction(other);
+                    var outgoing = world.Galaxy.Standings.Get(_teamFaction, otherFaction);
+                    var incoming = world.Galaxy.Standings.Get(otherFaction, _teamFaction);
+                    var otherHandle = world.Cache.TryGetHandle(otherFaction);
+                    string otherKey = otherHandle.HasValue && otherHandle.Value.Key.IsSet()
+                        ? otherHandle.Value.Key.Value
+                        : (otherFaction?.Name ?? $"team-{other}");
+
+                    if (outgoing.Embargoed) embargoedIds.Add(other);
+                    if (outgoing.Relationship == FactionRelationship.Hostile || outgoing.Relationship == FactionRelationship.Hated)
+                        hostileIds.Add(other);
+                    if (outgoing.Relationship == FactionRelationship.Beloved || outgoing.Score >= RuntimeFactionStandings.StanceAllyScore)
+                        alliedIds.Add(other);
+
+                    w.WriteStartObject();
+                    w.WriteNumber("team_id", other);
+                    w.WriteString("faction_key", otherKey);
+                    w.WriteNumber("score", outgoing.Score);
+                    w.WriteNumber("trust", outgoing.Trust);
+                    w.WriteString("relationship", outgoing.Relationship.ToString());
+                    w.WriteBoolean("embargoed", outgoing.Embargoed);
+                    w.WriteString("incoming_relationship", incoming.Relationship.ToString());
+                    w.WriteBoolean("incoming_embargoed", incoming.Embargoed);
+                    w.WriteEndObject();
+                }
+            }
+            w.WriteEndArray();
+
+            w.WriteStartObject("diplomacy");
+            w.WriteStartArray("embargoed_team_ids");
+            for (int i = 0; i < embargoedIds.Count; i++) w.WriteNumberValue(embargoedIds[i]);
+            w.WriteEndArray();
+            w.WriteStartArray("hostile_team_ids");
+            for (int i = 0; i < hostileIds.Count; i++) w.WriteNumberValue(hostileIds[i]);
+            w.WriteEndArray();
+            w.WriteStartArray("allied_team_ids");
+            for (int i = 0; i < alliedIds.Count; i++) w.WriteNumberValue(alliedIds[i]);
+            w.WriteEndArray();
+            w.WriteEndObject();
+
+            // Fog-of-war held Aetherlight evidence (scandal:/scan:/bounty: facts known to own faction).
+            w.WriteStartArray("held_evidence");
+            if (_host.RunHost != null)
+            {
+                Al.SubjectId ownSubj = _host.RunHost.LookupFaction(world.Cache, _teamFaction);
+                if (!ownSubj.IsEmpty)
+                {
+                    Al.ObserverSnapshot snap = _host.RunHost.Observer.GetKnowledge(ownSubj);
+                    for (int i = 0; i < snap.Knowledge.Count; i++)
+                    {
+                        Al.KnowledgeView kv = snap.Knowledge[i];
+                        if (!_host.RunHost.TryGetFactStanding(kv.Fact, out Al.SubjectId? authorSubj, out _, out string recKey))
+                            continue;
+                        if (string.IsNullOrEmpty(recKey)) continue;
+                        if (!recKey.StartsWith("scandal:", StringComparison.Ordinal) &&
+                            !recKey.StartsWith("scan:", StringComparison.Ordinal) &&
+                            !recKey.StartsWith("bounty:", StringComparison.Ordinal))
+                            continue;
+
+                        int? aboutTeam = null;
+                        if (Al.Sifter.ParsedFactKey.TryParseAboutSubject(recKey, out Al.SubjectId aboutSubj) &&
+                            _host.TryGetTeamIdForSubject(aboutSubj, out int parsedAboutTeam))
+                        {
+                            aboutTeam = parsedAboutTeam;
+                        }
+
+                        w.WriteStartObject();
+                        w.WriteString("fact_id", kv.Fact.Value.ToString("D"));
+                        w.WriteString("record_key", recKey);
+                        w.WriteString("confidence", kv.Confidence.ToString());
+                        if (authorSubj.HasValue)
+                            w.WriteString("author_subject", authorSubj.Value.Value.ToString("D"));
+                        else
+                            w.WriteNull("author_subject");
+                        if (aboutTeam.HasValue)
+                            w.WriteNumber("about_team_id", aboutTeam.Value);
+                        else
+                            w.WriteNull("about_team_id");
+                        w.WriteBoolean("verified", _host.IsVerifiedMismatchFact(kv.Fact));
+                        w.WriteString("statement", AetheriaProfitsRisingHamrHost.SanitizeAscii(kv.Statement.Value ?? string.Empty));
+                        w.WriteEndObject();
+                    }
+                }
+            }
+            w.WriteEndArray();
+
+            // Open bounties backed by real Njordr PostObligationOrder escrow.
+            w.WriteStartArray("open_bounties");
+            IReadOnlyList<AetheriaProfitsRisingHamrHost.OpenBountyEntry> bounties = _host.GetOpenBounties();
+            for (int i = 0; i < bounties.Count; i++)
+            {
+                var b = bounties[i];
+                w.WriteStartObject();
+                w.WriteString("commitment_command_id", b.CommitmentKey.CommandId);
+                w.WriteNumber("commitment_index", b.CommitmentKey.Index);
+                w.WriteNumber("issuer_team_id", b.IssuerTeamId);
+                w.WriteNumber("target_team_id", b.TargetTeamId);
+                w.WriteNumber("escrow_reward", b.EscrowReward);
+                w.WriteNumber("due_at_minute", b.DueAtMinute);
+                w.WriteString("note", AetheriaProfitsRisingHamrHost.SanitizeAscii(b.Note ?? string.Empty));
                 w.WriteEndObject();
             }
             w.WriteEndArray();
@@ -1239,8 +1559,31 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             }
         }
 
+        bool canFire = false;
+        float maxWeaponRange = 0f;
+        if (ship.Weapons != null)
+        {
+            foreach (var weapon in ship.Weapons)
+            {
+                if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
+                float range = AetheriaEinheriAdapter.ReadEffectiveWeaponRange(weapon, ship.ItemManager);
+                canFire = true;
+                if (range > maxWeaponRange) maxWeaponRange = range;
+            }
+        }
+
+        string hullName = (ship.EquippedHull?.Data as EquippableItemData)?.Name
+            ?? ship.EquippedHull?.Data?.Name
+            ?? ship.Name
+            ?? string.Empty;
+        float maxSpeed = Agent.TopSpeedOf(ship);
+
         w.WriteStartObject();
         w.WriteString("ship_id", shipId);
+        w.WriteString("hull_name", hullName);
+        w.WriteBoolean("can_fire", canFire);
+        w.WriteNumber("max_weapon_range", maxWeaponRange);
+        w.WriteNumber("max_speed", float.IsFinite(maxSpeed) ? maxSpeed : 0f);
         w.WriteNumber("zone_index", zoneIndex);
         w.WriteBoolean("docked", dockedStation != null);
         if (dockedStation != null && !string.IsNullOrEmpty(dockedStation.OrbitData.Value))
@@ -1268,6 +1611,26 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         if (string.IsNullOrWhiteSpace(s)) return false;
         value = s.Trim();
         return true;
+    }
+
+    private static bool TryReadStringOrNumber(JsonElement root, string name, out string value)
+    {
+        value = null;
+        if (!root.TryGetProperty(name, out JsonElement prop))
+            return false;
+        if (prop.ValueKind == JsonValueKind.String)
+        {
+            string s = prop.GetString();
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            value = s.Trim();
+            return true;
+        }
+        if (prop.ValueKind == JsonValueKind.Number)
+        {
+            value = prop.GetRawText().Trim();
+            return !string.IsNullOrWhiteSpace(value);
+        }
+        return false;
     }
 
     private static bool TryReadInt(JsonElement root, string name, out int value)

@@ -16,6 +16,13 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using int2 = CultMath.int2;
 
+public enum TransponderMode : byte
+{
+    Normal = 0,
+    Silent = 1,
+    Spoof = 2,
+}
+
 // Observed state of a targeted asteroid rock from one entity's sensors, derived on read and never stored.
 // Ruling cut-t12b-rock-target-readout-contents: kind and integrity appear once detected; dominant ore hints unlock
 // once sensor info reaches TargetGearInfoThreshold.
@@ -130,6 +137,52 @@ public abstract class Entity
     // claimed when received (ruling ew-telemetry-with-the-track); absent = unknown. A null value is a subject that claims no
     // faction (the player). Written only by ReceiveTelemetry; ends with the contact.
     private readonly Dictionary<Entity, Faction> _telemetry = new Dictionary<Entity, Faction>();
+
+    public TransponderMode TransponderMode { get; private set; } = TransponderMode.Normal;
+    public Faction ClaimedFaction { get; private set; }
+    public Faction BroadcastFaction => TransponderMode switch
+    {
+        TransponderMode.Silent => null,
+        TransponderMode.Spoof => ClaimedFaction ?? Faction,
+        _ => Faction,
+    };
+
+    public bool SetTransponder(TransponderMode mode, Faction claimedFaction = null)
+    {
+        switch (mode)
+        {
+            case TransponderMode.Normal:
+                TransponderMode = TransponderMode.Normal;
+                ClaimedFaction = null;
+                break;
+            case TransponderMode.Silent:
+                TransponderMode = TransponderMode.Silent;
+                ClaimedFaction = null;
+                break;
+            case TransponderMode.Spoof:
+                if (claimedFaction == null || ReferenceEquals(claimedFaction, Faction)) return false;
+                TransponderMode = TransponderMode.Spoof;
+                ClaimedFaction = claimedFaction;
+                break;
+            default:
+                return false;
+        }
+
+        RefreshObserversTelemetry();
+        return true;
+    }
+
+    private void RefreshObserversTelemetry()
+    {
+        if (Zone == null) return;
+        for (var i = 0; i < Zone.Entities.Count; i++)
+        {
+            var other = Zone.Entities[i];
+            if (other == null || ReferenceEquals(other, this) || !other.VisibleEntities.Contains(this)) continue;
+            other.ReceiveTelemetry(this);
+            other.RefreshStance(this);
+        }
+    }
 
     public Entity Parent;
     public List<Entity> Children = new List<Entity>();
@@ -698,8 +751,11 @@ public abstract class Entity
         // Cleanup visible entity subscriptions
         _subscriptions.Add(VisibleEntities.ObserveRemove().Subscribe(disappearingEntity =>
         {
-            foreach(var subscription in _watchedEntitySubscriptions[disappearingEntity.Value]) subscription.Dispose();
-            _watchedEntitySubscriptions.Remove(disappearingEntity.Value);
+            if (_watchedEntitySubscriptions.TryGetValue(disappearingEntity.Value, out var subs))
+            {
+                foreach (var subscription in subs) subscription.Dispose();
+                _watchedEntitySubscriptions.Remove(disappearingEntity.Value);
+            }
         }));
 
         // Cut 2 (docs/fire-control-cut.md): a Target change nulls the aim. Fires immediately on
@@ -1297,6 +1353,8 @@ public abstract class Entity
         _seenDestroyed.Clear();
         _itemClaims.Clear();
         _telemetry.Clear();
+        TransponderMode = TransponderMode.Normal;
+        ClaimedFaction = null;
         foreach (var lockWeapon in GetBehaviors<LockWeapon>())
             lockWeapon.ResetLock();
     }
@@ -1368,7 +1426,7 @@ public abstract class Entity
     // aetheria-ew one judge, classify-from-belief), skips the hull (its class is the track's to give) and a destroyed
     // item, and goes through RecordReveal's gate like any act. It calls no EndReveals: a scan ends nothing
     // (reveal-ends-on-perception).
-    internal void RecordInspection(Entity subject)
+    internal void RecordInspection(Entity subject, bool forensicVerified = false)
     {
         foreach (var item in subject.Equipment)
         {
@@ -1383,6 +1441,15 @@ public abstract class Entity
         else
             SupplyChainIntel.RecordShip(this, subject);
         Zone.InspectionCompleted.OnNext((this, subject));
+
+        if (forensicVerified && subject.TransponderMode != TransponderMode.Normal)
+        {
+            var claimed = subject.TransponderMode == TransponderMode.Spoof ? subject.ClaimedFaction : null;
+            if (subject.TransponderMode == TransponderMode.Spoof && ReferenceEquals(claimed, subject.Faction))
+                return;
+            Zone.TransponderMismatchDetected.OnNext(
+                new TransponderMismatchEvent(this, subject, claimed, subject.Faction, Zone.ExactTime));
+        }
     }
 
     // Records public/workshop/offered knowledge of the station this entity is currently docked at without reading RecentShipments.
@@ -1675,12 +1742,27 @@ public abstract class Entity
     // The faction `subject`'s telemetry claimed when this observer first tracked it; false while the contact is unknown.
     public bool TryGetTelemetry(Entity subject, out Faction faction) => _telemetry.TryGetValue(subject, out faction);
 
-    // Honest telemetry carries the subject's registry, so its standing with the zone's owner is the subject's own
-    // (until cut ew-masquerade).
-    public bool BelievesTrespassing(Entity subject) => _telemetry.ContainsKey(subject) && !(subject.PresencePermitted?.Value ?? true);
+    // Believed trespassing based on observer's telemetry belief + zone owner + local security level.
+    // Falls back to subject.PresencePermitted only when no Galaxy.Standings exist AND transponder is Normal (isolated unit tests).
+    public bool BelievesTrespassing(Entity subject)
+    {
+        var owner = Zone?.GalaxyZone?.Owner;
+        if (owner == null) return false;
+        if (!_telemetry.TryGetValue(subject, out var claimed)) return true;
+        if (Zone?.Galaxy?.Standings == null && subject.TransponderMode == TransponderMode.Normal)
+            return !(subject.PresencePermitted?.Value ?? true);
+        if (claimed == owner) return false;
+        var zoneSecurity = Zone.GetSecurityLevel(subject.Position.xz);
+        return !IsPresencePermitted(Regard(owner, claimed), zoneSecurity);
+    }
 
-    // Honest until cut ew-masquerade gives the subject a ClaimedFaction to read here.
-    private void ReceiveTelemetry(Entity subject) => _telemetry[subject] = subject.Faction;
+    private void ReceiveTelemetry(Entity subject)
+    {
+        if (subject.TransponderMode == TransponderMode.Silent)
+            _telemetry.Remove(subject);
+        else
+            _telemetry[subject] = subject.BroadcastFaction;
+    }
 
     // The one writer of EntityHostility: only on change, since the filing subscription adds on every Replace.
     private void RefreshStance(Entity other)
@@ -1713,6 +1795,8 @@ public abstract class Entity
     // itself Beloved, and absent from the map is Neutral. A faction the catalog does not hold has no key and is Neutral.
     private FactionRelationship Regard(Faction regarding, Faction regarded)
     {
+        var standings = Zone?.Galaxy?.Standings;
+        if (standings != null) return standings.Regard(regarding, regarded);
         if (regarding == null || regarded == null) return FactionRelationship.Neutral;
         if (regarding == regarded) return FactionRelationship.Beloved;
         if (regarding.Relations == null || regarding.Relations.Count == 0) return FactionRelationship.Neutral;
