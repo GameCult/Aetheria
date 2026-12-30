@@ -5,15 +5,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using GameCult.Caching;
-using Godot;
 
 namespace Aetheria.Client.Session;
 
 // Owns a single booted Aetheria simulation session (CultCache, composed mods catalog,
 // AetheriaSettingsData loaded exclusively from GameData/Aetheria.cc, Galaxy, Zone, PlayerShip, SimClock).
-// Zero Unity / Assets / YamlDotNet coupling.
+// Zero Unity / Godot / Assets / YamlDotNet coupling.
 public sealed class AetheriaSession : IDisposable
 {
     public const uint DefaultSeed = 42u;
@@ -66,8 +64,12 @@ public sealed class AetheriaSession : IDisposable
         Seed = seed;
     }
 
-    public static AetheriaSession BootDemoTerminus(string dataRootOverride = null, uint? seedOverride = null)
+    public static AetheriaSession BootDemoTerminus(
+        string dataRootOverride = null,
+        uint? seedOverride = null,
+        Action<string> log = null)
     {
+        log ??= Console.WriteLine;
         var dataRoot = ResolveDataRoot(dataRootOverride);
         var seed = seedOverride ?? ParseSeedArg() ?? DefaultSeed;
         if (seed == 0u) seed = DefaultSeed;
@@ -77,7 +79,7 @@ public sealed class AetheriaSession : IDisposable
         if (!File.Exists(shippedCatalog))
             throw new FileNotFoundException($"Shipped catalog not found at '{shippedCatalog}'.", shippedCatalog);
 
-        var tempRoot = Path.Combine(Path.GetTempPath(), "aetheria-godot-" + Guid.NewGuid().ToString("N"));
+        var tempRoot = Path.Combine(Path.GetTempPath(), "aetheria-fensalir-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
 
         CultCache cache = null;
@@ -97,7 +99,7 @@ public sealed class AetheriaSession : IDisposable
 
             var settings = AetheriaSettingsData.Load(cache);
             var lots = new ProvenanceLedger();
-            var items = new ItemManager(seed, cache, lots, settings.GameplaySettings, msg => GD.Print($"[Items] {msg}"), modsRoot);
+            var items = new ItemManager(seed, cache, lots, settings.GameplaySettings, msg => log($"[Items] {msg}"), modsRoot);
 
             var scenario = Scenarios.Terminus;
             var stage = new GalaxyStage(
@@ -105,7 +107,7 @@ public sealed class AetheriaSession : IDisposable
                 settings.SectorBackgroundSettings,
                 settings.CastBackgroundSettings,
                 cache,
-                msg => GD.Print($"[Galaxy] {msg}"),
+                msg => log($"[Galaxy] {msg}"),
                 progress: null,
                 clock: () => seed);
 
@@ -174,21 +176,23 @@ public sealed class AetheriaSession : IDisposable
             throw new DirectoryNotFoundException($"--data-root='{argRoot}' does not contain GameData/Aetheria.cc.");
         }
 
-        var start = ProjectSettings.GlobalizePath("res://");
-        var dir = new DirectoryInfo(start);
-        for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
+        foreach (var start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
         {
-            if (File.Exists(Path.Combine(dir.FullName, "GameData", "Aetheria.cc")))
-                return dir.FullName;
+            var dir = new DirectoryInfo(start);
+            for (var i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "GameData", "Aetheria.cc")))
+                    return dir.FullName;
+            }
         }
 
         throw new DirectoryNotFoundException(
-            $"Could not locate GameData/Aetheria.cc walking up from '{start}'. Pass --data-root=<path>.");
+            $"Could not locate GameData/Aetheria.cc walking up from '{Directory.GetCurrentDirectory()}' or '{AppContext.BaseDirectory}'. Pass --data-root=<path>.");
     }
 
     private static string ParseStringArg(string prefix)
     {
-        foreach (var arg in EnumerateArgs())
+        foreach (var arg in Environment.GetCommandLineArgs())
         {
             if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 return arg.Substring(prefix.Length).Trim('"');
@@ -202,9 +206,6 @@ public sealed class AetheriaSession : IDisposable
         if (string.IsNullOrWhiteSpace(raw)) return null;
         return uint.TryParse(raw, out var value) && value != 0u ? value : null;
     }
-
-    private static IEnumerable<string> EnumerateArgs() =>
-        OS.GetCmdlineUserArgs().Concat(OS.GetCmdlineArgs());
 
     public void Dispose()
     {
