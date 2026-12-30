@@ -83,6 +83,28 @@ public sealed class SimFuzzBugFixesTests
                             field.SetValue(habitation, Array.CreateInstance(field.FieldType.GetElementType()!, 0));
                         }
                     }
+
+                    // A dry active basic Habitation row is now treated as stalled on every tick (even before
+                    // Upkeep.AdvanceDetailed crosses a whole unit). Disable any dry basic habitation unit so
+                    // this helper actually leaves the station unstalled.
+                    if (habitation.Data is HabitationData habData && habData.Table != null)
+                    {
+                        for (int r = 0; r < habData.Table.Count; r++)
+                        {
+                            var row = habData.Table[r];
+                            if (!row.Basic) continue;
+                            int stock = 0;
+                            for (int b = 0; b < station.CargoBays.Count; b++)
+                            {
+                                stock += station.CargoBays[b].Count(row.Commodity.Key);
+                            }
+                            if (stock <= 0)
+                            {
+                                unit.Enabled.Value = false;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

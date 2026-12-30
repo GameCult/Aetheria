@@ -250,14 +250,28 @@ public sealed class PowerBusTests : IDisposable
     [Fact]
     public void SurplusThrottlingReducesHeatBelowNominal()
     {
-        using var cache = OpenCatalog();
-        var (ship, _, reactor, cap) = BuildShip(cache, reactorCharge: 100, startingCapacitorCharge: 1000, reactorFirst: true);
-        cap.Capacity = 1000;
+        using var surplusCache = OpenCatalog();
+        var (surplusShip, _, surplusReactor, _) = BuildShip(surplusCache, reactorCharge: 100, startingCapacitorCharge: 1000, reactorFirst: true);
+        var surplusStartTemp = surplusReactor.Item.Temperature;
 
-        ship.Update(1f);
+        using var fullLoadCache = OpenCatalog();
+        var (fullLoadShip, _, fullLoadReactor, _) = BuildShip(fullLoadCache, reactorCharge: 100, startingCapacitorCharge: 1000, reactorFirst: true);
+        EquipDrain(fullLoadCache, fullLoadShip, rate: 100);
+        var fullLoadStartTemp = fullLoadReactor.Item.Temperature;
 
-        Assert.True(ship.PowerBus.NetDraw < -0.01f);
-        Assert.Equal(0f, reactor.CurrentLoadRatio, 3);
-        Assert.Equal(50f, reactor.HeatGenerated, 3);
+        surplusShip.Update(1f);
+        fullLoadShip.Update(1f);
+
+        var surplusHeatDelta = surplusReactor.Item.Temperature - surplusStartTemp;
+        var fullLoadHeatDelta = fullLoadReactor.Item.Temperature - fullLoadStartTemp;
+
+        Assert.True(surplusShip.PowerBus.NetDraw < -0.01f);
+        Assert.Equal(0f, surplusReactor.CurrentLoadRatio, 3);
+        Assert.Equal(1f, fullLoadReactor.CurrentLoadRatio, 3);
+        Assert.True(surplusHeatDelta > 0f);
+        Assert.True(surplusHeatDelta < fullLoadHeatDelta,
+            $"Surplus throttling must reduce reactor heat below full load (surplus ΔT={surplusHeatDelta}, fullLoad ΔT={fullLoadHeatDelta}).");
+        // With ThrottlingFactor = 2 and Efficiency = 1, surplus heat is 50 vs full-load heat 100.
+        Assert.Equal(fullLoadHeatDelta * 0.5f, surplusHeatDelta, 2);
     }
 }

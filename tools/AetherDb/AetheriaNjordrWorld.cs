@@ -2784,7 +2784,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         return anyCommitted;
     }
 
-    private bool IsStationStalled(PlaceKey place)
+    internal bool IsStationStalled(PlaceKey place)
     {
         if (!_stationEntities.TryGetValue(place, out OrbitalEntity station))
             return false;
@@ -2798,7 +2798,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 {
                     return true;
                 }
-                if (behavior is Habitation habitation && habitation.BasicShortfall.Count > 0)
+                if (behavior is Habitation habitation && HasBasicHabitationShortfall(station, unit, habitation))
                 {
                     return true;
                 }

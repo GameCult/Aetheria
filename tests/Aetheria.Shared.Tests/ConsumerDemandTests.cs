@@ -817,6 +817,11 @@ public sealed class ConsumerDemandTests : IDisposable
                 .Select(r => r.Id.IssuerPlace)
                 .ToHashSet();
             Assert.Equal(side2Places.Length, shortagePlaces.Count);
+
+            foreach (var place in side2Places)
+            {
+                Assert.True(world.IsStationStalled(place), $"Tick {tick}: dry sub-unit Crew Quarters must keep IsStationStalled true at {place}.");
+            }
         }
     }
 }

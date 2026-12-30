@@ -576,18 +576,35 @@ public sealed class MiningSensorTests : MiningFixture
     [Fact]
     public void AntiparallelRearBearingNeverProducesNanOrForwardGain()
     {
-        var s = BuildScene(sensitivity: 2f, curve: Falloff());
+        var s = BuildScene();
+        var rearBlind = new BezierCurve
+        {
+            Keys = new[] { new float4(0, 1, 0, 0), new float4(1, 0, 0, 0) }
+        };
+        var eyeData = s.Eye.Behaviors.OfType<SensorData>().Single();
+        eyeData.Sensitivity = Constant(2f);
+        eyeData.SensitivityCurve = rearBlind;
+        s.Cache.Upsert(s.Eye);
+
         var observer = SpawnShip(s, float2(0f, 0f), sensor: true);
+        var target = SpawnShip(s, float2(0f, -100f), crossSection: 1f);
         // Sweep headings known to produce dot(forward, normalize(diff)) < -1f in float32.
         for (var i = 1; i < 360; i++)
         {
             var rad = i * (PI / 180f);
             var forward = float2(cos(rad), sin(rad));
-            observer.Direction = float3(forward.x, 0f, forward.y);
+            observer.Direction = forward;
             var behind = -forward * 100f;
             var rate = observer.Sensor.PassiveRate(100f, behind);
             Assert.False(float.IsNaN(rate), $"PassiveRate returned NaN at {i} deg");
             Assert.Equal(0f, rate, 5);
+
+            target.Position = float3(behind.x, 0f, behind.y);
+            observer.EntityInfoGathered.Clear();
+            Assert.True(observer.Sensor.Execute(Dt));
+            var info = observer.EntityInfoGathered[target];
+            Assert.False(float.IsNaN(info), $"Sensor.Execute produced NaN at {i} deg");
+            Assert.Equal(0f, info, 5);
         }
     }
 }
