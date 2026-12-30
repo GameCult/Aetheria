@@ -142,4 +142,20 @@ public sealed class StationPackageTests : IDisposable
         Assert.Contains("Tiny Depot", fault);
         Assert.Contains("docking bay", fault);
     }
+
+    // Every station hull must carry a ReflectorData cross-section so it cannot drop out of sensor visibility once combat heat fades.
+    [Fact]
+    public void EveryStationHullCarriesReflectorData()
+    {
+        using var cache = Catalog();
+        var stations = cache.GetAll<HullData>().Where(hull => hull.HullType == HullType.Station).ToArray();
+        Assert.NotEmpty(stations);
+        foreach (var station in stations)
+        {
+            var reflectors = (station.Behaviors ?? new System.Collections.Generic.List<BehaviorData>()).OfType<ReflectorData>().ToArray();
+            Assert.NotEmpty(reflectors);
+            Assert.All(reflectors, r => Assert.True(r.CrossSection.Min > 0f && r.CrossSection.Max > 0f,
+                $"{station.Name} has non-positive ReflectorData CrossSection ({r.CrossSection.Min}..{r.CrossSection.Max})."));
+        }
+    }
 }
