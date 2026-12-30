@@ -80,7 +80,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 (float)SimClock.GameStep,
                 (float)world.SimTime,
                 _seat._actorId,
-                (uint)(_seat.TeamId + 1),
+                (uint)_seat.TeamId,
                 _seat._host.Options.Seed);
             var self = new EinheriSelfState(
                 position: Vector3.Zero,
@@ -204,6 +204,11 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         alertName = null;
         return false;
+    }
+
+    internal void ClearLastAlertName()
+    {
+        _lastAlertName = null;
     }
 
     internal void RecordHostEvent(string message)
@@ -1353,6 +1358,24 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 w.WriteString("kind", rec.Payload.Kind.ToString());
                 w.WriteString("cell", rec.Cell.Value);
                 w.WriteString("issuer", rec.IssuerActor.ToString());
+                if (rec.Payload is MarketReportRecord mr)
+                {
+                    w.WriteString("commodity", mr.Commodity.IsImport ? mr.Commodity.Import.Record : mr.Commodity.ToString());
+                    w.WriteNumber("reported_stock", mr.ReportedStock);
+                    w.WriteNumber("buy_price", mr.BuyPrice);
+                    w.WriteNumber("sell_price", mr.SellPrice);
+                    w.WriteNumber("settled_volume", mr.SettledVolume);
+                }
+                else if (rec.Payload is ShortageRecord sr)
+                {
+                    w.WriteString("commodity", sr.Commodity.IsImport ? sr.Commodity.Import.Record : sr.Commodity.ToString());
+                    if (sr.SlotOrdinal.HasValue)
+                        w.WriteNumber("slot_ordinal", sr.SlotOrdinal.Value);
+                    else
+                        w.WriteNull("slot_ordinal");
+                    w.WriteNumber("missing_units", sr.MissingUnits);
+                    w.WriteString("reason_code", sr.ReasonCode);
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray();

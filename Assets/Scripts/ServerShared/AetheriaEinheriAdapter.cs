@@ -169,7 +169,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         int? matchSeedOverride = null,
         bool livingZone = false,
         AetheriaNarrativeBinding narrativeBinding = null,
-        Func<Entity, bool> isPriorityObjective = null)
+        Func<Entity, bool> isPriorityObjective = null,
+        uint? explicitTeamId = null)
     {
         _ship = ship ?? throw new ArgumentNullException(nameof(ship));
         _view = view ?? new PilotView(ship);
@@ -190,7 +191,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             _actorId = agent != null && agent.Id > 0 ? agent.Id : 1u;
         }
 
-        _teamId = teamId != 0 ? teamId : StableTeamId(ship.Faction);
+        _teamId = explicitTeamId ?? (teamId != 0 ? teamId : StableTeamId(ship.Faction));
         _grabSub = _ship.Capabilities.Grab.Subscribe(OnGrabEvent);
     }
 
@@ -860,10 +861,77 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _ship.Command.Tractor = 0f;
         ResetActiveLootState();
 
-        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry) || entry.Kind != TargetKind.HostileContact)
+        if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry))
         {
             StopAllActuators();
             return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+        }
+
+        bool isOrbitOrFlank = intent.Kind == TacticalIntentKind.OrbitOrFlank;
+        if (entry.Kind != TargetKind.HostileContact)
+        {
+            if (!isOrbitOrFlank ||
+                (entry.Kind != TargetKind.NeutralShip &&
+                 entry.Kind != TargetKind.AlliedShip &&
+                 entry.Kind != TargetKind.Station))
+            {
+                StopAllActuators();
+                return EinheriExecutionFeedback.InvalidHandle(intent.Kind, intent.TargetHandle);
+            }
+
+            float3 targetPos;
+            float2 targetVel;
+            if (entry.Kind == TargetKind.AlliedShip)
+            {
+                if (entry.AlliedShip == null || !_ship.VisibleEntities.Contains(entry.AlliedShip))
+                {
+                    StopAllActuators();
+                    return EinheriExecutionFeedback.Blocked(
+                        intent.Kind,
+                        intent.TargetHandle,
+                        failureReason: EinheriFailureReason.InvalidTarget,
+                        isTerminal: true);
+                }
+                targetPos = entry.AlliedShip.Position;
+                targetVel = entry.AlliedShip.Velocity;
+            }
+            else
+            {
+                var nonHostileTrack = _view.TrackOf(_ship, entry.Contact);
+                if (nonHostileTrack.HasValue)
+                {
+                    targetPos = nonHostileTrack.Value.Position;
+                    targetVel = nonHostileTrack.Value.Velocity;
+                }
+                else if (entry.Station != null && _ship.VisibleEntities.Contains(entry.Station))
+                {
+                    targetPos = entry.Station.Position;
+                    targetVel = entry.Station.Velocity;
+                }
+                else
+                {
+                    StopAllActuators();
+                    return EinheriExecutionFeedback.Blocked(
+                        intent.Kind,
+                        intent.TargetHandle,
+                        failureReason: EinheriFailureReason.InvalidTarget,
+                        isTerminal: true);
+                }
+            }
+
+            var nhMoveGoal = intent.TargetPosition;
+            var nhAimPos = intent.SecondaryPosition;
+            if (!IsFinite(nhMoveGoal)) nhMoveGoal = AetheriaEinheriMotionModel.ToVector3(targetPos.xz, _ship.LayerHeight);
+            if (!IsFinite(nhAimPos)) nhAimPos = AetheriaEinheriMotionModel.ToVector3(targetPos.xz, _ship.LayerHeight);
+
+            CommandOrbitalVelocity(XzOf(nhMoveGoal), targetVel, intent.SpeedScale, matchTargetVelocity: false, faceTarget: XzOf(nhAimPos));
+
+            var nhToAim = new float3(nhAimPos.X - _ship.Position.x, targetPos.y - _ship.Position.y, nhAimPos.Z - _ship.Position.z);
+            if (TryNormalize(nhToAim, out var nhUnitAim))
+                _ship.Command.Aim = nhUnitAim;
+
+            ReleaseAllWeapons();
+            return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, intent.TargetHandle);
         }
 
         if (!_view.Sees(_ship, entry.Contact))

@@ -638,4 +638,205 @@ public sealed class ExhibitionFixesTests
             key.StartsWith("scandal:", StringComparison.Ordinal));
         Assert.Equal(1, scandalCount);
     }
+
+    [Fact]
+    public void AlertName_Populated_On_HostAlert_And_Cleared_On_Next_NonAlert_Step()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+        };
+        var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 2, aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        var strat0 = host.Seats.OfType<ProfitsRisingStrategicSeat>().First(s => s.SeatId == "strat-0");
+
+        // Alert window: raise + consume -> alert_name persists while paused.
+        host.SyncPauseState(paused: false);
+        strat0.RaiseAlert(StrategicAlertMask.StationUnderAttack, "station_under_attack", host.World.SimTime + 20.0);
+        Assert.True(strat0.TryConsumeWakeAlert(out string alertName));
+        Assert.Equal("station_under_attack", alertName);
+        host.SyncPauseState(paused: true);
+        using (var doc1 = ReadStrategicState(strat0, out _))
+        {
+            Assert.Equal("station_under_attack", doc1.RootElement.GetProperty("alert_name").GetString());
+        }
+        // Reading twice while paused must keep the alert_name.
+        using (var doc1b = ReadStrategicState(strat0, out _))
+        {
+            Assert.Equal("station_under_attack", doc1b.RootElement.GetProperty("alert_name").GetString());
+        }
+
+        // Next non-alert window: SyncPauseState(false) clears alert_name.
+        host.SyncPauseState(paused: false);
+        Assert.False(strat0.TryConsumeWakeAlert(out _));
+        host.SyncPauseState(paused: true);
+        using (var doc2 = ReadStrategicState(strat0, out _))
+        {
+            Assert.Equal(JsonValueKind.Null, doc2.RootElement.GetProperty("alert_name").ValueKind);
+        }
+    }
+
+    [Fact]
+    public void SetDiplomacy_Hostile_And_Ally_Preserve_More_Extreme_Standings()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+        };
+        var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 3, aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        var f0 = host.World.GetSideFaction(0);
+        var f1 = host.World.GetSideFaction(1);
+        var f2 = host.World.GetSideFaction(2);
+        var standings = host.World.Galaxy.Standings;
+
+        // Already Hated (-100): setting hostile must NOT raise it upward to -55.
+        standings.SetDiplomacy(f0, f1, -100, embargoed: false);
+        Assert.Equal("set_diplomacy:ok:1:hostile:embargo=true", host.SetDiplomacy(0, 1, "hostile", true));
+        Assert.Equal(-100, standings.Get(f0, f1).Score);
+        Assert.Equal(FactionRelationship.Hated, standings.Get(f0, f1).Relationship);
+        Assert.True(standings.Get(f0, f1).Embargoed);
+
+        // Neutral (0): setting hostile drops to -55.
+        standings.SetDiplomacy(f0, f2, 0, embargoed: false);
+        Assert.Equal("set_diplomacy:ok:2:hostile:embargo=true", host.SetDiplomacy(0, 2, "hostile", true));
+        Assert.Equal(RuntimeFactionStandings.StanceHostileScore, standings.Get(f0, f2).Score);
+
+        // Already Beloved (+80): setting ally must NOT lower it to +50.
+        standings.SetDiplomacy(f0, f1, 80, embargoed: false);
+        Assert.Equal("set_diplomacy:ok:1:ally:embargo=false", host.SetDiplomacy(0, 1, "ally", null));
+        Assert.Equal(80, standings.Get(f0, f1).Score);
+
+        // Neutral (0): setting ally raises to +50.
+        standings.SetDiplomacy(f0, f2, 0, embargoed: true);
+        Assert.Equal("set_diplomacy:ok:2:ally:embargo=false", host.SetDiplomacy(0, 2, "ally", null));
+        Assert.Equal(RuntimeFactionStandings.StanceAllyScore, standings.Get(f0, f2).Score);
+        Assert.False(standings.Get(f0, f2).Embargoed);
+    }
+
+    [Fact]
+    public void LastTickFacts_Exposes_MarketReport_And_Shortage_Typed_Fields()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+        };
+        var options = new ProfitsRisingHostOptions(
+            seed: 42,
+            seatSpecs: seats,
+            teamCount: 6,
+            scenarioId: "main-galaxy",
+            aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        // Run 2 economy minutes so Njordr publishes MarketReport/Shortage facts.
+        host.AdvanceSimulationTick(RegionClock.Span * 2.0 + 0.1);
+
+        var strat0 = host.Seats.OfType<ProfitsRisingStrategicSeat>().First(s => s.SeatId == "strat-0");
+        using var doc = ReadStrategicState(strat0, out _);
+        var facts = doc.RootElement.GetProperty("last_tick_facts");
+        Assert.True(facts.GetArrayLength() > 0, "Expected at least one visible fact in last_tick_facts after 2 economy minutes.");
+
+        bool sawMarketReport = false;
+        foreach (var el in facts.EnumerateArray())
+        {
+            string kind = el.GetProperty("kind").GetString();
+            if (kind == nameof(RecordPayloadKind.MarketReport))
+            {
+                sawMarketReport = true;
+                Assert.True(el.TryGetProperty("commodity", out var c) && !string.IsNullOrWhiteSpace(c.GetString()));
+                Assert.True(el.TryGetProperty("reported_stock", out var rs) && rs.GetInt64() >= 0);
+                Assert.True(el.TryGetProperty("buy_price", out var bp) && bp.GetInt64() >= 0);
+                Assert.True(el.TryGetProperty("sell_price", out var sp) && sp.GetInt64() >= 0);
+                Assert.True(el.TryGetProperty("settled_volume", out var sv) && sv.GetInt64() >= 0);
+            }
+            else if (kind == nameof(RecordPayloadKind.Shortage))
+            {
+                Assert.True(el.TryGetProperty("commodity", out var c) && !string.IsNullOrWhiteSpace(c.GetString()));
+                Assert.True(el.TryGetProperty("slot_ordinal", out _));
+                Assert.True(el.TryGetProperty("missing_units", out var mu) && mu.GetInt64() > 0);
+                Assert.True(el.TryGetProperty("reason_code", out var rc) && !string.IsNullOrWhiteSpace(rc.GetString()));
+            }
+        }
+        Assert.True(sawMarketReport, "Expected at least one MarketReport fact with enriched fields.");
+    }
+
+    [Fact]
+    public void Tactical_Observation_TeamId_Matches_ZeroBased_RoleState_TeamId()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("strat-0", 0, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("strat-1", 1, ProfitsRisingSeatRole.Strategic, 0),
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0),
+            new ProfitsRisingSeatSpec("tact-1a", 1, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 3, aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        foreach (var strat in host.Seats.OfType<ProfitsRisingStrategicSeat>())
+        {
+            using var doc = ReadStrategicState(strat, out _);
+            uint roleTeamId = (uint)doc.RootElement.GetProperty("team_id").GetInt32();
+            Assert.Equal(roleTeamId, strat.Actor.Observe().Tick.TeamId);
+        }
+
+        foreach (var tact in host.Seats.OfType<ProfitsRisingTacticalSeat>())
+        {
+            using var doc = ReadTacticalState(tact, out _);
+            uint roleTeamId = (uint)doc.RootElement.GetProperty("team_id").GetInt32();
+            Assert.Equal(roleTeamId, tact.Actor.Observe().Tick.TeamId);
+        }
+    }
+
+    [Fact]
+    public void OrbitOrFlank_Accepts_Unknown_Contact_Handle_Without_Firing_Or_Designating()
+    {
+        var seats = new[]
+        {
+            new ProfitsRisingSeatSpec("tact-0a", 0, ProfitsRisingSeatRole.Tactical, 0),
+            new ProfitsRisingSeatSpec("tact-1a", 1, ProfitsRisingSeatRole.Tactical, 0),
+        };
+        var options = new ProfitsRisingHostOptions(seed: 77, seatSpecs: seats, teamCount: 3, aiStrategicKind: "scheme");
+        using var host = new AetheriaProfitsRisingHamrHost(TestCatalog.FindRepoRoot(), options);
+
+        Assert.True(host.TryGetTacticalSeat("tact-0a", out var tact0));
+        var observer = tact0.AssignedShip;
+        var unknownShip = FindTeamShip(host, host.World.GetSideFaction(1));
+        Assert.NotNull(observer);
+        Assert.NotNull(unknownShip);
+
+        ForceSameZoneAndTrack(observer, unknownShip, float3(120f, 0f, 0f));
+        host.AdvanceSimulationTick(0.1);
+        var obs = tact0.Actor.Observe();
+
+        Assert.True(tact0.Adapter.TryGetContactHandle(new PilotView.ContactId(unknownShip), out ulong handle));
+        bool foundUnknown = false;
+        for (int i = 0; i < obs.Contacts.Length; i++)
+        {
+            if (obs.Contacts[i].HandleId == handle)
+            {
+                foundUnknown = obs.Contacts[i].Kind == GameCult.Einherjar.EinheriContactKind.Unknown;
+                break;
+            }
+        }
+        Assert.True(foundUnknown, "Expected non-hostile living-zone contact to have kind=Unknown.");
+
+        var orbitIntent = new GameCult.Einherjar.TacticalIntent(
+            GameCult.Einherjar.TacticalIntentKind.OrbitOrFlank,
+            targetHandle: handle,
+            targetPosition: new System.Numerics.Vector3(observer.Position.x + 120f, observer.LayerHeight, observer.Position.z + 80f),
+            secondaryPosition: new System.Numerics.Vector3(unknownShip.Position.x, observer.LayerHeight, unknownShip.Position.z),
+            speedScale: 1f,
+            firePolicy: GameCult.Einherjar.EinheriFirePolicy.FireAtWill);
+
+        var fb = tact0.Actor.Execute(in orbitIntent);
+        Assert.Equal(GameCult.Einherjar.EinheriIntentStatus.InProgress, fb.Status);
+        Assert.Equal(GameCult.Einherjar.EinheriFailureReason.None, fb.FailureReason);
+        Assert.Equal(handle, fb.TargetHandle);
+        // Must not designate or fire on non-hostile unknown contact.
+        Assert.Equal(TargetRef.None, observer.Target.Value);
+    }
 }

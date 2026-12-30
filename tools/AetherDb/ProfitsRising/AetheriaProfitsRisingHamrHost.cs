@@ -1443,7 +1443,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 embargoed = explicitEmbargo ?? true;
                 break;
             case "hostile":
-                targetScore = RuntimeFactionStandings.StanceHostileScore;
+                targetScore = Math.Min(current.Score, RuntimeFactionStandings.StanceHostileScore);
                 embargoed = explicitEmbargo ?? true;
                 break;
             case "neutral":
@@ -1455,7 +1455,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 embargoed = false;
                 break;
             case "ally":
-                targetScore = RuntimeFactionStandings.StanceAllyScore;
+                targetScore = Math.Max(current.Score, RuntimeFactionStandings.StanceAllyScore);
                 embargoed = false;
                 break;
             default:
@@ -1600,6 +1600,13 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
     public void SyncPauseState(bool paused)
     {
+        if (_isPaused && !paused)
+        {
+            foreach (ProfitsRisingStrategicSeat seat in _strategicSeatByTeam.Values)
+            {
+                seat.ClearLastAlertName();
+            }
+        }
         _isPaused = paused;
     }
 

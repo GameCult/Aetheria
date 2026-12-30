@@ -47,7 +47,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
                 (float)SimClock.GameStep,
                 (float)_seat._host.World.SimTime,
                 _seat._actorId,
-                (uint)(_seat.TeamId + 1),
+                (uint)_seat.TeamId,
                 _seat._host.Options.Seed);
 
             EinheriSelfState prev = _seat._lastKnownSelf;
@@ -165,9 +165,10 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             ship,
             _view,
             actorId: _actorId,
-            teamId: (uint)(TeamId + 1),
+            teamId: (uint)TeamId,
             matchSeedOverride: matchSeed,
-            livingZone: true);
+            livingZone: true,
+            explicitTeamId: (uint)TeamId);
         EinheriObservation initial = _adapter.Observe();
         _lastKnownSelf = initial.Self;
         _cachedCapabilities = _adapter.Capabilities;
