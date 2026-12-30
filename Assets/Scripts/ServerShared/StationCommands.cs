@@ -370,26 +370,9 @@ public static class StationCommands
                 "Gear could not be equipped at the target hardpoint or hull coordinate.");
         }
 
-        if (live)
+        void RollbackInstall()
         {
-            try
-            {
-                station.Activate();
-            }
-            catch
-            {
-                if (station.Active) station.Deactivate();
-                var equipped = FindEquipped(station, instance);
-                if (equipped != null) station.TryUnequip(equipped);
-                itemManager.Rewind(mark);
-                station.Activate();
-                throw;
-            }
-        }
-
-        if (!costHold.TryTake(bill.Lines))
-        {
-            if (live) station.Deactivate();
+            if (station.Active) station.Deactivate();
             try
             {
                 var equipped = FindEquipped(station, instance);
@@ -400,6 +383,35 @@ public static class StationCommands
             {
                 if (live) station.Activate();
             }
+        }
+
+        if (live)
+        {
+            try
+            {
+                station.Activate();
+            }
+            catch
+            {
+                RollbackInstall();
+                throw;
+            }
+        }
+
+        bool took;
+        try
+        {
+            took = costHold.TryTake(bill.Lines);
+        }
+        catch
+        {
+            RollbackInstall();
+            throw;
+        }
+
+        if (!took)
+        {
+            RollbackInstall();
             return StationCommandResult.Refuse(StationCommandRefusal.InsufficientMaterials,
                 "Insufficient materials for build bill.");
         }
