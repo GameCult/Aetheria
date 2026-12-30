@@ -1310,4 +1310,22 @@ public sealed class WeaponAndPilotControlTests : CombatFixture
         Assert.Equal(0, rounds);
         Assert.Equal(0f, weapon.Charge);
     }
+
+    [Fact]
+    public void TurretControllerCoLocatedTargetKeepsAimFinite()
+    {
+        var e = Build(TestSettings(), SolidShape(21, 3));
+        e.Shooter.Position = float3(10f, 0f, 10f);
+        e.Target.Position = float3(10f, 0f, 10f);
+        e.Shooter.Aim = float3(0f, 0f, 1f);
+        e.Shooter.SetTarget(e.Target);
+
+        var turret = new TurretController(new TurretControllerData(), e.Shooter.Equipment.First());
+        turret.Initialize();
+        turret.Execute(0.1f);
+
+        Assert.True(float.IsFinite(e.Shooter.Aim.x) && float.IsFinite(e.Shooter.Aim.y) && float.IsFinite(e.Shooter.Aim.z),
+            $"co-located turret aim became non-finite: {e.Shooter.Aim}");
+        Assert.Equal(float3(0f, 0f, 1f), e.Shooter.Aim);
+    }
 }

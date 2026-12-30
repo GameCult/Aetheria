@@ -65,6 +65,7 @@ public class TurretController : Behavior, IInitializableBehavior
         if (target != null)
         {
             var diff = target.Position - Entity.Position;
+            var aimDir = diff;
             if (_predictShots)
             {
                 var targetVelocity = float3(target.Velocity.x, 0, target.Velocity.y);
@@ -73,10 +74,11 @@ public class TurretController : Behavior, IInitializableBehavior
                     target.Position, targetVelocity
                 );
                 predictedPosition.y = target.RideHeight(predictedPosition.xz);
-                Entity.Aim = normalize(predictedPosition - Entity.Position);
+                aimDir = predictedPosition - Entity.Position;
             }
-            else
-                Entity.Aim = normalize(diff);
+            var aimLenSq = lengthsq(aimDir);
+            if (aimLenSq > 1e-6f)
+                Entity.Aim = aimDir / sqrt(aimLenSq);
 
             foreach (var x in _weapons)
             {
