@@ -421,6 +421,35 @@ public sealed class IffAndCombatTests : IDisposable
     }
 
     [Fact]
+    public void LockWeaponCollinearTargetNeverProducesNanLock()
+    {
+        var (items, zone) = BuildWorld();
+        var shooter = NewShip(items, zone, new Faction { Name = "Shooter" }, isPlayerShip: true, equipGun: true);
+        var target = NewShip(items, zone, new Faction { Name = "Target" });
+
+        shooter.SetIff(target, true);
+        shooter.Position = float3(0, 0, 0);
+        shooter.Aim = float3(1.1f, 2.3f, 3.7f);
+        target.Position = float3(1.1f, 2.3f, 3.7f) * 100f;
+        shooter.EntityInfoGathered[target] = 1;
+
+        var lockWeaponData = new LockWeaponData
+        {
+            LockSpeed = new PerformanceStat { Min = 1, Max = 1 },
+            LockAngle = new PerformanceStat { Min = 30, Max = 30 },
+            DirectionImpact = new PerformanceStat { Min = 1, Max = 1 }
+        };
+        var gunItem = shooter.Equipment.Single(e => e.Behaviors.Any(b => b is Weapon));
+        var lockWeapon = new LockWeapon(lockWeaponData, gunItem);
+        shooter.SetTarget(target);
+
+        lockWeapon.Execute(0.5f);
+
+        Assert.False(float.IsNaN(lockWeapon.Lock));
+        Assert.True(lockWeapon.Lock > 0f);
+    }
+
+    [Fact]
     public void EligibleWandererFactionsExcludesOwnerAndNearest()
     {
         var owner = new Faction { Name = "Owner" };
