@@ -152,7 +152,22 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
     private readonly List<CellKey> _allCells = new List<CellKey>();
     private readonly List<CellKey> _contestedCells = new List<CellKey>();
+    public const long StalledGiftGraceTicks = 5L;
+
+    private readonly struct StalledGiftImmunity
+    {
+        public readonly ActorKey Owner;
+        public readonly long GraceUntilTick;
+
+        public StalledGiftImmunity(ActorKey owner, long graceUntilTick)
+        {
+            Owner = owner;
+            GraceUntilTick = graceUntilTick;
+        }
+    }
+
     private readonly bool[] _genesisContestedDominanceSides;
+    private readonly int[] _genesisContestedZones;
     private readonly bool[] _sideGainedStation;
 
     private readonly List<CommodityEntry> _commodities = new List<CommodityEntry>();
@@ -186,7 +201,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         new SortedDictionary<CommitmentKey, TrackedObligation>();
     private readonly SortedSet<CommitmentKey> _pendingContractSettlements = new SortedSet<CommitmentKey>();
     private readonly HashSet<PlaceKey> _sameTickOwnershipFlipped = new HashSet<PlaceKey>();
-    private readonly SortedDictionary<PlaceKey, ActorKey> _stalledGiftImmune = new SortedDictionary<PlaceKey, ActorKey>();
+    private readonly SortedDictionary<PlaceKey, StalledGiftImmunity> _stalledGiftImmune = new SortedDictionary<PlaceKey, StalledGiftImmunity>();
     private readonly Dictionary<PlaceKey, uint> _tickRecordOrdinals = new Dictionary<PlaceKey, uint>();
 
     private readonly bool _allowInstantHaulOrders;
@@ -601,16 +616,18 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
 
             _genesisContestedDominanceSides = new bool[_sideCount];
+            _genesisContestedZones = new int[_sideCount];
             _sideGainedStation = new bool[_sideCount];
-            if (_contestedCells.Count > 0 && _sideCount >= 2)
+            long genesisRequiredZones = (_contestedCells.Count > 0 && _sideCount >= 2)
+                ? (_contestedCells.Count * (long)_dominationZoneBps + 9999L) / 10000L
+                : long.MaxValue;
+            for (int s = 0; s < _sideCount; s++)
             {
-                long genesisRequiredZones = (_contestedCells.Count * (long)_dominationZoneBps + 9999L) / 10000L;
-                for (int s = 0; s < _sideCount; s++)
+                _genesisContestedZones[s] = CountControlledContestedZones(s);
+                if (_contestedCells.Count > 0 && _sideCount >= 2 &&
+                    CountRivalCapitals(s) > 0 && _genesisContestedZones[s] >= genesisRequiredZones)
                 {
-                    if (CountRivalCapitals(s) > 0 && CountControlledContestedZones(s) >= genesisRequiredZones)
-                    {
-                        _genesisContestedDominanceSides[s] = true;
-                    }
+                    _genesisContestedDominanceSides[s] = true;
                 }
             }
 
@@ -1033,9 +1050,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         long requiredZones = (contested * (long)_dominationZoneBps + 9999L) / 10000L;
 
         // Reason 1: >= 75% contested zones controlled with strict plurality.
-        // BUG-14 guard: a side that started at/above threshold at genesis (tick 0),
-        // or on tick 1 before gaining any station, cannot win Reason 1 until THAT side
-        // gains ownership of a station via ExecuteTransferOwnershipOrder.
+        // BUG-14 & BUG-16 guards: a side that started at/above threshold at genesis (tick 0)
+        // cannot win Reason 1 until it receives a non-stalled station AND strictly increases
+        // its contested-zone count beyond its genesis contested-zone count. A non-genesis-dominant
+        // side on tick 1 still requires gaining a station via ExecuteTransferOwnershipOrder.
         for (int s = 0; s < _sideCount; s++)
         {
             if (CountRivalCapitals(s) <= 0) continue;
@@ -1045,10 +1063,21 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             bool genesisDominant = _genesisContestedDominanceSides != null
                 && s < _genesisContestedDominanceSides.Length
                 && _genesisContestedDominanceSides[s];
-            if (!gainedStation && (genesisDominant || _tickCount <= 1))
-                continue;
 
             int controlled = CountControlledContestedZones(s);
+            if (genesisDominant)
+            {
+                int genesisZones = (_genesisContestedZones != null && s < _genesisContestedZones.Length)
+                    ? _genesisContestedZones[s]
+                    : 0;
+                if (!gainedStation || controlled <= genesisZones)
+                    continue;
+            }
+            else if (!gainedStation && _tickCount <= 1)
+            {
+                continue;
+            }
+
             if (controlled >= requiredZones)
             {
                 winnerSide = s;
@@ -1117,10 +1146,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         digest.WriteInt32(_stalledGiftImmune.Count);
-        foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stalledGiftImmune)
+        foreach (KeyValuePair<PlaceKey, StalledGiftImmunity> kvp in _stalledGiftImmune)
         {
             kvp.Key.WriteTo(ref digest);
-            kvp.Value.WriteTo(ref digest);
+            kvp.Value.Owner.WriteTo(ref digest);
+            digest.WriteInt64(kvp.Value.GraceUntilTick);
         }
 
         return digest.Finish();
@@ -2338,17 +2368,26 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _stationOwners[transfer.Place] = transfer.NewOwner;
         _stationEntities[transfer.Place].Faction = targetFaction;
         _sameTickOwnershipFlipped.Add(transfer.Place);
-        if (_actorToSide.TryGetValue(transfer.NewOwner, out int newOwnerSide) &&
+        if (!stalledOnTransfer &&
+            _actorToSide.TryGetValue(transfer.NewOwner, out int newOwnerSide) &&
             newOwnerSide >= 0 && newOwnerSide < _sideGainedStation.Length)
         {
-            _sideGainedStation[newOwnerSide] = true;
+            bool genesisDominant = _genesisContestedDominanceSides != null
+                && newOwnerSide < _genesisContestedDominanceSides.Length
+                && _genesisContestedDominanceSides[newOwnerSide];
+            if (!genesisDominant ||
+                CountControlledContestedZones(newOwnerSide) > _genesisContestedZones[newOwnerSide])
+            {
+                _sideGainedStation[newOwnerSide] = true;
+            }
         }
 
-        _stalledGiftImmune.Remove(transfer.Place);
-        if (stalledOnTransfer)
-        {
-            _stalledGiftImmune[transfer.Place] = transfer.NewOwner;
-        }
+        // BUG-15 guard: any unsolicited incoming transfer carries a bounded grace window so
+        // near-stalled poison gifts (1 tick of inputs remaining) cannot bypass immunity and
+        // depress the receiver's welfare_ratio on the following tick.
+        _stalledGiftImmune[transfer.Place] = new StalledGiftImmunity(
+            transfer.NewOwner,
+            _tickCount + StalledGiftGraceTicks);
 
         factsOut.Add(CreateOriginRecord(
             transfer.Place,
@@ -2786,15 +2825,18 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 }
             }
 
-            if (_stalledGiftImmune.TryGetValue(kvp.Key, out ActorKey immuneOwner) && immuneOwner == kvp.Value)
+            if (_stalledGiftImmune.TryGetValue(kvp.Key, out StalledGiftImmunity immunity) && immunity.Owner == kvp.Value)
             {
                 if (stationTotal > stationNonStalled)
                 {
-                    // Immune poison-gifted stalled station: do not depress receiver's welfare_ratio.
+                    // Immune poison-gifted or near-stalled station: do not depress receiver's welfare_ratio.
                     continue;
                 }
 
-                _stalledGiftImmune.Remove(kvp.Key);
+                if (_tickCount > immunity.GraceUntilTick)
+                {
+                    _stalledGiftImmune.Remove(kvp.Key);
+                }
             }
 
             nonStalled[sideId] += stationNonStalled;
