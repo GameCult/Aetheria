@@ -244,4 +244,20 @@ public sealed class PowerBusTests : IDisposable
         Assert.Equal(0f, ship.PowerBus.TotalGeneration, 3);
         Assert.Equal(0f, ship.PowerBus.TotalGrant, 3);
     }
+
+    // --- Regression for aetheria-ew:finding:cut-ew-spectrum-profiles.s1.reactor-surplus-heat-sign:
+    // --- share is negative on surplus, so subtracting it raised heat above nominal instead of throttling it down. ---
+    [Fact]
+    public void SurplusThrottlingReducesHeatBelowNominal()
+    {
+        using var cache = OpenCatalog();
+        var (ship, _, reactor, cap) = BuildShip(cache, reactorCharge: 100, startingCapacitorCharge: 1000, reactorFirst: true);
+        cap.Capacity = 1000;
+
+        ship.Update(1f);
+
+        Assert.True(ship.PowerBus.NetDraw < -0.01f);
+        Assert.Equal(0f, reactor.CurrentLoadRatio, 3);
+        Assert.Equal(50f, reactor.HeatGenerated, 3);
+    }
 }
