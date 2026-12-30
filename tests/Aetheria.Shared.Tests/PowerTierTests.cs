@@ -271,4 +271,20 @@ public sealed class PowerTierTests : IDisposable
             $"empty Critical tier should report NoDemand at blackout, read {ship.PowerBus.TierGrantRatio[PowerTiers.Critical]}");
         Assert.Equal(0f, ship.PowerBus.TierGrantRatio[PowerTiers.Utility], 3); // Utility itself is genuinely starved
     }
+
+    // --- Matches AllocateTiers' <= 0f threshold: a tiny positive request (5e-5) on a blacked-out ship is
+    // --- starved, so GrantRatio must report 0f alongside TierGrantRatio rather than short-circuiting to 1f. ---
+    [Fact]
+    public void SubThresholdDemandAtBlackoutReportsZeroGrantRatio()
+    {
+        using var cache = OpenCatalog();
+        var (ship, _, _) = BuildShip(cache, reactorCharge: 0);
+        var consumer = EquipDrain(cache, ship, rate: 5e-5f, tier: PowerTiers.Utility);
+
+        ship.Update(1f);
+
+        Assert.Equal(0f, ship.PowerBus.TierGrantRatio[PowerTiers.Utility], 6);
+        Assert.Equal(0f, consumer.PowerSupply, 6);
+        Assert.Equal(0f, ship.PowerBus.GrantRatio, 6);
+    }
 }

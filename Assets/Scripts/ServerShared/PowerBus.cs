@@ -164,7 +164,7 @@ public class PowerBus
 
         NetDraw = overload - unabsorbedSurplus; // exactly one of the two is ever nonzero
         TotalGrant = TotalDemand - overload;
-        GrantRatio = TotalDemand <= 1e-4f ? 1f : saturate(TotalGrant / TotalDemand);
+        GrantRatio = TotalDemand <= 0f ? 1f : saturate(TotalGrant / TotalDemand);
 
         AllocateTiers(draws);
     }
