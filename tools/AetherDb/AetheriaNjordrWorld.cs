@@ -1771,16 +1771,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
-        long obligationCap = long.MaxValue;
-        if (destOwner != order.Actor &&
-            !TryGetRemainingObligationCap(order.Commitment, haul.Destination, haul.Commodity.Value, order.Actor, out obligationCap))
+        if (destOwner != order.Actor)
         {
             _lastTickRejections.Add(new OrderExecutionRejection(
                 order.Id,
                 order.Payload.Kind,
                 haul.Destination,
                 StationCommandRefusal.InvalidOrder,
-                $"Haul destination {haul.Destination} is not owned by {order.Actor} and has no active matching obligation with remaining quantity."));
+                $"Haul destination {haul.Destination} is not owned by {order.Actor}."));
             factsOut.Add(CreateOriginRecord(
                 haul.Origin,
                 now,
@@ -1799,7 +1797,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         long prodAvail = CountProductsStock(originStation, entry.RecordKey);
         long ledgerAvail = _ledger.GetStock(haul.Origin, haul.Commodity.Value);
-        long maxSend = Math.Min(haul.Quantity, Math.Min(obligationCap, Math.Min(prodAvail, ledgerAvail)));
+        long maxSend = Math.Min(haul.Quantity, Math.Min(prodAvail, ledgerAvail));
         if (maxSend <= 0L)
         {
             factsOut.Add(CreateOriginRecord(
@@ -2693,34 +2691,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         return anyCommitted;
-    }
-
-    private bool TryGetRemainingObligationCap(
-        CommitmentKey commitment,
-        PlaceKey place,
-        CommodityKey commodity,
-        ActorKey fulfiller,
-        out long remainingQty)
-    {
-        remainingQty = 0L;
-        if (commitment.IsEmpty || !_openObligations.TryGetValue(commitment, out TrackedObligation ob))
-        {
-            return false;
-        }
-        if (ob.IssuingPlace != place || ob.Commodity != commodity)
-        {
-            return false;
-        }
-        if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
-        {
-            if (rec.Status != CommitmentStatus.Active) return false;
-            if (rec.Counterparty.HasValue && rec.Counterparty.Value != fulfiller) return false;
-        }
-
-        long destStock = _ledger.GetStock(place, commodity);
-        long delivered = Math.Max(0L, destStock - ob.BaselineStock);
-        remainingQty = Math.Max(0L, ob.Quantity - delivered);
-        return remainingQty > 0L;
     }
 
     private bool IsStationStalled(PlaceKey place)
