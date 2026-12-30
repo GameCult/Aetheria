@@ -146,6 +146,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
     private readonly Queue<ulong> _pendingScanCompleted = new Queue<ulong>();
     private readonly Queue<ScanCompletionReadout> _pendingScanReadouts = new Queue<ScanCompletionReadout>();
+    private readonly HashSet<ulong> _mismatchedHandles = new HashSet<ulong>();
 
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
@@ -325,6 +326,18 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (destination == null || _pendingScanReadouts.Count == 0) return;
         while (_pendingScanReadouts.Count > 0)
             destination.Add(_pendingScanReadouts.Dequeue());
+    }
+
+    internal ulong MarkMismatchForSubject(Entity subject)
+    {
+        if (subject == null) return 0UL;
+        if (TryGetContactHandle(new PilotView.ContactId(subject), out ulong handle) ||
+            TryGetHandle(subject, out handle))
+        {
+            _mismatchedHandles.Add(handle);
+            return handle;
+        }
+        return 0UL;
     }
 
     public EinheriObservation Observe()
@@ -1380,10 +1393,10 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         foreach (var weapon in _ship.Weapons)
         {
-            if (weapon.Item == null || weapon.Item.EquippableItem.IsDestroyed) continue;
-            if (weapon.Range <= 0f) weapon.Rate();
+            if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
+            float range = weapon.Range > 0f ? weapon.Range : (weapon.WeaponData?.RatedRange ?? 0f);
             canFire = true;
-            if (weapon.Range > maxRange) maxRange = weapon.Range;
+            if (range > maxRange) maxRange = range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
             {
                 speedSum += weapon.Velocity;
@@ -1552,12 +1565,13 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             {
                 CollectItems(shIntel.Value.Gear);
                 CollectItems(shIntel.Value.Cargo);
-                forensicVerified = true;
+                forensicVerified = shIntel.Value.ObservedAt > 0.0;
             }
         }
 
+        bool isMismatch = _mismatchedHandles.Contains(handle);
         double simTime = _ship.Zone != null ? _ship.Zone.ExactTime : 0.0;
-        return new ScanCompletionReadout(handle, claimedKey, makerTells, lotTags, forensicVerified, mismatch: false, simTime);
+        return new ScanCompletionReadout(handle, claimedKey, makerTells, lotTags, forensicVerified, mismatch: isMismatch, simTime);
     }
 
     private EinheriExecutionFeedback ExecuteScanHold(in TacticalIntent intent)

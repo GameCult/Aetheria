@@ -896,24 +896,15 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         Faction victimFaction = victim.Faction;
         if (victimFaction == null) return;
 
-        // Coalesce non-kill / non-station hits per (attacker, victim, economyMinute) so rapid-fire
-        // turrets do not flood held_evidence with duplicate entries.
-        long econMinute = _driver.Now.Value;
-        if (econMinute != _coalescedHitMinute)
-        {
-            _coalescedHitIncidents.Clear();
-            _coalescedHitMinute = econMinute;
-        }
-        if (!isKillOrStation && !_coalescedHitIncidents.Add((attacker, victim, econMinute)))
-            return;
-
-        // Collect one believing witness entity per witness faction that tracks or remembers attacker.
-        var witnessedByFaction = new Dictionary<Faction, Entity>(ReferenceIdentityComparer.Instance);
+        // Collect believing witnesses with attributed telemetry FIRST so unwitnessed/silent hits
+        // never poison the per-minute coalescing bucket for a later witnessed hit.
+        var validWitnesses = new List<(Faction WitnessFaction, Faction AttributedFaction)>();
+        var seenWitnessFactions = new HashSet<Faction>(ReferenceIdentityComparer.Instance);
         for (int i = 0; i < zone.Entities.Count; i++)
         {
             Entity candidate = zone.Entities[i];
             if (candidate == null || candidate.Faction == null || ReferenceEquals(candidate, attacker)) continue;
-            if (witnessedByFaction.ContainsKey(candidate.Faction)) continue;
+            if (seenWitnessFactions.Contains(candidate.Faction)) continue;
 
             bool tracksAttacker = candidate.VisibleEntities.Contains(attacker);
             bool revealsAttacker = false;
@@ -929,24 +920,36 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 }
             }
             if (!tracksAttacker && !revealsAttacker) continue;
-            witnessedByFaction[candidate.Faction] = candidate;
+            if (!candidate.TryGetTelemetry(attacker, out Faction attributed) || attributed == null)
+                continue; // Silent or unidentified contact: zero faction blame.
+            if (ReferenceEquals(attributed, victimFaction) || ReferenceEquals(attributed, candidate.Faction))
+                continue;
+
+            seenWitnessFactions.Add(candidate.Faction);
+            validWitnesses.Add((candidate.Faction, attributed));
         }
 
-        if (witnessedByFaction.Count == 0) return;
+        if (validWitnesses.Count == 0) return;
+
+        // Coalesce non-kill / non-station hits per (attacker, victim, economyMinute) so rapid-fire
+        // turrets do not flood held_evidence with duplicate entries.
+        long econMinute = _driver.Now.Value;
+        if (econMinute != _coalescedHitMinute)
+        {
+            _coalescedHitIncidents.Clear();
+            _coalescedHitMinute = econMinute;
+        }
+        if (!isKillOrStation && !_coalescedHitIncidents.Add((attacker, victim, econMinute)))
+            return;
 
         string incidentId = $"inc-{_nextIncidentSeq++}";
         string victimLabel = victim is Ship vs ? GetOrAssignShipId(vs) : victim.Name ?? "station";
         string actLabel = isKillOrStation ? "Witnessed Strike" : "Witnessed Attack";
 
-        foreach (var kv in witnessedByFaction)
+        for (int w = 0; w < validWitnesses.Count; w++)
         {
-            Faction witnessFaction = kv.Key;
-            Entity witnessEntity = kv.Value;
-
-            if (!witnessEntity.TryGetTelemetry(attacker, out Faction attributed) || attributed == null)
-                continue; // Silent or unidentified contact: zero faction blame.
-            if (ReferenceEquals(attributed, victimFaction) || ReferenceEquals(attributed, witnessFaction))
-                continue;
+            Faction witnessFaction = validWitnesses[w].WitnessFaction;
+            Faction attributed = validWitnesses[w].AttributedFaction;
 
             _world.Galaxy.Standings?.RecordIncident(incidentId, victimFaction, witnessFaction, attributed, isKillOrStation);
 
@@ -1028,7 +1031,7 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         {
             if (ReferenceEquals(_tacticalSeats[i].AssignedShip, ev.Observer))
             {
-                _tacticalSeats[i].RecordMismatchNotice(shipId, claimedKey, trueKey, factIdStr);
+                _tacticalSeats[i].RecordMismatchNotice(shipId, claimedKey, trueKey, factIdStr, ev.Subject);
                 break;
             }
         }

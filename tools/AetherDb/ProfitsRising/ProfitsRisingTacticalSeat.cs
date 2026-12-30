@@ -209,7 +209,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             AddEvent($"directive_received:{directive.DirectiveId}:{directive.Kind}");
     }
 
-    internal void RecordMismatchNotice(string shipId, string claimedFactionKey, string trueFactionKey, string factId)
+    internal void RecordMismatchNotice(string shipId, string claimedFactionKey, string trueFactionKey, string factId, Entity subject = null)
     {
         _lastMismatch = new MismatchNotice
         {
@@ -218,7 +218,8 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             TrueFactionKey = trueFactionKey,
             FactId = factId,
         };
-        if (_lastScan.HasValue)
+        ulong mismatchedHandle = subject != null ? (_adapter?.MarkMismatchForSubject(subject) ?? 0UL) : 0UL;
+        if (mismatchedHandle != 0UL && _lastScan.HasValue && _lastScan.Value.TargetHandleId == mismatchedHandle)
         {
             var ls = _lastScan.Value;
             _lastScan = new AetheriaEinheriAdapter.ScanCompletionReadout(

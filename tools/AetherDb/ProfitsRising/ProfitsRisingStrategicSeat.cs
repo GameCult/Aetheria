@@ -1501,10 +1501,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         {
             foreach (var weapon in ship.Weapons)
             {
-                if (weapon.Item == null || weapon.Item.EquippableItem.IsDestroyed) continue;
-                if (weapon.Range <= 0f) weapon.Rate();
+                if (weapon.Item == null || !weapon.Item.Enabled.Value || weapon.Item.EquippableItem.IsDestroyed) continue;
+                float range = weapon.Range > 0f ? weapon.Range : (weapon.WeaponData?.RatedRange ?? 0f);
                 canFire = true;
-                if (weapon.Range > maxWeaponRange) maxWeaponRange = weapon.Range;
+                if (range > maxWeaponRange) maxWeaponRange = range;
             }
         }
 

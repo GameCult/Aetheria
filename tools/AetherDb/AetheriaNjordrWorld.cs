@@ -153,6 +153,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     private readonly List<CellKey> _allCells = new List<CellKey>();
     private readonly List<CellKey> _contestedCells = new List<CellKey>();
     private readonly bool[] _genesisContestedDominanceSides;
+    private readonly bool[] _sideGainedStation;
 
     private readonly List<CommodityEntry> _commodities = new List<CommodityEntry>();
     private readonly Dictionary<CultRecordKey, CommodityEntry> _commodityByRecord = new Dictionary<CultRecordKey, CommodityEntry>();
@@ -600,6 +601,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
 
             _genesisContestedDominanceSides = new bool[_sideCount];
+            _sideGainedStation = new bool[_sideCount];
             if (_contestedCells.Count > 0 && _sideCount >= 2)
             {
                 long genesisRequiredZones = (_contestedCells.Count * (long)_dominationZoneBps + 9999L) / 10000L;
@@ -1029,23 +1031,21 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         long requiredZones = (contested * (long)_dominationZoneBps + 9999L) / 10000L;
-        long totalTransfers = 0L;
-        for (int s = 0; s < _sideCount; s++)
-        {
-            totalTransfers += _transfersAppliedBySide[s];
-        }
 
         // Reason 1: >= 75% contested zones controlled with strict plurality.
-        // BUG-14 guard: if a side already started at/above threshold at genesis (tick 0),
-        // or on tick 1 with zero ownership changes, Reason 1 must not fire until a real
-        // ownership transfer or rival capital capture occurs.
+        // BUG-14 guard: a side that started at/above threshold at genesis (tick 0),
+        // or on tick 1 before gaining any station, cannot win Reason 1 until THAT side
+        // gains ownership of a station via ExecuteTransferOwnershipOrder.
         for (int s = 0; s < _sideCount; s++)
         {
             if (CountRivalCapitals(s) <= 0) continue;
+            bool gainedStation = _sideGainedStation != null
+                && s < _sideGainedStation.Length
+                && _sideGainedStation[s];
             bool genesisDominant = _genesisContestedDominanceSides != null
                 && s < _genesisContestedDominanceSides.Length
                 && _genesisContestedDominanceSides[s];
-            if (totalTransfers <= 0L && (genesisDominant || _tickCount <= 1))
+            if (!gainedStation && (genesisDominant || _tickCount <= 1))
                 continue;
 
             int controlled = CountControlledContestedZones(s);
@@ -2338,6 +2338,11 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _stationOwners[transfer.Place] = transfer.NewOwner;
         _stationEntities[transfer.Place].Faction = targetFaction;
         _sameTickOwnershipFlipped.Add(transfer.Place);
+        if (_actorToSide.TryGetValue(transfer.NewOwner, out int newOwnerSide) &&
+            newOwnerSide >= 0 && newOwnerSide < _sideGainedStation.Length)
+        {
+            _sideGainedStation[newOwnerSide] = true;
+        }
 
         _stalledGiftImmune.Remove(transfer.Place);
         if (stalledOnTransfer)

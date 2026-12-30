@@ -87,6 +87,11 @@ public sealed class ExhibitionFixesTests
         host.AdvanceSimulationTick(RegionClock.Span + 0.1);
         Assert.False(host.MatchEnded, $"Match ended prematurely on tick 1 with winner={host.WinnerTeamId}");
         Assert.False(host.World.CheckDomination(out _));
+
+        // Unrelated side transfer counter must NOT unlock genesis-dominant side 0.
+        host.World.RecordTransferApplied(1);
+        host.World.RecordTransferApplied(2);
+        Assert.False(host.World.CheckDomination(out _));
     }
 
     [Fact]
@@ -171,6 +176,14 @@ public sealed class ExhibitionFixesTests
             Assert.True(obs.Self.CanFire, $"Armed ship on {tact.SeatId} reported can_fire=false at t=0");
             Assert.True(obs.Self.MaxWeaponRange > 0f, $"Armed ship on {tact.SeatId} reported max_weapon_range=0 at t=0");
             Assert.True(obs.Self.PreferredRange > 0f, $"Armed ship on {tact.SeatId} reported preferred_range=0 at t=0");
+            // Disabling all weapons must report can_fire=false in both tactical Observe() and strategic ships[].
+            foreach (var w in tact.AssignedShip.Weapons)
+                if (w.Item != null) w.Item.Enabled.Value = false;
+            var disabledObs = tact.Actor.Observe();
+            Assert.False(disabledObs.Self.CanFire, $"Disabled ship on {tact.SeatId} reported can_fire=true");
+            Assert.Equal(0f, disabledObs.Self.MaxWeaponRange);
+            foreach (var w in tact.AssignedShip.Weapons)
+                if (w.Item != null) w.Item.Enabled.Value = true;
             sawArmedAtT0 = true;
         }
         Assert.True(sawArmedAtT0, "Expected at least one armed tactical seat at t=0.");
@@ -215,6 +228,35 @@ public sealed class ExhibitionFixesTests
         Assert.True(lastScan.TryGetProperty("maker_tells", out var makers) && makers.ValueKind == JsonValueKind.Array);
         Assert.True(lastScan.TryGetProperty("lot_tags", out var lots) && lots.ValueKind == JsonValueKind.Array);
         Assert.True(lastScan.TryGetProperty("sim_time_s", out _));
+
+        // A mismatch notice for a DIFFERENT ship (Ship B) must NOT stamp innocent Ship A's last_scan.
+        var shipB = FindTeamShip(host, host.World.GetSideFaction(2));
+        Assert.NotNull(shipB);
+        Assert.True(shipB.SetTransponder(TransponderMode.Spoof, host.World.GetSideFaction(1)));
+        ForceSameZoneAndTrack(observer, shipB, float3(60f, 0f, 0f));
+        host.AdvanceSimulationTick(0.1);
+        tact0.Adapter.Observe();
+        Assert.True(tact0.Adapter.TryGetContactHandle(new PilotView.ContactId(shipB), out ulong handleB));
+        observer.RecordInspection(shipB, forensicVerified: true);
+        tact0.Actor.Observe();
+        using (var afterNoticeOnly = ReadTacticalState(tact0, out _))
+        {
+            var lsAfter = afterNoticeOnly.RootElement.GetProperty("last_scan");
+            Assert.Equal(handle, lsAfter.GetProperty("target_handle_id").GetUInt64());
+            Assert.False(lsAfter.GetProperty("mismatch").GetBoolean());
+        }
+
+        // Scanning spoofed Ship B directly MUST set last_scan.target_handle_id == handleB and mismatch == true.
+        Assert.True(tact0.Adapter.SetScanTarget(handleB));
+        host.AdvanceSimulationTick(0.1);
+        observer.RecordInspection(shipB, forensicVerified: true);
+        tact0.Actor.Observe();
+        using (var scanBDoc = ReadTacticalState(tact0, out _))
+        {
+            var lsB = scanBDoc.RootElement.GetProperty("last_scan");
+            Assert.Equal(handleB, lsB.GetProperty("target_handle_id").GetUInt64());
+            Assert.True(lsB.GetProperty("mismatch").GetBoolean());
+        }
     }
 
     [Fact]
@@ -241,13 +283,26 @@ public sealed class ExhibitionFixesTests
         ForceSameZoneAndTrack(s0, s2, float3(80f, 0f, 0f));
         if (!s2.VisibleEntities.Contains(s1)) s2.VisibleEntities.Add(s1);
 
-        // Fire 10 non-kill hits in the same economy minute: must coalesce to 1 scandal fact.
+        Al.SubjectId subj0 = host.RunHost.LookupFaction(host.World.Cache, host.World.GetSideFaction(0));
+
+        // Unwitnessed hit #1 (no witness tracks attacker) must NOT poison the coalescing bucket for a later witnessed hit #2.
+        s0.VisibleEntities.Remove(s1);
+        s2.VisibleEntities.Remove(s1);
+        host.RecordWitnessedIncident(s1, s0, isKillOrStation: false);
+        int afterUnwitnessedCount = host.RunHost.Observer.GetKnowledge(subj0).Knowledge.Count(k =>
+            host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
+            key != null &&
+            key.StartsWith("scandal:", StringComparison.Ordinal));
+        Assert.Equal(0, afterUnwitnessedCount);
+        s0.VisibleEntities.Add(s1);
+        s2.VisibleEntities.Add(s1);
+
+        // Fire 10 witnessed non-kill hits in the same economy minute: must coalesce to 1 scandal fact.
         for (int i = 0; i < 10; i++)
         {
             host.RecordWitnessedIncident(s1, s0, isKillOrStation: false);
         }
 
-        Al.SubjectId subj0 = host.RunHost.LookupFaction(host.World.Cache, host.World.GetSideFaction(0));
         int nonKillCount = host.RunHost.Observer.GetKnowledge(subj0).Knowledge.Count(k =>
             host.RunHost.TryGetFactStanding(k.Fact, out _, out _, out string key) &&
             key != null &&
