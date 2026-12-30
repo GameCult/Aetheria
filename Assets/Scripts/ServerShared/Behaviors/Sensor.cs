@@ -233,7 +233,7 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
                 next = saturate(previous + credit) * decay;
             else
             {
-                var angle = acos(dot(forward, normalize(diff)));
+                var angle = acos(clamp(dot(forward, normalize(diff)), -1f, 1f));
                 var passive = Gain(entity.Visibility, sensitivity, _data.SensitivityCurve.Evaluate(angle / PI), dist, 1f, false, obscuration);
                 next = saturate(previous * decay + passive * settle);
             }
@@ -266,7 +266,7 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
     public float PassiveRate(float visibility, float2 position)
     {
         var diff = position - Entity.Position.xz;
-        var angle = acos(dot(Direction.xz, normalize(diff)));
+        var angle = acos(clamp(dot(Direction.xz, normalize(diff)), -1f, 1f));
         return Gain(visibility, Evaluate(_data.Sensitivity), _data.SensitivityCurve.Evaluate(angle / PI), length(diff), 1f, false,
             Entity.Zone.Obscuration(Entity.Position.xz, position));
     }
