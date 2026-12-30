@@ -216,12 +216,28 @@ public class Shape
     // Try to find a position with which a shape can be placed to fit within another shape
     public bool FitsWithin(Shape other, ItemRotation rotation, out int2 position)
     {
-        var width = rotation == ItemRotation.Clockwise || rotation == ItemRotation.CounterClockwise ? Height : Width;
-        var height = rotation == ItemRotation.Clockwise || rotation == ItemRotation.CounterClockwise ? Width : Height;
-        // Try every item position that could possibly fit
-        for(int x = 0; x < other.Width - width + 1; x++)
+        var coords = Coordinates;
+        if (coords.Length == 0)
         {
-            for (int y = 0; y < other.Height - height + 1; y++)
+            position = int2.zero;
+            return false;
+        }
+        var minX = int.MaxValue;
+        var maxX = int.MinValue;
+        var minY = int.MaxValue;
+        var maxY = int.MinValue;
+        for (int i = 0; i < coords.Length; i++)
+        {
+            var r = Rotate(coords[i], rotation);
+            if (r.x < minX) minX = r.x;
+            if (r.x > maxX) maxX = r.x;
+            if (r.y < minY) minY = r.y;
+            if (r.y > maxY) maxY = r.y;
+        }
+        // Try every item position whose rotated occupied cells can fit inside other
+        for (int x = -minX; x <= other.Width - 1 - maxX; x++)
+        {
+            for (int y = -minY; y <= other.Height - 1 - maxY; y++)
             {
                 position = int2(x, y);
                 if (FitsAt(other, rotation, position)) return true;
