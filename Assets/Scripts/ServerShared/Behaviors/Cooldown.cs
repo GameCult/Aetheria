@@ -58,7 +58,13 @@ public class Cooldown : Behavior, IAlwaysUpdatedBehavior, IProgressBehavior
     public void Update(float delta)
     {
         // A finished timer keeps what the last step overshot, at most one step, so the restart in Execute is exact.
-        var step = delta / Evaluate(_data.Cooldown);
+        var cooldown = Evaluate(_data.Cooldown);
+        if (cooldown <= 0f)
+        {
+            _cooldown = -1f;
+            return;
+        }
+        var step = delta / cooldown;
         _cooldown = max(_cooldown - step, -step);
     }
 }

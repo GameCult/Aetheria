@@ -172,6 +172,18 @@ public sealed class SimRateCadenceTests : ContactRevealFixture
     }
 
     [Fact]
+    public void ZeroCooldownDoesNotLatchNegativeInfinity()
+    {
+        var name = "ZeroCooldown";
+        _openCache.Upsert(Tool(name, new CooldownData { Cooldown = Const(0f) }));
+        var ship = Add(float3(0, 0, 0), null, new[] { name });
+        var clock = ship.Equipment.SelectMany(i => i.Behaviors).OfType<Cooldown>().Single();
+        Tick(0.1f);
+        Assert.True(clock.Execute(0.1f));
+        Assert.False(clock.Execute(0.1f));
+    }
+
+    [Fact]
     public void AmmoIntervalCarriesItsOvershoot()
     {
         _openCache.Upsert(new SimpleCommodityData { Name = "Slug", Shape = new Shape(), Price = 1, MaxStack = 100 });
