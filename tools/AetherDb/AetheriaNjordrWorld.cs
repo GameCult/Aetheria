@@ -1614,16 +1614,34 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     {
         if (!_stationOwners.TryGetValue(bandOrder.Place, out ActorKey currentOwner) || currentOwner != order.Actor)
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"PriceBandOrder target {bandOrder.Place} is unknown or not owned by {order.Actor}."));
             return;
         }
 
         if (!IsStationLive(bandOrder.Place))
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.UnsupportedTarget,
+                $"PriceBandOrder target {bandOrder.Place} is not live."));
             return;
         }
 
         if (!_ledger.TryGetMarketConfig(bandOrder.Place, bandOrder.Commodity, out _))
         {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                bandOrder.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"PriceBandOrder target {bandOrder.Place} has no market config for {bandOrder.Commodity}."));
             return;
         }
 
@@ -1728,6 +1746,24 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return;
         }
 
+        if (!_stationOwners.TryGetValue(haul.Destination, out ActorKey destOwner) ||
+            (destOwner != order.Actor && !HasOpenObligationTargeting(haul.Destination, haul.Commodity.Value, order.Actor)))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                haul.Destination,
+                StationCommandRefusal.InvalidOrder,
+                $"Haul destination {haul.Destination} is not owned by {order.Actor} and has no active matching obligation."));
+            factsOut.Add(CreateOriginRecord(
+                haul.Origin,
+                now,
+                order.Actor,
+                originCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "unowned-destination")));
+            return;
+        }
+
         if (!_stationEntities.TryGetValue(haul.Origin, out OrbitalEntity originStation) ||
             !_stationEntities.TryGetValue(haul.Destination, out OrbitalEntity destStation) ||
             !_commodityByNjordr.TryGetValue(haul.Commodity.Value, out CommodityEntry entry))
@@ -1795,6 +1831,13 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _lastSyncedCargoRevision[haul.Destination] = destStation.CargoRevision;
         PublishChangedQuotes(haul.Origin, haul.Commodity.Value);
         PublishChangedQuotes(haul.Destination, haul.Commodity.Value);
+
+        factsOut.Add(CreateOriginRecord(
+            haul.Origin,
+            now,
+            order.Actor,
+            originCell,
+            new DeliveryReceiptRecord(order.Id, order.Commitment, haul.Commodity.Value, moveQty, 0L, succeeded: true, "haul-settled")));
 
         if (_actorToSide.TryGetValue(order.Actor, out int sideId))
         {
@@ -1987,9 +2030,21 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         PublishChangedQuotes(bestPeer, trade.Commodity);
         PublishChangedQuotes(trade.Place, trade.Commodity);
 
-        var pc = new PlaceCommodityKey(bestPeer, trade.Commodity);
-        tickSettledVolume.TryGetValue(pc, out long prevVol);
-        tickSettledVolume[pc] = prevVol + bestFillQty;
+        var peerPc = new PlaceCommodityKey(bestPeer, trade.Commodity);
+        tickSettledVolume.TryGetValue(peerPc, out long prevPeerVol);
+        tickSettledVolume[peerPc] = prevPeerVol + bestFillQty;
+
+        var placePc = new PlaceCommodityKey(trade.Place, trade.Commodity);
+        tickSettledVolume.TryGetValue(placePc, out long prevPlaceVol);
+        tickSettledVolume[placePc] = prevPlaceVol + bestFillQty;
+
+        long settledPrice = bestPrice * bestFillQty;
+        factsOut.Add(CreateOriginRecord(
+            trade.Place,
+            now,
+            order.Actor,
+            placeCell,
+            new DeliveryReceiptRecord(order.Id, order.Commitment, trade.Commodity, bestFillQty, settledPrice, succeeded: true, "trade-settled")));
 
         if (_actorToSide.TryGetValue(order.Actor, out int sideId))
         {
@@ -2195,6 +2250,23 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             {
                 return;
             }
+        }
+
+        if (IsStationStalled(transfer.Place) && !HasOpenObligationForTransfer(transfer.Place, transfer.NewOwner))
+        {
+            _lastTickRejections.Add(new OrderExecutionRejection(
+                order.Id,
+                order.Payload.Kind,
+                transfer.Place,
+                StationCommandRefusal.InvalidOrder,
+                $"Cannot transfer stalled station {transfer.Place} to {transfer.NewOwner} without an active open obligation."));
+            factsOut.Add(CreateOriginRecord(
+                transfer.Place,
+                now,
+                order.Actor,
+                placeCell,
+                new DeliveryReceiptRecord(order.Id, order.Commitment, null, 0L, 0L, succeeded: false, "stalled-transfer-rejected")));
+            return;
         }
 
         if (_configuredMarketsByPlace.TryGetValue(transfer.Place, out SortedSet<CommodityKey> configured) && configured.Count > 0)
@@ -2604,6 +2676,64 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
 
         return anyCommitted;
+    }
+
+    private bool HasOpenObligationTargeting(PlaceKey place, CommodityKey commodity, ActorKey fulfiller)
+    {
+        foreach (TrackedObligation ob in _openObligations.Values)
+        {
+            if (ob.IssuingPlace != place) continue;
+            if (ob.Commodity != commodity) continue;
+            if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
+            {
+                if (rec.Status != CommitmentStatus.Active) continue;
+                if (rec.Counterparty.HasValue && rec.Counterparty.Value != fulfiller) continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private bool HasOpenObligationForTransfer(PlaceKey place, ActorKey newOwner)
+    {
+        foreach (TrackedObligation ob in _openObligations.Values)
+        {
+            if (ob.IssuingPlace != place) continue;
+            if (_gate != null && _gate.TryGetCommitment(ob.Key, out CommitmentRecord rec) && rec != null)
+            {
+                if (rec.Status != CommitmentStatus.Active) continue;
+                if (rec.Counterparty == newOwner) return true;
+            }
+            else if (ob.Key.Promisor == newOwner)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsStationStalled(PlaceKey place)
+    {
+        if (!_stationEntities.TryGetValue(place, out OrbitalEntity station))
+            return false;
+
+        foreach (EquippedItem unit in station.Equipment)
+        {
+            foreach (Behavior behavior in unit.Behaviors)
+            {
+                if (behavior is Facility facility &&
+                    (facility.Stall == Stall.Inputs || facility.Stall == Stall.Room))
+                {
+                    return true;
+                }
+                if (behavior is Habitation habitation && habitation.BasicShortfall.Count > 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private void AccumulateWelfareRatios()
