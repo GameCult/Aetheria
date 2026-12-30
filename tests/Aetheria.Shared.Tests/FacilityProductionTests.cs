@@ -311,7 +311,7 @@ public sealed class FacilityProductionTests : IDisposable
     public void RunListIsTheRule()
     {
         var expected = new Dictionary<string, int> { ["Refinery"] = 24, ["Munitions Line"] = 10, ["Algae Vats"] = 1,
-            ["Fabrication Line"] = 109, ["Extraction Rig"] = 20, ["Volatiles Skimmer"] = 3 };
+            ["Fabrication Line"] = 113, ["Extraction Rig"] = 20, ["Volatiles Skimmer"] = 3 };
         foreach (var design in _cache.GetAll<GearData>().Where(StationKinds.IsRecipeFacility))
         {
             var key = _cache.RefOf(design).Key;

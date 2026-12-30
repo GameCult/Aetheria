@@ -135,8 +135,8 @@ public sealed class MinorPowersRunStartTests : RunStartFixture
 
         var terri = For("Miss Terri's", 1);
         var theirs = _cache.GetAll<FactionProductData>().Where(p => LoadoutGenerator.IsOffered(_cache, p) && new[] { "Aya", "Megiddo", "Forge" }.Contains(_cache.Get(p.Manufacturer).ShortName)).ToArray();
-        // 10 -> 12 (shields) -> 25 (world-expansion: +4 Aya, +3 Megiddo, +6 Forge).
-        Assert.Equal(25, theirs.Length);
+        // 10 -> 12 (shields) -> 25 (world-expansion: +4 Aya, +3 Megiddo, +6 Forge) -> 28 (hull-metagame: +3 Megiddo).
+        Assert.Equal(28, theirs.Length);
         Assert.All(theirs, product => Assert.False(terri.IsAvailable(product), product.Name));
     }
 }
