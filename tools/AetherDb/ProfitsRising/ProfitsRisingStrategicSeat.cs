@@ -137,6 +137,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private int? _focusedZoneIndex;
     private long _orderSeq = 1L;
     private string _lastActionResult = "ready";
+    private string _lastAlertName;
 
     public string SeatId => _spec.SeatId;
     public int TeamId => _spec.TeamId;
@@ -194,7 +195,8 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 if (_pendingAlerts.TryGetValue(mask, out string name))
                 {
                     _pendingAlerts.Remove(mask);
-                    alertName = name;
+                    alertName = string.IsNullOrWhiteSpace(name) ? AlertPriorityOrder[i].Name : name;
+                    _lastAlertName = alertName;
                     return true;
                 }
             }
@@ -202,6 +204,11 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         alertName = null;
         return false;
+    }
+
+    internal void RecordHostEvent(string message)
+    {
+        AddEvent(message);
     }
 
     public void ApplyDevOp(HamrDevOp op)
@@ -502,7 +509,9 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
     private string HandlePostBounty(bool hasJson, JsonElement root)
     {
         if (!hasJson ||
-            !TryReadString(root, "station_id", out string stationId) ||
+            (!TryReadString(root, "station_id", out string stationId) &&
+             !TryReadString(root, "place_key", out stationId) &&
+             !TryReadString(root, "orbit_key", out stationId)) ||
             !TryReadInt(root, "target_team_id", out int targetTeam) ||
             !TryReadLong(root, "escrow_reward", out long escrowReward))
             return "post_bounty:refused:missing_args";
@@ -548,7 +557,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             escrowReward: escrowReward,
             escrowCell: placeCell);
 
-        string enqueueResult = EnqueueNjordrOrder("post_bounty", place, root, payload, requireExplicitCommitment: false);
+        string enqueueResult = EnqueueNjordrOrder("post_bounty", place, root, payload, requireExplicitCommitment: false, out OrderId? queuedOrderId);
         if (!enqueueResult.StartsWith("post_bounty:queued:", StringComparison.Ordinal))
             return enqueueResult;
 
@@ -561,6 +570,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
 
         _host.StagePendingBounty(new AetheriaProfitsRisingHamrHost.OpenBountyEntry
         {
+            OrderId = queuedOrderId,
             CommitmentKey = new CommitmentKey(_teamActor, cmdId, idx),
             IssuerTeamId = TeamId,
             TargetTeamId = targetTeam,
@@ -1032,6 +1042,18 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         StrategicOrderPayload payload,
         bool requireExplicitCommitment)
     {
+        return EnqueueNjordrOrder(verb, place, root, payload, requireExplicitCommitment, out _);
+    }
+
+    private string EnqueueNjordrOrder(
+        string verb,
+        PlaceKey place,
+        JsonElement root,
+        StrategicOrderPayload payload,
+        bool requireExplicitCommitment,
+        out OrderId? queuedOrderId)
+    {
+        queuedOrderId = null;
         CellKey cell = _host.World.GetPlaceCell(place);
         OfficeKey office = AetheriaNjordrWorld.OfficeKeyFor(_teamActor, cell);
         if (!_officeBrains.TryGetValue(office, out QueuedOfficeBrain brain))
@@ -1060,6 +1082,7 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
         {
             var draft = new StrategicOrderDraft(orderId, commitment, payload);
             brain.Enqueue(draft);
+            queuedOrderId = orderId;
             return $"{verb}:queued:{commitment.CommandId}:{commitment.Index}";
         }
         catch (ArgumentException ex)
@@ -1182,6 +1205,10 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
                 w.WriteNull("winner_team_id");
             w.WriteString("last_action_result", _lastActionResult ?? string.Empty);
             w.WriteNumber("alert_mask", (uint)_alertMask);
+            if (!string.IsNullOrWhiteSpace(_lastAlertName))
+                w.WriteString("alert_name", _lastAlertName);
+            else
+                w.WriteNull("alert_name");
 
             // Warm-zone telemetry: strictly own focused_zone_index and own team's tactical_pins only.
             if (_focusedZoneIndex.HasValue)
@@ -1468,8 +1495,31 @@ public sealed class ProfitsRisingStrategicSeat : IHamrSeat, IHamrAlertSeat
             }
         }
 
+        bool canFire = false;
+        float maxWeaponRange = 0f;
+        if (ship.Weapons != null)
+        {
+            foreach (var weapon in ship.Weapons)
+            {
+                if (weapon.Item == null || weapon.Item.EquippableItem.IsDestroyed) continue;
+                if (weapon.Range <= 0f) weapon.Rate();
+                canFire = true;
+                if (weapon.Range > maxWeaponRange) maxWeaponRange = weapon.Range;
+            }
+        }
+
+        string hullName = (ship.EquippedHull?.Data as EquippableItemData)?.Name
+            ?? ship.EquippedHull?.Data?.Name
+            ?? ship.Name
+            ?? string.Empty;
+        float maxSpeed = Agent.TopSpeedOf(ship);
+
         w.WriteStartObject();
         w.WriteString("ship_id", shipId);
+        w.WriteString("hull_name", hullName);
+        w.WriteBoolean("can_fire", canFire);
+        w.WriteNumber("max_weapon_range", maxWeaponRange);
+        w.WriteNumber("max_speed", float.IsFinite(maxSpeed) ? maxSpeed : 0f);
         w.WriteNumber("zone_index", zoneIndex);
         w.WriteBoolean("docked", dockedStation != null);
         if (dockedStation != null && !string.IsNullOrEmpty(dockedStation.OrbitData.Value))

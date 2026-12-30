@@ -114,8 +114,38 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly Func<Entity, bool> _isPriorityObjective;
     private readonly IDisposable _grabSub;
 
+    internal readonly struct ScanCompletionReadout
+    {
+        public readonly ulong TargetHandleId;
+        public readonly string ClaimedFaction;
+        public readonly IReadOnlyList<string> MakerTells;
+        public readonly IReadOnlyList<string> LotTags;
+        public readonly bool ForensicVerified;
+        public readonly bool Mismatch;
+        public readonly double SimTimeS;
+
+        public ScanCompletionReadout(
+            ulong targetHandleId,
+            string claimedFaction,
+            IReadOnlyList<string> makerTells,
+            IReadOnlyList<string> lotTags,
+            bool forensicVerified,
+            bool mismatch,
+            double simTimeS)
+        {
+            TargetHandleId = targetHandleId;
+            ClaimedFaction = claimedFaction;
+            MakerTells = makerTells ?? Array.Empty<string>();
+            LotTags = lotTags ?? Array.Empty<string>();
+            ForensicVerified = forensicVerified;
+            Mismatch = mismatch;
+            SimTimeS = simTimeS;
+        }
+    }
+
     private readonly HashSet<PilotView.ContactId> _emittedContacts = new HashSet<PilotView.ContactId>();
     private readonly Queue<ulong> _pendingScanCompleted = new Queue<ulong>();
+    private readonly Queue<ScanCompletionReadout> _pendingScanReadouts = new Queue<ScanCompletionReadout>();
 
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
@@ -288,6 +318,13 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         if (destination == null || _pendingScanCompleted.Count == 0) return;
         while (_pendingScanCompleted.Count > 0)
             destination.Add(_pendingScanCompleted.Dequeue());
+    }
+
+    internal void ConsumeScanReadouts(List<ScanCompletionReadout> destination)
+    {
+        if (destination == null || _pendingScanReadouts.Count == 0) return;
+        while (_pendingScanReadouts.Count > 0)
+            destination.Add(_pendingScanReadouts.Dequeue());
     }
 
     public EinheriObservation Observe()
@@ -1343,7 +1380,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         foreach (var weapon in _ship.Weapons)
         {
-            if (weapon.Item == null || !weapon.Item.Active.Value) continue;
+            if (weapon.Item == null || weapon.Item.EquippableItem.IsDestroyed) continue;
+            if (weapon.Range <= 0f) weapon.Rate();
             canFire = true;
             if (weapon.Range > maxRange) maxRange = weapon.Range;
             if (weapon.Velocity > 0f && float.IsFinite(weapon.Velocity))
@@ -1464,8 +1502,62 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
 
         completedHandle = _scanTargetHandle;
         _pendingScanCompleted.Enqueue(completedHandle);
+        _pendingScanReadouts.Enqueue(BuildScanReadout(completedHandle, contact));
         ClearScanTarget();
         return true;
+    }
+
+    private ScanCompletionReadout BuildScanReadout(ulong handle, PilotView.ContactId contact)
+    {
+        string claimedKey = null;
+        if (_view.TryGetClaimedFaction(_ship, contact, out var claimedFaction) && claimedFaction != null)
+        {
+            var key = _ship.ItemManager?.ItemData?.TryGetHandle(claimedFaction)?.Key;
+            claimedKey = key.HasValue && key.Value.IsSet() ? key.Value.Value : claimedFaction.Name;
+        }
+
+        var makerTells = new List<string>();
+        var lotTags = new List<string>();
+        var seenMakers = new HashSet<string>(StringComparer.Ordinal);
+        var seenLots = new HashSet<string>(StringComparer.Ordinal);
+
+        void CollectItems(IReadOnlyList<ObservedItemIntel> items)
+        {
+            if (items == null) return;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.Maker.IsSet() && !string.IsNullOrWhiteSpace(item.Maker.Key.Value) && seenMakers.Add(item.Maker.Key.Value))
+                    makerTells.Add(item.Maker.Key.Value);
+                if (!string.IsNullOrWhiteSpace(item.LotTag) && seenLots.Add(item.LotTag))
+                    lotTags.Add(item.LotTag);
+            }
+        }
+
+        bool isStation = _view.TryGetOrbitalEntity(contact, out _);
+        bool forensicVerified = false;
+        if (isStation)
+        {
+            var stIntel = _view.ObservedStationIntel(_ship, contact);
+            if (stIntel.HasValue)
+            {
+                CollectItems(stIntel.Value.Offered);
+                forensicVerified = stIntel.Value.LastScannedAt.HasValue;
+            }
+        }
+        else
+        {
+            var shIntel = _view.ObservedShipIntel(_ship, contact);
+            if (shIntel.HasValue)
+            {
+                CollectItems(shIntel.Value.Gear);
+                CollectItems(shIntel.Value.Cargo);
+                forensicVerified = true;
+            }
+        }
+
+        double simTime = _ship.Zone != null ? _ship.Zone.ExactTime : 0.0;
+        return new ScanCompletionReadout(handle, claimedKey, makerTells, lotTags, forensicVerified, mismatch: false, simTime);
     }
 
     private EinheriExecutionFeedback ExecuteScanHold(in TacticalIntent intent)

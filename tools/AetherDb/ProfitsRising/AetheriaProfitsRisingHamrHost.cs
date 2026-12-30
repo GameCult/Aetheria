@@ -81,9 +81,14 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         new Dictionary<Al.EntityId, (Entity, Faction, Faction)>();
     private readonly List<OpenBountyEntry> _openBounties = new List<OpenBountyEntry>();
     private readonly List<OpenBountyEntry> _pendingBounties = new List<OpenBountyEntry>();
+    private readonly HashSet<(Entity Attacker, Entity Victim, long EconomyMinute)> _coalescedHitIncidents =
+        new HashSet<(Entity Attacker, Entity Victim, long EconomyMinute)>();
+    private long _coalescedHitMinute = long.MinValue;
+    private IReadOnlyList<DeniedOrder> _lastDeniedOrders = Array.Empty<DeniedOrder>();
 
     internal sealed class OpenBountyEntry
     {
+        public OrderId? OrderId;
         public CommitmentKey CommitmentKey;
         public int IssuerTeamId;
         public int TargetTeamId;
@@ -486,10 +491,47 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 }
                 _openBounties.Add(p);
             }
-            else if (nowMinute > p.SubmittedAtMinute + 1)
+            else
             {
-                // Njordr stepped without locking this obligation (unfunded/rejected).
-                _pendingBounties.RemoveAt(i);
+                string deniedReason = null;
+                string deniedDetail = null;
+                for (int d = 0; d < _lastDeniedOrders.Count; d++)
+                {
+                    DeniedOrder denied = _lastDeniedOrders[d];
+                    if (denied != null && p.OrderId.HasValue && denied.OrderId.HasValue &&
+                        denied.OrderId.Value == p.OrderId.Value)
+                    {
+                        deniedReason = denied.Reason.ToString();
+                        deniedDetail = denied.Detail;
+                        break;
+                    }
+                }
+                if (deniedReason == null)
+                {
+                    IReadOnlyList<OrderExecutionRejection> rejs = _world.LastTickRejections;
+                    for (int r = 0; r < rejs.Count; r++)
+                    {
+                        OrderExecutionRejection rej = rejs[r];
+                        if (p.OrderId.HasValue && rej.OrderId == p.OrderId.Value)
+                        {
+                            deniedReason = rej.Refusal.ToString();
+                            deniedDetail = rej.Detail;
+                            break;
+                        }
+                    }
+                }
+
+                if (deniedReason != null)
+                {
+                    _pendingBounties.RemoveAt(i);
+                    NotifyBountyFailed(p.IssuerTeamId, p.CommitmentKey, deniedReason, deniedDetail);
+                }
+                else if (nowMinute > p.SubmittedAtMinute + 1)
+                {
+                    // Njordr stepped without locking this obligation (unfunded/rejected).
+                    _pendingBounties.RemoveAt(i);
+                    NotifyBountyFailed(p.IssuerTeamId, p.CommitmentKey, "expired_uncommitted", "Obligation was not locked before expiry.");
+                }
             }
         }
 
@@ -837,6 +879,15 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
     }
 
+    private void NotifyBountyFailed(int teamId, CommitmentKey key, string reason, string detail)
+    {
+        if (_strategicSeatByTeam.TryGetValue(teamId, out ProfitsRisingStrategicSeat seat))
+        {
+            string safeDetail = string.IsNullOrWhiteSpace(detail) ? string.Empty : $":{SanitizeAscii(detail)}";
+            seat.RecordHostEvent($"post_bounty:failed:{key.CommandId}:{key.Index}:{reason}{safeDetail}");
+        }
+    }
+
     internal void RecordWitnessedIncident(Entity attacker, Entity victim, bool isKillOrStation)
     {
         if (_disposed || _runHost == null || attacker == null || victim == null) return;
@@ -844,6 +895,17 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         if (zone == null) return;
         Faction victimFaction = victim.Faction;
         if (victimFaction == null) return;
+
+        // Coalesce non-kill / non-station hits per (attacker, victim, economyMinute) so rapid-fire
+        // turrets do not flood held_evidence with duplicate entries.
+        long econMinute = _driver.Now.Value;
+        if (econMinute != _coalescedHitMinute)
+        {
+            _coalescedHitIncidents.Clear();
+            _coalescedHitMinute = econMinute;
+        }
+        if (!isKillOrStation && !_coalescedHitIncidents.Add((attacker, victim, econMinute)))
+            return;
 
         // Collect one believing witness entity per witness faction that tracks or remembers attacker.
         var witnessedByFaction = new Dictionary<Faction, Entity>(ReferenceIdentityComparer.Instance);
@@ -1432,7 +1494,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
         }
 
         RefreshPoliticalViews();
-        _driver.Step(_stepBrainsScratch);
+        var tickResult = _driver.Step(_stepBrainsScratch);
+        _lastDeniedOrders = tickResult.DeniedOrders;
         PromoteAndPruneBounties();
         ApplyAiHostileTargetOrders();
         _runHost?.FlushPendingNarrativeOutcomes();

@@ -114,6 +114,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
     private readonly TacticalActorProxy _actorProxy;
     private readonly List<string> _pendingEvents = new List<string>();
     private readonly List<ulong> _scanHandleScratch = new List<ulong>();
+    private readonly List<AetheriaEinheriAdapter.ScanCompletionReadout> _scanReadoutScratch = new List<AetheriaEinheriAdapter.ScanCompletionReadout>();
 
     private Ship _assignedShip;
     private PilotView _view;
@@ -124,6 +125,7 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
     private long _ackedDirectiveId;
     private string _lastActionResult = "ready";
     private MismatchNotice _lastMismatch;
+    private AetheriaEinheriAdapter.ScanCompletionReadout? _lastScan;
 
     private sealed class MismatchNotice
     {
@@ -216,6 +218,18 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             TrueFactionKey = trueFactionKey,
             FactId = factId,
         };
+        if (_lastScan.HasValue)
+        {
+            var ls = _lastScan.Value;
+            _lastScan = new AetheriaEinheriAdapter.ScanCompletionReadout(
+                ls.TargetHandleId,
+                ls.ClaimedFaction,
+                ls.MakerTells,
+                ls.LotTags,
+                ls.ForensicVerified,
+                mismatch: true,
+                ls.SimTimeS);
+        }
         AddEvent($"mismatch_detected:{shipId}:{trueFactionKey}:{factId}");
     }
 
@@ -233,6 +247,11 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
         _adapter.ConsumeScanCompletedHandles(_scanHandleScratch);
         for (int i = 0; i < _scanHandleScratch.Count; i++)
             AddEvent($"scan_completed:{_scanHandleScratch[i]}");
+
+        _scanReadoutScratch.Clear();
+        _adapter.ConsumeScanReadouts(_scanReadoutScratch);
+        for (int i = 0; i < _scanReadoutScratch.Count; i++)
+            _lastScan = _scanReadoutScratch[i];
     }
 
     public void ApplyDevOp(HamrDevOp op)
@@ -527,6 +546,28 @@ public sealed class ProfitsRisingTacticalSeat : IHamrSeat
             else
             {
                 w.WriteNull("last_mismatch");
+            }
+
+            if (_lastScan.HasValue)
+            {
+                var ls = _lastScan.Value;
+                w.WriteStartObject("last_scan");
+                w.WriteNumber("target_handle_id", ls.TargetHandleId);
+                if (ls.ClaimedFaction != null) w.WriteString("claimed_faction", ls.ClaimedFaction); else w.WriteNull("claimed_faction");
+                w.WriteStartArray("maker_tells");
+                for (int i = 0; i < ls.MakerTells.Count; i++) w.WriteStringValue(ls.MakerTells[i]);
+                w.WriteEndArray();
+                w.WriteStartArray("lot_tags");
+                for (int i = 0; i < ls.LotTags.Count; i++) w.WriteStringValue(ls.LotTags[i]);
+                w.WriteEndArray();
+                w.WriteBoolean("forensic_verified", ls.ForensicVerified);
+                w.WriteBoolean("mismatch", ls.Mismatch);
+                w.WriteNumber("sim_time_s", ls.SimTimeS);
+                w.WriteEndObject();
+            }
+            else
+            {
+                w.WriteNull("last_scan");
             }
 
             if (_currentDirective != null)
