@@ -137,7 +137,8 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             {
                 if (_reloading)
                 {
-                    _reload -= dt / _data.ReloadTime;
+                    if (_data.ReloadTime > 0f) _reload -= dt / _data.ReloadTime;
+                    else _reload = -1f;
                     if (_reload < 0)
                     {
                         _reloading = false;
@@ -146,7 +147,10 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                     return false;
                 }
                 
-                _ammoInterval -= dt / _data.AmmoInterval;
+                if (_data.AmmoInterval > 0f)
+                {
+                    _ammoInterval -= dt / _data.AmmoInterval;
+                }
                 // An interval shorter than the step spends every round it spans.
                 while (_ammoInterval < 0)
                 {
@@ -185,16 +189,19 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             // freeze-and-queue path a discrete shot uses (a beam's authored Velocity is 0, so the flight
             // commits and resolves in this same tick, R4's short-flight degradation).
             var interval = Entity.ItemManager.GameplaySettings.BeamResolveInterval;
-            _beamTimer += dt;
-            while (_beamTimer >= interval)
+            if (interval > 0f)
             {
-                _beamTimer -= interval;
-                // FireControl.Fire must run whether or not anything is listening: `OnBeamShot?.Invoke(FireControl.Fire(...))`
-                // looks equivalent but is not -- C#'s null-conditional short-circuits the whole expression,
-                // argument included, when OnBeamShot has no subscriber (true today, R9's "no design uses it
-                // yet"), so the roll would silently never happen. Evaluate it into a local first.
-                var shotId = FireControl.Fire(this, Item, Entity, Damage * interval);
-                OnBeamShot?.Invoke(shotId);
+                _beamTimer += dt;
+                while (_beamTimer >= interval)
+                {
+                    _beamTimer -= interval;
+                    // FireControl.Fire must run whether or not anything is listening: `OnBeamShot?.Invoke(FireControl.Fire(...))`
+                    // looks equivalent but is not -- C#'s null-conditional short-circuits the whole expression,
+                    // argument included, when OnBeamShot has no subscriber (true today, R9's "no design uses it
+                    // yet"), so the roll would silently never happen. Evaluate it into a local first.
+                    var shotId = FireControl.Fire(this, Item, Entity, Damage * interval);
+                    OnBeamShot?.Invoke(shotId);
+                }
             }
         }
         return true;

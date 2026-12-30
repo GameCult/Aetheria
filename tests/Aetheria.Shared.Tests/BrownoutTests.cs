@@ -340,6 +340,31 @@ public sealed class BrownoutTests : IDisposable
     }
 
     [Fact]
+    public void ConstantWeaponZeroBeamResolveIntervalDoesNotHang()
+    {
+        using var cache = OpenCatalog(new ConstantWeaponData
+        {
+            DamageType = DamageType.Kinetic, Damage = Constant(100), Penetration = Constant(0),
+            DamageSpread = Constant(0), MinRange = Constant(0), Range = Constant(0), Energy = Constant(50),
+            Heat = Constant(0), Visibility = Constant(0), MagazineSize = 0, AmmoInterval = 0f, ReloadTime = 0f
+        });
+        var ship = BuildShip(cache, reactorCharge: 1000);
+        var settings = ship.ItemManager.GameplaySettings;
+        var prevInterval = settings.BeamResolveInterval;
+        settings.BeamResolveInterval = 0f;
+        try
+        {
+            var weapon = ship.GetBehavior<ConstantWeapon>();
+            weapon.Activate();
+            Assert.True(weapon.Execute(1f));
+        }
+        finally
+        {
+            settings.BeamResolveInterval = prevInterval;
+        }
+    }
+
+    [Fact]
     public void ConstantWeaponDamageDegradesByItsAuthoredExponentNotLinearly()
     {
         var (half, firing) = RunConstantWeapon(reactorCharge: 25, exponent: 2);
