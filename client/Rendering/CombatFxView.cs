@@ -163,10 +163,10 @@ public partial class CombatFxView : Node3D
         {
             Mesh = _sphereMesh,
             MaterialOverride = mat,
-            GlobalPosition = position,
             Scale = Vector3.One * startScale,
         };
         AddChild(node);
+        node.GlobalPosition = position;
         _flashes.Add(new ActiveFlash
         {
             Node = node,
