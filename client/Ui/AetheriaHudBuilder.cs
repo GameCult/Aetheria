@@ -319,7 +319,8 @@ public static class AetheriaHudBuilder
             if (v <= 0x7F) { _buf.Add((byte)v); }
             else if (v <= 0xFF) { _buf.Add(0xCC); _buf.Add((byte)v); }
             else if (v <= 0xFFFF) { _buf.Add(0xCD); WriteU16((ushort)v); }
-            else { _buf.Add(0xCE); WriteU32((uint)v); }
+            else if (v <= 0xFFFFFFFF) { _buf.Add(0xCE); WriteU32((uint)v); }
+            else { _buf.Add(0xCF); WriteU64(v); }
         }
 
         public void Int(long v)
@@ -363,6 +364,13 @@ public static class AetheriaHudBuilder
         {
             Span<byte> b = stackalloc byte[4];
             BinaryPrimitives.WriteUInt32BigEndian(b, v);
+            _buf.AddRange(b);
+        }
+
+        private void WriteU64(ulong v)
+        {
+            Span<byte> b = stackalloc byte[8];
+            BinaryPrimitives.WriteUInt64BigEndian(b, v);
             _buf.AddRange(b);
         }
 

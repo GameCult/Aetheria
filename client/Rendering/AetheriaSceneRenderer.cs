@@ -358,7 +358,6 @@ public sealed class AetheriaSceneRenderer : IDisposable
         foreach (var entity in zone.Entities)
         {
             if (entity == null) continue;
-            _liveEntitiesScratch.Add(entity);
 
             var pos = DrawAhead.Position(entity, lead);
             Matrix4x4 world;
@@ -368,6 +367,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 world = SimCoord.ToWorldMatrix(pos, entity.Direction);
 
             if (!SimCoord.IsFinite(world)) continue;
+            _liveEntitiesScratch.Add(entity);
+
+            var fwdRh = new Vector3(world.M31, world.M32, world.M33);
 
             var mesh = Assets.GetMeshForEntity(entity, out var isRealGlb);
             if (isRealGlb)
@@ -396,8 +398,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 {
                     if (entity is Ship)
                     {
-                        var fwd = SimCoord.SafeNormalize(entity.Direction);
-                        var stern = wp - new Vector3(-fwd.X, 0f, fwd.Y) * 4.0f;
+                        var stern = wp - fwdRh * 4.0f;
                         _lights.Add(PunctualLightGpu.CreatePoint(stern, 22f, new Vector3(0.32f, 0.78f, 1.0f), 14f));
                     }
                     else if (entity is OrbitalEntity)
