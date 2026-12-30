@@ -124,8 +124,74 @@ namespace Aetheria.Aetherlight.Weaver
             }
         }
 
+        private readonly struct ThreadSurfaceKey : IEquatable<ThreadSurfaceKey>
+        {
+            public SubjectId Observer { get; }
+            public ThreadId ThreadId { get; }
+            public DeliverySurface Surface { get; }
+
+            public ThreadSurfaceKey(SubjectId observer, ThreadId threadId, DeliverySurface surface)
+            {
+                Observer = observer;
+                ThreadId = threadId;
+                Surface = surface;
+            }
+
+            public bool Equals(ThreadSurfaceKey other) =>
+                Observer == other.Observer
+                && ThreadId == other.ThreadId
+                && Surface == other.Surface;
+
+            public override bool Equals(object obj) => obj is ThreadSurfaceKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                var hc = new HashCode();
+                hc.Add(Observer);
+                hc.Add(ThreadId);
+                hc.Add((int)Surface);
+                return hc.ToHashCode();
+            }
+        }
+
+        private readonly struct AnchorSlotKey : IEquatable<AnchorSlotKey>
+        {
+            public SubjectId Observer { get; }
+            public StoryletId StoryletId { get; }
+            public SubjectId AnchorSubject { get; }
+
+            public AnchorSlotKey(SubjectId observer, StoryletId storyletId, SubjectId anchorSubject)
+            {
+                Observer = observer;
+                StoryletId = storyletId;
+                AnchorSubject = anchorSubject;
+            }
+
+            public bool Equals(AnchorSlotKey other) =>
+                Observer == other.Observer
+                && StoryletId == other.StoryletId
+                && AnchorSubject == other.AnchorSubject;
+
+            public override bool Equals(object obj) => obj is AnchorSlotKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                var hc = new HashCode();
+                hc.Add(Observer);
+                hc.Add(StoryletId.Value, StringComparer.Ordinal);
+                hc.Add(AnchorSubject);
+                return hc.ToHashCode();
+            }
+        }
+
         private readonly Dictionary<SeenBeatKey, SeenBeatRecord> _entries =
             new Dictionary<SeenBeatKey, SeenBeatRecord>();
+
+        private readonly HashSet<ThreadSurfaceKey> _deliveredThreadSurfaces =
+            new HashSet<ThreadSurfaceKey>();
+
+        private readonly Dictionary<AnchorSlotKey, FictionalMinutes> _maxFiredAtByAnchor =
+            new Dictionary<AnchorSlotKey, FictionalMinutes>();
 
         public int Count => _entries.Count;
 
@@ -154,44 +220,56 @@ namespace Aetheria.Aetherlight.Weaver
                 return false;
             }
 
-            foreach (KeyValuePair<SeenBeatKey, SeenBeatRecord> kvp in _entries)
+            if (repeatability == StoryletRepeatability.OncePerThread
+                && _deliveredThreadSurfaces.Contains(new ThreadSurfaceKey(observer, threadId, surface)))
             {
-                SeenBeatRecord entry = kvp.Value;
+                return false;
+            }
 
-                if (repeatability == StoryletRepeatability.OncePerThread
-                    && entry.Observer == observer
-                    && entry.ThreadId == threadId
-                    && entry.Surface == surface)
-                {
-                    return false;
-                }
+            if (_maxFiredAtByAnchor.TryGetValue(
+                    new AnchorSlotKey(observer, storyletId, anchorSubject),
+                    out FictionalMinutes anchorLastFiredAt)
+                && !IsCooldownSatisfied(anchorLastFiredAt, cooldownMinutes, now))
+            {
+                return false;
+            }
 
-                bool sameAnchorSlot = entry.Observer == observer
-                    && entry.StoryletId == storyletId
-                    && entry.AnchorSubject == anchorSubject;
-
-                bool samePrimaryKey = kvp.Key.Observer == observer
-                    && kvp.Key.StoryletId == storyletId
-                    && kvp.Key.ThreadId == threadId
-                    && kvp.Key.Surface == surface;
-
-                if (sameAnchorSlot || samePrimaryKey)
-                {
-                    // Check clock rollback BEFORE cooldown == 0 shortcut.
-                    if (now.Value < entry.LastFiredAt.Value)
-                    {
-                        return false;
-                    }
-
-                    // Subtraction is overflow-safe because now.Value >= entry.LastFiredAt.Value.
-                    if (cooldownMinutes > 0UL && (now.Value - entry.LastFiredAt.Value) < cooldownMinutes)
-                    {
-                        return false;
-                    }
-                }
+            if (_entries.TryGetValue(
+                    new SeenBeatKey(observer, storyletId, threadId, surface),
+                    out SeenBeatRecord primaryRecord)
+                && !IsCooldownSatisfied(primaryRecord.LastFiredAt, cooldownMinutes, now))
+            {
+                return false;
             }
 
             return true;
+        }
+
+        private static bool IsCooldownSatisfied(
+            FictionalMinutes lastFiredAt,
+            ulong cooldownMinutes,
+            FictionalMinutes now)
+        {
+            // Check clock rollback BEFORE cooldown == 0 shortcut.
+            if (now.Value < lastFiredAt.Value)
+            {
+                return false;
+            }
+
+            // Subtraction is overflow-safe because now.Value >= lastFiredAt.Value.
+            return cooldownMinutes == 0UL || (now.Value - lastFiredAt.Value) >= cooldownMinutes;
+        }
+
+        private void IndexEntry(SeenBeatRecord record)
+        {
+            _deliveredThreadSurfaces.Add(new ThreadSurfaceKey(record.Observer, record.ThreadId, record.Surface));
+
+            var anchorKey = new AnchorSlotKey(record.Observer, record.StoryletId, record.AnchorSubject);
+            if (!_maxFiredAtByAnchor.TryGetValue(anchorKey, out FictionalMinutes existing)
+                || record.LastFiredAt.Value > existing.Value)
+            {
+                _maxFiredAtByAnchor[anchorKey] = record.LastFiredAt;
+            }
         }
 
         public void MarkDelivered(WovenBeat beat, FictionalMinutes firedAt, ulong firedRevision)
@@ -245,7 +323,7 @@ namespace Aetheria.Aetherlight.Weaver
                 ulong nextRevision = Math.Max(existing.LastFiredRevision, firedRevision);
                 uint nextFireCount = existing.FireCount == uint.MaxValue ? uint.MaxValue : existing.FireCount + 1u;
 
-                _entries[key] = new SeenBeatRecord(
+                var nextRecord = new SeenBeatRecord(
                     observer,
                     storyletId,
                     threadId,
@@ -255,21 +333,23 @@ namespace Aetheria.Aetherlight.Weaver
                     nextFiredAt,
                     nextRevision,
                     nextFireCount);
+                _entries[key] = nextRecord;
+                IndexEntry(nextRecord);
             }
             else
             {
-                _entries.Add(
-                    key,
-                    new SeenBeatRecord(
-                        observer,
-                        storyletId,
-                        threadId,
-                        anchorSubject,
-                        surface,
-                        repeatability,
-                        firedAt,
-                        firedRevision,
-                        1u));
+                var nextRecord = new SeenBeatRecord(
+                    observer,
+                    storyletId,
+                    threadId,
+                    anchorSubject,
+                    surface,
+                    repeatability,
+                    firedAt,
+                    firedRevision,
+                    1u);
+                _entries.Add(key, nextRecord);
+                IndexEntry(nextRecord);
             }
         }
 
@@ -366,6 +446,7 @@ namespace Aetheria.Aetherlight.Weaver
                 }
 
                 ledger._entries.Add(key, item);
+                ledger.IndexEntry(item);
             }
 
             return ledger;

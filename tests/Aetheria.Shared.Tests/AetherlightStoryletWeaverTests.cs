@@ -686,6 +686,28 @@ public sealed class AetherlightStoryletWeaverTests
         IReadOnlyList<SeenBeatRecord> captured = l2.CaptureRecords();
         SeenBeatLedger restored = SeenBeatLedger.FromRecords(captured);
         Assert.Equal(captured, restored.CaptureRecords());
+        // Secondary indexes rebuilt by FromRecords enforce OncePerThread and anchor cooldown identically.
+        Assert.False(restored.IsEligible(obsA, storyB, thread1, anchor1, DeliverySurface.InterceptHail, StoryletRepeatability.OncePerThread, 0UL, new FictionalMinutes(1000)));
+        Assert.False(restored.IsEligible(obsA, storyA, thread2, anchor1, DeliverySurface.InterceptHail, StoryletRepeatability.OncePerThread, 50UL, new FictionalMinutes(149)));
+        Assert.True(restored.IsEligible(obsA, storyA, thread2, anchor1, DeliverySurface.InterceptHail, StoryletRepeatability.OncePerThread, 50UL, new FictionalMinutes(150)));
+
+        // Multiple threads sharing (observer, storyletId, anchorSubject): max LastFiredAt governs cooldown and rollback.
+        var thread3 = new ThreadId(3, 0, 0, 0);
+        var anchor2 = new SubjectId(new Guid("20000000-0000-0000-0000-000000000002"));
+        var l3 = new SeenBeatLedger();
+        l3.MarkDelivered(obsA, storyCool, thread1, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, new FictionalMinutes(100), 1UL);
+        l3.MarkDelivered(obsA, storyCool, thread2, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, new FictionalMinutes(200), 2UL);
+        Assert.False(l3.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 0UL, new FictionalMinutes(199)));
+        Assert.False(l3.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(249)));
+        Assert.True(l3.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(250)));
+        // Primary key check still applies when queried with a different anchorSubject.
+        Assert.False(l3.IsEligible(obsA, storyCool, thread2, anchor2, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(249)));
+        Assert.True(l3.IsEligible(obsA, storyCool, thread2, anchor2, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(250)));
+        // Roundtrip through FromRecords keeps the max LastFiredAt across threads.
+        SeenBeatLedger l3Restored = SeenBeatLedger.FromRecords(l3.CaptureRecords());
+        Assert.False(l3Restored.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 0UL, new FictionalMinutes(199)));
+        Assert.False(l3Restored.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(249)));
+        Assert.True(l3Restored.IsEligible(obsA, storyCool, thread3, anchor1, DeliverySurface.ZoneRadio, StoryletRepeatability.CooldownOnly, 50UL, new FictionalMinutes(250)));
 
         // FromRecords rejects null, FireCount==0, duplicate keys, empty IDs, invalid enums.
         Assert.Throws<ArgumentNullException>(() => SeenBeatLedger.FromRecords(null));
