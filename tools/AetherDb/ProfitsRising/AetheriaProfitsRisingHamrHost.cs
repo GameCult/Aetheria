@@ -768,7 +768,19 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
     {
         if (ship == null || _world?.Cache == null || _world.Items == null)
             return;
-        if (ship.GetBehaviors<Scanner>().Any())
+
+        // P1a: If the ship already carries a Scanner, ensure enabled non-destroyed scanners
+        // are hydrated at t=0 (before Entity.Update's first UpdatePerformance tick).
+        bool hasScanner = false;
+        foreach (Scanner existing in ship.GetBehaviors<Scanner>())
+        {
+            hasScanner = true;
+            if (existing.Item != null && existing.Item.Enabled.Value && !existing.Item.EquippableItem.IsDestroyed && !existing.Item.Active.Value)
+            {
+                existing.Item.UpdatePerformance();
+            }
+        }
+        if (hasScanner)
             return;
 
         GearData scannerDesign = _world.Cache.GetAll<GearData>()
@@ -776,6 +788,10 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             ?? _world.Cache.GetAll<GearData>()
                 .FirstOrDefault(g => g.Behaviors != null && g.Behaviors.Any(b => b is ScannerData));
         if (scannerDesign == null)
+            return;
+
+        // Pre-check grid availability before allocating a lot in ItemManager or deactivating a live ship.
+        if (!HasPotentialScannerSpace(ship, scannerDesign))
             return;
 
         var designKey = _world.Cache.RefOf(scannerDesign).Key;
@@ -790,6 +806,9 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
 
         if (_world.Items.CreateInstance(product) is EquippableItem scannerItem)
         {
+            if (!CanFitAnywhereWhileActive(ship, scannerDesign, scannerItem))
+                return;
+
             bool wasActive = ship.Active;
             TransponderMode prevMode = ship.TransponderMode;
             Faction prevClaimed = ship.ClaimedFaction;
@@ -817,6 +836,75 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 }
             }
         }
+    }
+
+    private static bool HasPotentialScannerSpace(Ship ship, GearData design)
+    {
+        if (ship.Parts == null) return false;
+        for (int p = 0; p < ship.Parts.Length; p++)
+        {
+            var part = ship.Parts[p];
+            var occ = part.GearOccupancy;
+            if (occ == null) continue;
+            int w = occ.GetLength(0);
+            int h = occ.GetLength(1);
+            if (design.HardpointType == HardpointType.Tool)
+            {
+                foreach (var coord in part.InteriorCells.Coordinates)
+                {
+                    if (coord.x >= 0 && coord.x < w && coord.y >= 0 && coord.y < h && occ[coord.x, coord.y] == null)
+                        return true;
+                }
+            }
+            else
+            {
+                foreach (var hp in part.HardpointList)
+                {
+                    if (hp.Type != design.HardpointType) continue;
+                    foreach (var local in hp.Shape.Coordinates)
+                    {
+                        int gx = hp.Position.x + local.x;
+                        int gy = hp.Position.y + local.y;
+                        if (gx >= 0 && gx < w && gy >= 0 && gy < h && occ[gx, gy] == null)
+                            return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool CanFitAnywhereWhileActive(Ship ship, GearData design, EquippableItem item)
+    {
+        if (ship.Parts == null) return false;
+        for (int p = 0; p < ship.Parts.Length; p++)
+        {
+            var part = ship.Parts[p];
+            if (design.HardpointType == HardpointType.Tool)
+            {
+                foreach (var coord in part.InteriorCells.Coordinates)
+                {
+                    if (ship.CanFit(item, p, coord)) return true;
+                }
+            }
+            else
+            {
+                foreach (var hp in part.HardpointList)
+                {
+                    if (hp.Type != design.HardpointType) continue;
+                    var turned = hp.Rotation == ItemRotation.Clockwise || hp.Rotation == ItemRotation.CounterClockwise
+                        ? new int2(design.Shape.Height, design.Shape.Width)
+                        : new int2(design.Shape.Width, design.Shape.Height);
+                    for (int x = 1 - turned.x; x < hp.Shape.Width; x++)
+                    for (int y = 1 - turned.y; y < hp.Shape.Height; y++)
+                    {
+                        if (ship.CanFit(item, p, hp.Position + new int2(x, y)))
+                            return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private void OnZoneWarmed(int zoneIndex, Zone zone)
