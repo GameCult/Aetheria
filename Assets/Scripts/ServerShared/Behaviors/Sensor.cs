@@ -233,7 +233,7 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
                 next = saturate(previous + credit) * decay;
             else
             {
-                var angle = acos(clamp(dot(forward, normalize(diff)), -1f, 1f));
+                var angle = dist <= 1e-6f ? 0f : acos(clamp(dot(forward, diff / dist), -1f, 1f));
                 var passive = Gain(entity.Visibility, sensitivity, _data.SensitivityCurve.Evaluate(angle / PI), dist, 1f, false, obscuration);
                 next = saturate(previous * decay + passive * settle);
             }
@@ -259,15 +259,16 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
     public static float Gain(float visibility, float sensitivity, float response, float distance, float dt, bool ping, float obscuration) =>
         (ping
             ? visibility * sensitivity * response * distance
-            : visibility * sensitivity * response * dt / distance) * obscuration;
+            : visibility * sensitivity * response * dt / max(distance, 1e-6f)) * obscuration;
 
     // The passive gain per second this sensor draws from a target of `visibility` at the planar `position`:
     // Gain over one second, with the bearing measured from this sensor's own facing exactly as Execute does.
     public float PassiveRate(float visibility, float2 position)
     {
         var diff = position - Entity.Position.xz;
-        var angle = acos(clamp(dot(Direction.xz, normalize(diff)), -1f, 1f));
-        return Gain(visibility, Evaluate(_data.Sensitivity), _data.SensitivityCurve.Evaluate(angle / PI), length(diff), 1f, false,
+        var dist = length(diff);
+        var angle = dist <= 1e-6f ? 0f : acos(clamp(dot(Direction.xz, diff / dist), -1f, 1f));
+        return Gain(visibility, Evaluate(_data.Sensitivity), _data.SensitivityCurve.Evaluate(angle / PI), dist, 1f, false,
             Entity.Zone.Obscuration(Entity.Position.xz, position));
     }
 
