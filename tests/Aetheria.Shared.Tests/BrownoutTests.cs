@@ -462,4 +462,24 @@ public sealed class BrownoutTests : IDisposable
             $"expected tick 2's gate to stay open on the nominal PumpedHeat/WasteHeat ratio, got demand {secondDemand}");
     }
 
+    [Fact]
+    public void ChargedWeaponSecondTickDemandIsUnaffectedByTheFirstTicksPartialGrant()
+    {
+        using var cache = OpenCatalog(new ChargedWeaponData
+        {
+            Damage = Constant(10), Range = Constant(5), Cooldown = Constant(1), Count = Constant(1),
+            BurstTime = Constant(0.01f), Energy = Constant(100), ChargeTime = Constant(1),
+            ChargeEnergy = Curved(10, exponent: 1)
+        });
+        var ship = BuildShip(cache, reactorCharge: 5); // tick 1 demand 10 (nominal), grant 5 -> ratio .5
+        ship.Update(1f);
+        var weapon = ship.GetBehavior<ChargedWeapon>();
+        Assert.Equal(10f, ship.PowerBus.TotalDemand, 3);
+        Assert.True(weapon.Item.PowerSupply > 0f && weapon.Item.PowerSupply < 1f,
+            $"expected a partial grant on tick 1, got {weapon.Item.PowerSupply}");
+
+        ship.Update(1f);
+        Assert.Equal(10f, ship.PowerBus.TotalDemand, 3);
+    }
+
 }
