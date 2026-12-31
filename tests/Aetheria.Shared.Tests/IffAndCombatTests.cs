@@ -450,6 +450,40 @@ public sealed class IffAndCombatTests : IDisposable
     }
 
     [Fact]
+    public void LockWeaponCoLocatedTargetLocksAndZeroAimDecaysWithoutNan()
+    {
+        var (items, zone) = BuildWorld();
+        var shooter = NewShip(items, zone, new Faction { Name = "Shooter" }, isPlayerShip: true, equipGun: true);
+        var target = NewShip(items, zone, new Faction { Name = "Target" });
+
+        shooter.SetIff(target, true);
+        shooter.Position = float3(10f, 0f, 10f);
+        target.Position = float3(10f, 0f, 10f);
+        shooter.Aim = float3(0f, 0f, 1f);
+        shooter.EntityInfoGathered[target] = 1;
+
+        var lockWeaponData = new LockWeaponData
+        {
+            LockSpeed = new PerformanceStat { Min = 1, Max = 1 },
+            LockAngle = new PerformanceStat { Min = 30, Max = 30 },
+            DirectionImpact = new PerformanceStat { Min = 1, Max = 1 },
+            Decay = new PerformanceStat { Min = 1, Max = 1 }
+        };
+        var gunItem = shooter.Equipment.Single(e => e.Behaviors.Any(b => b is Weapon));
+        var lockWeapon = new LockWeapon(lockWeaponData, gunItem);
+        shooter.SetTarget(target);
+
+        lockWeapon.Execute(0.5f);
+        Assert.True(float.IsFinite(lockWeapon.Lock) && lockWeapon.Lock > 0f, $"co-located target lock={lockWeapon.Lock}");
+
+        target.Position = float3(50f, 0f, 10f);
+        shooter.Aim = float3(0f, 0f, 0f);
+        var before = lockWeapon.Lock;
+        lockWeapon.Execute(0.2f);
+        Assert.True(float.IsFinite(lockWeapon.Lock) && lockWeapon.Lock < before, $"zero aim lock={lockWeapon.Lock} before={before}");
+    }
+
+    [Fact]
     public void EligibleWandererFactionsExcludesOwnerAndNearest()
     {
         var owner = new Faction { Name = "Owner" };
