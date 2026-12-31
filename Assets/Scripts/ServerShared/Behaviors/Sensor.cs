@@ -102,7 +102,7 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
         return beam >= 360f || dot(Facing, diff) >= dist * cos(beam * .5f * .0174533f);
     }
 
-    public float PingBrightness => pow(1 - _pingLerp, _data.PingRadiusExponent);
+    public float PingBrightness => pow(saturate(1 - _pingLerp), _data.PingRadiusExponent);
 
     public event Action OnPingStart;
     public event Action OnPingEnd;

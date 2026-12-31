@@ -609,4 +609,29 @@ public sealed class MiningSensorTests : MiningFixture
             Assert.Equal(0f, info, 5);
         }
     }
+
+    [Fact]
+    public void PingBrightnessIsZeroNotNaNAfterPingEnds()
+    {
+        var s = BuildScene();
+        var at = float2(0f, 0f);
+        var observer = SpawnShip(s, at, sensor: true);
+
+        var pingStarted = false;
+        var pingEnded = false;
+        observer.Sensor.OnPingStart += () => pingStarted = true;
+        observer.Sensor.OnPingEnd += () => pingEnded = true;
+
+        for (var tick = 0; tick < 600; tick++)
+        {
+            if (tick == 5) observer.Sensor.Ping();
+            Tick((observer, at));
+            Assert.False(float.IsNaN(observer.Sensor.PingBrightness), $"PingBrightness returned NaN at tick {tick}");
+            Assert.InRange(observer.Sensor.PingBrightness, 0f, 1f);
+        }
+
+        Assert.True(pingStarted, "Ping never started");
+        Assert.True(pingEnded, "Ping never ended");
+        Assert.Equal(0f, observer.Sensor.PingBrightness);
+    }
 }
