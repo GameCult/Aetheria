@@ -539,7 +539,7 @@ public class OrbitData
     [JsonProperty("phase"), Key(3)]
     public float Phase;
 
-    [JsonProperty("phase"), Key(4)]
+    [JsonProperty("fixedPosition"), Key(4)]
     public float2 FixedPosition = float2.zero;
 
     // [JsonProperty("period"), Key(4)]

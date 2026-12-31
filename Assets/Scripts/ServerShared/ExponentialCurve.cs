@@ -31,10 +31,10 @@ public class ExponentialLerp
     [JsonProperty("exponent"), Key(0), Inspectable]
     public float Exponent;
     
-    [JsonProperty("max"), Key(1), Inspectable]
+    [JsonProperty("min"), Key(1), Inspectable]
     public float Minimum;
     
-    [JsonProperty("min"), Key(2), Inspectable]
+    [JsonProperty("max"), Key(2), Inspectable]
     public float Maximum;
     
     public float Evaluate(float value) => Minimum + pow(saturate(value), Exponent) * (Maximum - Minimum);
