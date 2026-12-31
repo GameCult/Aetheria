@@ -65,12 +65,13 @@ public class Reactor : Behavior
         var efficiency = Evaluate(_data.Efficiency);
         var heat = charge / efficiency;
 
-        // Cut 3: PowerBus already decided, for the whole entity, how much demand generation and stored charge
+        // Cut 3 / F2: PowerBus already decided, for the whole entity, how much demand generation and stored charge
         // could not cover (positive) or how much generation was left over after demand and after topping up
-        // every capacitor (negative). Split evenly across every online reactor, the same way
-        // Entity.TryConsumeEnergy used to divide unmet demand among reactors before this behaviour ever saw it.
-        var onlineReactors = Entity.GetBehaviors<Reactor>().Count(r => r.Item.Online.Value);
-        var share = onlineReactors > 0 ? Entity.PowerBus.NetDraw / onlineReactors : 0f;
+        // every capacitor (negative). Split evenly across active reactors (Enabled && Online) -- matching both
+        // PowerBus.Step and Entity.Update's Execute gate, so a disabled reactor that stays Online never absorbs
+        // overload heat or surplus throttle share without executing.
+        var activeReactors = Entity.GetBehaviors<Reactor>().Count(r => r.Item.Active.Value);
+        var share = activeReactors > 0 ? Entity.PowerBus.NetDraw / activeReactors : 0f;
 
         if (share > .01f)
         {

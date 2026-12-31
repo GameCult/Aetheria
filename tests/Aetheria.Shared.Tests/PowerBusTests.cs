@@ -274,4 +274,35 @@ public sealed class PowerBusTests : IDisposable
         // With ThrottlingFactor = 2 and Efficiency = 1, surplus heat is 50 vs full-load heat 100.
         Assert.Equal(fullLoadHeatDelta * 0.5f, surplusHeatDelta, 2);
     }
+
+    // --- Regression for Reactor.Execute counting Online reactors instead of Active (Enabled && Online) reactors:
+    // --- a disabled second reactor stays Online, never executes, and used to dilute NetDraw across 2 instead of 1,
+    // --- dropping half the overload heat on the floor. ---
+    [Fact]
+    public void DisabledSecondReactorDoesNotDiluteNetDrawShare()
+    {
+        using var cache = OpenCatalog();
+        var (ship, items, activeReactor, _) = BuildShip(cache, reactorCharge: 100, startingCapacitorCharge: 0, reactorFirst: true);
+        var secondReactorData = cache.GetByName<GearData>("Reactor");
+        ship.Deactivate();
+        Assert.True(ship.TryEquip(Mint(cache, items, secondReactorData)));
+        ship.Activate();
+        ship.Update(0f);
+
+        var disabledReactor = ship.GetBehaviors<Reactor>().Last();
+        Assert.NotSame(activeReactor, disabledReactor);
+        disabledReactor.Item.Enabled.Value = false;
+        Assert.True(disabledReactor.Item.Online.Value);
+        Assert.False(disabledReactor.Item.Active.Value);
+
+        EquipDrain(cache, ship, rate: 160);
+
+        ship.Update(1f);
+
+        Assert.Equal(100f, ship.PowerBus.TotalGeneration, 3);
+        Assert.Equal(60f, ship.PowerBus.NetDraw, 3);
+        Assert.Equal(60f, activeReactor.Draw, 3);
+        Assert.Equal(1.6f, activeReactor.CurrentLoadRatio, 3);
+        Assert.Equal(0f, disabledReactor.Draw, 3);
+    }
 }
