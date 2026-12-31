@@ -1427,13 +1427,14 @@ public abstract class Entity
     // (reveal-ends-on-perception).
     internal void RecordInspection(Entity subject, bool forensicVerified = false)
     {
+        if (subject == null || !_active || Zone == null || !Zone.Entities.Contains(subject)) return;
+
         foreach (var item in subject.Equipment)
         {
             if (item == subject.EquippedHull || item.EquippableItem.IsDestroyed) continue;
             RecordReveal(subject, item, RevealKind.Scan, Spectrum.Zero, subject.ClaimOf(item));
         }
 
-        if (subject == null || !_active || Zone == null || !Zone.Entities.Contains(subject)) return;
         SupplyChainIntel ??= new SupplyChainIntel();
         if (subject is OrbitalEntity station)
             SupplyChainIntel.RecordStation(this, station, fromScan: true);
