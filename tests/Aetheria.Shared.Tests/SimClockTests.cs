@@ -441,4 +441,21 @@ public sealed class SimClockRunTests : EvasionFixture
         Assert.All(deltas, dt => Assert.Equal(SimClock.GameStep, dt));
         Assert.Equal(1f, new SimClock(1f / 60, 60).Rate);
     }
+
+    [Fact]
+    public void AdvanceIgnoresNaNWithoutPoisoningAccumulator()
+    {
+        var clock = new SimClock(1f / 32, 32);
+        Assert.Equal(0, clock.Advance(1f / 64, _ => { }));
+        var leadBefore = clock.Lead;
+        Assert.True(leadBefore > 0f);
+
+        Assert.Equal(0, clock.Advance(float.NaN, _ => { }));
+        Assert.Equal(leadBefore, clock.Lead);
+        Assert.Equal(0, clock.Steps);
+
+        // Accumulator still drains into the next real step.
+        Assert.Equal(1, clock.Advance(1f / 64, _ => { }));
+        Assert.Equal(1, clock.Steps);
+    }
 }

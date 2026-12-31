@@ -70,10 +70,11 @@ public sealed class SimClock
         }
     }
 
-    // Feeds real seconds (negative counts as none, one frame counts at most MaxFrameSeconds) and runs the whole
+    // Feeds real seconds (NaN or negative counts as none, one frame counts at most MaxFrameSeconds) and runs the whole
     // steps they pay for. Returns how many ran.
     public int Advance(float realSeconds, Action<float> step)
     {
+        if (float.IsNaN(realSeconds)) return 0;
         _accumulator += Math.Min(Math.Max(realSeconds, 0f), MaxFrameSeconds) * (double) Rate;
         var ran = 0;
         _advancing = true;
