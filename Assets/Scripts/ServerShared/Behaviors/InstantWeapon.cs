@@ -289,7 +289,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         if(hasAmmo)
         {
             OnReloadBegin?.Invoke();
-            _cooldown = 1 - (_burstTimer + TakeOvershoot()) / _data.ReloadTime;
+            _cooldown = 1 - (_burstTimer + TakeOvershoot()) / CountdownSpan;
             _coolingDown = true;
             _firing = false;
         }
