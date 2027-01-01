@@ -117,17 +117,15 @@ public sealed class PilotInputDriver
 
         var tabDown = IsVkDown(VK_TAB);
         var tDown = IsVkDown(VK_T);
-        if ((tabDown && !_prevTab) || (tDown && !_prevT))
-            cmd.Verb(TargetVerb.Next);
+        var gDown = IsVkDown(VK_G);
+        var hDown = IsVkDown(VK_H);
+        var prevTab = _prevTab;
+        var prevT = _prevT;
+        var prevG = _prevG;
+        var prevH = _prevH;
         _prevTab = tabDown;
         _prevT = tDown;
-
-        var gDown = IsVkDown(VK_G);
-        if (gDown && !_prevG) cmd.ToggleShield();
         _prevG = gDown;
-
-        var hDown = IsVkDown(VK_H);
-        if (hDown && !_prevH) cmd.ToggleHeatsinks();
         _prevH = hDown;
 
         if (Paused)
@@ -137,6 +135,11 @@ public sealed class PilotInputDriver
             ApplyFire(false, cmd);
             return;
         }
+
+        if ((tabDown && !prevTab) || (tDown && !prevT))
+            cmd.Verb(TargetVerb.Next);
+        if (gDown && !prevG) cmd.ToggleShield();
+        if (hDown && !prevH) cmd.ToggleHeatsinks();
 
         var moveX = 0f;
         var moveY = 0f;
