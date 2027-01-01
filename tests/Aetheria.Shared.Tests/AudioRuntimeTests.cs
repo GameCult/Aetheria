@@ -7,6 +7,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -548,6 +549,69 @@ public sealed class AudioRuntimeTests
             var buf = new float[2048 * 2];
             engine.MixFrames(buf, 2);
             ComputeRms(buf);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public void ClampGuardsNaNAndTriggerQueueBoundsOverflow()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""sfx/ui-click.aqua"", ""trim"": 0.5, ""durationSeconds"": 0.1, ""polyphony"": 1 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+
+            // NaN in ApplyAudioSettings and SetContinuous must clamp to 0 instead of poisoning smoothed gain.
+            engine.ApplyAudioSettings(float.NaN, 1f, float.NaN, 1f, 1f, muted: false);
+            var channelGains = (float[])typeof(AquaSynthVoiceEngine).GetField("_channelGains", flags)!.GetValue(engine)!;
+            Assert.All(channelGains, g => Assert.Equal(0f, g));
+
+            engine.SetContinuous(new FlightSfxState(float.NaN, float.NaN, float.NaN, miningActive: false, tractorActive: false));
+            var continuousTargets = (float[])typeof(AquaSynthVoiceEngine).GetField("_continuousTargets", flags)!.GetValue(engine)!;
+            Assert.All(continuousTargets, t => Assert.Equal(0f, t));
+
+            // Install an empty CompiledCueBank for UiClick so Trigger enqueues into the MPSC ring buffer without native libfaust.
+            var bankType = typeof(AquaSynthVoiceEngine).GetNestedType("CompiledCueBank", BindingFlags.NonPublic)!;
+            var emptyBank = Activator.CreateInstance(bankType, null, Array.Empty<AquaSynthStreamingPatch>(), 1f, 64)!;
+            var cueBanks = (Array)typeof(AquaSynthVoiceEngine).GetField("_cueBanks", flags)!.GetValue(engine)!;
+            cueBanks.SetValue(emptyBank, (int)SfxCue.UiClick);
+
+            // First trigger passes NaN intensity/pan; remaining 199 overflow the 128-slot ring buffer.
+            engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, float.NaN, float.NaN);
+            for (int i = 1; i < 200; i++)
+            {
+                engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, 1.5f, 0.75f);
+            }
+
+            var writeField = typeof(AquaSynthVoiceEngine).GetField("_queueWriteIndex", flags)!;
+            var readField = typeof(AquaSynthVoiceEngine).GetField("_queueReadIndex", flags)!;
+            Assert.Equal(128, (int)writeField.GetValue(engine)!);
+            Assert.Equal(0, (int)readField.GetValue(engine)!);
+
+            // Slot 0 must still hold the first trigger's NaN-clamped values (0f, 0f), not trigger #128's (1.5f, 0.75f).
+            var queue = (Array)typeof(AquaSynthVoiceEngine).GetField("_commandQueue", flags)!.GetValue(engine)!;
+            object slot0 = queue.GetValue(0)!;
+            var cmdType = slot0.GetType();
+            Assert.Equal(0f, (float)cmdType.GetField("Intensity")!.GetValue(slot0)!);
+            Assert.Equal(0f, (float)cmdType.GetField("Pan")!.GetValue(slot0)!);
+
+            // Draining via MixFrames advances _queueReadIndex cleanly to 128.
+            var buf = new float[64 * 2];
+            engine.MixFrames(buf, 2);
+            Assert.Equal(128, (int)readField.GetValue(engine)!);
+            Assert.All(buf, s => Assert.False(float.IsNaN(s)));
         }
         finally
         {

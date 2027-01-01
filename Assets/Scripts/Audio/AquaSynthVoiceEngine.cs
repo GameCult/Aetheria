@@ -322,7 +322,19 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             return;
         }
 
-        int slot = (Interlocked.Increment(ref _queueWriteIndex) - 1) & CommandQueueMask;
+        int write;
+        do
+        {
+            write = Volatile.Read(ref _queueWriteIndex);
+            int read = Volatile.Read(ref _queueReadIndex);
+            if ((uint)(write - read) >= CommandQueueSize)
+            {
+                return; // Queue full; drop trigger rather than overwriting or tearing an unconsumed slot.
+            }
+        }
+        while (Interlocked.CompareExchange(ref _queueWriteIndex, write + 1, write) != write);
+
+        int slot = write & CommandQueueMask;
         _commandQueue[slot].CueIndex = idx;
         _commandQueue[slot].ChannelIndex = ClampChannel((int)channel);
         _commandQueue[slot].Intensity = Clamp(intensity, 0f, 2f);
@@ -587,7 +599,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             float intensity = _commandQueue[slot].Intensity;
             float pan = _commandQueue[slot].Pan;
             Volatile.Write(ref _commandQueue[slot].Ready, 0);
-            _queueReadIndex++;
+            Volatile.Write(ref _queueReadIndex, _queueReadIndex + 1);
             processed++;
 
             var bank = Volatile.Read(ref _cueBanks[cueIndex]);
@@ -989,8 +1001,8 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         return ch;
     }
 
-    private static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
-    private static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);
+    private static float Clamp01(float v) => float.IsNaN(v) ? 0f : (v < 0f ? 0f : (v > 1f ? 1f : v));
+    private static float Clamp(float v, float min, float max) => float.IsNaN(v) ? (min <= 0f && max >= 0f ? 0f : min) : (v < min ? min : (v > max ? max : v));
 
     public void Dispose()
     {
