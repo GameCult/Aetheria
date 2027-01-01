@@ -111,7 +111,12 @@ float3 EvalStarfield(float3 dir, float timeSec)
 
 float3 EvalSunGlow(float3 dir, float3 sunDir, float3 sunColor, float intensity)
 {
-    float d = dot(dir, normalize(sunDir));
+    float sunLenSq = dot(sunDir, sunDir);
+    if (sunLenSq <= 1e-8f || !isfinite(sunLenSq))
+    {
+        return 0.0f;
+    }
+    float d = dot(dir, sunDir * rsqrt(sunLenSq));
     // Core disc + tight inner aura + wide atmospheric lavender-tinted corona.
     float disc = smoothstep(0.9970f, 0.9993f, d);
     float innerHalo = pow(saturate(d), 220.0f) * 2.2f;
@@ -134,12 +139,15 @@ float4 main(PsIn input) : SV_Target0
 
     float4 pNear = mul(float4(input.Ndc, 1.0f, 1.0f), p.InvViewProj);
     float4 pFar = mul(float4(input.Ndc, 0.01f, 1.0f), p.InvViewProj);
-    float3 dir = normalize((pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f)));
+    float3 rayDelta = (pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f));
+    float rayLenSq = dot(rayDelta, rayDelta);
+    float3 dir = (rayLenSq > 1e-8f && isfinite(rayLenSq)) ? rayDelta * rsqrt(rayLenSq) : float3(0.0f, 0.0f, 1.0f);
 
     // Below-horizon rays carry the luminous nebula cloud sea glow instead of hard black void.
     float elev = dir.y;
     float upFactor = saturate(elev);
-    float bandFactor = exp(-pow(elev - 0.03f, 2.0f) * 14.0f);
+    float dElev = elev - 0.03f;
+    float bandFactor = exp(-(dElev * dElev) * 14.0f);
 
     float3 skyGrad = lerp(p.HorizonTint, p.MidSkyTint, smoothstep(-0.08f, 0.28f, elev));
     skyGrad = lerp(skyGrad, p.ZenithTint, smoothstep(0.22f, 0.92f, upFactor));

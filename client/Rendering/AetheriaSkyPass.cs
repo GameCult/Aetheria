@@ -122,15 +122,21 @@ public sealed unsafe class AetheriaSkyPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, _frameCount);
 
+        static Vector3 SafeNormalize(Vector3 v, Vector3 fallback)
+        {
+            var lenSq = v.LengthSquared();
+            return lenSq > 1e-8f && float.IsFinite(lenSq) ? v * (1.0f / MathF.Sqrt(lenSq)) : fallback;
+        }
+
         var gpu = new SkyParamsGpu
         {
             InvViewProj = invViewProj,
-            SunDir0 = Vector3.Normalize(sunDir0),
-            SunIntensity0 = sunIntensity0,
+            SunDir0 = SafeNormalize(sunDir0, new Vector3(0.06f, 0.13f, 0.99f)),
+            SunIntensity0 = float.IsFinite(sunIntensity0) ? sunIntensity0 : 0f,
             SunColor0 = sunColor0,
-            TimeSeconds = timeSeconds,
-            SunDir1 = sunDir1.HasValue ? Vector3.Normalize(sunDir1.Value) : Vector3.UnitY,
-            SunIntensity1 = sunDir1.HasValue ? sunIntensity1 : 0f,
+            TimeSeconds = float.IsFinite(timeSeconds) ? timeSeconds : 0f,
+            SunDir1 = sunDir1.HasValue ? SafeNormalize(sunDir1.Value, Vector3.UnitY) : Vector3.UnitY,
+            SunIntensity1 = sunDir1.HasValue && float.IsFinite(sunIntensity1) ? sunIntensity1 : 0f,
             SunColor1 = sunColor1 ?? Vector3.Zero,
             SunCount = sunDir1.HasValue ? 2f : 1f,
             HorizonTint = horizonTint,

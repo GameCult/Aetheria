@@ -33,6 +33,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     private static readonly Vector3 MauveNebulaBaseColor = new(0.68f, 0.20f, 0.56f);
 
     private readonly BindlessHeap _bindless;
+    private readonly FensalirDevice _fensalirDevice;
     private readonly ID3D12Device _device;
     private readonly ID3D12PipelineState _mipDownsamplePso;
 
@@ -92,6 +93,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         _bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        _fensalirDevice = fensalirDevice;
         _device = fensalirDevice.Device;
         Array.Fill(_fogTintMipSrvs, BindlessSrv.Invalid);
         Array.Fill(_fogTintMipUavs, BindlessUav.Invalid);
@@ -236,13 +238,24 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         if (zone == null) return false;
         if (!force && ReferenceEquals(_bakedZone, zone)) return false;
 
+        // Wait for in-flight frames before overwriting shared staging upload buffers on a re-bake.
+        if (_bakedZone != null)
+            _fensalirDevice.WaitForIdle();
+
         _bakedZone = zone;
 
+        static float FiniteOr(float v, float fallback) => float.IsFinite(v) ? v : fallback;
+        static float ClampFinite(float v, float min, float max, float fallback) =>
+            float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
         // Frame map around zone center with enough margin to cover populated radius and orbiting bodies.
-        var packRadius = MathF.Max(zone.Pack?.Radius ?? 2000f, 500f);
-        var populatedRadius = MathF.Max(zone.PopulatedRadius, 250f);
+        var wells = zone.Wells;
+        var centreX = wells != null ? FiniteOr(wells.Centre.x, 0f) : 0f;
+        var centreY = wells != null ? FiniteOr(wells.Centre.y, 0f) : 0f;
+        var packRadius = MathF.Max(FiniteOr(zone.Pack?.Radius ?? 2000f, 2000f), 500f);
+        var populatedRadius = MathF.Max(FiniteOr(zone.PopulatedRadius, 250f), 250f);
         _mapHalfExtent = MathF.Max(packRadius * 1.15f, populatedRadius * 1.35f);
-        _mapCenterRh = new Vector2(-zone.Wells.Centre.x, zone.Wells.Centre.y);
+        _mapCenterRh = new Vector2(-centreX, centreY);
 
         var span = _mapHalfExtent * 2f;
         var invSpan = 1f / span;
@@ -253,16 +266,27 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             0.5f - _mapCenterRh.Y * invSpan);
 
         // Snapshot gravity well terms at DrawAhead.Time (exact same law as GravityLowering.cs + Gravity.cginc).
-        var wellCount = zone.Wells.Terms.Count;
+        var rawTerms = wells?.Terms;
+        var wellCount = rawTerms?.Count ?? 0;
         var wellTerms = new WellTermSnapshot[wellCount];
         for (var i = 0; i < wellCount; i++)
         {
-            var term = zone.Wells.Terms[i];
-            var at = term.Node.IsSet() ? DrawAhead.Orbit(zone, term.Node, lead) : zone.Wells.Centre;
-            wellTerms[i] = new WellTermSnapshot(at.x, at.y, term.Strength, term.Softening, term.Inner, term.Outer, term.Reference);
+            var term = rawTerms[i];
+            var at = term.Node.IsSet() ? DrawAhead.Orbit(zone, term.Node, lead) : wells.Centre;
+            // Preserve +Infinity on the zone's global gravity term (GravityField.Potential handles +Inf natively);
+            // only replace NaN or -Infinity with 0.
+            var outer = float.IsNaN(term.Outer) || float.IsNegativeInfinity(term.Outer) ? 0f : term.Outer;
+            wellTerms[i] = new WellTermSnapshot(
+                FiniteOr(at.x, 0f),
+                FiniteOr(at.y, 0f),
+                FiniteOr(term.Strength, 0f),
+                FiniteOr(term.Softening, 1f),
+                FiniteOr(term.Inner, 0f),
+                outer,
+                FiniteOr(term.Reference, 0f));
         }
-        var exaggeration = zone.Settings?.HeightExaggeration ?? 1f;
-        if (exaggeration <= 1e-4f || !float.IsFinite(exaggeration)) exaggeration = 1f;
+        var exaggeration = FiniteOr(zone.Settings?.HeightExaggeration ?? 1f, 1f);
+        if (exaggeration <= 1e-4f) exaggeration = 1f;
 
         // Snapshot suns for additive FogTint painting (SunObject.FogTint scaled to sun.LightRadius, tinted by FogTintColor).
         var suns = new List<SunStamp>(4);
@@ -270,13 +294,13 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         {
             if (body is not SunData sd) continue;
             if (!zone.PlanetInstances.TryGetValue(key, out var inst) || inst is not Sun sunInst) continue;
-            var pos2 = body.Orbit.IsSet() ? DrawAhead.Orbit(zone, body.Orbit.Key, lead) : zone.Wells.Centre;
-            var radius = MathF.Max(sunInst.LightRadius, 220f);
+            var pos2 = body.Orbit.IsSet() ? DrawAhead.Orbit(zone, body.Orbit.Key, lead) : (wells?.Centre ?? default);
+            var radius = MathF.Max(FiniteOr(sunInst.LightRadius, 220f), 220f);
             var tintColor = new Vector3(
-                Math.Clamp(sd.FogTintColor.x, 0.05f, 4.0f),
-                Math.Clamp(sd.FogTintColor.y, 0.05f, 4.0f),
-                Math.Clamp(sd.FogTintColor.z, 0.05f, 4.0f));
-            suns.Add(new SunStamp(pos2.x, pos2.y, radius, tintColor));
+                ClampFinite(sd.FogTintColor.x, 0.05f, 4.0f, 0.85f),
+                ClampFinite(sd.FogTintColor.y, 0.05f, 4.0f, 0.55f),
+                ClampFinite(sd.FogTintColor.z, 0.05f, 4.0f, 0.72f));
+            suns.Add(new SunStamp(FiniteOr(pos2.x, 0f), FiniteOr(pos2.y, 0f), radius, tintColor));
         }
 
         // Compute dominant/secondary tints from zone suns + authored mauve/periwinkle ambient.
@@ -386,10 +410,12 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             var r = MathF.Sqrt(dx * dx + dy * dy);
             if (r < t.Outer)
             {
-                rawPlayerH += t.Strength * GravityField.Potential(t.Softening, t.Inner, t.Outer, r) - t.Reference;
+                var termH = t.Strength * GravityField.Potential(t.Softening, t.Inner, t.Outer, r) - t.Reference;
+                if (float.IsFinite(termH)) rawPlayerH += termH;
             }
         }
-        var playerSurfaceRaw = rawPlayerH / exaggeration;
+        var playerSurfaceRaw = float.IsFinite(rawPlayerH / exaggeration) ? rawPlayerH / exaggeration : 0f;
+        var playerY = float.IsFinite(playerRh.Y) ? playerRh.Y : 0f;
         PlayerSurfaceHeight = 0f;
 
         var span = _mapHalfExtent * 2f;
@@ -423,13 +449,14 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                     var r = MathF.Sqrt(dx * dx + dy * dy);
                     if (r < t.Outer)
                     {
-                        h += t.Strength * GravityField.Potential(t.Softening, t.Inner, t.Outer, r) - t.Reference;
+                        var termH = t.Strength * GravityField.Potential(t.Softening, t.Inner, t.Outer, r) - t.Reference;
+                        if (float.IsFinite(termH)) h += termH;
                     }
                 }
                 // Compress extreme well-wall rise relative to player datum so distant gravity rims form
                 // rolling nebula waves along the horizon instead of an opaque wall enveloping the camera.
                 var deltaH = h / exaggeration - playerSurfaceRaw;
-                var surfaceH = Math.Clamp(deltaH * 0.14f, -45f, 10f);
+                var surfaceH = float.IsFinite(deltaH) ? Math.Clamp(deltaH * 0.14f, -45f, 10f) : 0f;
                 surfRow[x] = surfaceH;
                 if (surfaceH < minH) minH = surfaceH;
                 if (surfaceH > maxH) maxH = surfaceH;
@@ -445,7 +472,8 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 var distNorm = MathF.Sqrt(simX * simX + simY * simY) * envScale;
                 var rimLift = Math.Clamp((distNorm - 0.25f) * 0.7f, 0f, 0.65f);
                 var patchDensity = Math.Clamp(0.28f + fbm * 0.72f + rimLift, 0.08f, 1.0f);
-                var patchHeight = playerRh.Y - 4f + surfaceH + fbm * 12f;
+                var rawPatchHeight = playerY - 4f + surfaceH + fbm * 12f;
+                var patchHeight = float.IsFinite(rawPatchHeight) ? Math.Clamp(rawPatchHeight, -65000f, 65000f) : 0f;
 
                 patchRow[x] = (Half)patchDensity;
                 patchHRow[x] = (Half)patchHeight;
@@ -507,9 +535,9 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
                 // Clamp cleanly inside finite half-float HDR range.
                 var off = x * 4u;
-                row[off + 0] = (Half)Math.Clamp(color.X, 0f, 32f);
-                row[off + 1] = (Half)Math.Clamp(color.Y, 0f, 32f);
-                row[off + 2] = (Half)Math.Clamp(color.Z, 0f, 32f);
+                row[off + 0] = (Half)(float.IsFinite(color.X) ? Math.Clamp(color.X, 0f, 32f) : 0f);
+                row[off + 1] = (Half)(float.IsFinite(color.Y) ? Math.Clamp(color.Y, 0f, 32f) : 0f);
+                row[off + 2] = (Half)(float.IsFinite(color.Z) ? Math.Clamp(color.Z, 0f, 32f) : 0f);
                 row[off + 3] = (Half)1.0f;
             }
         }
