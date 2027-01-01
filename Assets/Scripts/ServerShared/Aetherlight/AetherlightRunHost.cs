@@ -1841,6 +1841,8 @@ namespace Aetheria.Aetherlight
             _routesByEndpoints.Clear();
             _routeOpenById.Clear();
             _channelsByPlace.Clear();
+            _diplomaticChannels.Clear();
+            _broadcastDiplomaticChannel = null;
             _affordancesByKind.Clear();
             _indexedRevision = 0UL;
             IndexNewDeltas();
@@ -1924,6 +1926,14 @@ namespace Aetheria.Aetherlight
                 {
                     _channelsByPlace[placeReach.PlaceId] = chan.EntityId;
                 }
+                else if (string.Equals(chan.Label, "dip:broadcast", StringComparison.Ordinal))
+                {
+                    _broadcastDiplomaticChannel = chan.EntityId;
+                }
+                else if (TryParseDiplomaticPairLabel(chan.Label, out SubjectId first, out SubjectId second))
+                {
+                    _diplomaticChannels[(first, second)] = chan.EntityId;
+                }
             }
 
             for (int i = 0; i < resolved.Routes.Count; i++)
@@ -1934,6 +1944,39 @@ namespace Aetheria.Aetherlight
             }
 
             IndexOps(resolved.Operations);
+        }
+
+        private static bool TryParseDiplomaticPairLabel(string label, out SubjectId first, out SubjectId second)
+        {
+            first = default;
+            second = default;
+            // Format from EnsureDiplomaticPairChannel: "dip:{first:N}:{second:N}" (4 + 32 + 1 + 32 = 69 chars).
+            if (string.IsNullOrEmpty(label) ||
+                label.Length != 69 ||
+                label[36] != ':' ||
+                !label.StartsWith("dip:", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!Guid.TryParseExact(label.Substring(4, 32), "N", out Guid a) ||
+                !Guid.TryParseExact(label.Substring(37, 32), "N", out Guid b))
+            {
+                return false;
+            }
+
+            if (a.CompareTo(b) <= 0)
+            {
+                first = new SubjectId(a);
+                second = new SubjectId(b);
+            }
+            else
+            {
+                first = new SubjectId(b);
+                second = new SubjectId(a);
+            }
+
+            return true;
         }
 
         private void IndexOps(IReadOnlyList<ResolvedOp> ops)

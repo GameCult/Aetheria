@@ -927,4 +927,54 @@ public sealed class AetherlightStoryPilotsTests : IDisposable
         Assert.DoesNotContain("Aetherlight", galaxy, StringComparison.Ordinal);
         Assert.DoesNotMatch(new Regex(@"PilotHailed\.OnNext"), entity);
     }
+
+    [Fact]
+    public void Load_RebuildsDiplomaticChannelIndexesWithoutRedeclaring()
+    {
+        EntityId pairBefore;
+        EntityId broadcastBefore;
+        SubjectId playerId;
+        SubjectId vexId;
+        ulong revAfterChannels;
+
+        using (var f = BuildFixture())
+        {
+            Zone harborZone = MaterializeZone(f, f.HarborZoneIndex);
+            var seeds = new[]
+            {
+                new RunPilotSeed("player", "Kael", f.PlayerFaction, zoneIndex: f.HarborZoneIndex),
+                new RunPilotSeed("vex", "Vex", f.HarborFaction, zoneIndex: f.HarborZoneIndex),
+            };
+
+            using var host = AetherlightRunHost.CreateForRun(
+                f.Cache,
+                f.Galaxy,
+                pilots: seeds,
+                resources: Array.Empty<string>(),
+                owner: new PrincipalId("run@aetheria.local"));
+            playerId = host.LookupPilot("player");
+            vexId = host.LookupPilot("vex");
+            pairBefore = host.EnsureDiplomaticPairChannel(playerId, vexId);
+            broadcastBefore = host.EnsureDiplomaticBroadcastChannel(new[] { playerId, vexId });
+            revAfterChannels = host.HeadRevision;
+
+            var playerShip = SpawnShip(f, harborZone, f.PlayerFaction, "Kael Skiff");
+            var (savedGame, savedZones) = RunSave.Capture(f.Cache, f.Galaxy, harborZone, playerShip, Array.Empty<SavedActionBarBinding>(), 100);
+            RunSave.Commit(f.Cache, savedGame, savedZones, f.Items.Lots, host.CaptureRunState());
+        }
+
+        using (var cache2 = AetheriaStores.Open(CatalogPath, RunPath, registry: TestCatalog.Registry()))
+        {
+            var galaxy2 = new Galaxy(cache2, cache2.GetGlobal<SavedGame>(), _ => { });
+            using var reloaded = AetherlightRunHost.Load(cache2, galaxy2);
+
+            // Reversed order must still hit the canonicalized pair channel without declaring a duplicate.
+            EntityId pairAfter = reloaded.EnsureDiplomaticPairChannel(vexId, playerId);
+            EntityId broadcastAfter = reloaded.EnsureDiplomaticBroadcastChannel(new[] { playerId, vexId });
+
+            Assert.Equal(pairBefore, pairAfter);
+            Assert.Equal(broadcastBefore, broadcastAfter);
+            Assert.Equal(revAfterChannels, reloaded.HeadRevision);
+        }
+    }
 }
