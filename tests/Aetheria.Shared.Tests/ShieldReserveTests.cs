@@ -319,4 +319,21 @@ public sealed class ShieldReserveTests : IDisposable
         ship.Update(5f);
         Assert.False(shield.Broken);
     }
+
+    [Fact]
+    public void ReserveChargeAndCapacityTrackHitsAndBreaks()
+    {
+        using var cache = OpenCatalog();
+        var (ship, shield) = BuildShipWithShield(cache, reactorGeneration: 20);
+        ship.Update(1f); // reserve Rate = 5/s -> Charge = 5, Capacity = 10
+
+        Assert.Equal(10f, shield.ReserveCapacity, precision: 3);
+        Assert.Equal(5f, shield.ReserveCharge, precision: 3);
+
+        shield.TakeHit(DamageType.Kinetic, 3f);
+        Assert.Equal(2f, shield.ReserveCharge, precision: 3);
+
+        shield.Break();
+        Assert.Equal(0f, shield.ReserveCharge, precision: 3);
+    }
 }

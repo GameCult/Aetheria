@@ -43,7 +43,7 @@ public static class AetheriaHudBuilder
         var armorPct = armorMax > 0.01f ? 100f * armorNow / armorMax : 100f;
         var shieldText = ship?.Shield == null
             ? "NONE"
-            : ship.Shield.Broken ? "BROKEN" : $"UP {ship.Shield.Capacity:0}";
+            : ship.Shield.Broken ? "BROKEN" : $"UP {ship.Shield.ReserveCharge:0}/{ship.Shield.ReserveCapacity:0}";
         var (capNow, capMax) = ComputeCapacitorTotals(ship);
         var speed = ship != null
             ? MathF.Sqrt(ship.Velocity.x * ship.Velocity.x + ship.Velocity.y * ship.Velocity.y)
