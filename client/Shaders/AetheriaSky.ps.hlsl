@@ -152,9 +152,11 @@ float4 main(PsIn input) : SV_Target0
     float3 skyGrad = lerp(p.HorizonTint, p.MidSkyTint, smoothstep(-0.08f, 0.28f, elev));
     skyGrad = lerp(skyGrad, p.ZenithTint, smoothstep(0.22f, 0.92f, upFactor));
 
-    // Soft downward nebula basin bounce so diving/tactical angles never hit a flat black floor.
-    float belowFactor = smoothstep(0.02f, -0.55f, elev);
-    float3 basinColor = lerp(p.HorizonTint * 0.92f, p.MidSkyTint * 0.62f, 0.45f);
+    // Below-horizon rays attenuate smoothly into a deep violet-indigo basin so VolumetricPass
+    // composites its illuminated nebula cloud sea cleanly without double-brightening into whiteout.
+    float aboveHorizon = smoothstep(-0.18f, 0.10f, elev);
+    float belowFactor = smoothstep(0.08f, -0.20f, elev);
+    float3 basinColor = p.ZenithTint * 0.65f + float3(0.015f, 0.006f, 0.025f);
     skyGrad = lerp(skyGrad, basinColor, belowFactor);
 
     // Sweeping luminous nebula wisps across the upper dome.
@@ -163,23 +165,24 @@ float4 main(PsIn input) : SV_Target0
     float wispB = Fbm3(wispCoord * 1.9f + float3(4.2f, -2.1f, 1.7f));
     float wispMask = smoothstep(0.36f, 0.80f, wispA) * (0.45f + 0.55f * wispB);
     float3 wispColor = lerp(p.MidSkyTint * 1.35f, p.HorizonTint * 1.25f, wispB);
-    skyGrad += wispColor * wispMask * (0.28f + 0.36f * bandFactor);
+    skyGrad += wispColor * wispMask * (0.28f + 0.36f * bandFactor) * aboveHorizon;
 
-    // Horizon glow ribbon.
-    skyGrad += p.HorizonTint * bandFactor * 0.26f;
+    // Horizon glow ribbon (attenuated below the horizon to prevent VolumetricPass whiteout).
+    skyGrad += p.HorizonTint * bandFactor * 0.26f * aboveHorizon;
 
     // Subtle high-altitude stars above the nebula deck.
-    float starFade = smoothstep(-0.12f, 0.22f, elev) * (1.0f - 0.55f * wispMask);
+    float starFade = smoothstep(0.0f, 0.22f, elev) * (1.0f - 0.55f * wispMask);
     skyGrad += EvalStarfield(dir, p.TimeSeconds) * p.StarIntensity * starFade;
 
     // Glowing sun discs + corona halos matching Zone.Wells / SunData colors.
+    float sunHorizonFade = smoothstep(-0.10f, 0.06f, elev);
     if (p.SunCount > 0.5f)
     {
-        skyGrad += EvalSunGlow(dir, p.SunDir0, p.SunColor0, p.SunIntensity0);
+        skyGrad += EvalSunGlow(dir, p.SunDir0, p.SunColor0, p.SunIntensity0) * sunHorizonFade;
     }
     if (p.SunCount > 1.5f)
     {
-        skyGrad += EvalSunGlow(dir, p.SunDir1, p.SunColor1, p.SunIntensity1);
+        skyGrad += EvalSunGlow(dir, p.SunDir1, p.SunColor1, p.SunIntensity1) * sunHorizonFade;
     }
 
     return float4(max(skyGrad, 0.0f) * p.Exposure, 1.0f);

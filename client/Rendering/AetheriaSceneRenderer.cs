@@ -373,7 +373,10 @@ public sealed class AetheriaSceneRenderer : IDisposable
             floorOffset: playerPos.Y - 10f,
             floorBlend: 28f,
             patchBlend: 28f,
-            luminance: MathF.Max(neb?.Luminance ?? 1.0f, 1.0f) * 1.65f,
+            // Fensalir main (a219f86+) enables HEIGHT_FOG_FLAG_NEBULA_EMISSIVE on FromNebula, replacing the old
+            // (0.08, 0.10, 0.14) ambient multiplier with (1, 1, 1). Scale luminance accordingly so the nebula sea
+            // stays rich mauve/purple without blowing out into whiteout or blooming onto the hull.
+            luminance: 0.18f,
             extinction: MathF.Max((neb?.Extinction ?? 0.5f) * 0.48f, 0.18f),
             tintLodExponent: 2.0f, // Interim until G1 enables negative density-driven LOD (-0.45 in Aetheria.cc)
             safetyDistance: neb?.SafetyDistance ?? 30f,
