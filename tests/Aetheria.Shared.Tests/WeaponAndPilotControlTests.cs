@@ -59,6 +59,27 @@ public sealed class WeaponAndPilotControlTests : CombatFixture
     }
 
     [Fact]
+    public void CargoAmmoBeamFiresOnTickThatConsumesRound()
+    {
+        var r = BuildRig(beam: true, crates: 1, magazine: 1, damage: 10f, range: 1000f, beamResolveInterval: .25f);
+        var outcomes = new List<ShotOutcome>();
+        r.Zone.ShotResolved.Subscribe(outcomes.Add);
+
+        r.Gun.Weapon.Activate();
+        // _ammoInterval starts at 0 and AmmoInterval defaults to 1s: tick 1 (0.25s) consumes the sole crate and must still fire;
+        // ticks 2-4 run on the remaining interval.
+        for (var i = 0; i < 4; i++) r.Zone.Update(.25f);
+
+        Assert.Equal(4, outcomes.Count);
+        Assert.All(outcomes, o => Assert.True(o.Hit));
+        Assert.Null(r.Shooter.FindItemInCargo(((WeaponData) r.Gun.Weapon.Data).AmmoType.Key));
+
+        // Tick 5 (1.25s) finds no cargo and skips firing.
+        r.Zone.Update(.25f);
+        Assert.Equal(4, outcomes.Count);
+    }
+
+    [Fact]
     public void InstantWeaponFiresWithoutAnyOnFireSubscriber()
     {
         var e = Build(TestSettings(), SolidShape(5, 5), damage: 10, velocity: 0);

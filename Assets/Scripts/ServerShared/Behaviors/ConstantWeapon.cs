@@ -161,7 +161,7 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                             if (item is SimpleCommodity simpleCommodity)
                                 cargo.Remove(simpleCommodity, 1);
                             
-                            if(_data.MagazineSize > 1)
+                            if (_data.MagazineSize > 1)
                             {
                                 _reloading = true;
                                 _reload = 1;
@@ -169,9 +169,13 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
                                 _firing = false;
                                 OnStopFiring?.Invoke();
+                                return false;
                             }
                         }
-                        return false;
+                        else
+                        {
+                            return false;
+                        }
                     }
                 }
             }
