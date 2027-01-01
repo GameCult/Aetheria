@@ -70,6 +70,8 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     // from near-empty. Zeroing it makes RestoreDuration mean the same thing every time a shield breaks,
     // regardless of how close to full it was when the hit that broke it landed.
     public bool Broken { get; private set; }
+    public float ReserveCharge => _reserve.Charge;
+    public float ReserveCapacity => _reserve.Capacity;
 
     public event Action OnBroken;
     public event Action OnRestored;

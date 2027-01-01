@@ -208,19 +208,37 @@ public static class EntitySerializer
             child.Parent = entity;
             return child;
         }).ToList();
-        foreach (var (position, item) in pack.Equipment) entity.TryEquip(item, position);
+        var restoredEquipment = new List<EquippedItem>(pack.Equipment.Length);
+        foreach (var (position, item) in pack.Equipment)
+        {
+            var countBefore = entity.Equipment.Count;
+            restoredEquipment.Add(entity.TryEquip(item, position) && entity.Equipment.Count > countBefore
+                ? entity.Equipment[entity.Equipment.Count - 1]
+                : null);
+        }
         if (pack.PartStates != null && entity.Parts != null)
         {
             foreach (var partPack in pack.PartStates)
             {
-                if (partPack == null || string.IsNullOrEmpty(partPack.Id)) continue;
+                if (partPack?.Equipment == null || partPack.Equipment.Length == 0) continue;
                 var partIndex = -1;
-                for (var p = 1; p < entity.Parts.Length; p++)
-                    if (string.Equals(entity.Parts[p].Id, partPack.Id, StringComparison.Ordinal)) { partIndex = p; break; }
-                if (partIndex < 0) continue;
-                if (partPack.Equipment != null)
-                    foreach (var (position, item) in partPack.Equipment)
-                        entity.TryEquip(item, partIndex, position);
+                if (!string.IsNullOrEmpty(partPack.Id))
+                {
+                    for (var p = 1; p < entity.Parts.Length; p++)
+                        if (string.Equals(entity.Parts[p].Id, partPack.Id, StringComparison.Ordinal)) { partIndex = p; break; }
+                }
+                if (partIndex < 0)
+                {
+                    for (var i = 0; i < partPack.Equipment.Length; i++) restoredEquipment.Add(null);
+                    continue;
+                }
+                foreach (var (position, item) in partPack.Equipment)
+                {
+                    var countBefore = entity.Equipment.Count;
+                    restoredEquipment.Add(entity.TryEquip(item, partIndex, position) && entity.Equipment.Count > countBefore
+                        ? entity.Equipment[entity.Equipment.Count - 1]
+                        : null);
+                }
             }
         }
         int ResolvePartIndex(string partId)
@@ -321,7 +339,10 @@ public static class EntitySerializer
 
         entity.WeaponGroups = pack.WeaponGroups.Select(itemIndices =>
         {
-            var items = itemIndices.Where(i => i >= 0 && i < entity.Equipment.Count).Select(i => entity.Equipment[i]).ToList();
+            var items = itemIndices
+                .Where(i => i >= 0 && i < restoredEquipment.Count && restoredEquipment[i] != null)
+                .Select(i => restoredEquipment[i])
+                .ToList();
             return (items.Select(i => i.GetBehavior<Weapon>()).Where(w => w != null).ToList(), items);
         }).ToArray();
     }
@@ -419,10 +440,24 @@ public abstract class EntityPack
         var hullData = itemManager.GetData(Hull);
         _price = hullData.Price;
 
-        foreach (var (_, item) in Equipment)
+        for (var i = 0; i < Equipment.Length; i++)
         {
-            var itemData = itemManager.GetData(item);
+            var itemData = itemManager.GetData(Equipment[i].item);
+            // Entity.Equipment[0] is EquippedHull, already priced via Hull above.
+            if (i == 0 && itemData is HullData) continue;
             _price += itemData.Price;
+        }
+        if (PartStates != null)
+        {
+            foreach (var partPack in PartStates)
+            {
+                if (partPack?.Equipment == null) continue;
+                foreach (var (_, item) in partPack.Equipment)
+                {
+                    var itemData = itemManager.GetData(item);
+                    _price += itemData.Price;
+                }
+            }
         }
         foreach (var (_, item) in CargoBays)
         {
