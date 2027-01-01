@@ -53,7 +53,12 @@ public sealed class PilotInputDriver
     public bool QuitRequested { get; private set; }
     public float ZoomDelta { get; private set; }
 
-    public void Bind(Ship ship) => _ship = ship;
+    public void Bind(Ship ship)
+    {
+        if (!ReferenceEquals(_ship, ship))
+            _firing = false;
+        _ship = ship;
+    }
 
     public void SetScriptedInput(float2 move, float turn, bool fire)
     {
