@@ -20,6 +20,7 @@ public class AetheriaSettingsData
     [Key(5)] public SectorGenerationSettings SectorGenerationSettings;
     [Key(6)] public SectorBackgroundSettings SectorBackgroundSettings;
     [Key(7)] public SectorBackgroundSettings CastBackgroundSettings;
+    [Key(8)] public ZoneEnvironment DefaultEnvironment;
 
     // Reads the authored settings singleton from the primary catalog store.
     // Throws clearly when missing so callers never silently invent numbers.

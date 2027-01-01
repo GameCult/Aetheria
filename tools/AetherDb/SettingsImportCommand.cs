@@ -29,6 +29,7 @@ public static class SettingsImportCommand
             SectorGenerationSettings = authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
             SectorBackgroundSettings = authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
             CastBackgroundSettings = authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+            DefaultEnvironment = authored.Read<ZoneEnvironment>("DefaultEnvironment"),
         };
 
         unplaced = authored.Unplaced.ToArray();
@@ -47,6 +48,7 @@ public static class SettingsImportCommand
         Console.WriteLine($"SectorGenerationSettings: ZoneCount={record.SectorGenerationSettings.ZoneCount}, LinkDensity={record.SectorGenerationSettings.LinkDensity}");
         Console.WriteLine($"SectorBackgroundSettings: CloudExponent={record.SectorBackgroundSettings.CloudExponent}, NoiseFrequency={record.SectorBackgroundSettings.NoiseFrequency}");
         Console.WriteLine($"CastBackgroundSettings: CloudExponent={record.CastBackgroundSettings.CloudExponent}, NoiseFrequency={record.CastBackgroundSettings.NoiseFrequency}");
+        Console.WriteLine($"DefaultEnvironment: TintLodExponent={record.DefaultEnvironment.Nebula.TintLodExponent}, NoiseScale={record.DefaultEnvironment.Noise.Scale}, NoiseAmplitude={record.DefaultEnvironment.Noise.Amplitude}, DynamicLodLow={record.DefaultEnvironment.Lighting.DynamicLodLow}, DynamicLodHigh={record.DefaultEnvironment.Lighting.DynamicLodHigh}, DynamicSkyBoost={record.DefaultEnvironment.Lighting.DynamicSkyBoost}");
 
         if (unplaced.Length > 0)
         {

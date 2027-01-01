@@ -9,7 +9,7 @@ using Aetheria.Client.Session;
 using CultMath;
 using Fensalir.Contracts.Input;
 using Fensalir.D3D12;
-using Fensalir.Host.Platform;
+using Fensalir.D3D12.Platform;
 
 namespace Aetheria.Client;
 

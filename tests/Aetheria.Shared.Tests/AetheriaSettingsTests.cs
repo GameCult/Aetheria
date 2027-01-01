@@ -32,6 +32,11 @@ public sealed class AetheriaSettingsTests
         Assert.NotNull(fromStore.SectorGenerationSettings);
         Assert.NotNull(fromStore.SectorBackgroundSettings);
         Assert.NotNull(fromStore.CastBackgroundSettings);
+        Assert.NotNull(fromStore.DefaultEnvironment);
+        Assert.NotNull(fromStore.DefaultEnvironment.Nebula);
+        Assert.NotNull(fromStore.DefaultEnvironment.Noise);
+        Assert.NotNull(fromStore.DefaultEnvironment.Lighting);
+        Assert.NotNull(fromStore.DefaultEnvironment.Grid);
 
         AssertEqualDeep("AetheriaSettingsData", fromAsset, fromStore);
     }

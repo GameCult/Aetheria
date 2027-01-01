@@ -19,7 +19,15 @@
     <ProjectReference Include="..\Aetheria.Shared\Aetheria.Shared.csproj" />
     <ProjectReference Include="$(FensalirRoot)\src\Fensalir.Contracts\Fensalir.Contracts.csproj" />
     <ProjectReference Include="$(FensalirRoot)\src\Fensalir.D3D12\Fensalir.D3D12.csproj" />
-    <ProjectReference Include="$(FensalirRoot)\src\Fensalir.Host\Fensalir.Host.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Shaders\*.hlsl">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="$(FensalirRoot)\src\Fensalir.Host\Assets\Textures\studio3_irradiance.dds" Link="Assets\Textures\studio3_irradiance.dds" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(FensalirRoot)\src\Fensalir.Host\Assets\Textures\studio3_pmrem.dds" Link="Assets\Textures\studio3_pmrem.dds" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(FensalirRoot)\src\Fensalir.Host\Assets\Fonts\UbuntuSans[wdth,wght].ttf" Link="Assets\Fonts\UbuntuSans[wdth,wght].ttf" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
