@@ -83,11 +83,14 @@ public sealed class EntitySerializerIntegrityTests : IDisposable
         var ship = new Ship(items, zone, hull, new EntitySettings());
         Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("CoreGear")), 0, new int2(1, 1)));
         var priceBeforePart = EntitySerializer.Pack(ship).Price(items);
+        Assert.Equal(600, priceBeforePart);
 
         Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("PartGear")), 1, new int2(1, 1)));
-        var priceAfterPart = EntitySerializer.Pack(ship).Price(items);
+        var pack = EntitySerializer.Pack(ship);
+        var priceAfterPart = pack.Price(items);
 
-        Assert.Equal(250, priceAfterPart - priceBeforePart);
+        Assert.Equal(850, priceAfterPart);
+        Assert.Equal(850, EntitySerializer.Copy(pack).Price(items));
     }
 
     [Fact]

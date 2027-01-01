@@ -440,9 +440,11 @@ public abstract class EntityPack
         var hullData = itemManager.GetData(Hull);
         _price = hullData.Price;
 
-        foreach (var (_, item) in Equipment)
+        for (var i = 0; i < Equipment.Length; i++)
         {
-            var itemData = itemManager.GetData(item);
+            var itemData = itemManager.GetData(Equipment[i].item);
+            // Entity.Equipment[0] is EquippedHull, already priced via Hull above.
+            if (i == 0 && itemData is HullData) continue;
             _price += itemData.Price;
         }
         if (PartStates != null)
