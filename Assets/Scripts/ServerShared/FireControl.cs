@@ -2992,22 +2992,10 @@ public static class FireControl
                 if (AdvanceLane(li)) progress = true;
             if (progress) continue;
 
-            // Deadlock break: resolve the pool whose earliest contributing lane has the smallest index.
-            EquippedItem first = null;
-            var bestLane = int.MaxValue;
-            foreach (var kvp in pools)
-            {
-                var earliest = int.MaxValue;
-                foreach (var entry in kvp.Value)
-                    if (entry.lane < earliest) earliest = entry.lane;
-                if (earliest < bestLane)
-                {
-                    bestLane = earliest;
-                    first = kvp.Key;
-                }
-            }
-            if (first == null) break;
-            Resolve(first);
+            if (pools == null || pools.Count == 0) break;
+            // Cycle rule: resolve every currently open pool at once, from whatever it already holds -- a
+            // snapshot of the keys, since Resolve mutates `pools` as it goes. Matches ApplyPooled.
+            foreach (var item in new List<EquippedItem>(pools.Keys)) Resolve(item);
         }
 
         return hullDamage;
