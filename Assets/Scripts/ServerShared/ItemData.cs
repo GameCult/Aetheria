@@ -18,7 +18,7 @@ using int2 = CultMath.int2;
 [Inspectable, MessagePackObject, JsonObject(MemberSerialization.OptIn)]
 public class Shape
 {
-    [JsonProperty("name"), Key(0)] public bool[,] Cells;
+    [JsonProperty("cells"), Key(0)] public bool[,] Cells;
     
     private bool _dirty = true;
 

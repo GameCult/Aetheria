@@ -36,4 +36,24 @@ public sealed class JsonPropertySerializationTests
         Assert.NotNull(fixedPosition);
         Assert.Equal(nameof(OrbitData.FixedPosition), fixedPosition!.UnderlyingName);
     }
+
+    [Fact]
+    public void Shape_SerializesCellsUnderCellsProperty()
+    {
+        var shape = new Shape(2, 1);
+        shape[new int2(0, 0)] = true;
+        shape[new int2(1, 0)] = false;
+
+        var json = JObject.Parse(JsonConvert.SerializeObject(shape));
+
+        Assert.NotNull(json["cells"]);
+        Assert.Null(json["name"]);
+
+        var roundTripped = JsonConvert.DeserializeObject<Shape>(json.ToString());
+        Assert.NotNull(roundTripped);
+        Assert.Equal(2, roundTripped!.Width);
+        Assert.Equal(1, roundTripped.Height);
+        Assert.True(roundTripped[new int2(0, 0)]);
+        Assert.False(roundTripped[new int2(1, 0)]);
+    }
 }
