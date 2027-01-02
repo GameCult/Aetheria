@@ -237,10 +237,17 @@ class GenManifestAndCompareT6Tests(unittest.TestCase):
             lambda d: d["parts"][0].update(slew=90.0),
             lambda d: d["parts"][0]["hardpoints"][0].update(face="Outer"),
             lambda d: d["layout"]["hardpoints"][0].update(face="Outer"),
+            lambda d: d["visual"]["anchors"][0].pop("joint"),
+            lambda d: d["visual"]["anchors"][2].update(joint="joint.wing"),
         ):
             mutated = json.loads(json.dumps(a))
             mutate(mutated)
             self.assertNotEqual(cmp_mod.view_from_open(a), cmp_mod.view_from_open(mutated))
+
+        # Reordering visual.anchors does not break deterministic anchorJoints equality.
+        reordered = json.loads(json.dumps(a))
+        reordered["visual"]["anchors"].reverse()
+        self.assertEqual(cmp_mod.view_from_open(a), cmp_mod.view_from_open(reordered))
 
 
 class HullSourceAndAddonTests(unittest.TestCase):

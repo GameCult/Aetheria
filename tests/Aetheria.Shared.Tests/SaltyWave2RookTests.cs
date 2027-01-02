@@ -894,4 +894,251 @@ public sealed class SaltyWave2RookTests : IDisposable
         var ex2 = Assert.Throws<InvalidOperationException>(() => items2.GetHitModel(modHull));
         Assert.Contains("collider", ex2.Message);
     }
+
+    // =========================================================================
+    // Soul HOLD P1 #1: BindRig rejects non-uniform scale on joint nodes & ancestors
+    // =========================================================================
+
+    [Fact]
+    public void SoulHold_P1_1_BindRigRejectsNonUniformScaleOnJointAndAncestor()
+    {
+        var (_, mods, _, _, _, _) = CreateWorkspace(_dir.Path);
+
+        string WriteJointScaleMod(string id, float[] ancestorScale, float[] jointScale)
+        {
+            var pkgDir = Path.Combine(mods, id);
+            Directory.CreateDirectory(pkgDir);
+            var ship = ShipAuthoringTests.Fixture();
+            ship.WithId(id);
+            ship.Visual.ModelAsset = "scale.glb";
+            ship.Hull.Hardpoints.Add(new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 90f });
+            ship.Visual.Joints.Add(MakeJoint("j.turret", null, new[] { 0f, 1f, 0f }, new[] { -60f }, new[] { 60f }));
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "gun", Role = "weapon-mount", ModelNodeId = "gun", Joint = "j.turret" });
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "gun.m", Role = "weapon-muzzle", ModelNodeId = "gun.m", ParentId = "gun" });
+            var glb = BuildRichGlb(
+                ("map", "map", 0, -1, null, null, null, "map-icon"),
+                ("collider", "collider", 0, -1, null, null, null, "hull-collider"),
+                ("shield", "shield", -1, -1, null, null, new[] { 4f, 4f, 4f }, "shield"),
+                ("tractor", "tractor", -1, -1, null, null, null, "tractor"),
+                ("thruster-port", "thruster-port", 1, -1, null, null, null, "thruster-emitter"),
+                ("AncHelper", null, -1, -1, null, null, ancestorScale, null),
+                ("j.turret", "j.turret", -1, 5, new[] { 0f, 0f, 1f }, null, jointScale, "joint"),
+                ("gun", "gun", -1, 6, null, null, null, "weapon-mount"),
+                ("gun.m", "gun.m", -1, 7, new[] { 0f, 0f, 1f }, null, null, "weapon-muzzle"));
+            File.WriteAllBytes(Path.Combine(pkgDir, "scale.glb"), glb);
+            var cc = Path.Combine(pkgDir, "ship.cc");
+            using (var store = ShipAuthoringStore.Open(cc, writable: true))
+            {
+                ShipAuthoringStore.Write(store, ship.Hull, ship.Visual);
+                store.FlushAsync().Wait();
+            }
+            return cc;
+        }
+
+        // 1. Joint itself has non-uniform scale [2, 1, 1] -> rejected.
+        var directBadCc = WriteJointScaleMod("mod.jscale.direct", null, new[] { 2f, 1f, 1f });
+        Assert.Contains("non-uniform scale", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(directBadCc)).Message);
+
+        // 2. Ancestor of joint has non-uniform scale [2, 1, 1] -> rejected.
+        var ancBadCc = WriteJointScaleMod("mod.jscale.anc", new[] { 2f, 1f, 1f }, null);
+        Assert.Contains("non-uniform scale", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(ancBadCc)).Message);
+
+        // 3. Ancestor [2, 1, 1] + joint inverse [0.5, 1, 1] (world looks uniform, yet Unity rotation shears) -> rejected.
+        var cancelBadCc = WriteJointScaleMod("mod.jscale.cancel", new[] { 2f, 1f, 1f }, new[] { 0.5f, 1f, 1f });
+        Assert.Contains("non-uniform scale", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(cancelBadCc)).Message);
+
+        // 4. Positive control: uniform ancestor [2, 2, 2] + uniform joint [0.5, 0.5, 0.5] -> accepted.
+        var uniformGoodCc = WriteJointScaleMod("mod.jscale.ok", new[] { 2f, 2f, 2f }, new[] { 0.5f, 0.5f, 0.5f });
+        Assert.NotNull(ShipModCatalog.ReadPackage(uniformGoodCc));
+    }
+
+    // =========================================================================
+    // Soul HOLD P1 #2: ValidateMainSceneReachability rejects non-root & duplicate roots
+    // =========================================================================
+
+    [Fact]
+    public void SoulHold_P1_2_ValidateMainSceneReachabilityRejectsNonRootAndDuplicateRoots()
+    {
+        var (_, mods, _, _, _, _) = CreateWorkspace(_dir.Path);
+
+        string WriteMutatedSceneMod(string id, Action<JObject> mutate)
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, id, "SceneRoot " + id);
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            mutate(json);
+            WriteGlbFromJson(glbPath, json, bin);
+            return Path.Combine(pkgDir, "ship.cc");
+        }
+
+        // 1. Non-root node listed directly in scenes[0].nodes (hidden parent node 7 owns node 1, yet scenes[0].nodes lists 1).
+        var nonRootCc = WriteMutatedSceneMod("mod.nonroot", j =>
+        {
+            var nodes = (JArray)j["nodes"];
+            nodes.Add(new JObject { ["name"] = "HiddenParent", ["children"] = new JArray(1) });
+            j["scenes"] = new JArray(new JObject { ["nodes"] = new JArray(0, 1, 2, 3, 4, 5, 6) });
+        });
+        Assert.Contains("not a root node", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(nonRootCc)).Message);
+
+        // 2. Duplicate root index in scenes[0].nodes.
+        var dupRootCc = WriteMutatedSceneMod("mod.duproot", j =>
+        {
+            j["scenes"] = new JArray(new JObject { ["nodes"] = new JArray(0, 0, 1, 2, 3, 4, 5, 6) });
+        });
+        Assert.Contains("duplicate root node", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(dupRootCc)).Message);
+    }
+
+    // =========================================================================
+    // Soul HOLD P2 #4, #5, #6: JSON overflow/extras safety, ItemManager Validate, NaN normals & non-finite tri area
+    // =========================================================================
+
+    [Fact]
+    public void SoulHold_P2_4_5_6_JsonSafety_ItemManagerValidate_AndNonFiniteNormalOrTriangleArea()
+    {
+        var (shipped, mods, derived, _, _, _) = CreateWorkspace(_dir.Path);
+
+        string WriteMutatedMod(string id, Action<JObject> mutate)
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, id, "Safe " + id);
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            mutate(json);
+            WriteGlbFromJson(glbPath, json, bin);
+            return Path.Combine(pkgDir, "ship.cc");
+        }
+
+        // P2 #4a: 64-bit integer overflow in "scene" throws InvalidOperationException (never raw OverflowException).
+        var bigSceneCc = WriteMutatedMod("mod.bigscene", j => j["scene"] = 4294967296L);
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(bigSceneCc));
+
+        // P2 #4b: Non-object extras on an unnamed helper node does not crash; non-string aetheria.id on a parent node throws InvalidOperationException (never InvalidCastException).
+        var nonObjExtrasCc = WriteMutatedMod("mod.nonobjextras", j =>
+        {
+            var nodes = (JArray)j["nodes"];
+            nodes.Add(new JObject { ["name"] = "Helper", ["extras"] = "plain-string" });
+            ((JArray)j["scenes"][0]["nodes"]).Add(nodes.Count - 1);
+        });
+        Assert.NotNull(ShipModCatalog.ReadPackage(nonObjExtrasCc));
+
+        var badParentIdCc = WriteMutatedMod("mod.badparentid", j =>
+        {
+            var nodes = (JArray)j["nodes"];
+            // Place parent with numeric aetheria.id AFTER child 0 so IdentifiedAncestor inspects it while walking up from node 0.
+            var parentIdx = nodes.Count;
+            nodes.Add(new JObject { ["name"] = "BadParent", ["children"] = new JArray(0), ["extras"] = new JObject { ["aetheria.id"] = 123 } });
+            j["scenes"] = new JArray(new JObject { ["nodes"] = new JArray(parentIdx, 1, 2, 3, 4, 5, 6) });
+        });
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(badParentIdCc));
+
+        // P2 #4c: schematic-box with non-numeric scale element throws InvalidOperationException (never FormatException).
+        var badBoxScaleCc = WriteMutatedMod("mod.badboxscale", j =>
+        {
+            var nodes = (JArray)j["nodes"];
+            var boxIdx = nodes.Count;
+            nodes.Add(new JObject
+            {
+                ["name"] = "schematic:core",
+                ["scale"] = new JArray("bad", 1, 1),
+                ["extras"] = new JObject { ["aetheria.id"] = "schematic:core", ["aetheria.role"] = "schematic-box" }
+            });
+            nodes[1]["children"] = new JArray(boxIdx);
+        });
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(badBoxScaleCc));
+
+        // P2 #6a: ValidateMeshNode rejects mesh containing a triangle with non-finite area even when another triangle is valid.
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, "mod.infarea", "Inf Area");
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            var binList = bin.ToList();
+            while (binList.Count % 4 != 0) binList.Add(0);
+            // 2 triangles: tri 0 is unit valid; tri 1 has finite vertices whose cross product overflows float (+Inf).
+            var verts = new[]
+            {
+                0f, 0f, 0f,  1f, 0f, 0f,  0f, 1f, 0f,
+                0f, 0f, 0f,  1e20f, 0f, 0f,  0f, 1e20f, 0f
+            };
+            var offset = binList.Count;
+            binList.AddRange(verts.SelectMany(BitConverter.GetBytes));
+            var bvIdx = ((JArray)json["bufferViews"]).Count;
+            ((JArray)json["bufferViews"]).Add(new JObject { ["buffer"] = 0, ["byteOffset"] = offset, ["byteLength"] = verts.Length * 4 });
+            var accIdx = ((JArray)json["accessors"]).Count;
+            ((JArray)json["accessors"]).Add(new JObject { ["bufferView"] = bvIdx, ["componentType"] = 5126, ["count"] = 6, ["type"] = "VEC3" });
+            var meshIdx = ((JArray)json["meshes"]).Count;
+            ((JArray)json["meshes"]).Add(new JObject { ["primitives"] = new JArray(new JObject { ["attributes"] = new JObject { ["POSITION"] = accIdx } }) });
+            json["buffers"][0]["byteLength"] = binList.Count;
+            json["nodes"][1]["mesh"] = meshIdx;
+            WriteGlbFromJson(glbPath, json, binList.ToArray());
+
+            var ex = Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(Path.Combine(pkgDir, "ship.cc")));
+            Assert.Contains("non-finite area", ex.Message);
+        }
+
+        // P2 #6b: BindExhaust fails closed when an underflowing vertex normal produces NaN after normalMatrix transform.
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, "mod.nannorm", "NaN Normal");
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            var binList = bin.ToList();
+            while (binList.Count % 4 != 0) binList.Add(0);
+            // Quad in z=0 plane facing +Z (matching thruster-port exhaust along +Z in glTF), with scale [1e-2, 1e-2, 1e18]:
+            // l2^2 = 1e36 (finite, passes ValidateWorldTransform & Invert), while normalMatrix scales Z by 1e-18,
+            // turning vertex normal (0,0,1.5e-6) into (0,0,1.5e-24) whose LengthSquared (2.25e-48) underflows float to 0 -> Normalize = NaN.
+            var pos = new[] { 0f, 0f, 0f,  1f, 0f, 0f,  1f, 1f, 0f,  0f, 1f, 0f };
+            var nrm = new[] { 0f, 0f, 1.5e-6f,  0f, 0f, 1.5e-6f,  0f, 0f, 1.5e-6f,  0f, 0f, 1.5e-6f };
+            var idx = new ushort[] { 0, 1, 2, 0, 2, 3 };
+            var posOff = binList.Count;
+            binList.AddRange(pos.SelectMany(BitConverter.GetBytes));
+            var nrmOff = binList.Count;
+            binList.AddRange(nrm.SelectMany(BitConverter.GetBytes));
+            var idxOff = binList.Count;
+            binList.AddRange(idx.SelectMany(BitConverter.GetBytes));
+            while (binList.Count % 4 != 0) binList.Add(0);
+
+            var bvs = (JArray)json["bufferViews"];
+            var accs = (JArray)json["accessors"];
+            var bvPos = bvs.Count; bvs.Add(new JObject { ["buffer"] = 0, ["byteOffset"] = posOff, ["byteLength"] = pos.Length * 4 });
+            var bvNrm = bvs.Count; bvs.Add(new JObject { ["buffer"] = 0, ["byteOffset"] = nrmOff, ["byteLength"] = nrm.Length * 4 });
+            var bvIdx = bvs.Count; bvs.Add(new JObject { ["buffer"] = 0, ["byteOffset"] = idxOff, ["byteLength"] = idx.Length * 2 });
+            var accPos = accs.Count; accs.Add(new JObject { ["bufferView"] = bvPos, ["componentType"] = 5126, ["count"] = 4, ["type"] = "VEC3" });
+            var accNrm = accs.Count; accs.Add(new JObject { ["bufferView"] = bvNrm, ["componentType"] = 5126, ["count"] = 4, ["type"] = "VEC3" });
+            var accIdx = accs.Count; accs.Add(new JObject { ["bufferView"] = bvIdx, ["componentType"] = 5123, ["count"] = 6, ["type"] = "SCALAR" });
+            var meshIdx = ((JArray)json["meshes"]).Count;
+            ((JArray)json["meshes"]).Add(new JObject
+            {
+                ["primitives"] = new JArray(new JObject
+                {
+                    ["attributes"] = new JObject { ["POSITION"] = accPos, ["NORMAL"] = accNrm },
+                    ["indices"] = accIdx
+                })
+            });
+            json["buffers"][0]["byteLength"] = binList.Count;
+            var thrusterNode = (JObject)json["nodes"].Single(n => (string)n["extras"]?["aetheria.id"] == "thruster-port");
+            thrusterNode["mesh"] = meshIdx;
+            thrusterNode["scale"] = new JArray(1e-2f, 1e-2f, 1e18f);
+            WriteGlbFromJson(glbPath, json, binList.ToArray());
+
+            var ex = Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(Path.Combine(pkgDir, "ship.cc")));
+            Assert.Contains("do not face its exhaust", ex.Message);
+        }
+
+        // P2 #5: ItemManager.GetHitModel runs ShipAuthoringStore.Validate before Bind, catching invalid records directly.
+        {
+            var goodDir = ShipFixture.WritePackage(mods, "mod.imval", "IM Validate");
+            var composed = ShipModCatalog.Compose(shipped, derived, mods);
+            Assert.Contains("mod.imval", composed.Included);
+            Assert.Contains("mod.bigscene", composed.Excluded.Select(e => e.Package));
+
+            using var catalog = AetheriaStores.Open(derived, catalogWritable: true);
+            var hull = catalog.Get<HullData>(ShipModCatalog.HullKey("mod.imval"));
+            // Mutate in-store HullData with negative hardpoint armor (valid GLB -> Bind alone would succeed, only Validate catches it).
+            hull.Hardpoints[0].Armor = -1f;
+            catalog.Upsert(hull);
+            catalog.FlushAsync().Wait();
+
+            var items = new ItemManager(1u, catalog, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { }, modsRoot: mods);
+            var ex = Assert.Throws<InvalidOperationException>(() => items.GetHitModel(hull));
+            Assert.Contains("armor and firing arc must be finite and not negative", ex.Message);
+        }
+    }
 }

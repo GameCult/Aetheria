@@ -81,6 +81,7 @@ public class ItemManager
                 var modDir = Path.Combine(
                     Path.GetFullPath(ModsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                     visual.Id);
+                ShipAuthoringStore.Validate(hull, visual);
                 var bound = ShipModCatalog.Bind(hull, visual, Array.Empty<FactionProductData>(), modDir, Path.Combine(modDir, "ship.cc"));
                 built = ShipModCatalog.BuildHitModel(hull, visual, bound.ModelPath, bound.NodeIndices, GameplaySettings.SchematicCellSize);
             }

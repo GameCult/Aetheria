@@ -36,6 +36,7 @@ def _part_view(part):
 
 
 def view_from_open(o):
+    anchors = (o.get("visual") or {}).get("anchors") or []
     return {
         "grid": o["layout"]["grid"],
         "rows": [_strip_element(row) for row in o["layout"]["hardpoints"]],
@@ -45,6 +46,11 @@ def view_from_open(o):
         "coreBasis": o.get("coreBasis"),
         "parts": [_part_view(part) for part in (o.get("parts") or [])],
         "joints": o.get("joints") or [],
+        "anchorJoints": {
+            anchor["id"]: anchor["joint"]
+            for anchor in sorted(anchors, key=lambda a: a["id"])
+            if anchor.get("joint")
+        },
     }
 
 
