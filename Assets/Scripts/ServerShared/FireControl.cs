@@ -51,11 +51,21 @@ public static class FireControl
     // own exact position can never fail to bear regardless of caller.
     public static bool InArc(EquippedItem weapon, float3 toTarget)
     {
+        if (!float.IsFinite(toTarget.x) || !float.IsFinite(toTarget.y) || !float.IsFinite(toTarget.z)) return false;
+        var px = (double)toTarget.x;
+        var pz = (double)toTarget.z;
+        var planarLenSq = px * px + pz * pz;
+        if (planarLenSq < 1e-6)
+        {
+            // Reject pure-vertical / non-planar vectors (e.g. Aim = (0, 1, 0)) so they cannot bypass firing arcs.
+            // Co-located planar vectors (0, 0, 0) still bear (Soul finding 11).
+            return Math.Abs((double)toTarget.y) < 1e-6;
+        }
         var arc = ArcFor(weapon);
         if (arc >= 360f) return true;
-        var planarToTarget = float3(toTarget.x, 0, toTarget.z);
-        if (lengthsq(planarToTarget) < 1e-6f) return true;
-        var planarTarget = normalize(planarToTarget);
+        var planarLen = Math.Sqrt(planarLenSq);
+        if (!(planarLen > 0d) || !double.IsFinite(planarLen)) return false;
+        var planarTarget = float3((float)(px / planarLen), 0f, (float)(pz / planarLen));
         return dot(MountDirection(weapon), planarTarget) >= cos(radians(arc / 2f));
     }
 
@@ -129,8 +139,13 @@ public static class FireControl
     {
         var mount = MountDirection(item).xz;
         var look = shooter.Aim.xz;
-        if (lengthsq(look) < 1e-6f) return mount;
-        look = normalize(look);
+        if (!float.IsFinite(look.x) || !float.IsFinite(look.y)) return mount;
+        var lx = (double)look.x;
+        var lz = (double)look.y;
+        var lenSq = lx * lx + lz * lz;
+        if (!double.IsFinite(lenSq) || lenSq < 1e-6) return mount;
+        var len = Math.Sqrt(lenSq);
+        look = float2((float)(lx / len), (float)(lz / len));
         if (InArc(item, float3(look.x, 0, look.y))) return look;
 
         var half = radians(ArcFor(item) / 2f);
@@ -311,7 +326,9 @@ public static class FireControl
     private static bool Bears(Weapon weapon, Entity source, TargetRef target, out float range, out bool designated)
     {
         designated = Designated(weapon, source, target, out range);
-        return designated && InArc(weapon.Item, PositionOf(source, target) - source.Position);
+        if (!designated) return false;
+        var offset = PositionOf(source, target) - source.Position;
+        return InArc(weapon.Item, float3(offset.x, 0f, offset.z));
     }
 
     // `designated` is the answer above. `inArc` is Bears, asked only once a target is designated.
@@ -440,7 +457,7 @@ public static class FireControl
         var toTarget = target.Position - source.Position;
         diagnostic.Range = length(toTarget.xz);
         diagnostic.Designated = solution.Designated;
-        diagnostic.InArc = InArc(weapon.Item, toTarget);
+        diagnostic.InArc = InArc(weapon.Item, float3(toTarget.x, 0f, toTarget.z));
 
         var targetHull = source.ItemManager.GetData(target.Hull) as HullData;
         diagnostic.Info = source.EntityInfoGathered.TryGetValue(target, out var gathered) ? gathered : 0f;
@@ -1359,7 +1376,7 @@ public static class FireControl
         // unequipped mid-flight, and clones ShotOutcome when shield resolution differs from commit so the
         // ShotCommitted record remains immutable.
         var shield = target.Shield;
-        var shieldActive = shield != null && (shield.Item == null || shield.Item.Active.Value);
+        var shieldActive = shield != null && shield.IsOperational;
         if (shieldActive)
         {
             if (shield.CanTakeHit(shot.DamageType, shot.Damage))
@@ -1942,7 +1959,7 @@ public static class FireControl
             (affectedEntities ??= new List<Entity>()).Add(entity);
 
             var shield = entity.Shield;
-            var shieldActive = shield != null && shield.Item.Active.Value;
+            var shieldActive = shield != null && shield.IsOperational;
             if (shieldActive)
             {
                 if (shield.CanTakeHit(damageType, totalShare))

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using static CultMath.math;
 
 // Cut 4 (docs/stats-and-power-cut.md §1.2, §0b "An input capacitor"): the input-only buffer that lets an
@@ -16,9 +17,11 @@ using static CultMath.math;
 // called only when it actually activates. Nothing else may touch Charge.
 public class InputCapacitor
 {
+    private double _charge;
+
     public float Capacity { get; private set; }
     public float Rate { get; private set; }
-    public float Charge { get; private set; }
+    public float Charge => (float)_charge;
 
     // Cut 4 (§7 Q4, operator ruling): "derived from the item's Energy and Cooldown ... with an authored
     // override" so burst capacity and sustained rate stay separate levers. capacityOverride/rateOverride of 0
@@ -28,9 +31,15 @@ public class InputCapacitor
     // stop promising a shot it can no longer pay for.
     public void UpdateStats(float energy, float cooldown, float capacityOverride = 0f, float rateOverride = 0f)
     {
-        Capacity = capacityOverride > 0f ? capacityOverride : max(0f, energy);
-        Rate = rateOverride > 0f ? rateOverride : (cooldown > 0f ? Capacity / cooldown : Capacity);
-        Charge = clamp(Charge, 0f, Capacity);
+        var safeCapOverride = float.IsFinite(capacityOverride) && capacityOverride > 0f ? capacityOverride : 0f;
+        var safeEnergy = float.IsFinite(energy) && energy > 0f ? energy : 0f;
+        var safeCooldown = float.IsFinite(cooldown) && cooldown > 0f ? cooldown : 0f;
+        var safeRateOverride = float.IsFinite(rateOverride) && rateOverride > 0f ? rateOverride : 0f;
+
+        Capacity = safeCapOverride > 0f ? safeCapOverride : safeEnergy;
+        Rate = safeRateOverride > 0f ? safeRateOverride : (safeCooldown > 0f ? Capacity / safeCooldown : Capacity);
+        if (!float.IsFinite(Rate) || Rate < 0f) Rate = 0f;
+        _charge = Math.Clamp(_charge, 0d, Capacity);
     }
 
     // What PowerBus should count as this consumer's demand this tick (via the owning behaviour's
@@ -38,34 +47,56 @@ public class InputCapacitor
     // to AddCharge once its own Execute runs. The two calls must agree on dt and must not have let Charge move
     // in between, because PowerBus.Step calls this before any behaviour's Execute runs this tick (§1.2:
     // "computable from state that is already current at that point").
-    public float RequestedFill(float dt) => min(Rate * dt, max(0f, Capacity - Charge));
+    public float RequestedFill(float dt)
+    {
+        if (!float.IsFinite(dt) || dt <= 0f) return 0f;
+        var req = Math.Min((double)Rate * dt, Math.Max(0d, (double)Capacity - _charge));
+        return double.IsFinite(req) && req > 0d ? (float)req : 0f;
+    }
 
-    public void AddCharge(float amount) => Charge = clamp(Charge + amount, 0f, Capacity);
+    public void AddCharge(float amount)
+    {
+        if (!float.IsFinite(amount)) return;
+        _charge = Math.Clamp(_charge + amount, 0d, Capacity);
+    }
+
+    public void Clear() => _charge = 0d;
 
     // A weapon held through a step may fire several rounds in it (ruling rounds-per-step): the charge it holds and what flows in
     // during the step pay for them, so for that step its buffer is a full activation plus the step's inflow; Settle trims what
     // the step did not spend back to Capacity. The fill rate is unchanged, so the energy a gun draws is still exactly its
     // rounds' cost. A sensor or a shield, and a weapon not held, keep the one-activation buffer above.
-    private float StepReach(float dt) => Capacity + Rate * dt;
+    private double StepReach(float dt) => (double)Capacity + (double)Rate * dt;
 
-    public float RequestedStepFill(float dt) => min(Rate * dt, max(0f, StepReach(dt) - Charge));
+    public float RequestedStepFill(float dt)
+    {
+        if (!float.IsFinite(dt) || dt <= 0f) return 0f;
+        var req = Math.Min((double)Rate * dt, Math.Max(0d, StepReach(dt) - _charge));
+        return double.IsFinite(req) && req > 0d ? (float)req : 0f;
+    }
 
-    public void AddStepCharge(float amount, float dt) => Charge = clamp(Charge + amount, 0f, StepReach(dt));
+    public void AddStepCharge(float amount, float dt)
+    {
+        if (!float.IsFinite(amount)) return;
+        var safeDt = float.IsFinite(dt) && dt > 0f ? dt : 0f;
+        _charge = Math.Clamp(_charge + amount, 0d, StepReach(safeDt));
+    }
 
-    public void Settle() => Charge = min(Charge, Capacity);
+    public void Settle() => _charge = Math.Min(_charge, Capacity);
 
-    public bool CanSpend(float cost) => Charge >= cost;
+    public bool CanSpend(float cost)
+    {
+        if (!float.IsFinite(cost) || cost < 0f) return false;
+        return cost == 0f || _charge >= cost;
+    }
 
-    // Atomic and whole-or-nothing, mirroring Entity.TrySpendCapacitorCharge's old contract exactly (down to the
-    // near-zero shortcut) but scoped to this one behaviour's own buffer instead of the entity's shared bus
-    // capacitors: either the cost is covered in full, or nothing moves. This is the mechanism behind the
-    // operator's ruling that no item ever receives a fraction of a shot -- callers that want that guarantee
-    // spend exactly Capacity, which only ever succeeds at full charge.
+    // Atomic and whole-or-nothing, scoped to this behaviour's own buffer: either the cost is covered in full
+    // and deducted exactly (including sub-0.01 J micro-hits), or nothing moves.
     public bool TrySpend(float cost)
     {
-        if (cost < .01f) return true;
         if (!CanSpend(cost)) return false;
-        Charge -= cost;
+        if (cost == 0f) return true;
+        _charge = Math.Max(0d, _charge - cost);
         return true;
     }
 }

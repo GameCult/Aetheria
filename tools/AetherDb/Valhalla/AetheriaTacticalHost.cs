@@ -1089,6 +1089,20 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
                             w.Write((uint)rec.Intent.LootFilter);
                             w.Write(rec.Intent.SpeedScale);
                             w.Write(unchecked((int)rec.Intent.ReasonCode));
+                            if (rec.Intent.Kind == TacticalIntentKind.RawOverride)
+                            {
+                                var raw = rec.Intent.RawInput;
+                                w.Write(raw.MoveAxis.X);
+                                w.Write(raw.MoveAxis.Y);
+                                w.Write(raw.MoveAxis.Z);
+                                w.Write(raw.HasAimDirection);
+                                w.Write(raw.AimDirection.X);
+                                w.Write(raw.AimDirection.Y);
+                                w.Write(raw.AimDirection.Z);
+                                w.Write(raw.PrimaryFire);
+                                w.Write(raw.SecondaryFire);
+                                w.Write(raw.ActionMask);
+                            }
                             break;
                         }
 
@@ -1447,10 +1461,106 @@ public sealed class AetheriaTacticalHost : IVerseHost<IEinherjarBrain>, IDisposa
 
                 var obs = unit.Adapter.Observe();
                 var intent = _brain.Decide(in obs);
-                unit.Adapter.Execute(in intent);
+                var sanitized = SanitizeBotIntent(in intent, unit.Ship, out bool clearTurnBeforeExecute);
+                if (clearTurnBeforeExecute)
+                    unit.Ship.Command.Turn = TurnCommand.OfRate(0f);
+                unit.Adapter.Execute(in sanitized);
                 int targetOrd = _host.ResolveTargetOrdinal(unit.Adapter, intent.TargetHandle);
                 _recordedIntents.Add(new RecordedUnitIntent(unit.Ordinal, intent, targetOrd));
             }
+        }
+
+        private const float MaxSafeGoalCoordinate = 1_000_000f;
+
+        private static TacticalIntent SanitizeBotIntent(in TacticalIntent intent, Ship ship, out bool clearTurnBeforeExecute)
+        {
+            clearTurnBeforeExecute = false;
+            var shipPos = ship.Position;
+            var targetPos = SanitizeWorldCoordinate(intent.TargetPosition, shipPos);
+            var secondaryPos = SanitizeWorldCoordinate(intent.SecondaryPosition, shipPos);
+            var desiredRange = float.IsFinite(intent.DesiredRange) && intent.DesiredRange >= 0f
+                ? Math.Min(intent.DesiredRange, MaxSafeGoalCoordinate)
+                : 0f;
+            var speedScale = float.IsFinite(intent.SpeedScale)
+                ? Math.Clamp(intent.SpeedScale, 0f, 1f)
+                : 1f;
+
+            var raw = intent.RawInput;
+            if (intent.Kind == TacticalIntentKind.RawOverride)
+            {
+                var mx = float.IsFinite(raw.MoveAxis.X) ? Math.Clamp(raw.MoveAxis.X, -1f, 1f) : 0f;
+                var my = float.IsFinite(raw.MoveAxis.Y) ? Math.Clamp(raw.MoveAxis.Y, -1f, 1f) : 0f;
+                var mz = float.IsFinite(raw.MoveAxis.Z) ? Math.Clamp(raw.MoveAxis.Z, -1f, 1f) : 0f;
+
+                var hasValidPlanarAim = false;
+                var safeAim = System.Numerics.Vector3.Zero;
+                if (raw.HasAimDirection &&
+                    float.IsFinite(raw.AimDirection.X) &&
+                    float.IsFinite(raw.AimDirection.Y) &&
+                    float.IsFinite(raw.AimDirection.Z))
+                {
+                    var ax = (double)raw.AimDirection.X;
+                    var az = (double)raw.AimDirection.Z;
+                    var planarLenSq = ax * ax + az * az;
+                    if (double.IsFinite(planarLenSq) && planarLenSq >= 1e-12)
+                    {
+                        var planarLen = Math.Sqrt(planarLenSq);
+                        safeAim = new System.Numerics.Vector3((float)(ax / planarLen), 0f, (float)(az / planarLen));
+                        hasValidPlanarAim = true;
+                    }
+                }
+
+                if (!hasValidPlanarAim)
+                    clearTurnBeforeExecute = true;
+
+                var primaryFire = float.IsFinite(raw.PrimaryFire) ? Math.Clamp(raw.PrimaryFire, 0f, 1f) : 0f;
+                var secondaryFire = float.IsFinite(raw.SecondaryFire) ? Math.Clamp(raw.SecondaryFire, 0f, 1f) : 0f;
+                raw = new EinheriRawInput(
+                    moveAxis: new System.Numerics.Vector3(mx, my, mz),
+                    aimDirection: safeAim,
+                    primaryFire: primaryFire,
+                    secondaryFire: secondaryFire,
+                    actionMask: raw.ActionMask,
+                    hasAimDirection: hasValidPlanarAim);
+            }
+
+            return new TacticalIntent(
+                kind: intent.Kind,
+                targetHandle: intent.TargetHandle,
+                targetPosition: targetPos,
+                secondaryPosition: secondaryPos,
+                desiredRange: desiredRange,
+                speedScale: speedScale,
+                firePolicy: intent.FirePolicy,
+                lootFilter: intent.LootFilter,
+                rawInput: raw,
+                affordance: intent.Affordance,
+                reasonCode: intent.ReasonCode);
+        }
+
+        private static System.Numerics.Vector3 SanitizeWorldCoordinate(System.Numerics.Vector3 pos, float3 shipPos)
+        {
+            if (!float.IsFinite(pos.X) || !float.IsFinite(pos.Y) || !float.IsFinite(pos.Z))
+                return pos;
+
+            var maxAbs = Math.Max(Math.Abs(pos.X), Math.Max(Math.Abs(pos.Y), Math.Abs(pos.Z)));
+            if (maxAbs <= MaxSafeGoalCoordinate)
+                return pos;
+
+            // Project huge finite coordinates (e.g. 3.4e38f) in double precision onto a bounded world point
+            // along the same planar direction so downstream float32 subtraction/length cannot overflow to Inf/NaN.
+            var dx = (double)pos.X - shipPos.x;
+            var dz = (double)pos.Z - shipPos.z;
+            var dist = Math.Sqrt(dx * dx + dz * dz);
+            var safeY = Math.Clamp(pos.Y, -MaxSafeGoalCoordinate, MaxSafeGoalCoordinate);
+            if (!double.IsFinite(dist) || !(dist > 1e-6))
+                return new System.Numerics.Vector3(shipPos.x, safeY, shipPos.z);
+
+            var clampedDist = Math.Min(dist, MaxSafeGoalCoordinate);
+            return new System.Numerics.Vector3(
+                (float)(shipPos.x + (dx / dist) * clampedDist),
+                safeY,
+                (float)(shipPos.z + (dz / dist) * clampedDist));
         }
 
         public void OnShipRemoved(Ship ship)

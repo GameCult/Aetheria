@@ -98,6 +98,15 @@ public class ChargedWeapon : InstantWeapon
     // capacitor rate instead of the InstantWeapon default (Capacity / Cooldown), so a charged weapon's own
     // authored charge-up speed IS its sustained rate of fire, not a second, disconnected number.
     protected override float RateOverride => EvaluateNominalPower(_data.ChargeEnergy);
+
+    protected override int MaxBurstCount(float nominalCount)
+    {
+        var baseCount = InstantWeaponData.SafeBurstCount(nominalCount);
+        var mul = float.IsFinite(_data.ChargeFiringBurstCountMultiplier)
+            ? max(1f, _data.ChargeFiringBurstCountMultiplier)
+            : 1f;
+        return max(baseCount, InstantWeaponData.SafeBurstCount(nominalCount * mul));
+    }
     
     // The charge multiplier lives in the formula alone: Damage is lerped by charge for the shot itself (UpdateStats), so the
     // live reads take the uncharged damage, and a nominal weapon reads its design's rated figure at every charge.
