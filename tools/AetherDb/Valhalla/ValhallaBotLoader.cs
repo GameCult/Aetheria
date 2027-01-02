@@ -511,7 +511,17 @@ public static class ValhallaBotLoader
                 return null;
             }
 
-            string fullPath = Path.GetFullPath(rawPath);
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(rawPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is NotSupportedException)
+            {
+                stderr.WriteLine($"Invalid DSL path '{rawPath}': {ex.Message}");
+                exitCode = 2;
+                return null;
+            }
             if (!File.Exists(fullPath))
             {
                 stderr.WriteLine($"DSL policy file not found: '{fullPath}'.");
@@ -519,7 +529,17 @@ public static class ValhallaBotLoader
                 return null;
             }
 
-            byte[] rawBytes = File.ReadAllBytes(fullPath);
+            byte[] rawBytes;
+            try
+            {
+                rawBytes = File.ReadAllBytes(fullPath);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                stderr.WriteLine($"Failed to read DSL policy '{fullPath}': {ex.Message}");
+                exitCode = 2;
+                return null;
+            }
             if ((rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF) ||
                 (rawBytes.Length >= 2 && ((rawBytes[0] == 0xFF && rawBytes[1] == 0xFE) || (rawBytes[0] == 0xFE && rawBytes[1] == 0xFF))))
             {
@@ -546,7 +566,7 @@ public static class ValhallaBotLoader
                 out PolicyCompileError compileError,
                 AetheriaSmartObjects.Ontology))
             {
-                stderr.WriteLine($"DSL compile error in '{fullPath}': {compileError}");
+                stderr.WriteLine($"PolicyCompileError in '{fullPath}': {compileError}");
                 exitCode = 3;
                 return null;
             }
@@ -645,7 +665,17 @@ public static class ValhallaBotLoader
             return null;
         }
 
-        string fullPath = Path.GetFullPath(rawPath);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(rawPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is NotSupportedException)
+        {
+            stderr.WriteLine($"Invalid DLL path '{rawPath}': {ex.Message}");
+            exitCode = 2;
+            return null;
+        }
         if (!File.Exists(fullPath))
         {
             stderr.WriteLine($"DLL submission file not found: '{fullPath}'.");

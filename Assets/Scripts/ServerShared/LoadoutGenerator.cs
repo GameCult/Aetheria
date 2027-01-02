@@ -226,6 +226,7 @@ public class LoadoutGenerator
                 IsDrawable(ItemManager.ItemData, entry.product, entry.design) &&
                 (!(entry.design is EquippableItemData equippable) || HasHome(equippable, hulls)) &&
                 (filter?.Invoke(entry.design) ?? true))
+            .OrderBy(entry => ItemManager.ItemData.RefOf(entry.product).Key.Value, StringComparer.Ordinal)
             .ToArray();
         var available = candidates.Where(entry => IsAvailable(entry.product)).ToArray();
         var preferManufacturers = true;
@@ -298,6 +299,7 @@ public class LoadoutGenerator
     // off-market bin takes no share, so its line keeps the whole weight.
     private Dictionary<string, float> BinShares() => ItemManager.ItemData.GetAll<FactionProductData>()
         .Where(product => product.Bin != null && IsOffered(ItemManager.ItemData, product))
+        .OrderBy(product => ItemManager.ItemData.RefOf(product).Key.Value, StringComparer.Ordinal)
         .GroupBy(product => product.Bin.Line.Key.Value)
         .ToDictionary(group => group.Key, group => group.Sum(bin => PassFraction(bin.Bin.Floor)));
 
@@ -317,6 +319,7 @@ public class LoadoutGenerator
         var candidates = ItemManager.ItemData.GetAll<FactionProductData>()
             .Where(product => product.Design.Key.Equals(key) && IsAvailable(product))
             .OrderBy(product => product.Name, StringComparer.Ordinal)
+            .ThenBy(product => ItemManager.ItemData.RefOf(product).Key.Value, StringComparer.Ordinal)
             .ToArray();
         if (candidates.Length == 0) return null;
         var shares = BinShares();
@@ -439,7 +442,10 @@ public class LoadoutGenerator
     {
         var key = ItemManager.ItemData.RefOf(design).Key;
         var products = ItemManager.ItemData.GetAll<FactionProductData>()
-            .Where(product => product.Design.Key.Equals(key)).OrderBy(product => product.Name, StringComparer.Ordinal).ToArray();
+            .Where(product => product.Design.Key.Equals(key))
+            .OrderBy(product => product.Name, StringComparer.Ordinal)
+            .ThenBy(product => ItemManager.ItemData.RefOf(product).Key.Value, StringComparer.Ordinal)
+            .ToArray();
         return products.FirstOrDefault(p => ItemManager.ItemData.Get(p.Manufacturer) == Faction) ?? products.FirstOrDefault();
     }
 

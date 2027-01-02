@@ -150,13 +150,13 @@ public static class HullMetagameCommand
             var loadouts = new List<Loadout>(Specs.Length);
             using (var composed = AetheriaStores.Open(composedPath))
             {
-                var settings = AuthoredSettings.Load(root).Read<GameplaySettings>("GameplaySettings");
+                var settings = AetherDb.LoadSettings(composed, root).GameplaySettings;
 
                 foreach (var spec in Specs)
                 {
                     var loadout = BuildLoadout(composed, spec);
                     var failures = new List<string>();
-                    var itemManager = new ItemManager(1u, composed, new ProvenanceLedger(), settings, _ => { });
+                    var itemManager = new ItemManager(1u, composed, new ProvenanceLedger(), settings, _ => { }, stagedMods);
                     var entity = Loadouts.Materialize(
                         itemManager,
                         null,

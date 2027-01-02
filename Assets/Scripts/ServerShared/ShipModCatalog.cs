@@ -100,31 +100,17 @@ public static class ShipModCatalog
                 // verdict does not depend on directory order. CultCache indexes names per concrete type and lets the
                 // last writer win, and GetByName over a base type throws on a match across subtypes: a mod hull named
                 // like any shipped item, or like another mod's hull, would make name lookups wrong or throw.
-                var keys = new HashSet<CultRecordKey>(cache.AllStoredDocuments.Select(record => record.Key));
-                var itemNames = new HashSet<string>(cache.GetAll<ItemData>().Select(item => item.Name), StringComparer.Ordinal);
-                var shipIds = new HashSet<string>(cache.GetAll<ShipAuthoring>().Select(existing => existing.Id), StringComparer.Ordinal);
-                var factionKeys = new HashSet<CultRecordKey>(cache.GetAll<Faction>().Select(faction => cache.TryGetHandle(faction).Value.Key));
-                var productNames = new HashSet<string>(cache.GetAll<FactionProductData>().Select(product => product.Name), StringComparer.Ordinal);
+                var index = new CatalogCollisionIndex(cache);
                 foreach (var (directory, package) in packages)
                 {
                     var (hull, ship) = (package.Hull, package.Visual);
-                    if (keys.Contains(HullKey(ship.Id)) || keys.Contains(AuthoringKey(ship.Id)))
-                        Exclude(directory, $"a mod key collides with an existing catalog record.");
-                    if (itemNames.Contains(hull.Name))
-                        Exclude(directory, $"hull name '{hull.Name}' collides with an existing catalog item.");
-                    if (shipIds.Contains(ship.Id))
-                        Exclude(directory, $"ship ID collides with an existing catalog ship authoring record.");
-                    if (StationKinds.HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
-                    if (MarketFault(cache, ship, package.Products) is { } marketFault) Exclude(directory, marketFault);
-                    foreach (var product in package.Products)
-                    {
-                        if (!factionKeys.Contains(product.Manufacturer.Key))
-                            Exclude(directory, $"product '{product.Name}' names a manufacturer the shipped catalog holds no faction for.");
-                        if (keys.Contains(ProductKey(ship.Id, product.Manufacturer.Key)))
-                            Exclude(directory, $"a mod product key collides with an existing catalog record.");
-                        if (productNames.Contains(product.Name))
-                            Exclude(directory, $"product name '{product.Name}' collides with an existing catalog product.");
-                    }
+                    CollectCatalogCollisionFaults(index, hull, ship, package.Products,
+                        reason => Exclude(directory, reason),
+                        () =>
+                        {
+                            if (StationKinds.HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
+                            if (MarketFault(cache, ship, package.Products) is { } marketFault) Exclude(directory, marketFault);
+                        });
                 }
                 foreach (var claim in packages.GroupBy(package => package.Package.Hull.Name, StringComparer.Ordinal).Where(group => group.Count() > 1))
                     foreach (var (directory, package) in claim)
@@ -161,6 +147,112 @@ public static class ShipModCatalog
         {
             if (Directory.Exists(workspace)) Directory.Delete(workspace, true);
         }
+    }
+
+    private readonly struct CatalogCollisionIndex
+    {
+        public readonly HashSet<CultRecordKey> Keys;
+        public readonly HashSet<string> ItemNames;
+        public readonly HashSet<string> ShipIds;
+        public readonly HashSet<CultRecordKey> FactionKeys;
+        public readonly HashSet<string> ProductNames;
+
+        public CatalogCollisionIndex(CultCache cache)
+        {
+            Keys = new HashSet<CultRecordKey>(cache.AllStoredDocuments.Select(record => record.Key));
+            ItemNames = new HashSet<string>(cache.GetAll<ItemData>().Select(item => item.Name), StringComparer.Ordinal);
+            ShipIds = new HashSet<string>(cache.GetAll<ShipAuthoring>().Select(existing => existing.Id), StringComparer.Ordinal);
+            FactionKeys = new HashSet<CultRecordKey>(cache.GetAll<Faction>().Select(faction => cache.TryGetHandle(faction).Value.Key));
+            ProductNames = new HashSet<string>(cache.GetAll<FactionProductData>().Select(product => product.Name), StringComparer.Ordinal);
+        }
+    }
+
+    private static void CollectCatalogCollisionFaults(
+        CatalogCollisionIndex index,
+        HullData hull,
+        ShipAuthoring ship,
+        FactionProductData[] products,
+        Action<string> report,
+        Action betweenHullAndProducts = null)
+    {
+        if (index.Keys.Contains(HullKey(ship.Id)) || index.Keys.Contains(AuthoringKey(ship.Id)))
+            report("a mod key collides with an existing catalog record.");
+        if (index.ItemNames.Contains(hull.Name))
+            report($"hull name '{hull.Name}' collides with an existing catalog item.");
+        if (index.ShipIds.Contains(ship.Id))
+            report("ship ID collides with an existing catalog ship authoring record.");
+        betweenHullAndProducts?.Invoke();
+        foreach (var product in products)
+        {
+            if (!index.FactionKeys.Contains(product.Manufacturer.Key))
+                report($"product '{product.Name}' names a manufacturer the shipped catalog holds no faction for.");
+            if (index.Keys.Contains(ProductKey(ship.Id, product.Manufacturer.Key)))
+                report("a mod product key collides with an existing catalog record.");
+            if (index.ProductNames.Contains(product.Name))
+                report($"product name '{product.Name}' collides with an existing catalog product.");
+        }
+    }
+
+    // Shared shipped-catalog collision verdict for Compose and `ship-authoring validate`.
+    public static List<string> CatalogCollisionFaults(CultCache shipped, HullData hull, ShipAuthoring ship, FactionProductData[] products)
+    {
+        if (shipped == null) throw new ArgumentNullException(nameof(shipped));
+        var faults = new List<string>();
+        CollectCatalogCollisionFaults(new CatalogCollisionIndex(shipped), hull, ship, products ?? Array.Empty<FactionProductData>(), faults.Add);
+        return faults;
+    }
+
+    // Checks a package against valid sibling packages in modsRoot (excluding packageDir itself) for ID, hull-name, and
+    // product-name collisions matching Compose's sibling rules.
+    public static List<string> SiblingCollisionFaults(string modsRoot, string packageDir, HullData hull, ShipAuthoring ship, FactionProductData[] products)
+    {
+        var faults = new List<string>();
+        if (string.IsNullOrWhiteSpace(modsRoot) || !Directory.Exists(modsRoot)) return faults;
+
+        var selfDir = string.IsNullOrWhiteSpace(packageDir)
+            ? null
+            : Path.GetFullPath(packageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var pathComparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var idCollisions = new List<string>();
+        var hullCollisions = new List<string>();
+        var productCollisions = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var ownProductNames = new HashSet<string>((products ?? Array.Empty<FactionProductData>()).Select(p => p.Name), StringComparer.Ordinal);
+
+        foreach (var directory in Directory.GetDirectories(Path.GetFullPath(modsRoot)).OrderBy(p => p, StringComparer.Ordinal))
+        {
+            var normalizedDir = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (selfDir != null && string.Equals(normalizedDir, selfDir, pathComparison)) continue;
+
+            var shipCc = Path.Combine(directory, "ship.cc");
+            if (!File.Exists(shipCc)) continue;
+
+            Package sibling;
+            try { sibling = ReadPackage(shipCc); }
+            catch { continue; }
+
+            var dirName = Path.GetFileName(directory);
+            if (string.Equals(sibling.Visual.Id, ship.Id, StringComparison.Ordinal))
+                idCollisions.Add(dirName);
+            if (string.Equals(sibling.Hull.Name, hull.Name, StringComparison.Ordinal))
+                hullCollisions.Add(dirName);
+            foreach (var sibProduct in sibling.Products)
+            {
+                if (!ownProductNames.Contains(sibProduct.Name)) continue;
+                if (!productCollisions.TryGetValue(sibProduct.Name, out var dirs))
+                    productCollisions[sibProduct.Name] = dirs = new List<string>();
+                if (!dirs.Contains(dirName, StringComparer.Ordinal))
+                    dirs.Add(dirName);
+            }
+        }
+
+        if (idCollisions.Count > 0)
+            faults.Add($"ship ID '{ship.Id}' is also claimed by {string.Join(", ", idCollisions)}.");
+        if (hullCollisions.Count > 0)
+            faults.Add($"hull name '{hull.Name}' is also claimed by {string.Join(", ", hullCollisions)}.");
+        foreach (var kv in productCollisions.OrderBy(e => e.Key, StringComparer.Ordinal))
+            faults.Add($"product name '{kv.Key}' is also claimed by {string.Join(", ", kv.Value)}.");
+        return faults;
     }
 
     // Why a package's products cannot join the catalog, or null; the one judgement Compose and `ship-authoring validate` share.
@@ -685,6 +777,7 @@ public static class ShipModCatalog
 
         public void ValidateMeshNode(int node, string shipId, string label)
         {
+            _ = World(node);
             var primitives = PrimitivesOf(node, out var meshIndex);
             if (primitives == null)
                 throw new InvalidOperationException($"{shipId}: mesh for {label} is missing.");
@@ -1037,8 +1130,13 @@ public static class ShipModCatalog
                 }
             }
             var world = Matrix4x4.Identity;
-            for (int at = node, steps = 0; steps <= nodes.Count; steps++)
+            var visited = new HashSet<int>();
+            for (int at = node; ;)
             {
+                if (at < 0 || at >= nodes.Count)
+                    throw Unreadable($"node index {at} is out of range");
+                if (!visited.Add(at))
+                    throw Unreadable($"node hierarchy contains a parent cycle involving node {at}");
                 world *= Local((JObject)nodes[at]);
                 if (!parents.TryGetValue(at, out at)) break;
             }

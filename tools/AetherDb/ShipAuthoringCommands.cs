@@ -218,24 +218,39 @@ public static class ShipAuthoringCommands
         return 0;
     }
 
-    // The judgment validate reports and push reports on its derived records: the package's records, and its GLB too once it
-    // exists (node ids, mesh roles); a draft without one is judged on its records alone, and the label says which. A package
-    // with no products and no station kind to judge has no bin and is never offered, so the shipped catalog is opened for none.
+    // The judgment validate reports and push reports on its derived records: the package's records, its GLB once it
+    // exists (node ids, mesh roles), and when a game root with GameData/Aetheria.cc is available (or required by products
+    // or a station hull), Compose's shipped-catalog and sibling-mod collision checks plus MarketFault and HullKindFault.
     // Throws the refusal.
     internal static string Judge(string path, HullData hull, ShipAuthoring ship, FactionProductData[] products)
     {
         var full = Path.GetFullPath(path);
-        var model = string.IsNullOrWhiteSpace(ship.ModelAsset) ? null : Path.Combine(Path.GetDirectoryName(full), ship.ModelAsset);
+        var pkgDir = Path.GetDirectoryName(full);
+        var model = string.IsNullOrWhiteSpace(ship.ModelAsset) ? null : Path.Combine(pkgDir, ship.ModelAsset);
         var judged = model != null && File.Exists(model) ? "records and model" : "records only, no model yet";
         ShipAuthoringStore.ValidateLoaded(hull, ship, products);
-        if (judged == "records and model") ShipModCatalog.Bind(hull, ship, products, Path.GetDirectoryName(full), full);
-        // Shipped file alone, on purpose: a package is judged against the shipped catalog it will be composed over, never against itself.
-        // Compose's verdict on a package's bins and its offered hull's schematic; the author sees it here, before compose.
-        using var catalog = products.Length > 0 || hull.HullType == HullType.Station ? AetherDb.OpenShipped().Cache : null;
-        if (ShipModCatalog.MarketFault(catalog, ship, products) is { } fault) throw new InvalidOperationException(fault);
-        // A station package names a kind the shipped catalog holds (the rule Compose applies), so Package refuses it before compose does.
-        if (hull.HullType == HullType.Station && StationKinds.HullKindFault(catalog, hull) is { } kindFault)
-            throw new InvalidOperationException($"{ship.Id}: {kindFault}");
+        if (judged == "records and model") ShipModCatalog.Bind(hull, ship, products, pkgDir, full);
+
+        var needsCatalog = products.Length > 0 || hull.HullType == HullType.Station;
+        var hasRoot = AetherDb.TryFindRoot(out var root, pkgDir) || AetherDb.TryFindRoot(out root);
+        if (needsCatalog && !hasRoot)
+            root = AetherDb.FindRoot(); // throws the standard DirectoryNotFoundException
+
+        if (hasRoot || needsCatalog)
+        {
+            // Shipped file alone, on purpose: a package is judged against the shipped catalog it will be composed over, never against itself.
+            using var db = AetherDb.OpenShipped(root: root);
+            var catalog = db.Cache;
+            var collisions = ShipModCatalog.CatalogCollisionFaults(catalog, hull, ship, products);
+            collisions.AddRange(ShipModCatalog.SiblingCollisionFaults(Path.Combine(root, "GameData", "Mods"), pkgDir, hull, ship, products));
+            if (collisions.Count > 0)
+                throw new InvalidOperationException($"{ship.Id}: {string.Join("; ", collisions)}");
+            // Compose's verdict on a package's bins and its offered hull's schematic; the author sees it here, before compose.
+            if (ShipModCatalog.MarketFault(catalog, ship, products) is { } fault) throw new InvalidOperationException(fault);
+            // A station package names a kind the shipped catalog holds (the rule Compose applies), so Package refuses it before compose does.
+            if (hull.HullType == HullType.Station && StationKinds.HullKindFault(catalog, hull) is { } kindFault)
+                throw new InvalidOperationException($"{ship.Id}: {kindFault}");
+        }
         return judged;
     }
 
@@ -243,7 +258,8 @@ public static class ShipAuthoringCommands
     internal static (CultRecordKey Key, string Name) ShippedFaction(string text)
     {
         // Shipped file alone, on purpose: this resolves a shipped faction, the one a package names by key.
-        using var catalog = AetherDb.OpenShipped().Cache;
+        using var db = AetherDb.OpenShipped();
+        var catalog = db.Cache;
         var matches = catalog.GetAll<Faction>()
             .Where(faction => string.Equals(faction.Name, text, StringComparison.Ordinal) ||
                               string.Equals(faction.ShortName, text, StringComparison.Ordinal) ||
@@ -257,7 +273,8 @@ public static class ShipAuthoringCommands
     private static HullData ShippedHull(string name, params HullType[] allowed)
     {
         // Shipped file alone, on purpose: --like copies a shipped hull, not a package's.
-        using var catalog = AetherDb.OpenShipped().Cache;
+        using var db = AetherDb.OpenShipped();
+        var catalog = db.Cache;
         var hull = catalog.GetAll<HullData>().FirstOrDefault(candidate => candidate.Name == name) ??
             throw new InvalidOperationException($"--like: the shipped catalog has no hull named '{name}'.");
         if (!allowed.Contains(hull.HullType))

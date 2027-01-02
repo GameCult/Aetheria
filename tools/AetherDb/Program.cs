@@ -47,7 +47,12 @@ public static class Program
             case "verse-grammar": return VerseGrammarCommand.Run(args.Contains("apply"));
             case "product-lines": return ProductLinesCommand.Run(args.Skip(1).ToArray());
             case "minor-power-factions": return MinorPowerFactionsCommand.Run(args.Skip(1).ToArray());
-            case "station-reactor-spread": return StationReactorSpreadCommand.Run(AetherDb.OpenShipped(catalogWritable: args.Contains("apply")).Cache, args.Contains("apply"), Console.Out);
+            case "station-reactor-spread":
+            {
+                var apply = args.Contains("apply");
+                using var db = AetherDb.OpenShipped(catalogWritable: apply);
+                return StationReactorSpreadCommand.Run(db.Cache, apply, Console.Out);
+            }
             case "place-names":
                 Console.OutputEncoding = new System.Text.UTF8Encoding(false);
                 return PlaceNamesCommand.Run(args.Skip(1).ToArray());
@@ -82,17 +87,30 @@ public static class Program
                 return CatalogResaveCommand.Run(db.Cache, apply, Console.Out);
             }
             case "economy": return EconomyCommand.Run(args.Skip(1).ToArray(), Console.Out);
-            case "doctrine-catalog": return DoctrineCatalog.Run(AetherDb.OpenShipped(catalogWritable: args.Contains("apply")).Cache, args.Contains("apply"), Console.Out);
+            case "doctrine-catalog":
+            {
+                var apply = args.Contains("apply");
+                using var db = AetherDb.OpenShipped(catalogWritable: apply);
+                return DoctrineCatalog.Run(db.Cache, apply, Console.Out);
+            }
             case "valhalla": return ValhallaCommand.Run(args.Skip(1).ToArray(), Console.Out, Console.Error);
             case "hamr": return HamrCommand.Run(args.Skip(1).ToArray());
             case "showcase": return ShowcaseCommand.Run(args.Skip(1).ToArray(), Console.Out);
             case "narrative": return NarrativeCiCommand.Run(args.Skip(1).ToArray(), Console.Out, Console.Error);
             case "hull-metagame": return HullMetagameCommand.Run(args.Skip(1).ToArray());
+            case "--help":
+            case "-h":
+            case "help":
+                WriteUsage(Console.Out);
+                return 0;
             default:
-                Console.WriteLine("commands: census, factions, station-fit, hardpoint-fit, loadout [seed], loadout-commit <name> <hull product> [<x>,<y>,<rotation>,<design>[@<product>]]... [--group <i>,<j>...]... [--replace] [--boss-of <faction>], save, settings, settings-dump, settings-import [apply], dangling [clear <Type.Member>]... [apply], range-falloff [apply] [--effective <fraction>] [--end <multiplier>], ship-authoring create|inspect|validate|compose, verse-grammar [apply], minor-power-factions [apply], place-names [apply], product-lines weapons|minor-powers|gear|world-expansion|hull-metagame|tiers [apply], hull-metagame [apply] [--replace], doctrine-catalog [apply], shield-catalog [apply], station-kinds [hull \"<name>\" <kind> | facilities \"<hull>\" <x>,<y>:<footprint>...] [apply], economy report|prices|author <batch>... [apply]|balance, valhalla tactical|strategic|verify|leaderboard, hamr, narrative ci [--seeds <csv>] [--ticks <n>] [--format text|json] [--strict-storylets] | narrative soak [--seeds <csv>] [--ticks <n>] [--format text|json] [--reload-at <t>]");
+                WriteUsage(Console.Out);
                 return 1;
         }
     }
+
+    private static void WriteUsage(TextWriter output) =>
+        output.WriteLine("commands: census, factions, station-fit, hardpoint-fit, loadout [seed], loadout-commit <name> <hull product> [<x>,<y>,<rotation>,<design>[@<product>]]... [--group <i>,<j>...]... [--replace] [--boss-of <faction>], save, settings, settings-dump, settings-import [apply], catalog resave [apply], dangling [clear <Type.Member>]... [apply], range-falloff [apply] [--effective <fraction>] [--end <multiplier>], ship-authoring create|starter|regenerate|inspect|open|push|centre|validate|product|price|stats|kind|compose, verse-grammar [apply], minor-power-factions [apply], place-names [apply], product-lines weapons|minor-powers|gear|world-expansion|hull-metagame|tiers [apply], hull-metagame [apply] [--replace], doctrine-catalog [apply], shield-catalog [apply], station-kinds [hull \"<name>\" <kind> | facilities \"<hull>\" <x>,<y>:<footprint>...] [apply], station-reactor-spread [apply], economy report|prices|author <batch>... [apply]|balance, valhalla tactical|strategic|verify|leaderboard, hamr [--mode arena|sandbox|profits-rising] [--help], showcase, narrative ci|soak");
 
     // Designs by kind and manufacturer, designs no product sells, and products with authored role quality.
     private static int Census()
@@ -480,7 +498,7 @@ public static class Program
         var clear = new HashSet<string>(args.Select((arg, i) => (arg, i))
             .Where(p => p.arg == "clear" && p.i + 1 < args.Length)
             .Select(p => args[p.i + 1]));
-        var db = AetherDb.OpenShipped(catalogWritable: apply);
+        using var db = AetherDb.OpenShipped(catalogWritable: apply);
 
         var changed = new List<(object Document, CultRecordKey Key)>();
         var found = 0;
@@ -678,7 +696,7 @@ public static class Program
 
         var log = new List<string>();
         // A fixed seed: the catalog command's output must not depend on the clock.
-        var itemManager = new ItemManager(1u, db.Cache, new ProvenanceLedger(), settings, log.Add);
+        var itemManager = new ItemManager(1u, db.Cache, new ProvenanceLedger(), settings, log.Add, Path.Combine(db.Root, "GameData", "Mods"));
         var failures = 0;
         var targetingGaps = 0;
 
@@ -762,7 +780,7 @@ public static class Program
         }
         var fraction = Option("--effective", .5f);
         var end = Option("--end", 0f);
-        var db = AetherDb.OpenShipped(catalogWritable: apply);
+        using var db = AetherDb.OpenShipped(catalogWritable: apply);
         // A record is rewritten only when what it would store differs from what is stored: that is what drops the retired
         // key 7 from a record the command leaves otherwise unchanged, and what makes a second apply change no byte.
         var persisted = CultDocumentMessagePackSerialization.DeserializeSnapshot(File.ReadAllBytes(Path.Combine(db.Root, "GameData", "Aetheria.cc")))

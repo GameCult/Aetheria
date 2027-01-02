@@ -29,6 +29,16 @@ public static class ValhallaCommand
         "Aetheria.cc.records"
     };
 
+    private static readonly string[] SupportedStrategicScenarios =
+    {
+        StrategicScenarioId,
+        "main-galaxy",
+        "profits-rising"
+    };
+
+    private static bool IsSupportedStrategicScenario(string scenarioId) =>
+        SupportedStrategicScenarios.Contains(scenarioId, StringComparer.Ordinal);
+
     private static readonly string[] SupportedTacticalLeagues =
     {
         "duelist-1v1",
@@ -54,6 +64,11 @@ public static class ValhallaCommand
             string[] rest = args.Skip(1).ToArray();
             switch (subcommand)
             {
+                case "--help":
+                case "-h":
+                case "help":
+                    WriteUsage(stdout);
+                    return 0;
                 case "tactical":
                     return RunTactical(rest, stdout, stderr, root);
                 case "strategic":
@@ -109,6 +124,10 @@ public static class ValhallaCommand
             string flag = args[i];
             switch (flag)
             {
+                case "--help":
+                case "-h":
+                    WriteUsage(stdout);
+                    return 0;
                 case "--league":
                     if (!TryReadValue(args, ref i, flag, stderr, out leagueId)) return 2;
                     break;
@@ -327,6 +346,10 @@ public static class ValhallaCommand
             string flag = args[i];
             switch (flag)
             {
+                case "--help":
+                case "-h":
+                    WriteUsage(stdout);
+                    return 0;
                 case "--bots":
                 {
                     int start = i + 1;
@@ -420,11 +443,9 @@ public static class ValhallaCommand
             stderr.WriteLine("Missing required --seeds <N> flag.");
             return 2;
         }
-        if (!string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal) &&
-            !string.Equals(scenarioId, "main-galaxy", StringComparison.Ordinal) &&
-            !string.Equals(scenarioId, "profits-rising", StringComparison.Ordinal))
+        if (!IsSupportedStrategicScenario(scenarioId))
         {
-            stderr.WriteLine($"Unsupported strategic --scenario '{scenarioId}'. Expected '{StrategicScenarioId}', 'main-galaxy', or 'profits-rising'.");
+            stderr.WriteLine($"Unsupported strategic --scenario '{scenarioId}'. Expected one of: {string.Join(", ", SupportedStrategicScenarios)}.");
             return 2;
         }
         int maxStrategicSides = GetStrategicMaxSides(scenarioId);
@@ -539,6 +560,10 @@ public static class ValhallaCommand
             string flag = args[i];
             switch (flag)
             {
+                case "--help":
+                case "-h":
+                    WriteUsage(stdout);
+                    return 0;
                 case "--replay":
                     if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out replayPath)) return 2;
                     break;
@@ -803,6 +828,10 @@ public static class ValhallaCommand
             string flag = args[i];
             switch (flag)
             {
+                case "--help":
+                case "-h":
+                    WriteUsage(stdout);
+                    return 0;
                 case "--store":
                     if (!TryReadNonWhitespaceValue(args, ref i, flag, stderr, out storeDir)) return 2;
                     break;
@@ -948,10 +977,10 @@ public static class ValhallaCommand
                 $"Strategic replay requires FixedDt == {AetheriaStrategicHost.DefaultFixedDt}, found {expected.FixedDt}.");
             return true;
         }
-        if (!string.Equals(expected.ScenarioId, StrategicScenarioId, StringComparison.Ordinal))
+        if (!IsSupportedStrategicScenario(expected.ScenarioId))
         {
             failResult = ReplayVerifyResult.MetadataMismatch(
-                $"Strategic replay ScenarioId '{expected.ScenarioId}' is unsupported (expected '{StrategicScenarioId}').");
+                $"Strategic replay ScenarioId '{expected.ScenarioId}' is unsupported (expected one of: {string.Join(", ", SupportedStrategicScenarios)}).");
             return true;
         }
         if (!expected.Roster.IsSymmetric ||
@@ -974,21 +1003,27 @@ public static class ValhallaCommand
         return false;
     }
 
-    private static int GetStrategicMaxSides(string scenarioId)
+    private static int CountCastFactions(GalaxyCast cast)
+    {
+        int count = 0;
+        if (!string.IsNullOrEmpty(cast.ProtagonistFaction)) count++;
+        if (!string.IsNullOrEmpty(cast.AntagonistFaction)) count++;
+        if (!string.IsNullOrEmpty(cast.BufferFaction)) count++;
+        if (cast.NeutralFactions != null) count += cast.NeutralFactions.Length;
+        if (!string.IsNullOrEmpty(cast.QuestFaction)) count++;
+        return count;
+    }
+
+    internal static int GetStrategicMaxSides(string scenarioId)
     {
         if (string.Equals(scenarioId, "main-galaxy", StringComparison.Ordinal))
         {
             return 6;
         }
-        if (string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal))
+        if (string.Equals(scenarioId, StrategicScenarioId, StringComparison.Ordinal) ||
+            string.Equals(scenarioId, "profits-rising", StringComparison.Ordinal))
         {
-            int count = 0;
-            if (!string.IsNullOrEmpty(DemoTerminus.Cast.ProtagonistFaction)) count++;
-            if (!string.IsNullOrEmpty(DemoTerminus.Cast.AntagonistFaction)) count++;
-            if (!string.IsNullOrEmpty(DemoTerminus.Cast.BufferFaction)) count++;
-            if (DemoTerminus.Cast.NeutralFactions != null) count += DemoTerminus.Cast.NeutralFactions.Length;
-            if (!string.IsNullOrEmpty(DemoTerminus.Cast.QuestFaction)) count++;
-            return count;
+            return CountCastFactions(DemoTerminus.Cast);
         }
         return 0;
     }

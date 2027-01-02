@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -57,6 +58,16 @@ public sealed class AuthoredSettings
         var value = new T();
         Populate(value, node, subtree);
         return value;
+    }
+
+    // Reads a required top-level string scalar directly from the MonoBehaviour root mapping.
+    public string ReadString(string key)
+    {
+        if (!_root.Children.TryGetValue(new YamlScalarNode(key), out var node) ||
+            !(node is YamlScalarNode scalar) ||
+            string.IsNullOrWhiteSpace(scalar.Value))
+            throw new InvalidDataException($"settings asset has no string value for {key}");
+        return scalar.Value.Trim();
     }
 
     // Prints the parsed shape under a subtree
@@ -136,10 +147,36 @@ public sealed class AuthoredSettings
     {
         if (node is YamlScalarNode scalar)
         {
-            if (type == typeof(float)) return float.TryParse(scalar.Value, out var f) ? f : 0f;
-            if (type == typeof(int)) return int.TryParse(scalar.Value, out var i) ? i : 0;
-            if (type == typeof(uint)) return uint.TryParse(scalar.Value, out var u) ? u : 0u;
-            if (type == typeof(bool)) return scalar.Value == "1" || string.Equals(scalar.Value, "true", StringComparison.OrdinalIgnoreCase);
+            if (type == typeof(float))
+            {
+                if (!float.TryParse(scalar.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) || !float.IsFinite(f))
+                    throw new InvalidDataException($"Invalid float at {path}: '{scalar.Value}'");
+                return f;
+            }
+            if (type == typeof(double))
+            {
+                if (!double.TryParse(scalar.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) || !double.IsFinite(d))
+                    throw new InvalidDataException($"Invalid double at {path}: '{scalar.Value}'");
+                return d;
+            }
+            if (type == typeof(int))
+            {
+                if (!int.TryParse(scalar.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i))
+                    throw new InvalidDataException($"Invalid int at {path}: '{scalar.Value}'");
+                return i;
+            }
+            if (type == typeof(uint))
+            {
+                if (!uint.TryParse(scalar.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var u))
+                    throw new InvalidDataException($"Invalid uint at {path}: '{scalar.Value}'");
+                return u;
+            }
+            if (type == typeof(bool))
+            {
+                if (scalar.Value == "1" || string.Equals(scalar.Value, "true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (scalar.Value == "0" || string.Equals(scalar.Value, "false", StringComparison.OrdinalIgnoreCase)) return false;
+                throw new InvalidDataException($"Invalid bool at {path}: '{scalar.Value}'");
+            }
             if (type == typeof(string)) return scalar.Value;
             RecordUnplaced($"{path} (scalar into {type.Name})");
             return null;
@@ -157,7 +194,7 @@ public sealed class AuthoredSettings
         if (node is YamlMappingNode mapping)
         {
             if (type == typeof(float3))
-                return new float3(Leaf(mapping, "x"), Leaf(mapping, "y"), Leaf(mapping, "z"));
+                return new float3(Leaf(mapping, "x", path), Leaf(mapping, "y", path), Leaf(mapping, "z", path));
 
             // A Unity object reference ({fileID, guid}) is an asset nothing here reads
             if (mapping.Children.Keys.OfType<YamlScalarNode>().Any(k => k.Value == "fileID")) return null;
@@ -174,10 +211,14 @@ public sealed class AuthoredSettings
         return null;
     }
 
-    private static float Leaf(YamlMappingNode mapping, string key) =>
-        mapping.Children.TryGetValue(new YamlScalarNode(key), out var child)
-        && child is YamlScalarNode scalar
-        && float.TryParse(scalar.Value, out var value)
-            ? value
-            : 0f;
+    private static float Leaf(YamlMappingNode mapping, string key, string path)
+    {
+        if (!mapping.Children.TryGetValue(new YamlScalarNode(key), out var child))
+            throw new InvalidDataException($"Missing float3 component at {path}.{key}");
+        if (!(child is YamlScalarNode scalar) ||
+            !float.TryParse(scalar.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
+            !float.IsFinite(value))
+            throw new InvalidDataException($"Invalid float at {path}.{key}: '{(child as YamlScalarNode)?.Value ?? child.NodeType.ToString()}'");
+        return value;
+    }
 }

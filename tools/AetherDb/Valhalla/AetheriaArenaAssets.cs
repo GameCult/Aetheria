@@ -2,14 +2,17 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using GameCult.Caching;
+using GameCult.Caching.MessagePack;
+using MessagePack;
 
 // Immutable thread-safe shared asset bundle for AetheriaTacticalHost workers.
 // Composes GameData/Aetheria.cc + GameData/Mods once into a private scratch directory
-// and eagerly loads all AuthoredSettings subtrees on construction.
+// and eagerly loads AetheriaSettingsData from the catalog (falling back to Settings.asset only if absent).
 public sealed class AetheriaArenaAssets : IDisposable
 {
     private readonly string _scratchDir;
@@ -19,7 +22,8 @@ public sealed class AetheriaArenaAssets : IDisposable
     public string ModsRoot { get; }
     public string ComposedCatalogPath { get; }
     public string CatalogRev { get; }
-    public AuthoredSettings AuthoredSettings { get; }
+    public AetheriaSettingsData Settings { get; }
+    public string StartingHullName { get; }
     public GameplaySettings GameplaySettings { get; }
     public ZoneGenerationSettings ZoneGenerationSettings { get; }
     public PlanetSettings PlanetSettings { get; }
@@ -44,15 +48,26 @@ public sealed class AetheriaArenaAssets : IDisposable
         try
         {
             ComposedCatalogPath = AetherDb.ComposeBooted(RepoRoot, _scratchDir);
-            CatalogRev = ComputeCanonicalCatalogDigest(RepoRoot, catalogPath, ModsRoot);
 
-            AuthoredSettings = AuthoredSettings.Load(RepoRoot);
-            GameplaySettings = AuthoredSettings.Read<GameplaySettings>("GameplaySettings");
-            ZoneGenerationSettings = AuthoredSettings.Read<ZoneGenerationSettings>("ZoneSettings");
-            PlanetSettings = AuthoredSettings.Read<PlanetSettings>("PlanetSettings");
-            SectorGenerationSettings = AuthoredSettings.Read<SectorGenerationSettings>("SectorGenerationSettings");
-            SectorBackgroundSettings = AuthoredSettings.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
-            CastBackgroundSettings = AuthoredSettings.Read<SectorBackgroundSettings>("CastBackgroundSettings");
+            ShipAuthoring[] includedShips;
+            using (var cache = AetheriaStores.Open(ComposedCatalogPath, catalogWritable: false, kindlessStation: _ => { }))
+            {
+                Settings = AetherDb.LoadSettings(cache, RepoRoot);
+                StartingHullName = Settings.StartingHullName;
+                GameplaySettings = Settings.GameplaySettings;
+                ZoneGenerationSettings = Settings.ZoneSettings;
+                PlanetSettings = Settings.PlanetSettings;
+                SectorGenerationSettings = Settings.SectorGenerationSettings;
+                SectorBackgroundSettings = Settings.SectorBackgroundSettings;
+                CastBackgroundSettings = Settings.CastBackgroundSettings;
+
+                includedShips = cache.GetAll<ShipAuthoring>()
+                    .Where(ship => !string.IsNullOrWhiteSpace(ship.Id))
+                    .OrderBy(ship => ship.Id, StringComparer.Ordinal)
+                    .ToArray();
+            }
+
+            CatalogRev = ComputeCanonicalCatalogDigest(RepoRoot, catalogPath, ModsRoot, includedShips, Settings);
         }
         catch
         {
@@ -98,29 +113,51 @@ public sealed class AetheriaArenaAssets : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 
-    private static string ComputeCanonicalCatalogDigest(string repoRoot, string catalogPath, string modsRoot)
+    private static string ComputeCanonicalCatalogDigest(
+        string repoRoot,
+        string catalogPath,
+        string modsRoot,
+        ShipAuthoring[] includedShips,
+        AetheriaSettingsData settings)
     {
-        var inputs = new List<(string RelPath, string FullPath)>
+        var inputs = new List<(string Key, byte[] Bytes)>
         {
-            ("GameData/Aetheria.cc", catalogPath)
+            ("GameData/Aetheria.cc", File.ReadAllBytes(catalogPath))
         };
 
-        if (Directory.Exists(modsRoot))
+        var settingsOptions = CultDocumentMessagePackSerialization.OptionsFor(typeof(AetheriaSettingsData).Assembly);
+        inputs.Add(("Settings/AetheriaSettingsData", MessagePackSerializer.Serialize(settings, settingsOptions)));
+
+        if (Directory.Exists(modsRoot) && includedShips != null)
         {
-            var modDirs = Directory.GetDirectories(modsRoot);
-            Array.Sort(modDirs, StringComparer.Ordinal);
-            for (int i = 0; i < modDirs.Length; i++)
+            var seenRelPaths = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < includedShips.Length; i++)
             {
-                string shipCc = Path.Combine(modDirs[i], "ship.cc");
+                var ship = includedShips[i];
+                string modDir = Path.Combine(modsRoot, ship.Id);
+
+                string shipCc = Path.Combine(modDir, "ship.cc");
                 if (File.Exists(shipCc))
                 {
-                    string rel = Path.GetRelativePath(repoRoot, shipCc).Replace('\\', '/');
-                    inputs.Add((rel, shipCc));
+                    string relCc = Path.GetRelativePath(repoRoot, shipCc).Replace('\\', '/');
+                    if (seenRelPaths.Add(relCc))
+                        inputs.Add((relCc, File.ReadAllBytes(shipCc)));
+                }
+
+                if (!string.IsNullOrWhiteSpace(ship.ModelAsset))
+                {
+                    string modelPath = Path.GetFullPath(Path.Combine(modDir, ship.ModelAsset));
+                    if (File.Exists(modelPath))
+                    {
+                        string relModel = Path.GetRelativePath(repoRoot, modelPath).Replace('\\', '/');
+                        if (seenRelPaths.Add(relModel))
+                            inputs.Add((relModel, File.ReadAllBytes(modelPath)));
+                    }
                 }
             }
         }
 
-        inputs.Sort((a, b) => string.CompareOrdinal(a.RelPath, b.RelPath));
+        inputs.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] lenBuf = new byte[8];
@@ -130,15 +167,15 @@ public sealed class AetheriaArenaAssets : IDisposable
 
         for (int i = 0; i < inputs.Count; i++)
         {
-            byte[] pathBytes = Encoding.UTF8.GetBytes(inputs[i].RelPath);
-            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, pathBytes.Length);
+            byte[] keyBytes = Encoding.UTF8.GetBytes(inputs[i].Key);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, keyBytes.Length);
             sha.AppendData(lenBuf, 0, 4);
-            sha.AppendData(pathBytes);
+            sha.AppendData(keyBytes);
 
-            byte[] fileBytes = File.ReadAllBytes(inputs[i].FullPath);
-            BinaryPrimitives.WriteInt64LittleEndian(lenBuf, fileBytes.LongLength);
+            byte[] contentBytes = inputs[i].Bytes;
+            BinaryPrimitives.WriteInt64LittleEndian(lenBuf, contentBytes.LongLength);
             sha.AppendData(lenBuf, 0, 8);
-            sha.AppendData(fileBytes);
+            sha.AppendData(contentBytes);
         }
 
         byte[] digest = sha.GetHashAndReset();

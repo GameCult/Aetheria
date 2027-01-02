@@ -15,10 +15,7 @@ public static class SettingsImportCommand
     public static AetheriaSettingsData ReadFromAuthoredAsset(string repoRoot, out string[] unplaced)
     {
         var authored = AuthoredSettings.Load(repoRoot);
-        var settingsAssetPath = Path.Combine(repoRoot, "Assets", "Resources", "Settings.asset");
-        var startingHull = File.ReadLines(settingsAssetPath)
-            .FirstOrDefault(line => line.TrimStart().StartsWith("StartingHullName:", StringComparison.Ordinal))
-            ?.Split(':', 2)[1].Trim();
+        var startingHull = authored.ReadString("StartingHullName");
 
         var record = new AetheriaSettingsData
         {

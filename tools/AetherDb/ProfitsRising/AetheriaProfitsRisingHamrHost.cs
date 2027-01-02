@@ -165,8 +165,6 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
             ulong rootSeed = AetheriaStrategicHost.DeriveRootSeed(fixture);
             long horizonMinutes = Math.Max(1L, (long)Math.Ceiling(_options.MaxSimSeconds / RegionClock.Span));
             var matchRules = new NjordrMatchRules(horizonMinutes, 0.75);
-            AuthoredSettings authored = AuthoredSettings.Load(_root);
-            string startingHull = AetheriaNjordrWorld.ReadStartingHullName(_root);
 
             _world = new AetheriaNjordrWorld(
                 root: _root,
@@ -174,8 +172,8 @@ public sealed class AetheriaProfitsRisingHamrHost : IMultiSeatHamrHost, IDisposa
                 runPath: _runCcPath,
                 fixture: fixture,
                 rootSeed: rootSeed,
-                authored: authored,
-                startingHull: startingHull,
+                authored: null,
+                startingHull: null,
                 matchRules: matchRules,
                 gateConfig: AetheriaGateConfig.Closed,
                 activeZoneIndex: null,

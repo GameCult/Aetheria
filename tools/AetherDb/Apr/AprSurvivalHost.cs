@@ -135,8 +135,6 @@ policy ""raid_attacker_v3b"":
         {
             string composedCatalogPath = AetherDb.ComposeBooted(_root, _hostScratchDir);
             string runCcPath = Path.Combine(_hostScratchDir, "run.cc");
-            AuthoredSettings authored = AuthoredSettings.Load(_root);
-            string startingHull = AetheriaNjordrWorld.ReadStartingHullName(_root);
 
             var fixture = new MatchFixture(
                 0,
@@ -153,10 +151,10 @@ policy ""raid_attacker_v3b"":
                 runCcPath,
                 fixture,
                 rootSeed,
-                authored,
-                startingHull,
-                NjordrMatchRules.DefaultStrategic,
-                _options.GateConfig ?? AetheriaGateConfig.Closed,
+                authored: null,
+                startingHull: null,
+                matchRules: NjordrMatchRules.DefaultStrategic,
+                gateConfig: _options.GateConfig ?? AetheriaGateConfig.Closed,
                 activeZoneIndex: null,
                 trackEntranceAsActiveZone: true,
                 fallbackBuildBills: _options.FallbackBuildBills);
