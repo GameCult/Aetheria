@@ -171,6 +171,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
     // Single-consumer MixFrames guard (0 = idle, 1 = active). Doubles as the Dekker gate against Dispose().
     private int _mixActive;
+    private int _cleanupClaimed;
     private int _cleanupFinalized;
 
     // Lock-free published state read by audio thread.
@@ -209,6 +210,10 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
     // Lock-free flight continuous targets (written by main/sim thread, read by audio thread).
     private readonly float[] _continuousTargets = new float[ContinuousSlotCount];
+    private int _continuousPaused;
+    private int _continuousTimeoutFrames;
+    private long _continuousLeaseDeadlineFrame;
+    private long _mixedFrames;
 
     // Lock-free channel gain settings (Master * Channel) and mute flag.
     private readonly float[] _channelGains = new float[] { 1f, 1f, 1f, 1f };
@@ -235,6 +240,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
     public long ReentrantMixDropCount => Interlocked.Read(ref _reentrantMixDropCount);
     internal int RetiredBankCount => Volatile.Read(ref _retiredBankCount);
     internal bool IsCleanupFinalized => Volatile.Read(ref _cleanupFinalized) != 0;
+    public bool IsContinuousPaused => Volatile.Read(ref _continuousPaused) != 0;
 
     public AquaSynthVoiceEngine(
         int sampleRate,
@@ -242,9 +248,11 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         string manifestPath,
         string faustHome = null,
         string faustLibraryPath = null,
-        bool startBackgroundCompilation = true)
+        bool startBackgroundCompilation = true,
+        float continuousTimeoutSeconds = 0f)
     {
         _sampleRate = sampleRate > 0 ? sampleRate : 44100;
+        SetContinuousTimeoutSeconds(continuousTimeoutSeconds);
         _continuousSampleAlpha = 1f - (float)Math.Exp(-1.0 / (0.04 * _sampleRate));
         _muteSampleAlpha = 1f - (float)Math.Exp(-1.0 / (0.008 * _sampleRate));
         int targetStealFrames = (int)(0.004f * _sampleRate);
@@ -402,14 +410,49 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         Volatile.Write(ref _commandQueue[claimedSlot].State, SlotReady);
     }
 
+    public void SetContinuousPaused(bool paused)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        Volatile.Write(ref _continuousPaused, paused ? 1 : 0);
+    }
+
+    public void SetContinuousTimeoutSeconds(float seconds)
+    {
+        if (!IsFinite(seconds) || seconds <= 0f)
+        {
+            Volatile.Write(ref _continuousTimeoutFrames, 0);
+            Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, long.MaxValue);
+            return;
+        }
+
+        double frames = Math.Min((double)seconds * _sampleRate, int.MaxValue / 2);
+        int clamped = frames < 1.0 ? 1 : (int)Math.Ceiling(frames);
+        Volatile.Write(ref _continuousTimeoutFrames, clamped);
+        Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, Interlocked.Read(ref _mixedFrames) + clamped);
+    }
+
     public void SetContinuous(in FlightSfxState state)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Thruster], Clamp01(state.ThrustIntensity));
-        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Rcs], Clamp01(state.RcsIntensity));
-        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Warp], Clamp01(state.WormholeWarp));
-        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Mining], state.MiningActive ? 1f : 0f);
-        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Tractor], state.TractorActive ? 1f : 0f);
+        float thrust = Clamp01(state.ThrustIntensity);
+        float rcs = Clamp01(state.RcsIntensity);
+        float warp = Clamp01(state.WormholeWarp);
+        float mining = state.MiningActive ? 1f : 0f;
+        float tractor = state.TractorActive ? 1f : 0f;
+
+        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Thruster], thrust);
+        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Rcs], rcs);
+        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Warp], warp);
+        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Mining], mining);
+        Volatile.Write(ref _continuousTargets[(int)ContinuousSlot.Tractor], tractor);
+
+        int timeoutFrames = Volatile.Read(ref _continuousTimeoutFrames);
+        if (timeoutFrames > 0)
+        {
+            long nowFrames = Interlocked.Read(ref _mixedFrames);
+            bool anyActive = thrust > 0f || rcs > 0f || warp > 0f || mining > 0f || tractor > 0f;
+            Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, anyActive ? nowFrames + timeoutFrames : nowFrames);
+        }
     }
 
     // Compiles a new .aqua script off the audio thread (on the 16 MiB compile worker) and hot-swaps the cue atomically.
@@ -719,6 +762,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
                 MixOneShotVoices(interleaved, channels, frameOffset, chunk, muted);
                 MixContinuousVoices(interleaved, channels, frameOffset, chunk, muted);
 
+                Interlocked.Add(ref _mixedFrames, chunk);
                 frameOffset += chunk;
             }
 
@@ -1023,15 +1067,29 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
     private void MixContinuousVoices(float[] interleaved, int channels, int frameOffset, int chunkFrames, bool muted)
     {
-        float effectsGain = muted ? 0f : Volatile.Read(ref _channelGains[(int)SfxChannel.Effects]);
-        float sampleAlpha = muted ? _muteSampleAlpha : _continuousSampleAlpha;
+        bool continuousPaused = Volatile.Read(ref _continuousPaused) != 0;
+        bool continuousExpired = false;
+        int timeoutFrames = Volatile.Read(ref _continuousTimeoutFrames);
+        if (timeoutFrames > 0)
+        {
+            long mixedFrames = Interlocked.Read(ref _mixedFrames);
+            long deadline = Interlocked.Read(ref _continuousLeaseDeadlineFrame);
+            if (mixedFrames >= deadline)
+            {
+                continuousExpired = true;
+            }
+        }
+
+        bool silenced = muted || continuousPaused || continuousExpired;
+        float effectsGain = silenced ? 0f : Volatile.Read(ref _channelGains[(int)SfxChannel.Effects]);
+        float sampleAlpha = (muted || continuousPaused) ? _muteSampleAlpha : _continuousSampleAlpha;
 
         for (int s = 0; s < ContinuousSlotCount; s++)
         {
             var voice = Volatile.Read(ref _continuousVoices[s]);
             if (voice == null || voice.Instance == null) continue;
 
-            float targetIntensity = Volatile.Read(ref _continuousTargets[s]);
+            float targetIntensity = silenced ? 0f : Volatile.Read(ref _continuousTargets[s]);
             float targetGain = targetIntensity * voice.Trim * effectsGain;
             if (!IsFinite(targetGain)) targetGain = 0f;
 
@@ -1317,7 +1375,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
                 IntPtr controlZone = IntPtr.Zero;
                 if (!string.IsNullOrEmpty(spec.ControlPath))
                 {
-                    instance.TryGetControlZone(spec.ControlPath, out controlZone);
+                    TryResolveControlZone(instance, spec.ControlPath, out controlZone);
                 }
 
                 var voice = new CompiledContinuousVoice(instance, controlZone, Clamp(spec.Trim, 0f, 2f), spec.MinControl, spec.MaxControl);
@@ -1338,6 +1396,31 @@ public sealed class AquaSynthVoiceEngine : IDisposable
                 Interlocked.Increment(ref _failedCompileCount);
             }
         }
+    }
+
+    // Standard Faust OSC control paths include the root module box (e.g. "/thruster/rpm"), whereas
+    // AquaSynth.Faust's FaustControlCollector strips boxStack[0] and registers module-relative paths ("rpm" / "/rpm").
+    // Try exact path first, then strip a single leading root-module segment so manifest paths bind cleanly.
+    private static bool TryResolveControlZone(AquaSynthStreamingPatch instance, string controlPath, out IntPtr controlZone)
+    {
+        if (instance.TryGetControlZone(controlPath, out controlZone) && controlZone != IntPtr.Zero)
+        {
+            return true;
+        }
+
+        string trimmed = controlPath.Trim('/');
+        int slash = trimmed.IndexOf('/');
+        if (slash > 0 && slash + 1 < trimmed.Length)
+        {
+            string withoutRoot = trimmed.Substring(slash + 1);
+            if (instance.TryGetControlZone(withoutRoot, out controlZone) && controlZone != IntPtr.Zero)
+            {
+                return true;
+            }
+        }
+
+        controlZone = IntPtr.Zero;
+        return false;
     }
 
     private AquaSynthCompiledPatch GetOrCompilePatchFile(string relativePath, float durationSeconds)
@@ -1482,7 +1565,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         if (Volatile.Read(ref _disposed) == 0) return;
         if (Volatile.Read(ref _compileWorkerActive) != 0) return;
         if (Volatile.Read(ref _mixActive) != 0) return;
-        if (Interlocked.CompareExchange(ref _cleanupFinalized, 1, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref _cleanupClaimed, 1, 0) != 0) return;
 
         if (onAudioThread)
         {
@@ -1496,52 +1579,59 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
     private void FinalizeNativeResources()
     {
-        lock (_compileGate)
+        try
         {
-            for (int v = 0; v < MaxActiveVoices; v++)
+            lock (_compileGate)
             {
-                _activeVoices[v] = default;
+                for (int v = 0; v < MaxActiveVoices; v++)
+                {
+                    _activeVoices[v] = default;
+                }
+
+                Array.Clear(_stealTailLeft, 0, _stealTailLeft.Length);
+                Array.Clear(_stealTailRight, 0, _stealTailRight.Length);
+                _stealTailRemaining = 0;
+                _stealTailCursor = 0;
+
+                for (int i = 0; i < CueCount; i++)
+                {
+                    var bank = Interlocked.Exchange(ref _cueBanks[i], null);
+                    bank?.DisposeInstances();
+                }
+
+                for (int s = 0; s < ContinuousSlotCount; s++)
+                {
+                    var voice = Interlocked.Exchange(ref _continuousVoices[s], null);
+                    voice?.Instance?.Dispose();
+                }
+
+                for (int i = 0; i < _retiredBanks.Count; i++)
+                {
+                    _retiredBanks[i]?.DisposeInstances();
+                }
+                _retiredBanks.Clear();
+                Volatile.Write(ref _retiredBankCount, 0);
+
+                foreach (var factory in _sharedFactories.Values)
+                {
+                    factory?.Dispose();
+                }
+                _sharedFactories.Clear();
+
+                _compiler?.Dispose();
+                _compiler = null;
             }
 
-            Array.Clear(_stealTailLeft, 0, _stealTailLeft.Length);
-            Array.Clear(_stealTailRight, 0, _stealTailRight.Length);
-            _stealTailRemaining = 0;
-            _stealTailCursor = 0;
+            if (_scratchMonoPtrsHandle.IsAllocated) _scratchMonoPtrsHandle.Free();
+            if (_scratchStereoPtrsHandle.IsAllocated) _scratchStereoPtrsHandle.Free();
+            if (_scratchLeftHandle.IsAllocated) _scratchLeftHandle.Free();
+            if (_scratchRightHandle.IsAllocated) _scratchRightHandle.Free();
 
-            for (int i = 0; i < CueCount; i++)
-            {
-                var bank = Interlocked.Exchange(ref _cueBanks[i], null);
-                bank?.DisposeInstances();
-            }
-
-            for (int s = 0; s < ContinuousSlotCount; s++)
-            {
-                var voice = Interlocked.Exchange(ref _continuousVoices[s], null);
-                voice?.Instance?.Dispose();
-            }
-
-            for (int i = 0; i < _retiredBanks.Count; i++)
-            {
-                _retiredBanks[i]?.DisposeInstances();
-            }
-            _retiredBanks.Clear();
-            Volatile.Write(ref _retiredBankCount, 0);
-
-            foreach (var factory in _sharedFactories.Values)
-            {
-                factory?.Dispose();
-            }
-            _sharedFactories.Clear();
-
-            _compiler?.Dispose();
-            _compiler = null;
+            try { _cts.Dispose(); } catch { }
         }
-
-        if (_scratchMonoPtrsHandle.IsAllocated) _scratchMonoPtrsHandle.Free();
-        if (_scratchStereoPtrsHandle.IsAllocated) _scratchStereoPtrsHandle.Free();
-        if (_scratchLeftHandle.IsAllocated) _scratchLeftHandle.Free();
-        if (_scratchRightHandle.IsAllocated) _scratchRightHandle.Free();
-
-        try { _cts.Dispose(); } catch { }
+        finally
+        {
+            Volatile.Write(ref _cleanupFinalized, 1);
+        }
     }
 }

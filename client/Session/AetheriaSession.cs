@@ -185,6 +185,7 @@ public sealed class AetheriaSession : IDisposable
                 playerShip.IsPlayerShip = false;
                 nextShip.IsPlayerShip = true;
                 entranceZone.Remove(playerShip);
+                playerShip.Deactivate();
                 playerShip = nextShip;
                 log($"[AetheriaSession] Starter hull overridden to '{playerShip.HullData?.Name}' (from '{staged.Player.HullData?.Name}', IsPlayerShip={playerShip.IsPlayerShip}).");
             }

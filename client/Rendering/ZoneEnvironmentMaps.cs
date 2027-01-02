@@ -25,6 +25,8 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     public const uint HeightMapSize = 256;
     public const uint FogTintSize = 512;
     public const uint FogTintMipLevels = 10; // 512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1
+    public const float SurfaceClearance = 92f;
+    public const float PatchClearance = 14f;
 
     // Authored material defaults from Assets/Materials/Brushes/Sector Tint.mat and Fog Tint.mat.
     private static readonly Vector3 SectorAmbientColor = new(0.16f, 0.14f, 0.54f);
@@ -64,6 +66,12 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     private Zone _bakedZone;
     private Vector2 _mapCenterRh;
     private float _mapHalfExtent;
+    private readonly List<WellTermSnapshot> _currentWells = new(16);
+    private readonly List<Vector2> _lastBakedWellPositions = new(16);
+    private readonly List<SunStamp> _currentSuns = new(4);
+    private readonly List<Vector2> _lastBakedSunPositions = new(4);
+    private readonly float[] _lastSurfaceHeights = new float[HeightMapSize * HeightMapSize];
+    private readonly float[] _lastPatchHeights = new float[HeightMapSize * HeightMapSize];
     private bool _disposed;
 
     public D3D12TrackedResource SurfaceHeightTex => _surfaceHeightTex;
@@ -97,8 +105,67 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     public float SurfaceHeightMin { get; private set; }
     public float SurfaceHeightMax { get; private set; }
     public float PlayerSurfaceHeight { get; private set; }
+    public int HeightBakeCount { get; private set; }
+    public int FogTintBakeCount { get; private set; }
 
     public bool IsBaked => _bakedZone != null;
+
+    /// <summary>
+    /// Uncompressed gravity-well surface floor height (RH world Y) stored in <see cref="SurfaceHeightTex"/>.
+    /// Anchored <see cref="SurfaceClearance"/> meters below the exact analytical <see cref="Zone.GetHeight"/>
+    /// field so even peak negative flow displacement sculpts cloud ridges strictly beneath ships and cameras
+    /// at any gravity-well depth or outer-rim altitude.
+    /// </summary>
+    public static float ComputeWorldSurfaceHeight(float fieldY) =>
+        float.IsFinite(fieldY) ? fieldY - SurfaceClearance : -SurfaceClearance;
+
+    /// <summary>
+    /// Cloud-bank ceiling height (RH world Y) stored in <see cref="PatchHeightTex"/> (R16F bounded).
+    /// Always remains strictly below the ship deck plane (<paramref name="fieldY"/>) at every gravity-well depth.
+    /// </summary>
+    public static float ComputeWorldPatchHeight(float fieldY, float fbm01)
+    {
+        var safeField = float.IsFinite(fieldY) ? fieldY : 0f;
+        var safeFbm = float.IsFinite(fbm01) ? Math.Clamp(fbm01, 0f, 1f) : 0.5f;
+        var raw = safeField - PatchClearance + safeFbm * 10f;
+        return float.IsFinite(raw) ? Math.Clamp(raw, -65000f, 65000f) : -PatchClearance;
+    }
+
+    /// <summary>
+    /// Bilinearly samples the most recently baked CPU-side height maps at an RH world XZ coordinate,
+    /// matching <see cref="GridTransform"/> and GPU clamp sampling.
+    /// </summary>
+    public bool TrySampleLastBakedHeights(Vector2 worldXzRh, out float surfaceHeight, out float patchHeight)
+    {
+        surfaceHeight = 0f;
+        patchHeight = 0f;
+        if (!IsBaked || !SimCoord.IsFinite(worldXzRh)) return false;
+
+        var u = Math.Clamp(worldXzRh.X * GridTransform.X + GridTransform.Z, 0f, 1f);
+        var v = Math.Clamp(worldXzRh.Y * GridTransform.Y + GridTransform.W, 0f, 1f);
+        var fx = Math.Clamp(u * HeightMapSize - 0.5f, 0f, HeightMapSize - 1f);
+        var fy = Math.Clamp(v * HeightMapSize - 0.5f, 0f, HeightMapSize - 1f);
+        var x0 = (int)MathF.Floor(fx);
+        var y0 = (int)MathF.Floor(fy);
+        var x1 = Math.Min(x0 + 1, (int)HeightMapSize - 1);
+        var y1 = Math.Min(y0 + 1, (int)HeightMapSize - 1);
+        var tx = fx - x0;
+        var ty = fy - y0;
+
+        static float Bilerp(float[] grid, int x0, int y0, int x1, int y1, float tx, float ty)
+        {
+            var stride = (int)HeightMapSize;
+            var a = grid[y0 * stride + x0];
+            var b = grid[y0 * stride + x1];
+            var c = grid[y1 * stride + x0];
+            var d = grid[y1 * stride + x1];
+            return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * ty;
+        }
+
+        surfaceHeight = Bilerp(_lastSurfaceHeights, x0, y0, x1, y1, tx, ty);
+        patchHeight = Bilerp(_lastPatchHeights, x0, y0, x1, y1, tx, ty);
+        return true;
+    }
 
     public ZoneEnvironmentMaps(FensalirDevice fensalirDevice, BindlessHeap bindless, int frameCount = FrameRing.DefaultFrameCount)
     {
@@ -250,12 +317,20 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     }
 
     /// <summary>
-    /// Bakes all 4 zone maps and generates the 10-level GPU mip chain for <see cref="FogTintTex"/> when the zone changes.
-    /// Uses per-frame-slot upload staging buffers so zone swaps never call WaitForIdle().
+    /// Updates the live vertical datum (<see cref="ReferenceWorldY"/>) every frame with zero CPU map churn,
+    /// and bakes the zone environment maps on zone change or when orbiting gravity wells / suns drift past a texel threshold.
+    /// Uses per-frame-slot upload staging buffers so updates never call WaitForIdle().
     /// Leaves all 4 textures in <see cref="ResourceStates.Common"/> for cross-queue safety.
     /// </summary>
-    public bool BakeIfDirty(ID3D12GraphicsCommandList commandList, int frameSlotIndex, AetheriaSession session, float lead, bool force = false)
+    public bool BakeIfDirty(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        AetheriaSession session,
+        float lead,
+        bool force = false,
+        float? datumWorldY = null)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(session);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -263,35 +338,65 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
         var zone = session.Zone;
         if (zone == null) return false;
-        if (!force && ReferenceEquals(_bakedZone, zone)) return false;
-
-        _bakedZone = zone;
 
         static float FiniteOr(float v, float fallback) => float.IsFinite(v) ? v : fallback;
         static float ClampFinite(float v, float min, float max, float fallback) =>
             float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
 
-        // Frame map around zone center with enough margin to cover populated radius and orbiting bodies.
+        // Track live player/camera vertical datum EVERY frame without re-baking textures so HeightFogParamsGpu.BaseY
+        // never strands the fill fog plane behind when descending into deep gravity wells or climbing outer rims.
+        float liveDatumY;
+        if (datumWorldY.HasValue && float.IsFinite(datumWorldY.Value))
+        {
+            liveDatumY = datumWorldY.Value;
+        }
+        else if (session.PlayerShip != null)
+        {
+            var ship = session.PlayerShip;
+            var liveInZone = ship.Parent != null || (ship.Active && ReferenceEquals(ship.Zone, zone) && zone.Entities.Contains(ship));
+            var playerSim = liveInZone ? DrawAhead.Position(ship, lead) : ship.Position;
+            liveDatumY = FiniteOr(playerSim.y, ReferenceWorldY);
+        }
+        else
+        {
+            liveDatumY = 0f;
+        }
+        ReferenceWorldY = liveDatumY;
+
+        if (session.PlayerShip != null)
+        {
+            var ship = session.PlayerShip;
+            var planar = ship.Position.xz;
+            var fieldY = DrawAhead.Height(zone, planar, lead);
+            if (float.IsFinite(fieldY))
+                PlayerSurfaceHeight = ComputeWorldSurfaceHeight(fieldY);
+        }
+
+        var zoneChanged = force || !ReferenceEquals(_bakedZone, zone);
         var wells = zone.Wells;
         var centreX = wells != null ? FiniteOr(wells.Centre.x, 0f) : 0f;
         var centreY = wells != null ? FiniteOr(wells.Centre.y, 0f) : 0f;
-        var packRadius = MathF.Max(FiniteOr(zone.Pack?.Radius ?? 2000f, 2000f), 500f);
         var populatedRadius = MathF.Max(FiniteOr(zone.PopulatedRadius, 250f), 250f);
-        _mapHalfExtent = MathF.Max(packRadius * 1.15f, populatedRadius * 1.35f);
-        _mapCenterRh = new Vector2(-centreX, centreY);
 
-        var span = _mapHalfExtent * 2f;
-        var invSpan = 1f / span;
-        GridTransform = new Vector4(
-            invSpan,
-            invSpan,
-            0.5f - _mapCenterRh.X * invSpan,
-            0.5f - _mapCenterRh.Y * invSpan);
+        if (zoneChanged)
+        {
+            var packRadius = MathF.Max(FiniteOr(zone.Pack?.Radius ?? 2000f, 2000f), 500f);
+            _mapHalfExtent = MathF.Max(packRadius * 1.15f, populatedRadius * 1.35f);
+            _mapCenterRh = new Vector2(-centreX, centreY);
 
-        // Snapshot gravity well terms at DrawAhead.Time (exact same law as GravityLowering.cs + Gravity.cginc).
+            var span = _mapHalfExtent * 2f;
+            var invSpan = 1f / span;
+            GridTransform = new Vector4(
+                invSpan,
+                invSpan,
+                0.5f - _mapCenterRh.X * invSpan,
+                0.5f - _mapCenterRh.Y * invSpan);
+        }
+
+        // Snapshot gravity well terms at DrawAhead.Time into reusable scratch storage (zero per-frame allocs).
+        _currentWells.Clear();
         var rawTerms = wells?.Terms;
         var wellCount = rawTerms?.Count ?? 0;
-        var wellTerms = new WellTermSnapshot[wellCount];
         for (var i = 0; i < wellCount; i++)
         {
             var term = rawTerms[i];
@@ -299,20 +404,18 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             // Preserve +Infinity on the zone's global gravity term (GravityField.Potential handles +Inf natively);
             // only replace NaN or -Infinity with 0.
             var outer = float.IsNaN(term.Outer) || float.IsNegativeInfinity(term.Outer) ? 0f : term.Outer;
-            wellTerms[i] = new WellTermSnapshot(
+            _currentWells.Add(new WellTermSnapshot(
                 FiniteOr(at.x, 0f),
                 FiniteOr(at.y, 0f),
                 FiniteOr(term.Strength, 0f),
                 FiniteOr(term.Softening, 1f),
                 FiniteOr(term.Inner, 0f),
                 outer,
-                FiniteOr(term.Reference, 0f));
+                FiniteOr(term.Reference, 0f)));
         }
-        var exaggeration = FiniteOr(zone.Settings?.HeightExaggeration ?? 1f, 1f);
-        if (exaggeration <= 1e-4f) exaggeration = 1f;
 
-        // Snapshot suns for additive FogTint painting (SunObject.FogTint scaled to sun.LightRadius, tinted by FogTintColor).
-        var suns = new List<SunStamp>(4);
+        // Snapshot suns for additive FogTint painting into reusable scratch storage.
+        _currentSuns.Clear();
         foreach (var (key, body) in zone.Planets)
         {
             if (body is not SunData sd) continue;
@@ -323,133 +426,174 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 ClampFinite(sd.FogTintColor.x, 0.05f, 4.0f, 0.85f),
                 ClampFinite(sd.FogTintColor.y, 0.05f, 4.0f, 0.55f),
                 ClampFinite(sd.FogTintColor.z, 0.05f, 4.0f, 0.72f));
-            suns.Add(new SunStamp(FiniteOr(pos2.x, 0f), FiniteOr(pos2.y, 0f), radius, tintColor));
+            _currentSuns.Add(new SunStamp(FiniteOr(pos2.x, 0f), FiniteOr(pos2.y, 0f), radius, tintColor));
         }
 
-        // Compute dominant/secondary tints from zone suns + rich violet-magenta nebula base.
-        if (suns.Count > 0)
+        var mapSpan = _mapHalfExtent * 2f;
+        var heightDriftThreshold = Math.Clamp((mapSpan / HeightMapSize) * 0.75f, 4f, 16f);
+        var sunDriftThreshold = Math.Clamp((mapSpan / FogTintSize) * 1.5f, 4f, 20f);
+        var rebakeHeights = zoneChanged || HaveWellsDrifted(_currentWells, _lastBakedWellPositions, heightDriftThreshold * heightDriftThreshold);
+        var rebakeFogTint = zoneChanged || HaveSunsDrifted(_currentSuns, _lastBakedSunPositions, sunDriftThreshold * sunDriftThreshold);
+
+        if (!rebakeHeights && !rebakeFogTint)
+            return false;
+
+        _bakedZone = zone;
+
+        if (zoneChanged)
         {
-            var sum = Vector3.Zero;
-            for (var i = 0; i < suns.Count; i++) sum += suns[i].Color;
-            DominantTintColor = Vector3.Clamp(
-                Vector3.Lerp(VioletNebulaBaseColor, MagentaWispColor, 0.45f) * 0.65f + (sum / suns.Count) * 0.35f,
-                new Vector3(0.20f),
-                new Vector3(1.4f));
-            SecondaryTintColor = suns.Count > 1
-                ? Vector3.Clamp(suns[1].Color, new Vector3(0.25f), new Vector3(1.5f))
-                : Vector3.Clamp(Vector3.Lerp(EmeraldCoreAccent, MagentaWispColor, 0.55f), new Vector3(0.20f), new Vector3(1.4f));
-        }
-        else
-        {
-            DominantTintColor = new Vector3(0.56f, 0.22f, 0.78f);
-            SecondaryTintColor = new Vector3(0.84f, 0.28f, 0.68f);
-        }
-
-        // Bake 1..3: SurfaceHeight (R32F), Patch (R16F), PatchHeight (R16F).
-        var playerRh = session.PlayerShip != null ? SimCoord.ToVector3(DrawAhead.Position(session.PlayerShip, lead)) : Vector3.Zero;
-        ReferenceWorldY = float.IsFinite(playerRh.Y) ? playerRh.Y : 0f;
-        FillHeightAndPatchMaps(frameSlotIndex, wellTerms, exaggeration, populatedRadius, ReferenceWorldY, playerRh);
-        Console.WriteLine(
-            $"[ZoneEnvMaps] Baked {zone.GalaxyZone?.Name ?? "?"}: wells={wellCount}, suns={suns.Count}, " +
-            $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (refY={ReferenceWorldY:F1}), " +
-            $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), " +
-            $"sun0={(suns.Count > 0 ? $"({suns[0].Color.X:F2},{suns[0].Color.Y:F2},{suns[0].Color.Z:F2})@{suns[0].Radius:F0}" : "none")}, halfExtent={_mapHalfExtent:F0}");
-
-        // Bake 4: FogTint mip 0 (512x512 RGBA16F) painted additively from deep violet/magenta wisps + crisp emerald/warm sun cores.
-        FillFogTintMip0(frameSlotIndex, suns, populatedRadius, new Vector2(centreX, centreY));
-
-        // Upload all 4 maps via per-frame-slot staging buffers (zero WaitForIdle stalls).
-        UploadTex2D(commandList, _surfaceHeightTex, _surfaceHeightUploads[frameSlotIndex], _surfaceHeightFootprint);
-        UploadTex2D(commandList, _patchTex, _patchUploads[frameSlotIndex], _patchFootprint);
-        UploadTex2D(commandList, _patchHeightTex, _patchHeightUploads[frameSlotIndex], _patchHeightFootprint);
-        UploadTex2DSubresource(commandList, _fogTintTex, 0, _fogTintUploads[frameSlotIndex], _fogTintFootprint);
-
-        // Generate FogTint GPU mip chain (mips 1..9) cleanly with explicit per-subresource barriers.
-        _fogTintTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        _bindless.Bind(commandList);
-        commandList.SetComputeRootSignature(_bindless.RootSignature);
-        commandList.SetPipelineState(_mipDownsamplePso);
-
-        for (uint m = 0; m < FogTintMipLevels - 1; m++)
-        {
-            var dstMip = m + 1;
-            var dstW = Math.Max(1u, FogTintSize >> (int)dstMip);
-            var dstH = Math.Max(1u, FogTintSize >> (int)dstMip);
-
-            commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
-                _fogTintTex.Resource,
-                ResourceStates.NonPixelShaderResource,
-                ResourceStates.UnorderedAccess,
-                subresource: dstMip));
-
-            var rc = new MipDownsampleConstants
+            // Compute dominant/secondary tints from zone suns + rich violet-magenta nebula base.
+            if (_currentSuns.Count > 0)
             {
-                SrcSrv = _fogTintMipSrvs[m].Index,
-                DstUav = _fogTintMipUavs[dstMip].Index,
-                DstWidth = dstW,
-                DstHeight = dstH,
-                SrcMip = 0u, // Per-mip SRV has MostDetailedMip = m, MipLevels = 1.
-            };
-            commandList.SetComputeRoot32BitConstants(0, 5, &rc, 0);
-            commandList.Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
-
-            commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
-                _fogTintTex.Resource,
-                ResourceStates.UnorderedAccess,
-                ResourceStates.NonPixelShaderResource,
-                subresource: dstMip));
+                var sum = Vector3.Zero;
+                for (var i = 0; i < _currentSuns.Count; i++) sum += _currentSuns[i].Color;
+                DominantTintColor = Vector3.Clamp(
+                    Vector3.Lerp(VioletNebulaBaseColor, MagentaWispColor, 0.45f) * 0.65f + (sum / _currentSuns.Count) * 0.35f,
+                    new Vector3(0.20f),
+                    new Vector3(1.4f));
+                SecondaryTintColor = _currentSuns.Count > 1
+                    ? Vector3.Clamp(_currentSuns[1].Color, new Vector3(0.25f), new Vector3(1.5f))
+                    : Vector3.Clamp(Vector3.Lerp(EmeraldCoreAccent, MagentaWispColor, 0.55f), new Vector3(0.20f), new Vector3(1.4f));
+            }
+            else
+            {
+                DominantTintColor = new Vector3(0.56f, 0.22f, 0.78f);
+                SecondaryTintColor = new Vector3(0.84f, 0.28f, 0.68f);
+            }
         }
 
-        // Restore all 4 maps to Common for cross-queue safety.
-        _fogTintTex.Transition(commandList, ResourceStates.Common);
-        _patchHeightTex.Transition(commandList, ResourceStates.Common);
-        _patchTex.Transition(commandList, ResourceStates.Common);
-        _surfaceHeightTex.Transition(commandList, ResourceStates.Common);
+        if (rebakeHeights)
+        {
+            var exaggeration = FiniteOr(zone.Settings?.HeightExaggeration ?? 1f, 1f);
+            if (exaggeration <= 1e-4f) exaggeration = 1f;
+
+            FillHeightAndPatchMaps(frameSlotIndex, _currentWells, exaggeration, populatedRadius, writePatchMask: zoneChanged);
+            UploadTex2D(commandList, _surfaceHeightTex, _surfaceHeightUploads[frameSlotIndex], _surfaceHeightFootprint);
+            if (zoneChanged)
+                UploadTex2D(commandList, _patchTex, _patchUploads[frameSlotIndex], _patchFootprint);
+            UploadTex2D(commandList, _patchHeightTex, _patchHeightUploads[frameSlotIndex], _patchHeightFootprint);
+
+            _patchHeightTex.Transition(commandList, ResourceStates.Common);
+            if (zoneChanged)
+                _patchTex.Transition(commandList, ResourceStates.Common);
+            _surfaceHeightTex.Transition(commandList, ResourceStates.Common);
+
+            _lastBakedWellPositions.Clear();
+            for (var i = 0; i < _currentWells.Count; i++)
+                _lastBakedWellPositions.Add(new Vector2(_currentWells[i].X, _currentWells[i].Y));
+            HeightBakeCount++;
+
+            if (zoneChanged)
+            {
+                Console.WriteLine(
+                    $"[ZoneEnvMaps] Baked {zone.GalaxyZone?.Name ?? "?"}: wells={wellCount}, suns={_currentSuns.Count}, " +
+                    $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (refY={ReferenceWorldY:F1}), " +
+                    $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), " +
+                    $"sun0={(_currentSuns.Count > 0 ? $"({_currentSuns[0].Color.X:F2},{_currentSuns[0].Color.Y:F2},{_currentSuns[0].Color.Z:F2})@{_currentSuns[0].Radius:F0}" : "none")}, halfExtent={_mapHalfExtent:F0}");
+            }
+        }
+
+        if (rebakeFogTint)
+        {
+            // Bake FogTint mip 0 (512x512 RGBA16F) painted additively from deep violet/magenta wisps + crisp emerald/warm sun cores.
+            FillFogTintMip0(frameSlotIndex, _currentSuns, populatedRadius, new Vector2(centreX, centreY));
+            UploadTex2DSubresource(commandList, _fogTintTex, 0, _fogTintUploads[frameSlotIndex], _fogTintFootprint);
+
+            // Generate FogTint GPU mip chain (mips 1..9) cleanly with explicit per-subresource barriers.
+            _fogTintTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            _bindless.Bind(commandList);
+            commandList.SetComputeRootSignature(_bindless.RootSignature);
+            commandList.SetPipelineState(_mipDownsamplePso);
+
+            for (uint m = 0; m < FogTintMipLevels - 1; m++)
+            {
+                var dstMip = m + 1;
+                var dstW = Math.Max(1u, FogTintSize >> (int)dstMip);
+                var dstH = Math.Max(1u, FogTintSize >> (int)dstMip);
+
+                commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                    _fogTintTex.Resource,
+                    ResourceStates.NonPixelShaderResource,
+                    ResourceStates.UnorderedAccess,
+                    subresource: dstMip));
+
+                var rc = new MipDownsampleConstants
+                {
+                    SrcSrv = _fogTintMipSrvs[m].Index,
+                    DstUav = _fogTintMipUavs[dstMip].Index,
+                    DstWidth = dstW,
+                    DstHeight = dstH,
+                    SrcMip = 0u, // Per-mip SRV has MostDetailedMip = m, MipLevels = 1.
+                };
+                commandList.SetComputeRoot32BitConstants(0, 5, &rc, 0);
+                commandList.Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
+
+                commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                    _fogTintTex.Resource,
+                    ResourceStates.UnorderedAccess,
+                    ResourceStates.NonPixelShaderResource,
+                    subresource: dstMip));
+            }
+
+            _fogTintTex.Transition(commandList, ResourceStates.Common);
+
+            _lastBakedSunPositions.Clear();
+            for (var i = 0; i < _currentSuns.Count; i++)
+                _lastBakedSunPositions.Add(new Vector2(_currentSuns[i].X, _currentSuns[i].Y));
+            FogTintBakeCount++;
+        }
 
         return true;
     }
 
-    private void FillHeightAndPatchMaps(int slotIndex, WellTermSnapshot[] terms, float exaggeration, float populatedRadius, float refY, Vector3 playerRh)
+    private static bool HaveWellsDrifted(List<WellTermSnapshot> current, List<Vector2> previous, float thresholdSq)
+    {
+        if (current.Count != previous.Count) return true;
+        for (var i = 0; i < current.Count; i++)
+        {
+            var dx = current[i].X - previous[i].X;
+            var dy = current[i].Y - previous[i].Y;
+            if (dx * dx + dy * dy >= thresholdSq)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HaveSunsDrifted(List<SunStamp> current, List<Vector2> previous, float thresholdSq)
+    {
+        if (current.Count != previous.Count) return true;
+        for (var i = 0; i < current.Count; i++)
+        {
+            var dx = current[i].X - previous[i].X;
+            var dy = current[i].Y - previous[i].Y;
+            if (dx * dx + dy * dy >= thresholdSq)
+                return true;
+        }
+        return false;
+    }
+
+    private void FillHeightAndPatchMaps(int slotIndex, List<WellTermSnapshot> terms, float exaggeration, float populatedRadius, bool writePatchMask)
     {
         var surfUpload = _surfaceHeightUploads[slotIndex];
-        var patchUpload = _patchUploads[slotIndex];
+        var patchUpload = writePatchMask ? _patchUploads[slotIndex] : null;
         var patchHUpload = _patchHeightUploads[slotIndex];
 
         void* surfPtr = null;
         void* patchPtr = null;
         void* patchHPtr = null;
         surfUpload.Map(0, null, &surfPtr);
-        patchUpload.Map(0, null, &patchPtr);
+        if (patchUpload != null) patchUpload.Map(0, null, &patchPtr);
         patchHUpload.Map(0, null, &patchHPtr);
 
         var surfBytes = (byte*)surfPtr;
         var patchBytes = (byte*)patchPtr;
         var patchHBytes = (byte*)patchHPtr;
 
-        // Compute the reference potential at the player position so the visual nebula sea sits cleanly
-        // below the ship deck plane while preserving exact analytical gravity well topology.
-        var playerSimX = -playerRh.X;
-        var playerSimY = playerRh.Z;
-        var rawPlayerH = 0f;
-        for (var i = 0; i < terms.Length; i++)
-        {
-            ref readonly var t = ref terms[i];
-            var dx = playerSimX - t.X;
-            var dy = playerSimY - t.Y;
-            var r = MathF.Sqrt(dx * dx + dy * dy);
-            if (r < t.Outer)
-            {
-                var termH = t.Strength * GravityField.Potential(t.Softening, t.Inner, t.Outer, r) - t.Reference;
-                if (float.IsFinite(termH)) rawPlayerH += termH;
-            }
-        }
-        var playerSurfaceRaw = float.IsFinite(rawPlayerH / exaggeration) ? rawPlayerH / exaggeration : 0f;
-        PlayerSurfaceHeight = 0f;
-
         var span = _mapHalfExtent * 2f;
         var envScale = 1f / MathF.Max(populatedRadius, 200f);
         var minH = float.MaxValue;
         var maxH = float.MinValue;
+        var termCount = terms.Count;
 
         for (uint y = 0; y < HeightMapSize; y++)
         {
@@ -458,8 +602,9 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             var simY = worldZ;
 
             var surfRow = (float*)(surfBytes + (long)y * _surfaceHeightFootprint.Footprint.RowPitch);
-            var patchRow = (Half*)(patchBytes + (long)y * _patchFootprint.Footprint.RowPitch);
+            var patchRow = writePatchMask ? (Half*)(patchBytes + (long)y * _patchFootprint.Footprint.RowPitch) : null;
             var patchHRow = (Half*)(patchHBytes + (long)y * _patchHeightFootprint.Footprint.RowPitch);
+            var rowOffset = (int)(y * HeightMapSize);
 
             for (uint x = 0; x < HeightMapSize; x++)
             {
@@ -467,11 +612,11 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 var worldX = _mapCenterRh.X + (u - 0.5f) * span;
                 var simX = -worldX;
 
-                // Analytical potential sum matching Gravity.cginc gravityHeight(), centered on player deck datum.
+                // Exact uncompressed analytical gravity height matching Zone.GetHeight / Gravity.cginc gravityHeight().
                 var h = 0f;
-                for (var i = 0; i < terms.Length; i++)
+                for (var i = 0; i < termCount; i++)
                 {
-                    ref readonly var t = ref terms[i];
+                    var t = terms[i];
                     var dx = simX - t.X;
                     var dy = simY - t.Y;
                     var r = MathF.Sqrt(dx * dx + dy * dy);
@@ -481,13 +626,13 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                         if (float.IsFinite(termH)) h += termH;
                     }
                 }
-                // Compress extreme well-wall rise relative to refY so distant gravity rims roll beneath the horizon.
-                var deltaH = h / exaggeration - playerSurfaceRaw;
-                var surfaceH = float.IsFinite(deltaH) ? Math.Clamp(deltaH * 0.14f, -34f, 8f) : 0f;
-                // Anchor SurfaceHeightTex 92m below ReferenceWorldY so even peak negative flow displacement (~-77m)
-                // sculpts dramatic cloud ridges & deep valleys strictly BELOW ship and camera clearance.
-                var worldSurfaceH = float.IsFinite(refY - 92f + surfaceH) ? refY - 92f + surfaceH : refY - 92f;
+                var fieldY = float.IsFinite(h / exaggeration) ? h / exaggeration : 0f;
+
+                // Anchor SurfaceHeightTex strictly SurfaceClearance (92m) below the uncompressed Zone.GetHeight funnel
+                // so ships descending 250-450m+ into gravity wells or climbing outer rims stay cleanly above the nebula sea.
+                var worldSurfaceH = ComputeWorldSurfaceHeight(fieldY);
                 surfRow[x] = worldSurfaceH;
+                _lastSurfaceHeights[rowOffset + (int)x] = worldSurfaceH;
                 if (worldSurfaceH < minH) minH = worldSurfaceH;
                 if (worldSurfaceH > maxH) maxH = worldSurfaceH;
 
@@ -499,16 +644,19 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 var n3 = ValueNoise2(nx * 4.5f - 2.9f, ny * 4.5f + 5.7f);
                 var fbm = n1 * 0.52f + n2 * 0.30f + n3 * 0.18f;
 
-                var distNorm = MathF.Sqrt(simX * simX + simY * simY) * envScale;
-                var rimLift = Math.Clamp((distNorm - 0.35f) * 0.45f, 0f, 0.35f);
-                // High-contrast mask creates wispy tendrils and dark violet canyons rather than a uniform opaque sheet.
-                var ridge = MathF.Max(0f, fbm - 0.16f) / 0.84f;
-                var patchDensity = Math.Clamp(ridge * ridge * 1.18f + rimLift * 0.38f, 0.0f, 1.0f);
-                var rawPatchHeight = refY - 14f + surfaceH * 0.5f + fbm * 10f;
-                var patchHeight = float.IsFinite(rawPatchHeight) ? Math.Clamp(rawPatchHeight, -65000f, 65000f) : refY - 14f;
+                if (writePatchMask)
+                {
+                    var distNorm = MathF.Sqrt(simX * simX + simY * simY) * envScale;
+                    var rimLift = Math.Clamp((distNorm - 0.35f) * 0.45f, 0f, 0.35f);
+                    // High-contrast mask creates wispy tendrils and dark violet canyons rather than a uniform opaque sheet.
+                    var ridge = MathF.Max(0f, fbm - 0.16f) / 0.84f;
+                    var patchDensity = Math.Clamp(ridge * ridge * 1.18f + rimLift * 0.38f, 0.0f, 1.0f);
+                    patchRow[x] = (Half)patchDensity;
+                }
 
-                patchRow[x] = (Half)patchDensity;
+                var patchHeight = ComputeWorldPatchHeight(fieldY, fbm);
                 patchHRow[x] = (Half)patchHeight;
+                _lastPatchHeights[rowOffset + (int)x] = patchHeight;
             }
         }
 
@@ -516,7 +664,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         SurfaceHeightMax = maxH;
 
         surfUpload.Unmap(0);
-        patchUpload.Unmap(0);
+        if (patchUpload != null) patchUpload.Unmap(0);
         patchHUpload.Unmap(0);
     }
 

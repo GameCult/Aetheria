@@ -315,6 +315,7 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly List<ContactPair> _staleContactPairs = new List<ContactPair>();
 
     private bool _disposed;
+    private bool _paused;
     private double _lostVisibleTime = double.NaN;
     private Entity _lostVisibleListener;
     private double _visibleChunksTime = double.NaN;
@@ -339,6 +340,28 @@ public sealed class ZoneSfxObserver : IDisposable
     private int _prevPingReturnCount;
 
     public FlightSfxState CurrentFlightState { get; private set; }
+    public bool IsPaused => _paused;
+
+    public void SetPaused(bool paused)
+    {
+        if (_disposed) return;
+        _paused = paused;
+        if (paused)
+            ZeroFlightState();
+    }
+
+    private void ZeroFlightState()
+    {
+        CurrentFlightState = default;
+        _sink.UpdateFlight(CurrentFlightState);
+    }
+
+    private bool IsActiveFlightListener(Entity listener) =>
+        listener != null
+        && listener.Active
+        && listener.Parent == null
+        && ReferenceEquals(listener.Zone, _zone)
+        && _entityDetachActions.ContainsKey(listener);
 
     public ZoneSfxObserver(
         Zone zone,
@@ -806,8 +829,11 @@ public sealed class ZoneSfxObserver : IDisposable
         {
             _dockSubs[entity] = entity.Docked.Subscribe(station =>
             {
+                var isListener = IsListener(entity);
                 var audible = CanHearOrRecentlyLost(entity) || (station != null && CanHearOrRecentlyLost(station));
                 DisposeDockSub(entity);
+                if (isListener)
+                    ZeroFlightState();
                 if (!audible) return;
                 Emit(SfxCue.DockSuccess, SfxChannel.Effects, entity.Position, 1f, subject: entity);
             });
@@ -917,6 +943,8 @@ public sealed class ZoneSfxObserver : IDisposable
     private void DetachEntity(Entity entity)
     {
         if (entity == null) return;
+        if (IsListener(entity))
+            ZeroFlightState();
         if (_entityDetachActions.TryGetValue(entity, out var actions))
         {
             foreach (var action in actions) action();
@@ -1049,10 +1077,9 @@ public sealed class ZoneSfxObserver : IDisposable
         if (!ReferenceEquals(listener, _trackedListener))
             SyncListenerBaseline(listener);
 
-        if (listener == null)
+        if (_paused || !IsActiveFlightListener(listener))
         {
-            CurrentFlightState = default;
-            _sink.UpdateFlight(CurrentFlightState);
+            ZeroFlightState();
             return CurrentFlightState;
         }
 

@@ -125,6 +125,11 @@ public sealed class AudioRuntimeTests
             Assert.True(engine.IsCueReady(SfxCue.WeaponFireLaserPulse));
             Assert.True(engine.IsCueReady(SfxCue.UiClick));
 
+            // Verify /thruster/rpm resolved to a live Faust control zone (regression against root-module prefix mismatch).
+            var thrusterContVoices = (Array)typeof(AquaSynthVoiceEngine).GetField("_continuousVoices", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(engine)!;
+            object thrusterVoice = thrusterContVoices.GetValue((int)AquaSynthVoiceEngine.ContinuousSlot.Thruster)!;
+            Assert.NotEqual(IntPtr.Zero, (IntPtr)thrusterVoice.GetType().GetField("ControlZone")!.GetValue(thrusterVoice)!);
+
             // 1. Trigger real .aqua patch (sfxr/laser.aqua) and assert finite, bounded, non-silent stereo PCM.
             engine.Trigger(SfxCue.WeaponFireLaserPulse, SfxChannel.Effects, 1.0f, 0.0f);
             var buf1 = new float[2048 * 2];
@@ -715,7 +720,7 @@ public sealed class AudioRuntimeTests
         File.WriteAllText(Path.Combine(tempDir, "nan.dsp"), "x = hslider(\"x\", 0.0, 0.0, 1.0, 0.01);\ny = hslider(\"y\", 0.0, 0.0, 1.0, 0.01);\nprocess = x / y;\n");
         // Delayed non-finite generator: finite for first 260 samples, then divides by 0 -> +Infinity during steal fade-out.
         File.WriteAllText(Path.Combine(tempDir, "delayed_inf.dsp"), "n = +(1) ~ _;\nd = max(0.0, 260.0 - n);\nprocess = 0.25 / d;\n");
-        File.WriteAllText(Path.Combine(tempDir, "ctrl.dsp"), "p = hslider(\"lvl\", 0.5, 0, 1, 0.01);\nprocess = 0.25 * (p * 0 + 1);\n");
+        File.WriteAllText(Path.Combine(tempDir, "ctrl.dsp"), "declare name \"ctrl\";\np = hslider(\"lvl\", 0.5, -1e38, 1e38, 0.01);\nprocess = 0.25 * (1.0 + 0.01 * min(1.0, max(-1.0, p)));\n");
         string manifestPath = Path.Combine(tempDir, "manifest.json");
         File.WriteAllText(manifestPath, @"{
   ""version"": 1,
@@ -745,38 +750,55 @@ public sealed class AudioRuntimeTests
             engine.MixFrames(buf, 2);
             float rms = ComputeRms(buf);
 
-            // Healthy voice must survive completely unpoisoned while NaN voices are quarantined and counted.
-            Assert.True(engine.FaultedVoiceCount >= 2, $"Expected both one-shot and continuous NaN voices to fault, got {engine.FaultedVoiceCount}");
+            // Healthy voice must survive completely unpoisoned (whether NaN is sanitized at the AquaSynth.Faust
+            // ProcessBlock boundary or quarantined by AquaSynthVoiceEngine.HasNonFiniteScratch).
             Assert.True(rms > 0.1f, $"NaN voice poisoned healthy mix bus: RMS={rms}");
 
-            // Verify IsFinite(controlValue) skipped SetControlDirect when (MaxControl - MinControl) overflowed to +Infinity.
+            // Verify ctrl.dsp's slider is genuinely bound (not dead-code eliminated) and IsFinite(controlValue) skipped
+            // SetControlDirect when (MaxControl - MinControl) overflowed to +Infinity.
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             var contVoices = (Array)typeof(AquaSynthVoiceEngine).GetField("_continuousVoices", flags)!.GetValue(engine)!;
             object rcsVoice = contVoices.GetValue((int)AquaSynthVoiceEngine.ContinuousSlot.Rcs)!;
+            IntPtr rcsControlZone = (IntPtr)rcsVoice.GetType().GetField("ControlZone")!.GetValue(rcsVoice)!;
+            Assert.NotEqual(IntPtr.Zero, rcsControlZone);
             float rcsLastControl = (float)rcsVoice.GetType().GetField("LastControl")!.GetValue(rcsVoice)!;
             Assert.True(float.IsNaN(rcsLastControl), $"Overflowing controlValue (+Infinity) was erroneously written to LastControl={rcsLastControl}");
 
-            // Subsequent mix must remain finite and audible (quarantined one-shot was released & reset).
+            // Directly verify AquaSynthVoiceEngine's defense-in-depth HasNonFiniteScratch detector catches NaN/+Inf/-Inf
+            // on both mono and stereo scratch buffers even when upstream AquaSynth.Faust sanitizes native outputs.
+            var scratchLeft = (float[])typeof(AquaSynthVoiceEngine).GetField("_scratchLeft", flags)!.GetValue(engine)!;
+            var scratchRight = (float[])typeof(AquaSynthVoiceEngine).GetField("_scratchRight", flags)!.GetValue(engine)!;
+            var hasNonFiniteMethod = typeof(AquaSynthVoiceEngine).GetMethod("HasNonFiniteScratch", flags)!;
+            Array.Clear(scratchLeft, 0, 16);
+            Array.Clear(scratchRight, 0, 16);
+            Assert.False((bool)hasNonFiniteMethod.Invoke(engine, new object[] { 16, true })!);
+            scratchLeft[7] = float.NaN;
+            Assert.True((bool)hasNonFiniteMethod.Invoke(engine, new object[] { 16, false })!);
+            scratchLeft[7] = 0f;
+            scratchRight[11] = float.PositiveInfinity;
+            Assert.False((bool)hasNonFiniteMethod.Invoke(engine, new object[] { 16, false })!);
+            Assert.True((bool)hasNonFiniteMethod.Invoke(engine, new object[] { 16, true })!);
+            scratchRight[11] = 0f;
+
+            // Subsequent mix must remain finite and audible.
             engine.MixFrames(buf, 2);
             Assert.True(ComputeRms(buf) > 0.1f);
 
-            // Exercise CaptureStealFadeOut's HasNonFiniteScratch quarantine path: render 256 finite frames, then steal at frame 257..432 (crosses 260 -> +Inf).
+            // Exercise delayed_inf.dsp across steal fade-out boundary (frame 257..432 crosses 260 -> 0.25/0 = +Inf):
+            // mix output must remain strictly finite with zero NaN/Inf leakage.
             engine.SetContinuous(default);
             var drain = new float[2048 * 2];
             for (int i = 0; i < 6; i++) engine.MixFrames(drain, 2);
-            long faultsBeforeSteal = engine.FaultedVoiceCount;
 
             engine.Trigger(SfxCue.HullCollision, SfxChannel.Effects, 1f, 0f);
             var preSteal = new float[256 * 2];
             engine.MixFrames(preSteal, 2);
             Assert.True(ComputeRms(preSteal) > 0f);
-            Assert.Equal(faultsBeforeSteal, engine.FaultedVoiceCount);
 
             engine.Trigger(SfxCue.HullCollision, SfxChannel.Effects, 1f, 0f);
             var postSteal = new float[256 * 2];
             engine.MixFrames(postSteal, 2);
-            ComputeRms(postSteal); // Must remain strictly finite even though stolen tail produced +Infinity!
-            Assert.True(engine.FaultedVoiceCount > faultsBeforeSteal, "Expected CaptureStealFadeOut to quarantine non-finite stolen tail");
+            ComputeRms(postSteal); // Must remain strictly finite even though stolen tail crossed division by zero!
         }
         finally
         {
@@ -1005,18 +1027,24 @@ public sealed class AudioRuntimeTests
 
             // 3. Audio-thread-initiated deferred cleanup (onAudioThread: true -> ThreadPool finalization) when Dispose() hits active MixFrames.
             var engine3 = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            var cleanupClaimedField = typeof(AquaSynthVoiceEngine).GetField("_cleanupClaimed", flags)!;
             mixActiveField.SetValue(engine3, 1);
             var swAudio = System.Diagnostics.Stopwatch.StartNew();
             engine3.Dispose();
             swAudio.Stop();
             Assert.True(swAudio.ElapsedMilliseconds < 500, $"Dispose() hung on active MixFrames for {swAudio.ElapsedMilliseconds} ms");
+            Assert.Equal(0, (int)cleanupClaimedField.GetValue(engine3)!);
             Assert.False(engine3.IsCleanupFinalized);
 
             mixActiveField.SetValue(engine3, 0);
             var deferredMethod = typeof(AquaSynthVoiceEngine).GetMethod("TryFinalizeDeferredCleanup", flags)!;
             deferredMethod.Invoke(engine3, new object[] { true });
             for (int i = 0; i < 100 && !engine3.IsCleanupFinalized; i++) await Task.Delay(10);
+            Assert.Equal(1, (int)cleanupClaimedField.GetValue(engine3)!);
             Assert.True(engine3.IsCleanupFinalized, "Audio-thread-triggered deferred native cleanup did not finalize");
+            // Verify native scratch GCHandles are actually freed once IsCleanupFinalized reports true.
+            var leftHandle = (System.Runtime.InteropServices.GCHandle)typeof(AquaSynthVoiceEngine).GetField("_scratchLeftHandle", flags)!.GetValue(engine3)!;
+            Assert.False(leftHandle.IsAllocated);
         }
         finally
         {
@@ -1108,6 +1136,83 @@ public sealed class AudioRuntimeTests
                 float leftDelta = Math.Abs(stealAfter[f * 2] - stealAfter[(f - 1) * 2]);
                 Assert.True(leftDelta < 0.02f, $"Voice steal fade discontinuity at frame {f}: delta={leftDelta}");
             }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    // Salty Wave 2 P1 #5: Continuous Faust DSP voices must ramp smoothly to 0 on Pause and when sim refresh lease expires,
+    // never sticking roaring forever, and resume cleanly when unpaused or refreshed.
+    [Fact]
+    public async Task ContinuousVoicesRampSmoothlyToZeroOnPauseAndLeaseExpiryAndResumeCleanly()
+    {
+        var (_, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string tempDir = Path.Combine(Path.GetTempPath(), "aetheria-pause-lease-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "dc.dsp"), "process = 0.5;\n");
+        string manifestPath = Path.Combine(tempDir, "manifest.json");
+        File.WriteAllText(manifestPath, @"{
+  ""version"": 1,
+  ""cues"": {},
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""dc.dsp"", ""trim"": 1.0 },
+    ""Mining"": { ""patch"": ""dc.dsp"", ""trim"": 0.6 },
+    ""Tractor"": { ""patch"": ""dc.dsp"", ""trim"": 0.4 }
+  }
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, tempDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            var active = new FlightSfxState(1f, 0f, 0f, miningActive: true, tractorActive: true);
+            engine.SetContinuous(active);
+            var buf = new float[2048 * 2];
+            for (int i = 0; i < 6; i++) engine.MixFrames(buf, 2);
+            float settled = buf[(2048 - 1) * 2];
+            Assert.True(settled > 0.7f, $"Expected settled continuous mix > 0.7, got {settled}");
+
+            // 1. Explicit Pause ramps smoothly to 0 with zero click and reaches full silence.
+            engine.SetContinuousPaused(true);
+            Assert.True(engine.IsContinuousPaused);
+            engine.MixFrames(buf, 2);
+            ComputeRms(buf);
+            Assert.True(Math.Abs(buf[0] - settled) < 0.02f, $"Pause click at sample 0: {settled} -> {buf[0]}");
+            Assert.True(buf[(2048 - 1) * 2] < 0.02f, $"Pause ramp failed to decay: end={buf[(2048 - 1) * 2]}");
+            for (int f = 1; f < 2048; f++)
+            {
+                float delta = Math.Abs(buf[f * 2] - buf[(f - 1) * 2]);
+                Assert.True(delta < 0.015f, $"Pause ramp step discontinuity at frame {f}: delta={delta}");
+            }
+            for (int i = 0; i < 4; i++) engine.MixFrames(buf, 2);
+            Assert.Equal(0f, ComputeRms(buf));
+
+            // Unpause resumes smoothly back to audible output.
+            engine.SetContinuousPaused(false);
+            Assert.False(engine.IsContinuousPaused);
+            for (int i = 0; i < 6; i++) engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.7f, "Expected continuous voices to resume cleanly after unpause");
+
+            // 2. Freshness lease expiry (simulates Unity pause/scene transition halting SampleState() calls).
+            engine.SetContinuousTimeoutSeconds(0.15f); // ~6615 frames @ 44.1 kHz
+            engine.SetContinuous(active);
+            // Within lease (< 0.15s): stays audible.
+            engine.MixFrames(buf, 2); // 2048 frames
+            engine.MixFrames(buf, 2); // 4096 frames
+            Assert.True(ComputeRms(buf) > 0.7f, "Continuous voice prematurely silenced before lease expired");
+
+            // Stop refreshing SetContinuous and advance past lease + ramp tail -> must ramp smoothly to full silence!
+            for (int i = 0; i < 16; i++) engine.MixFrames(buf, 2);
+            Assert.Equal(0f, ComputeRms(buf));
+
+            // Refreshing SetContinuous re-engages cleanly.
+            engine.SetContinuous(active);
+            for (int i = 0; i < 2; i++) engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.25f, "Expected continuous voice to re-engage on fresh SetContinuous");
         }
         finally
         {

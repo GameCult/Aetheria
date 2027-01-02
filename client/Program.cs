@@ -180,7 +180,7 @@ public static class Program
                 continue;
             }
 
-            pilot.FeedCommand(input);
+            pilot.FeedCommand(input, renderer.GetAimCameraContext());
             if (pilot.QuitRequested) break;
 
             if (MathF.Abs(pilot.ZoomDelta) > 0.01f)

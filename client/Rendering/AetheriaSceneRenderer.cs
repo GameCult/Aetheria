@@ -5,10 +5,12 @@
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Aetheria.Client.Input;
 using Aetheria.Client.Session;
 using Aetheria.Client.Ui;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Thing;
+using GameCult.Caching;
 using Vortice.Direct3D12;
 using Vortice.Mathematics;
 
@@ -48,22 +50,28 @@ public sealed class AetheriaSceneRenderer : IDisposable
     private PostPass _postPass;
 
     private readonly Dictionary<Entity, Matrix4x4> _prevWorldByEntity = new();
-    private readonly Dictionary<string, Matrix4x4> _prevWorldByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<WorldTrackKey, Matrix4x4> _prevWorldByKey = new();
     private readonly HashSet<Entity> _liveEntitiesScratch = new();
-    private readonly HashSet<string> _liveKeysScratch = new(StringComparer.Ordinal);
+    private readonly HashSet<WorldTrackKey> _liveKeysScratch = new();
     private readonly List<Entity> _staleEntitiesScratch = new();
-    private readonly List<string> _staleKeysScratch = new();
+    private readonly List<WorldTrackKey> _staleKeysScratch = new();
     private readonly List<AsteroidCandidate> _asteroidCandidates = new(256);
     private readonly List<PbrMeshPass.DrawItem> _drawItems = new(256);
     private readonly List<PunctualLightGpu> _lights = new(LightClusterPass.MaxLights);
+    private readonly List<VolumetricEmitterGpu> _volumetricEmitters = new(16);
     private readonly Stopwatch _wallClock = Stopwatch.StartNew();
 
     private Matrix4x4 _prevViewProjUnjittered = Matrix4x4.Identity;
+    private Matrix4x4 _lastInvViewProj = Matrix4x4.Identity;
+    private Vector3 _lastCameraPos;
+    private Vector3 _lastLivePlayerPos;
     private Vector2 _prevJitterNdc = Vector2.Zero;
     private Zone _lastZone;
     private bool _lastPaused;
     private bool _forceHudRefresh = true;
     private bool _hasPrevFrame;
+    private bool _hasCameraContext;
+    private bool _hasLastLivePlayerPos;
     private ulong _frameId;
     private ulong _completedFrameId;
     private long _hudVersion;
@@ -74,6 +82,60 @@ public sealed class AetheriaSceneRenderer : IDisposable
     public uint LastLightCount { get; private set; }
     public uint LastThingBatchCount => ThingPass?.LastBatchCount ?? 0u;
     public uint LastThingInstanceCount => ThingPass?.LastInstanceCount ?? 0u;
+    public Vector3 LastPlayerAnchorRh => _lastLivePlayerPos;
+    public Vector3 LastCameraPosRh => _lastCameraPos;
+
+    public AimCameraContext? GetAimCameraContext() =>
+        _hasCameraContext ? new AimCameraContext(_lastInvViewProj, _lastCameraPos, Width, Height) : null;
+
+    /// <summary>
+    /// Folds a double-precision simulation clock into <c>[0, periodSeconds)</c> before narrowing to <c>float</c>,
+    /// preventing float32 ULP quantization stutter (32 Hz at 100 h) in shader animations.
+    /// </summary>
+    public static float FoldShaderTime(double timeSeconds, double periodSeconds = 4096.0)
+    {
+        if (!double.IsFinite(timeSeconds)) return 0f;
+        if (!(periodSeconds > 0.0) || !double.IsFinite(periodSeconds)) periodSeconds = 4096.0;
+        var folded = timeSeconds % periodSeconds;
+        if (folded < 0.0) folded += periodSeconds;
+        return (float)folded;
+    }
+
+    /// <summary>
+    /// Resolves the camera anchor for the player ship without extrapolating dead velocity across
+    /// <paramref name="lead"/> (which would otherwise sawtooth at 30 Hz after death).
+    /// </summary>
+    public static Vector3 ComputePlayerCameraAnchor(
+        Ship player,
+        Zone zone,
+        float lead,
+        Vector3? lastLivePos,
+        out bool isLive)
+    {
+        if (player != null && zone != null &&
+            (player.Parent != null || (player.Active && ReferenceEquals(player.Zone, zone) && zone.Entities.Contains(player))))
+        {
+            var posRh = SimCoord.ToVector3(DrawAhead.Position(player, lead));
+            if (SimCoord.IsFinite(posRh))
+            {
+                isLive = true;
+                return posRh;
+            }
+        }
+
+        isLive = false;
+        if (lastLivePos.HasValue && SimCoord.IsFinite(lastLivePos.Value))
+            return lastLivePos.Value;
+
+        if (player != null)
+        {
+            var frozenRh = SimCoord.ToVector3(player.Position);
+            if (SimCoord.IsFinite(frozenRh))
+                return frozenRh;
+        }
+
+        return Vector3.Zero;
+    }
 
     public AetheriaSceneRenderer(
         FensalirDevice device,
@@ -211,20 +273,25 @@ public sealed class AetheriaSceneRenderer : IDisposable
 
         var safeDpiScale = dpiScale > 0f && float.IsFinite(dpiScale) ? Math.Clamp(dpiScale, 0.5f, 4.0f) : 1.0f;
 
+        // Keep asset cache bound to the live session's CultCache so session reloads never dereference a disposed cache.
+        Assets.BindCache(session.Cache);
+
         // Detect zone changes BEFORE starting frame command recording: reset temporal history,
-        // prune stale motion vectors, trim idle cached meshes, and prewarm the new zone's hulls.
+        // prune stale motion vectors, prewarm the new zone's hulls (retaining shared hulls), and evict departing-zone meshes.
         if (!ReferenceEquals(_lastZone, session.Zone))
         {
             _lastZone = session.Zone;
             _hasPrevFrame = false;
+            _hasLastLivePlayerPos = false;
             _prevJitterNdc = Vector2.Zero;
             _prevViewProjUnjittered = Matrix4x4.Identity;
             _prevWorldByEntity.Clear();
             _prevWorldByKey.Clear();
             _taaPass?.ResetHistory();
             _volumetricPass?.ResetHistory();
-            Assets.TrimUnused(_frameId + 1, _completedFrameId);
-            Assets.PrewarmZoneAssets(session, _frameId + 1);
+            var nextFrameId = _frameId + 1;
+            Assets.PrewarmZoneAssets(session, nextFrameId);
+            Assets.TrimUnused(nextFrameId, _completedFrameId, maxIdleFrames: 1);
             _forceHudRefresh = true;
         }
 
@@ -250,9 +317,16 @@ public sealed class AetheriaSceneRenderer : IDisposable
             out var fillLightIndex);
 
         // Heroic chase camera framing the player ship clearly above the billowing nebula sea with the luminous sky horizon visible.
+        // On steep gravity-well funnel walls, lift camPos.Y above the local gravity surface at camXZ so the camera never clips uphill.
         var clampedDist = Math.Clamp(CameraDistance, 14f, 160f);
         var target = playerPos + new Vector3(0f, 1.2f, 0f);
         var camPos = target + new Vector3(-clampedDist * 0.34f, clampedDist * CameraHeightRatio, -clampedDist * 0.87f);
+        if (session.Zone != null)
+        {
+            var camFieldY = DrawAhead.Height(session.Zone, SimCoord.ToFloat2(camPos), lead);
+            if (float.IsFinite(camFieldY))
+                camPos.Y = MathF.Max(camPos.Y, camFieldY + 6.0f);
+        }
         var up = Vector3.UnitY;
         var aspect = (float)Width / Height;
         const float fovY = MathF.PI / 3.4f;
@@ -263,6 +337,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
         var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(fovY, aspect, nearPlane, farPlane);
         var viewProjUnjittered = view * projUnjittered;
         Matrix4x4.Invert(viewProjUnjittered, out var invViewProjUnjittered);
+        _lastInvViewProj = invViewProjUnjittered;
+        _lastCameraPos = camPos;
+        _hasCameraContext = true;
 
         var jitterPx = TaaPass.GetJitterPixels((int)(_frameId - 1));
         var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, Width, Height);
@@ -291,17 +368,19 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 payload);
         }
 
-        // Simulation-driven clock kept in double precision for FlowField's modulo-1 fold (freezes cleanly when paused).
+        // Simulation-driven clock kept in double precision for FlowField's modulo-1 fold and folded smoothly
+        // before narrowing to float so 100h+ sessions never quantize to 32 Hz stutter in shader animations.
         var drawnTimeD = session.Zone != null ? DrawAhead.Time(session.Zone, lead) : 0.0;
-        var drawnTime = (float)drawnTimeD;
+        var drawnTime = FoldShaderTime(drawnTimeD, 4096.0);
 
         using var cmd = Device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
             CommandListType.Direct,
             slot.DirectAllocator);
         cmd.Name = $"Aetheria.Frame[{_frameId}]";
 
-        // 0. Bake 2D zone maps (SurfaceHeight, Patch, PatchHeight, 10-mip FogTint) + Atmosphere LUTs when dirty.
-        if (EnvironmentMaps.BakeIfDirty(cmd, slot.Index, session, lead) && fillLightIndex >= 0 && fillLightIndex < _lights.Count)
+        // 0. Update live vertical datum every frame and bake 2D zone maps on zone swap or orbiting-body drift.
+        var datumY = MathF.Min(playerPos.Y, camPos.Y);
+        if (EnvironmentMaps.BakeIfDirty(cmd, slot.Index, session, lead, datumWorldY: datumY) && fillLightIndex >= 0 && fillLightIndex < _lights.Count)
         {
             var fill = _lights[fillLightIndex];
             fill.Color = Vector3.Lerp(new Vector3(0.75f, 0.88f, 1.0f), EnvironmentMaps.DominantTintColor, 0.35f);
@@ -438,8 +517,12 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 $"[Aetheria] Env.Lighting lodLow={lighting?.DynamicLodLow:F2} lodHigh={lighting?.DynamicLodHigh:F2} skyBoost={lighting?.DynamicSkyBoost:F2} intensity={lighting?.DynamicIntensity:F3}");
         }
 
-        // Use EnvironmentMaps.ReferenceWorldY as the single vertical datum owner shared with SurfaceHeightTex & PatchHeightTex.
-        var refSurfaceBaseY = EnvironmentMaps.ReferenceWorldY - 92f;
+        // Use EnvironmentMaps.ReferenceWorldY (updated live every frame) so FillDensity stays cleanly below ship/camera
+        // at any gravity-well depth while SurfaceHeightTex & PatchHeightTex track exact uncompressed Zone.GetHeight.
+        var refSurfaceBaseY = EnvironmentMaps.ReferenceWorldY - ZoneEnvironmentMaps.SurfaceClearance;
+        var noiseSpeed = noise?.Speed ?? 0.0025f;
+        var noisePeriod = noiseSpeed > 1e-6f ? Math.Min(1.0 / noiseSpeed, 4096.0) : 4096.0;
+        var foldedNoiseTime = FoldShaderTime(drawnTimeD, noisePeriod);
         var heightFog = HeightFogParamsGpu.FromNebula(
             fillDensity: neb?.FillDensity ?? 1e-9f,
             fillDistance: neb?.FillDistance ?? 120f,
@@ -455,9 +538,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
             luminance: (neb?.Luminance ?? 1.0f) * 0.52f,
             extinction: MathF.Max((neb?.Extinction ?? 0.5f) * 1.35f, 0.45f),
             tintLodExponent: neb?.TintLodExponent ?? -0.45f,
-            // Bound displacement height fade at 92m above floorH (~refY - 20m) so rolling ridges sculpt cleanly
+            // Bound displacement height fade at 92m above floorH (~fieldY - 20m) so rolling ridges sculpt cleanly
             // beneath the ship and camera without ever submerging either in fog soup.
-            safetyDistance: 92f,
+            safetyDistance: ZoneEnvironmentMaps.SurfaceClearance,
             baseY: refSurfaceBaseY,
             heightFalloff: 0.14f,
             maxDistance: farPlane,
@@ -467,7 +550,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
             noiseExponent: noise?.Exponent ?? -0.25f,
             noiseAmplitude: noise?.Amplitude ?? -36.17f,
             noiseSlopeExponent: noise?.SlopeExponent ?? 0.15f,
-            noiseTime: drawnTime,
+            noiseTime: foldedNoiseTime,
             flowCycle: flowCycle,
             flowPeriod: flow?.Period ?? 8f,
             flowScale: MathF.Max(flow?.GlobalScale ?? 512.0f, 250.0f),
@@ -480,7 +563,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
             tintSrv: EnvironmentMaps.FogTintSrv.Index,
             flags: (uint)(HeightFogFlags.NebulaEmissive | HeightFogFlags.FlowDisplaceY),
             flowScrollY: flowScroll.y,
-            noiseSpeed: noise?.Speed ?? 0.0025f,
+            noiseSpeed: noiseSpeed,
             nebulaSunScatterScale: 0f);
 
         _pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -497,7 +580,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
             _atmospherePass,
             heightFog,
             CloudParamsGpu.None,
-            emitters: ReadOnlySpan<VolumetricEmitterGpu>.Empty,
+            emitters: CollectionsMarshal.AsSpan(_volumetricEmitters),
             sunDir: sunDir,
             sunIntensity: 2.6f,
             sunColor: sunColor,
@@ -601,11 +684,22 @@ public sealed class AetheriaSceneRenderer : IDisposable
     {
         _drawItems.Clear();
         _lights.Clear();
+        _volumetricEmitters.Clear();
         fillLightIndex = -1;
 
         var zone = session.Zone;
         var player = session.PlayerShip;
-        playerPos = player != null ? SimCoord.ToVector3(DrawAhead.Position(player, lead)) : Vector3.Zero;
+        playerPos = ComputePlayerCameraAnchor(
+            player,
+            zone,
+            lead,
+            _hasLastLivePlayerPos ? _lastLivePlayerPos : null,
+            out var playerIsLive);
+        if (playerIsLive)
+        {
+            _lastLivePlayerPos = playerPos;
+            _hasLastLivePlayerPos = true;
+        }
 
         // Default heroic rim-sun slightly above the horizon ahead of the player camera.
         sunDir = Vector3.Normalize(new Vector3(0.06f, 0.13f, 0.99f));
@@ -668,10 +762,16 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 var wp = SimCoord.ToVector3(pos);
                 if (Vector3.DistanceSquared(wp, playerPos) < 220f * 220f)
                 {
-                    if (entity is Ship)
+                    if (entity is Ship shipEnt)
                     {
-                        var stern = wp - fwdRh * 4.0f;
-                        _lights.Add(PunctualLightGpu.CreatePoint(stern, 22f, new Vector3(0.32f, 0.78f, 1.0f), 14f));
+                        var thrustSq = shipEnt.MovementDirection.x * shipEnt.MovementDirection.x +
+                                       shipEnt.MovementDirection.y * shipEnt.MovementDirection.y;
+                        if (shipEnt.Active && thrustSq > 0.01f && float.IsFinite(thrustSq))
+                        {
+                            var thrustMag = Math.Clamp(MathF.Sqrt(thrustSq), 0.1f, 1.0f);
+                            var stern = wp - fwdRh * 4.0f;
+                            _lights.Add(PunctualLightGpu.CreatePoint(stern, 18f + 6f * thrustMag, new Vector3(0.32f, 0.78f, 1.0f), 14f * thrustMag));
+                        }
                     }
                     else if (entity is OrbitalEntity)
                     {
@@ -690,7 +790,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
         foreach (var e in _staleEntitiesScratch)
             _prevWorldByEntity.Remove(e);
 
-        Matrix4x4 TrackWorld(string key, Matrix4x4 world)
+        Matrix4x4 TrackWorld(WorldTrackKey key, Matrix4x4 world)
         {
             _liveKeysScratch.Add(key);
             var prev = _prevWorldByKey.TryGetValue(key, out var p) ? p : world;
@@ -698,11 +798,12 @@ public sealed class AetheriaSceneRenderer : IDisposable
             return prev;
         }
 
-        // Asteroid belts & orbiting bodies (distance-prioritized nearest-120 culling, scaled via DrawAhead.RockScale).
+        // Asteroid belts & orbiting bodies (planar pre-culled before WellTree height evaluation, nearest-120 drawn).
         var drawnTime = DrawAhead.Time(zone, lead);
         var asteroidMesh = Assets.AsteroidMesh;
         var asteroidMeshRadius = MathF.Max(asteroidMesh.BoundingRadius, 0.001f);
         var sunFoundCount = 0;
+        const float AsteroidCullRadiusSq = 260f * 260f;
 
         foreach (var (key, body) in zone.Planets)
         {
@@ -713,11 +814,16 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 for (var i = 0; i < count; i++)
                 {
                     var pose = zone.ChunkPose(key, i, drawnTime);
-                    if (pose.w <= 0f || !float.IsFinite(pose.w)) continue;
+                    if (!(pose.w > 0f) || !float.IsFinite(pose.w)) continue;
+                    var dx = -pose.x - playerPos.X;
+                    var dz = pose.y - playerPos.Z;
+                    var planarDistSq = dx * dx + dz * dz;
+                    if (!(planarDistSq <= AsteroidCullRadiusSq)) continue;
+
                     var wPos = DrawAhead.ChunkAt(zone, session.Settings.GameplaySettings, pose, lead);
                     var wp = SimCoord.ToVector3(wPos);
                     var distSq = Vector3.DistanceSquared(wp, playerPos);
-                    if (distSq > 260f * 260f) continue;
+                    if (!(distSq <= AsteroidCullRadiusSq)) continue;
                     _asteroidCandidates.Add(new AsteroidCandidate(i, distSq, wp, pose.w));
                 }
 
@@ -728,16 +834,27 @@ public sealed class AetheriaSceneRenderer : IDisposable
                     var c = _asteroidCandidates[idx];
                     var s = DrawAhead.RockScale(c.GameplayRadius, asteroidMeshRadius);
                     var m = Matrix4x4.CreateScale(s) * Matrix4x4.CreateTranslation(c.WorldPos);
-                    var prev = TrackWorld($"ast:{key.Value}:{c.Index}", m);
+                    var prev = TrackWorld(new WorldTrackKey(1, key, c.Index), m);
                     _drawItems.Add(new PbrMeshPass.DrawItem(asteroidMesh, m, prev));
                 }
             }
             else if (body.Orbit.IsSet())
             {
                 var pos2 = DrawAhead.Orbit(zone, body.Orbit.Key, lead);
+                var bodyFieldY = DrawAhead.Height(zone, pos2, lead);
+                if (!float.IsFinite(bodyFieldY)) bodyFieldY = 0f;
+                var bodyInstRadius = zone.PlanetInstances.TryGetValue(key, out var pInst) &&
+                                     float.IsFinite(pInst.BodyRadius) && pInst.BodyRadius > 0f
+                    ? pInst.BodyRadius
+                    : 0f;
+
                 if (body is SunData sd)
                 {
-                    var sp = SimCoord.ToVector3(pos2, -40f);
+                    var r = bodyInstRadius > 0f
+                        ? Math.Clamp(bodyInstRadius, 18f, 80f)
+                        : Math.Clamp(MathF.Max(18f, sd.BodyRadiusMultiplier * 28f), 18f, 80f);
+                    var sunY = bodyFieldY + MathF.Max(r, bodyInstRadius) * 2f;
+                    var sp = SimCoord.ToVector3(pos2, sunY);
                     var planar = new Vector2(sp.X - playerPos.X, sp.Z - playerPos.Z);
                     // Derive sun direction from planar orbit offset with horizon elevation so ships deep in a central
                     // gravity well still get raking sunlight and a visible horizon corona instead of straight zenith (0,1,0).
@@ -763,16 +880,18 @@ public sealed class AetheriaSceneRenderer : IDisposable
                     }
                     sunFoundCount++;
 
-                    var r = Math.Clamp(MathF.Max(18f, sd.BodyRadiusMultiplier * 28f), 18f, 80f);
                     var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(sp);
-                    var prev = TrackWorld($"sun:{key.Value}", m);
+                    var prev = TrackWorld(new WorldTrackKey(2, key, 0), m);
                     _drawItems.Add(new PbrMeshPass.DrawItem(Assets.SunMesh, m, prev));
                 }
                 else
                 {
-                    var r = Math.Clamp(MathF.Max(8f, body.BodyRadiusMultiplier * 14f), 8f, 45f);
-                    var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(SimCoord.ToVector3(pos2, -32f));
-                    var prev = TrackWorld($"planet:{key.Value}", m);
+                    var r = bodyInstRadius > 0f
+                        ? Math.Clamp(bodyInstRadius, 8f, 45f)
+                        : Math.Clamp(MathF.Max(8f, body.BodyRadiusMultiplier * 14f), 8f, 45f);
+                    var planetY = bodyFieldY + MathF.Max(r, bodyInstRadius) * 2f;
+                    var m = Matrix4x4.CreateScale(r) * Matrix4x4.CreateTranslation(SimCoord.ToVector3(pos2, planetY));
+                    var prev = TrackWorld(new WorldTrackKey(3, key, 0), m);
                     _drawItems.Add(new PbrMeshPass.DrawItem(Assets.PlanetMesh, m, prev));
                 }
             }
@@ -784,12 +903,84 @@ public sealed class AetheriaSceneRenderer : IDisposable
             var p = DrawAhead.Position(mine.Body, lead);
             var y = DrawAhead.FloaterHeight(zone, session.Settings.GameplaySettings, p, lead);
             var wp = SimCoord.ToVector3(p, y);
-            if (Vector3.DistanceSquared(wp, playerPos) > 220f * 220f) continue;
+            if (!(Vector3.DistanceSquared(wp, playerPos) <= 220f * 220f)) continue;
             var m = Matrix4x4.CreateTranslation(wp);
-            var prev = TrackWorld($"mine:{mine.Id.Value}", m);
+            var prev = TrackWorld(new WorldTrackKey(4, default, unchecked((int)mine.Id.Value)), m);
             _drawItems.Add(new PbrMeshPass.DrawItem(Assets.MineMesh, m, prev));
             if (_lights.Count < LightClusterPass.MaxLights)
                 _lights.Add(PunctualLightGpu.CreatePoint(wp, 10f, new Vector3(1.0f, 0.25f, 0.12f), 8f));
+        }
+
+        // Active ballistic shots & missiles (PendingShots drawn via DrawAhead.Round).
+        var shots = zone.PendingShots;
+        for (var i = 0; i < shots.Count; i++)
+        {
+            var shot = shots[i];
+            var roundPos = DrawAhead.Round(in shot, null, shot.FireOrigin, 0f, drawnTime);
+            var wp = SimCoord.ToVector3(roundPos);
+            if (!SimCoord.IsFinite(wp) || !(Vector3.DistanceSquared(wp, playerPos) <= 420f * 420f)) continue;
+            var basis = SimCoord.ToWorldMatrix(roundPos, shot.TravelDirection);
+            var m = Matrix4x4.CreateScale(0.55f, 0.55f, 2.2f) * basis;
+            var prev = TrackWorld(new WorldTrackKey(5, default, shot.ShotId), m);
+            _drawItems.Add(new PbrMeshPass.DrawItem(Assets.ProjectileMesh, m, prev));
+            if (_lights.Count < LightClusterPass.MaxLights)
+                _lights.Add(PunctualLightGpu.CreatePoint(wp, 14f, new Vector3(1.0f, 0.72f, 0.28f), 10f));
+        }
+
+        // Floating salvage / jettisoned loot pickups.
+        var floatingItems = zone.FloatingItems;
+        for (var i = 0; i < floatingItems.Count; i++)
+        {
+            var floating = floatingItems[i];
+            var p = DrawAhead.Position(floating.Body, lead);
+            var y = DrawAhead.FloaterHeight(zone, session.Settings.GameplaySettings, p, lead);
+            var wp = SimCoord.ToVector3(p, y);
+            if (!SimCoord.IsFinite(wp) || !(Vector3.DistanceSquared(wp, playerPos) <= 260f * 260f)) continue;
+            var m = Matrix4x4.CreateTranslation(wp);
+            var prev = TrackWorld(new WorldTrackKey(6, default, unchecked((int)floating.Id.Value)), m);
+            _drawItems.Add(new PbrMeshPass.DrawItem(Assets.LootMesh, m, prev));
+            if (_lights.Count < LightClusterPass.MaxLights)
+                _lights.Add(PunctualLightGpu.CreatePoint(wp, 12f, new Vector3(0.96f, 0.78f, 0.30f), 7f));
+        }
+
+        // Wormhole portals & exit gates.
+        var whIndex = 0;
+        foreach (var wormhole in zone.Wormholes)
+        {
+            var y = DrawAhead.Height(zone, wormhole.Position, lead);
+            if (!float.IsFinite(y)) y = 0f;
+            var wp = SimCoord.ToVector3(wormhole.Position, y + 6f);
+            if (SimCoord.IsFinite(wp) && Vector3.DistanceSquared(wp, playerPos) <= 1200f * 1200f)
+            {
+                var m = Matrix4x4.CreateScale(6.5f, 1.8f, 6.5f) * Matrix4x4.CreateTranslation(wp);
+                var prev = TrackWorld(new WorldTrackKey(7, default, whIndex), m);
+                _drawItems.Add(new PbrMeshPass.DrawItem(Assets.WormholeMesh, m, prev));
+                if (_lights.Count < LightClusterPass.MaxLights)
+                    _lights.Add(PunctualLightGpu.CreatePoint(wp, 70f, new Vector3(0.42f, 0.68f, 1.0f), 26f));
+            }
+            whIndex++;
+        }
+
+        // Vented vapour clouds rendered via Fensalir VolumetricPass smoke emitters.
+        var clouds = zone.Clouds;
+        for (var i = 0; i < clouds.Count && _volumetricEmitters.Count < 16; i++)
+        {
+            var cloud = clouds[i];
+            var opacity = cloud.OpacityAt(drawnTime);
+            if (!(opacity > 0.02f) || !float.IsFinite(opacity)) continue;
+            var p = DrawAhead.Position(cloud.Body, lead);
+            var y = DrawAhead.Height(zone, p, lead);
+            if (!float.IsFinite(y)) y = 0f;
+            var wp = SimCoord.ToVector3(p, y + 2f);
+            if (!SimCoord.IsFinite(wp) || !(Vector3.DistanceSquared(wp, playerPos) <= 360f * 360f)) continue;
+            var radius = Math.Clamp(float.IsFinite(cloud.Radius) ? cloud.Radius : 12f, 3f, 45f);
+            _volumetricEmitters.Add(VolumetricEmitterGpu.CreateSmoke(
+                posA: wp - new Vector3(0f, radius * 0.25f, 0f),
+                posB: wp + new Vector3(0f, radius * 0.35f, 0f),
+                radiusA: radius,
+                radiusB: radius * 0.8f,
+                density: opacity * 1.4f,
+                tint: new Vector3(0.65f, 0.72f, 0.85f)));
         }
 
         _staleKeysScratch.Clear();
@@ -859,4 +1050,5 @@ public sealed class AetheriaSceneRenderer : IDisposable
     }
 
     private readonly record struct AsteroidCandidate(int Index, float DistSq, Vector3 WorldPos, float GameplayRadius);
+    private readonly record struct WorldTrackKey(byte Kind, CultRecordKey RecordKey, int Index);
 }

@@ -28,13 +28,14 @@ public sealed class AetheriaAssetCache : IDisposable
     private readonly FensalirDevice _device;
     private readonly BindlessHeap _bindless;
     private readonly string _modsRoot;
-    private readonly CultCache _cache;
+    private CultCache _cache;
 
     private readonly Dictionary<string, string> _glbPathById = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, bool> _hasHullBodyByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CacheEntry> _glbMeshCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CacheEntry> _procMeshCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _failedProcKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingDecodePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingProcKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<PendingGlbUpload> _readyUploads = new();
@@ -47,6 +48,9 @@ public sealed class AetheriaAssetCache : IDisposable
     private GltfGpuMesh _mineMesh;
     private GltfGpuMesh _planetMesh;
     private GltfGpuMesh _sunMesh;
+    private GltfGpuMesh _projectileMesh;
+    private GltfGpuMesh _lootMesh;
+    private GltfGpuMesh _wormholeMesh;
     private GltfGpuMesh _fallbackShipMesh;
     private GltfGpuMesh _fallbackStationMesh;
     private ulong _lastSeenFrameId;
@@ -56,13 +60,23 @@ public sealed class AetheriaAssetCache : IDisposable
     public int LoadedProcCount => _procMeshCache.Count;
     public int AvailableGlbCount => _glbPathById.Count;
     public int PendingUploadCount => _readyUploads.Count + _readyProcUploads.Count;
+    public int FailedProcCount => _failedProcKeys.Count;
     public bool HasFallbackMeshes => _fallbackShipMesh != null && _fallbackStationMesh != null;
     public int RetiredMeshCount => _retiredMeshes.Count;
 
-    public GltfGpuMesh AsteroidMesh => _asteroidMesh ??= CreateStaticProceduralMesh("asteroid", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 5, 8), new Vector4(0.46f, 0.43f, 0.39f, 1f), 0.12f, 0.88f, Vector3.Zero);
-    public GltfGpuMesh MineMesh => _mineMesh ??= CreateStaticProceduralMesh("mine", () => ProceduralGlbBuilder.CreateIcosphere(0.75f, 5, 8), new Vector4(0.85f, 0.22f, 0.15f, 1f), 0.45f, 0.45f, new Vector3(1.6f, 0.25f, 0.12f));
-    public GltfGpuMesh PlanetMesh => _planetMesh ??= CreateStaticProceduralMesh("planet", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 12, 20), new Vector4(0.32f, 0.46f, 0.68f, 1f), 0.08f, 0.78f, new Vector3(0.02f, 0.04f, 0.08f));
-    public GltfGpuMesh SunMesh => _sunMesh ??= CreateStaticProceduralMesh("sun", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 12, 20), new Vector4(1.0f, 0.88f, 0.62f, 1f), 0.0f, 0.35f, new Vector3(3.5f, 2.6f, 1.4f));
+    public GltfGpuMesh AsteroidMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _asteroidMesh ??= CreateStaticProceduralMesh("asteroid", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 5, 8), new Vector4(0.46f, 0.43f, 0.39f, 1f), 0.12f, 0.88f, Vector3.Zero); } }
+    public GltfGpuMesh MineMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _mineMesh ??= CreateStaticProceduralMesh("mine", () => ProceduralGlbBuilder.CreateIcosphere(0.75f, 5, 8), new Vector4(0.85f, 0.22f, 0.15f, 1f), 0.45f, 0.45f, new Vector3(1.6f, 0.25f, 0.12f)); } }
+    public GltfGpuMesh PlanetMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _planetMesh ??= CreateStaticProceduralMesh("planet", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 12, 20), new Vector4(0.32f, 0.46f, 0.68f, 1f), 0.08f, 0.78f, new Vector3(0.02f, 0.04f, 0.08f)); } }
+    public GltfGpuMesh SunMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _sunMesh ??= CreateStaticProceduralMesh("sun", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 12, 20), new Vector4(1.0f, 0.88f, 0.62f, 1f), 0.0f, 0.35f, new Vector3(3.5f, 2.6f, 1.4f)); } }
+    public GltfGpuMesh ProjectileMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _projectileMesh ??= CreateStaticProceduralMesh("projectile", () => ProceduralGlbBuilder.CreateIcosphere(0.55f, 4, 6), new Vector4(1.0f, 0.90f, 0.55f, 1f), 0.1f, 0.25f, new Vector3(4.2f, 2.6f, 0.95f)); } }
+    public GltfGpuMesh LootMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _lootMesh ??= CreateStaticProceduralMesh("loot", () => ProceduralGlbBuilder.CreateIcosphere(0.85f, 4, 6), new Vector4(0.95f, 0.78f, 0.28f, 1f), 0.65f, 0.32f, new Vector3(1.4f, 1.05f, 0.25f)); } }
+    public GltfGpuMesh WormholeMesh { get { ObjectDisposedException.ThrowIf(_disposed, this); return _wormholeMesh ??= CreateStaticProceduralMesh("wormhole", () => ProceduralGlbBuilder.CreateIcosphere(1.0f, 10, 16), new Vector4(0.45f, 0.72f, 1.0f, 1f), 0.1f, 0.2f, new Vector3(1.4f, 2.4f, 4.0f)); } }
+
+    public void BindCache(CultCache cache)
+    {
+        if (_disposed) return;
+        _cache = cache;
+    }
 
     public AetheriaAssetCache(FensalirDevice device, BindlessHeap bindless, string modsRoot, CultCache cache)
     {
@@ -204,6 +218,9 @@ public sealed class AetheriaAssetCache : IDisposable
         _ = MineMesh;
         _ = PlanetMesh;
         _ = SunMesh;
+        _ = ProjectileMesh;
+        _ = LootMesh;
+        _ = WormholeMesh;
         EnsureFallbackMeshes();
 
         var zone = session.Zone;
@@ -276,7 +293,7 @@ public sealed class AetheriaAssetCache : IDisposable
         while (uploaded < maxUploadsPerFrame && _readyProcUploads.TryDequeue(out var proc))
         {
             _pendingProcKeys.Remove(proc.Key);
-            if (_procMeshCache.ContainsKey(proc.Key)) continue;
+            if (_procMeshCache.ContainsKey(proc.Key) || _failedProcKeys.Contains(proc.Key)) continue;
 
             try
             {
@@ -288,6 +305,7 @@ public sealed class AetheriaAssetCache : IDisposable
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[AetheriaAssetCache] Failed to upload procedural mesh '{proc.Key}': {ex.Message}");
+                _failedProcKeys.Add(proc.Key);
             }
         }
     }
@@ -335,15 +353,18 @@ public sealed class AetheriaAssetCache : IDisposable
                 var capturedPath = canonicalPath;
                 _ = Task.Run(() =>
                 {
+                    if (_disposed) return;
                     try
                     {
                         var decoded = GltfMeshLoader.DecodeFromFile(capturedPath);
-                        _readyUploads.Enqueue(new PendingGlbUpload(capturedPath, decoded));
+                        if (!_disposed)
+                            _readyUploads.Enqueue(new PendingGlbUpload(capturedPath, decoded));
                     }
                     catch (Exception ex)
                     {
                         Console.Error.WriteLine($"[AetheriaAssetCache] Async decode failed for '{capturedPath}': {ex.Message}");
-                        _failedDecodePaths.Enqueue(capturedPath);
+                        if (!_disposed)
+                            _failedDecodePaths.Enqueue(capturedPath);
                     }
                 });
             }
@@ -373,6 +394,8 @@ public sealed class AetheriaAssetCache : IDisposable
 
     public GltfGpuMesh GetMeshForEntity(Entity entity, ulong frameId, bool allowSyncUpload, out bool isRealGlb)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(entity);
         isRealGlb = false;
         TrackFrameId(frameId);
 
@@ -397,6 +420,12 @@ public sealed class AetheriaAssetCache : IDisposable
             return existing.Mesh;
         }
 
+        if (_failedProcKeys.Contains(key))
+        {
+            EnsureFallbackMeshes();
+            return isStation ? _fallbackStationMesh : _fallbackShipMesh;
+        }
+
         var cellSize = entity.ItemManager?.GameplaySettings?.SchematicCellSize ?? 1.0f;
         if (!float.IsFinite(cellSize) || cellSize <= 0.01f) cellSize = 1.0f;
         var baseColor = new Vector4(factionColor * 0.42f + new Vector3(0.10f, 0.12f, 0.16f), 1.0f);
@@ -406,21 +435,41 @@ public sealed class AetheriaAssetCache : IDisposable
 
         if (!allowSyncUpload)
         {
+            EnsureFallbackMeshes();
             // Never perform synchronous GPU uploads during active command-list recording.
             // Queue the exact procedural hull for upload before the next frame and return the pinned fallback.
             if (_pendingProcKeys.Add(key))
             {
-                var (verts, inds) = ProceduralGlbBuilder.CreateHullFromCells(entity.HullData, isStation, cellSize);
-                _readyProcUploads.Enqueue(new PendingProcUpload(key, verts, inds, baseColor, metallic, roughness, emissive));
+                try
+                {
+                    var (verts, inds) = ProceduralGlbBuilder.CreateHullFromCells(entity.HullData, isStation, cellSize);
+                    _readyProcUploads.Enqueue(new PendingProcUpload(key, verts, inds, baseColor, metallic, roughness, emissive));
+                }
+                catch (Exception ex)
+                {
+                    _pendingProcKeys.Remove(key);
+                    _failedProcKeys.Add(key);
+                    Console.Error.WriteLine($"[AetheriaAssetCache] Failed to build procedural mesh '{key}': {ex.Message}");
+                }
             }
             return isStation ? _fallbackStationMesh : _fallbackShipMesh;
         }
 
-        var (syncVerts, syncInds) = ProceduralGlbBuilder.CreateHullFromCells(entity.HullData, isStation, cellSize);
-        var mesh = UploadProceduralMesh(key, syncVerts, syncInds, baseColor, metallic, roughness, emissive);
-        _procMeshCache[key] = new CacheEntry(mesh, frameId);
-        EvictIfOverBudget(_procMeshCache, MaxProcCacheEntries, frameId);
-        return mesh;
+        try
+        {
+            var (syncVerts, syncInds) = ProceduralGlbBuilder.CreateHullFromCells(entity.HullData, isStation, cellSize);
+            var mesh = UploadProceduralMesh(key, syncVerts, syncInds, baseColor, metallic, roughness, emissive);
+            _procMeshCache[key] = new CacheEntry(mesh, frameId);
+            EvictIfOverBudget(_procMeshCache, MaxProcCacheEntries, frameId);
+            return mesh;
+        }
+        catch (Exception ex)
+        {
+            _failedProcKeys.Add(key);
+            Console.Error.WriteLine($"[AetheriaAssetCache] Failed to upload procedural mesh '{key}': {ex.Message}");
+            EnsureFallbackMeshes();
+            return isStation ? _fallbackStationMesh : _fallbackShipMesh;
+        }
     }
 
     private void TrackFrameId(ulong frameId)
@@ -622,12 +671,23 @@ public sealed class AetheriaAssetCache : IDisposable
             _retiredMeshes[i].Mesh.Dispose();
         _retiredMeshes.Clear();
 
+        while (_readyUploads.TryDequeue(out _)) { }
+        while (_readyProcUploads.TryDequeue(out _)) { }
+        while (_failedDecodePaths.TryDequeue(out _)) { }
+        _pendingDecodePaths.Clear();
+        _pendingProcKeys.Clear();
+        _failedProcKeys.Clear();
+
         _asteroidMesh = null;
         _mineMesh = null;
         _planetMesh = null;
         _sunMesh = null;
+        _projectileMesh = null;
+        _lootMesh = null;
+        _wormholeMesh = null;
         _fallbackShipMesh = null;
         _fallbackStationMesh = null;
+        _cache = null;
     }
 
     private sealed class CacheEntry(GltfGpuMesh mesh, ulong lastUsedFrame)

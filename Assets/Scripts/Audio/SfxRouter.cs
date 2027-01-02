@@ -18,11 +18,15 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 {
     private const float MaxAudibleDistance = 1200f;
     private const float ReferenceDistance = 90f;
+    // Continuous voices are refreshed by ZoneSfxObserver.SampleState() every sim tick; if the sim pauses or stops
+    // stepping without an explicit reset (e.g. LeaveSimulation/RestartProfitsRising/IsLaunching), ramp smoothly to 0.
+    private const float ContinuousFlightLeaseSeconds = 0.6f;
 
     public static SfxRouter Instance { get; private set; }
 
     private AquaSynthVoiceEngine _engine;
     private AudioSource _carrierSource;
+    private PlayerAudioSettings _lastSettings;
     private Vector3 _listenerPosition;
     private Vector3 _listenerRight = Vector3.right;
 
@@ -81,14 +85,16 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
         InitializeEngine();
         EnforceSingleAudioListener();
+        AudioSettings.OnAudioConfigurationChanged += OnAudioConfigurationChanged;
         SceneManager.sceneLoaded += OnSceneLoaded;
     }
 
-    private void InitializeEngine()
+    private void InitializeEngine(bool forceRebuild = false)
     {
-        if (Volatile.Read(ref _engine) != null) return;
-
         int sampleRate = AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : 44100;
+        var existing = Volatile.Read(ref _engine);
+        if (!forceRebuild && existing != null && existing.SampleRate == sampleRate) return;
+
         string aquaRoot = Path.Combine(Application.streamingAssetsPath, "AquaSynth");
         string patchesDir = Path.Combine(aquaRoot, "Patches");
         string manifestPath = Path.Combine(aquaRoot, "cue-patches.json");
@@ -101,11 +107,51 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
             manifestPath: manifestPath,
             faustHome: Directory.Exists(faustHome) ? faustHome : null,
             faustLibraryPath: faustLibPath,
-            startBackgroundCompilation: true);
+            startBackgroundCompilation: true,
+            continuousTimeoutSeconds: ContinuousFlightLeaseSeconds);
 
-        engine.ImportPreAttachCounts(SfxHooks.UnauthoredCounts);
-        Volatile.Write(ref _engine, engine);
+        engine.ImportPreAttachCounts(existing != null ? existing.GetUnauthoredCounts() : SfxHooks.UnauthoredCounts);
+        if (_lastSettings != null)
+        {
+            engine.ApplyAudioSettings(_lastSettings);
+        }
+
+        var replaced = Interlocked.Exchange(ref _engine, engine);
+        replaced?.Dispose();
         SfxHooks.SetSink(this);
+    }
+
+    private void OnAudioConfigurationChanged(bool deviceWasChanged)
+    {
+        if (this == null || !isActiveAndEnabled) return;
+
+        // Unity's audio mixer reset on OS output device switch stops playing AudioSources and may change outputSampleRate.
+        int sampleRate = AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : 44100;
+        var current = Volatile.Read(ref _engine);
+        if (current == null || current.SampleRate != sampleRate)
+        {
+            InitializeEngine(forceRebuild: true);
+        }
+
+        EnsureCarrierPlaying();
+        EnforceSingleAudioListener();
+    }
+
+    private void EnsureCarrierPlaying()
+    {
+        if (_carrierSource != null && _carrierSource.isActiveAndEnabled && !_carrierSource.isPlaying)
+        {
+            _carrierSource.Play();
+        }
+    }
+
+    private void Update()
+    {
+        EnsureCarrierPlaying();
+        if (AudioListener.pause || Time.timeScale <= 0f)
+        {
+            Volatile.Read(ref _engine)?.SetContinuous(default);
+        }
     }
 
     private static string ResolveFaustLibraryPath()
@@ -157,11 +203,22 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
         if (kept == null)
         {
-            if (listeners.Length > 0 && listeners[0] != null)
+            AudioListener firstActive = null;
+            for (int i = 0; i < listeners.Length; i++)
             {
-                listeners[0].enabled = true;
+                var listener = listeners[i];
+                if (listener != null && listener.gameObject.activeInHierarchy)
+                {
+                    firstActive = listener;
+                    break;
+                }
             }
-            else if (Camera.main != null)
+
+            if (firstActive != null)
+            {
+                firstActive.enabled = true;
+            }
+            else if (Camera.main != null && Camera.main.gameObject.activeInHierarchy)
             {
                 Camera.main.gameObject.AddComponent<AudioListener>();
             }
@@ -174,8 +231,10 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     public void ApplySettings(PlayerAudioSettings settings)
     {
+        if (settings == null) return;
+        _lastSettings = settings;
         var engine = Volatile.Read(ref _engine);
-        if (settings == null || engine == null) return;
+        if (engine == null) return;
         engine.ApplyAudioSettings(settings);
     }
 
@@ -199,6 +258,13 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
     {
         var engine = Volatile.Read(ref _engine);
         if (engine == null) return;
+
+        // Fullscreen pause/sector menus pause Clock.Advance without clearing continuous flight targets;
+        // ramp thrust/RCS/warp/beam/tractor smoothly to zero immediately on menu open.
+        if (sfx.Cue == SfxCue.UiMenuOpen)
+        {
+            engine.SetContinuous(default);
+        }
 
         float pan = 0f;
         float attenuation = 1f;
@@ -239,6 +305,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     private void OnDestroy()
     {
+        AudioSettings.OnAudioConfigurationChanged -= OnAudioConfigurationChanged;
         SceneManager.sceneLoaded -= OnSceneLoaded;
         if (Instance == this)
         {

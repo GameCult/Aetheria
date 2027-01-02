@@ -520,4 +520,163 @@ public sealed class SaltyAudioPerfRegressionTests : IDisposable
         Assert.Equal(4, r1.CountItemsInCargo(ore1.Data.Key));
         Assert.Equal(3, br0.CountItemsInCargo(bore.Data.Key));
     }
+
+    // Salty Wave 2 P1 #5: ZoneSfxObserver must zero continuous flight/beam/tractor state immediately on station docking,
+    // pause, and ship death/removal, keep returning zero across repeated 30 Hz SampleState() calls while docked/paused/dead,
+    // and resume cleanly on undock/unpause without allocating.
+    [Fact]
+    public void ZoneSfxObserverZeroesContinuousFlightOnStationDockPauseAndDeathWithoutAlloc()
+    {
+        var (cache, items, zone, hull, sensorData, capData, weaponData, _, _, faction) = BuildPerfZone("sfx-dock-pause");
+
+        var dockBayData = new DockingBayData
+        {
+            Name = "Bay",
+            Shape = Solid(2, 2),
+            InteriorShape = Solid(6, 6),
+            Durability = 50,
+            MinimumTemperature = -1000,
+            MaximumTemperature = 1000,
+            OptimalTemperature = 0,
+            PlateauWidth = 2000
+        };
+        var pickupData = new GearData
+        {
+            Name = "Tractor",
+            Hardpoint = HardpointType.Tool,
+            Shape = Solid(1, 1),
+            Durability = 50,
+            MinimumTemperature = -1000,
+            MaximumTemperature = 1000,
+            OptimalTemperature = 0,
+            PlateauWidth = 2000,
+            Behaviors =
+            {
+                new PickupData
+                {
+                    Range = Const(100f),
+                    BeamRadius = Const(10f),
+                    GrabPower = Const(0.5f),
+                    ExtendTime = Const(0.2f),
+                    EnvelopTime = Const(0.2f),
+                    PullTime = Const(0.5f),
+                    SpinRate = Const(10f)
+                }
+            }
+        };
+        var dockShipHull = new HullData
+        {
+            Name = "DockScout",
+            HullType = HullType.Ship,
+            Shape = Solid(5, 5),
+            Durability = 100,
+            Mass = 1000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Sensors, Position = int2(0, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Tool, Position = int2(1, 0), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Energy, Position = int2(2, 0), Shape = Solid(1, 1), FiringArc = 360 },
+                new HardpointData { Type = HardpointType.Tool, Position = int2(3, 0), Shape = Solid(1, 1) }
+            }
+        };
+        var stationHull = new HullData
+        {
+            Name = "DockStation",
+            HullType = HullType.Station,
+            Shape = Solid(6, 6),
+            Durability = 500,
+            Mass = 10000
+        };
+        cache.Upsert(dockBayData);
+        cache.Upsert(pickupData);
+        cache.Upsert(dockShipHull);
+        cache.Upsert(stationHull);
+        cache.FlushAsync().Wait();
+
+        var ship = new Ship(items, zone, Mint(cache, items, dockShipHull), new EntitySettings())
+        {
+            Faction = faction,
+            Position = float3(0f, 0f, 0f),
+            Direction = float2(0f, 1f)
+        };
+        Assert.True(ship.TryEquip(Mint(cache, items, sensorData), 0, int2(0, 0)));
+        Assert.True(ship.TryEquip(Mint(cache, items, capData)));
+        Assert.True(ship.TryEquip(Mint(cache, items, pickupData)));
+        Assert.True(ship.TryEquip(Mint(cache, items, weaponData), 0, int2(2, 0)));
+
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull), default, new EntitySettings())
+        {
+            Faction = faction,
+            Position = float3(20f, 0f, 0f)
+        };
+        station.DockingBays.Add(new EquippedDockingBay(items, Mint(cache, items, dockBayData), int2(1, 1), station, "d0"));
+
+        zone.Admit(ship, piloted: false);
+        zone.Admit(station, piloted: false);
+
+        var sink = new CountingNullSfxSink();
+        using var observer = new ZoneSfxObserver(zone, sink, () => ship, _ => true);
+
+        // Engage thrust, turn, and tractor power.
+        ship.Command.Movement = float2(0f, 1f);
+        ship.Command.Turn = TurnCommand.OfRate(0.8f);
+        ship.Command.Tractor = 1f;
+        for (int i = 0; i < 4; i++) zone.Update(0.05f);
+
+        var activeState = observer.SampleState();
+        Assert.True(activeState.ThrustIntensity > 0.9f);
+        Assert.True(activeState.RcsIntensity > 0.7f);
+        Assert.True(activeState.TractorActive);
+
+        // 1. Station docking while Movement/Turn/Tractor remain non-zero on Ship -> MUST immediately zero and STAY zero!
+        var dockedBay = station.TryDock(ship);
+        Assert.NotNull(dockedBay);
+        Assert.Equal(0f, sink.LastFlightState.ThrustIntensity);
+        Assert.Equal(0f, sink.LastFlightState.RcsIntensity);
+        Assert.False(sink.LastFlightState.MiningActive);
+        Assert.False(sink.LastFlightState.TractorActive);
+
+        // Repeated 30 Hz SampleState() calls while docked (exact ActionGameManager behavior) must never resurrect stale thrust/RCS/tractor!
+        for (int i = 0; i < 10; i++)
+        {
+            var dockedState = observer.SampleState();
+            Assert.Equal(0f, dockedState.ThrustIntensity);
+            Assert.Equal(0f, dockedState.RcsIntensity);
+            Assert.Equal(0f, dockedState.WormholeWarp);
+            Assert.False(dockedState.MiningActive);
+            Assert.False(dockedState.TractorActive);
+        }
+
+        // Undock and re-engage -> flight audio resumes cleanly.
+        Assert.True(station.TryUndock(ship));
+        ship.Command.Movement = float2(0f, 1f);
+        ship.Command.Turn = TurnCommand.OfRate(0.6f);
+        zone.Update(0.05f);
+        var undockedState = observer.SampleState();
+        Assert.True(undockedState.ThrustIntensity > 0.9f);
+        Assert.True(undockedState.RcsIntensity > 0.5f);
+
+        // 2. Explicit Pause -> immediately zeroes and stays zero across SampleState() calls, then resumes on unpause.
+        observer.SetPaused(true);
+        Assert.True(observer.IsPaused);
+        Assert.Equal(0f, sink.LastFlightState.ThrustIntensity);
+        Assert.Equal(0f, sink.LastFlightState.RcsIntensity);
+        Assert.Equal(0f, observer.SampleState().ThrustIntensity);
+
+        observer.SetPaused(false);
+        Assert.False(observer.IsPaused);
+        Assert.True(observer.SampleState().ThrustIntensity > 0.9f);
+
+        // 3. Zero-alloc hot-path check still holds with active flight listener guard.
+        observer.SampleState();
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) observer.SampleState();
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+
+        // 4. Death / zone removal -> immediately zeroes and stays zero.
+        zone.Remove(ship);
+        ship.Deactivate();
+        Assert.Equal(0f, sink.LastFlightState.ThrustIntensity);
+        Assert.Equal(0f, observer.SampleState().ThrustIntensity);
+    }
 }
