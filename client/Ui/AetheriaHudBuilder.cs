@@ -17,7 +17,6 @@ public static class AetheriaHudBuilder
 
     public static IReadOnlyList<(string Name, ThingRgba Color)> DefaultThemeColors { get; } =
     [
-        ("hud.panel", new ThingRgba(12, 16, 28, 212)),
         ("hud.border", new ThingRgba(150, 178, 255, 232)),
         ("hud.text", new ThingRgba(238, 244, 255, 255)),
         ("hud.accent", new ThingRgba(255, 198, 96, 255)),
@@ -77,12 +76,16 @@ public static class AetheriaHudBuilder
         }
 
         const double margin = 16.0;
+        const double gap = 12.0;
         const double cardHeight = 68.0;
-        const double topWidth = 600.0;
-        const double vitalsWidth = 500.0;
-        const double targetWidth = 490.0;
+        var maxTopWidth = Math.Max(220.0, viewportWidth - margin * 2.0);
+        var topWidth = Math.Min(600.0, maxTopWidth);
+        var availableBottom = Math.Max(320.0, viewportWidth - margin * 2.0 - gap);
+        var halfBottom = availableBottom * 0.5;
+        var vitalsWidth = Math.Min(500.0, halfBottom);
+        var targetWidth = Math.Min(490.0, halfBottom);
         var bottomTop = Math.Max(margin + cardHeight + 8.0, viewportHeight - margin - cardHeight);
-        var targetLeft = Math.Max(margin, viewportWidth - margin - targetWidth);
+        var targetLeft = Math.Max(margin + vitalsWidth + gap, viewportWidth - margin - targetWidth);
 
         var root = new BoxSpec
         {

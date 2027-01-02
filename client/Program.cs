@@ -17,6 +17,7 @@ public static class Program
 {
     public const uint DefaultWidth = 1280;
     public const uint DefaultHeight = 720;
+    public const string DefaultHullName = "Naga-Vayu";
 
     public static int Main(string[] args)
     {
@@ -25,6 +26,7 @@ public static class Program
         var frames = 8;
         string capturePath = null;
         string dataRoot = null;
+        string hullName = DefaultHullName;
         uint? seed = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -40,20 +42,22 @@ public static class Program
                 capturePath = args[++i];
             else if (arg.StartsWith("--data-root=", StringComparison.OrdinalIgnoreCase))
                 dataRoot = arg.Substring("--data-root=".Length).Trim('"');
+            else if (arg.StartsWith("--hull=", StringComparison.OrdinalIgnoreCase))
+                hullName = arg.Substring("--hull=".Length).Trim('"');
             else if (arg.StartsWith("--seed=", StringComparison.OrdinalIgnoreCase) && uint.TryParse(arg.Substring("--seed=".Length), out var s) && s != 0u)
                 seed = s;
         }
 
         if (headless)
-            return RunHeadless(dataRoot, seed, frames, capturePath, enableGbv);
+            return RunHeadless(dataRoot, seed, frames, capturePath, enableGbv, hullName);
 
-        return RunInteractive(dataRoot, seed);
+        return RunInteractive(dataRoot, seed, hullName);
     }
 
-    private static int RunHeadless(string dataRoot, uint? seed, int frames, string capturePath, bool enableGbv)
+    private static int RunHeadless(string dataRoot, uint? seed, int frames, string capturePath, bool enableGbv, string hullName)
     {
-        Console.WriteLine($"[Aetheria] Headless Fensalir v2 boot (frames={frames}, gbv={enableGbv})...");
-        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed);
+        Console.WriteLine($"[Aetheria] Headless Fensalir v2 boot (frames={frames}, gbv={enableGbv}, hull='{hullName}')...");
+        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed, hullNameOverride: hullName);
         using var device = FensalirDevice.CreateHeadless(
             DefaultWidth,
             DefaultHeight,
@@ -121,10 +125,10 @@ public static class Program
         return 0;
     }
 
-    private static int RunInteractive(string dataRoot, uint? seed)
+    private static int RunInteractive(string dataRoot, uint? seed, string hullName)
     {
-        Console.WriteLine("[Aetheria] Booting DemoTerminus on Fensalir v2...");
-        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed);
+        Console.WriteLine($"[Aetheria] Booting DemoTerminus on Fensalir v2 (hull='{hullName}')...");
+        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed, hullNameOverride: hullName);
 
         var input = new InputState();
         using var window = Win32Window.Create("Aetheria // Fensalir v2", (int)DefaultWidth, (int)DefaultHeight, input);

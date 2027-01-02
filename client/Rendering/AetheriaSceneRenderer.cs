@@ -25,8 +25,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
 {
     public uint Width { get; private set; }
     public uint Height { get; private set; }
-    public float CameraDistance { get; set; } = 32.0f;
-    public float CameraHeightRatio { get; set; } = 0.15f;
+    public float CameraDistance { get; set; } = 22.0f;
+    public float CameraHeightRatio { get; set; } = 0.28f;
 
     public FensalirDevice Device { get; }
     public BindlessHeap Bindless { get; private set; }
@@ -212,10 +212,10 @@ public sealed class AetheriaSceneRenderer : IDisposable
             out var secondarySunDir,
             out var secondarySunColor);
 
-        // Heroic chase camera framing the player ship above the billowing nebula sea with the luminous sky horizon visible.
+        // Heroic chase camera framing Naga-Vayu skimming above the billowing nebula sea with the luminous sky horizon visible.
         var clampedDist = Math.Clamp(CameraDistance, 14f, 160f);
-        var target = playerPos + new Vector3(0f, 3.2f, 0f);
-        var camPos = target + new Vector3(clampedDist * 0.28f, clampedDist * CameraHeightRatio, -clampedDist * 0.94f);
+        var target = playerPos + new Vector3(0f, 1.4f, 0f);
+        var camPos = target + new Vector3(clampedDist * 0.34f, clampedDist * CameraHeightRatio, -clampedDist * 0.90f);
         var up = Vector3.UnitY;
         var aspect = (float)Width / Height;
         const float fovY = MathF.PI / 3.4f;
@@ -304,7 +304,25 @@ public sealed class AetheriaSceneRenderer : IDisposable
         _lightClusterPass.TileIndicesBuffer.Transition(cmd, ResourceStates.PixelShaderResource);
 
         // 4. Main HDR PBR + Velocity MRT pass (subtle violet-indigo fallback clear; sky pass covers z == 0).
+        //    G2: Bind Aetheria's 10-mip FogTint lightmap so hulls catch near low-mip nebula bounce from below
+        //    and high-mip skylight from above. Construct ZoneLightmapParams directly to match
+        //    ZoneEnvironmentMaps.GridTransform exactly (uv = (worldPos.xz - (center - halfExtent)) / span).
+        var env = session.Settings?.DefaultEnvironment;
+        var lighting = env?.Lighting;
+        var mapSpan = EnvironmentMaps.MapHalfExtent * 2f;
+        var zoneLightmap = (EnvironmentMaps.FogTintSrv.IsValid && mapSpan > 1e-3f)
+            ? new ZoneLightmapParams(
+                EnvironmentMaps.FogTintSrv,
+                EnvironmentMaps.MapCenterRh - new Vector2(EnvironmentMaps.MapHalfExtent),
+                new Vector2(mapSpan, mapSpan),
+                LodLow: lighting?.DynamicLodLow ?? 2.0f,
+                LodHigh: lighting?.DynamicLodHigh ?? 7.0f,
+                SkyBoost: lighting?.DynamicSkyBoost ?? 2.0f,
+                Intensity: lighting != null && lighting.DynamicIntensity > 0f ? lighting.DynamicIntensity : 0.5f)
+            : (ZoneLightmapParams?)null;
+
         var clearSpace = new Color4(0.10f, 0.08f, 0.18f, 1.0f);
+        EnvironmentMaps.FogTintTex.Transition(cmd, ResourceStates.PixelShaderResource);
         _pbrPass.Record(
             cmd,
             slot.Index,
@@ -323,7 +341,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
             prevViewProj: prevVp,
             viewProjJittered: viewProjJittered,
             jitterNdc: jitterNdc,
-            prevJitterNdc: prevJitter);
+            prevJitterNdc: prevJitter,
+            zoneLightmap: zoneLightmap);
 
         // 5. Aetheria luminous lavender/magenta sky dome + subtle stars + glowing sun halo at Reverse-Z z == 0.
         var skyHorizon = Vector3.Lerp(new Vector3(0.62f, 0.20f, 0.56f), EnvironmentMaps.DominantTintColor, 0.25f);
@@ -347,21 +366,30 @@ public sealed class AetheriaSceneRenderer : IDisposable
             starIntensity: 1.85f,
             exposure: 0.88f);
 
-        // 6. Volumetric nebula cloud sea driven by ZoneEnvironment (from GameData/Aetheria.cc) + ZoneEnvironmentMaps.
-        //    Note (Ruling 1A / Cut A1 interim while Aqua fixes G1/G3/G4 in Fensalir):
-        //    - VolumetricCommon clamps negative TintLodExponent to 0; use 2.0f for smooth multi-sun blend.
-        //    - VolumetricCommon multiplies scalar noise amplitude instead of displacing pos.y; use positive 0.58f.
-        //    - SurfaceHeight is centered on the player deck datum, so FloorOffset hugs the basin BELOW the ship plane
-        //      and real Aetheria.cc FillDensity (1e-9) keeps the upper sky, stars, and glowing sun halo crystal clear.
-        var env = session.Settings?.DefaultEnvironment;
+        // 6. Volumetric nebula cloud sea driven by ZoneEnvironment (from GameData/Aetheria.cc) + ZoneEnvironmentMaps
+        //    using Fensalir G1 (negative TintLodExponent + emissive ambient), G3 (zFar=1800m quadratic 32-step march),
+        //    and G4 (dual-phase flow pos.y displacement).
         var neb = env?.Nebula;
         var noise = env?.Noise;
         var flow = session.Settings?.PlanetSettings?.Flow;
         var frameCameraSrv = _pbrPass.GetFrameCameraSrv(slot.Index);
+        var flowScroll = flow != null ? FlowField.Scroll(flow, drawnTime) : new CultMath.float2(0f, 0f);
+        var flowCycle = flow != null ? FlowField.Cycle(drawnTime, flow.Period) : 0f;
 
         if (_frameId == 1)
         {
-            Console.WriteLine($"[Aetheria] Frame1 cam=({camPos.X:F1},{camPos.Y:F1},{camPos.Z:F1}) target=({target.X:F1},{target.Y:F1},{target.Z:F1}) sunDir=({sunDir.X:F2},{sunDir.Y:F2},{sunDir.Z:F2}) fill={neb?.FillDensity:E1} patch={neb?.PatchDensity:F2}");
+            Console.WriteLine(
+                $"[Aetheria] Frame1 cam=({camPos.X:F1},{camPos.Y:F1},{camPos.Z:F1}) target=({target.X:F1},{target.Y:F1},{target.Z:F1}) " +
+                $"sunDir=({sunDir.X:F2},{sunDir.Y:F2},{sunDir.Z:F2}) player='{session.PlayerShip?.HullData?.Name}'");
+            Console.WriteLine(
+                $"[Aetheria] Env.Nebula fill={neb?.FillDensity:E2} fillDist={neb?.FillDistance:F1} fillExp={neb?.FillExponent:F2} fillOff={neb?.FillOffset:F1} " +
+                $"patch={neb?.PatchDensity:F3} floorOff={neb?.FloorOffset:F1} floorBlend={neb?.FloorBlend:F1} patchBlend={neb?.PatchBlend:F1} " +
+                $"lum={neb?.Luminance:F3} ext={neb?.Extinction:F3} tintLodExp={neb?.TintLodExponent:F3} safeDist={neb?.SafetyDistance:F1}");
+            Console.WriteLine(
+                $"[Aetheria] Env.Noise scale={noise?.Scale:F2} amp={noise?.Amplitude:F2} exp={noise?.Exponent:F3} speed={noise?.Speed:F5} slopeExp={noise?.SlopeExponent:F3} | " +
+                $"Flow scale={flow?.GlobalScale:F1} amp={flow?.GlobalAmplitude:F2} scroll={flow?.GlobalScrollSpeed:F4} period={flow?.Period:F1}");
+            Console.WriteLine(
+                $"[Aetheria] Env.Lighting lodLow={lighting?.DynamicLodLow:F2} lodHigh={lighting?.DynamicLodHigh:F2} skyBoost={lighting?.DynamicSkyBoost:F2} intensity={lighting?.DynamicIntensity:F3}");
         }
 
         var heightFog = HeightFogParamsGpu.FromNebula(
@@ -369,37 +397,41 @@ public sealed class AetheriaSceneRenderer : IDisposable
             fillDistance: neb?.FillDistance ?? 120f,
             fillExponent: neb?.FillExponent ?? 5f,
             fillOffset: neb?.FillOffset ?? 70f,
-            patchDensity: MathF.Max((neb?.PatchDensity ?? 0.35f) * 0.068f, 0.022f),
-            floorOffset: playerPos.Y - 10f,
-            floorBlend: 28f,
-            patchBlend: 28f,
-            // Fensalir main (a219f86+) enables HEIGHT_FOG_FLAG_NEBULA_EMISSIVE on FromNebula, replacing the old
-            // (0.08, 0.10, 0.14) ambient multiplier with (1, 1, 1). Scale luminance accordingly so the nebula sea
-            // stays rich mauve/purple without blowing out into whiteout or blooming onto the hull.
-            luminance: 0.18f,
-            extinction: MathF.Max((neb?.Extinction ?? 0.5f) * 0.48f, 0.18f),
-            tintLodExponent: 2.0f, // Interim until G1 enables negative density-driven LOD (-0.45 in Aetheria.cc)
-            safetyDistance: neb?.SafetyDistance ?? 30f,
-            baseY: playerPos.Y - 10f,
+            patchDensity: neb?.PatchDensity ?? 0.35f,
+            floorOffset: neb?.FloorOffset ?? -20f,
+            floorBlend: MathF.Max((neb?.FloorBlend ?? 10f) * 1.6f, 1e-3f),
+            patchBlend: MathF.Max(neb?.PatchBlend ?? 25f, 1e-3f),
+            // Under HEIGHT_FOG_FLAG_NEBULA_EMISSIVE, converged HDR color is tint * luminance / extinction.
+            // Keep real Aetheria.cc TintLodExponent (-0.45) and scale luminance/extinction for rich ridge contrast.
+            luminance: (neb?.Luminance ?? 1.0f) * 0.42f,
+            extinction: MathF.Max((neb?.Extinction ?? 0.5f) * 1.45f, 0.45f),
+            tintLodExponent: neb?.TintLodExponent ?? -0.45f,
+            // Raise safety distance above displacement peak so ridges sculpt freely instead of clipping flat at +30m.
+            safetyDistance: 140f,
+            baseY: playerPos.Y - 82f,
             heightFalloff: 0.14f,
-            maxDistance: 500f,
-            albedo: Vector3.Lerp(new Vector3(0.46f, 0.16f, 0.54f), EnvironmentMaps.DominantTintColor, 0.45f),
+            maxDistance: 1800f,
+            albedo: Vector3.One,
             phaseG: 0.52f,
-            noiseScale: 0.015f, // Interim until G4 enables pos.y displacement (414.2167 in Aetheria.cc)
-            noiseExponent: MathF.Max(MathF.Abs(noise?.Exponent ?? 0.25f), 1.15f),
-            noiseAmplitude: 0.95f, // Interim until G4 enables pos.y displacement (-36.17 in Aetheria.cc)
+            noiseScale: (noise?.Scale ?? 414.2167f) * 0.85f,
+            noiseExponent: noise?.Exponent ?? -0.25f,
+            noiseAmplitude: noise?.Amplitude ?? -36.17f,
             noiseSlopeExponent: noise?.SlopeExponent ?? 0.15f,
-            noiseTime: drawnTime * (noise?.Speed ?? 0.0025f) * 60f,
-            flowCycle: 8f,
+            noiseTime: drawnTime,
+            flowCycle: flowCycle,
             flowPeriod: flow?.Period ?? 8f,
-            flowScale: 0.03f,
-            flowAmplitude: 0.42f,
-            flowScroll: (flow?.GlobalScrollSpeed ?? 0.025f) * 4f,
+            flowScale: MathF.Min(flow?.GlobalScale ?? 200.0f, 200.0f),
+            flowAmplitude: flow?.GlobalAmplitude ?? 15.0f,
+            flowScroll: flowScroll.x,
             gridTransform: EnvironmentMaps.GridTransform,
             surfaceHeightSrv: EnvironmentMaps.SurfaceHeightSrv.Index,
             patchSrv: EnvironmentMaps.PatchSrv.Index,
             patchHeightSrv: EnvironmentMaps.PatchHeightSrv.Index,
-            tintSrv: EnvironmentMaps.FogTintSrv.Index);
+            tintSrv: EnvironmentMaps.FogTintSrv.Index,
+            flags: (uint)(HeightFogFlags.NebulaEmissive | HeightFogFlags.FlowDisplaceY),
+            flowScrollY: flowScroll.y,
+            noiseSpeed: noise?.Speed ?? 0.0025f,
+            nebulaSunScatterScale: 0f);
 
         _pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
         EnvironmentMaps.SurfaceHeightTex.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -421,7 +453,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
             sunColor: sunColor,
             frameIndex: (uint)(_frameId - 1),
             timeSeconds: drawnTime,
-            cameraPos: camPos);
+            cameraPos: camPos,
+            zFar: 1800f);
 
         EnvironmentMaps.FogTintTex.Transition(cmd, ResourceStates.Common);
         EnvironmentMaps.PatchHeightTex.Transition(cmd, ResourceStates.Common);
@@ -528,6 +561,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
         secondarySunDir = null;
         secondarySunColor = null;
 
+        if (zone == null) return;
+
         var cellSize = session.Settings?.GameplaySettings?.SchematicCellSize ?? 1.0f;
         if (cellSize <= 0.01f) cellSize = 1.0f;
 
@@ -562,6 +597,13 @@ public sealed class AetheriaSceneRenderer : IDisposable
                     Matrix4x4.CreateTranslation(-mesh.Center) *
                     Matrix4x4.CreateScale(scale) *
                     world;
+            }
+
+            if (_frameId == 1 && ReferenceEquals(entity, player))
+            {
+                Console.WriteLine(
+                    $"[Aetheria] PlayerMesh name='{mesh.Name}' isRealGlb={isRealGlb} subMeshes={mesh.SubMeshes.Count} " +
+                    $"bounds=({mesh.BoundsMin.X:F2},{mesh.BoundsMin.Y:F2},{mesh.BoundsMin.Z:F2})..({mesh.BoundsMax.X:F2},{mesh.BoundsMax.Y:F2},{mesh.BoundsMax.Z:F2})");
             }
 
             var prevWorld = _prevWorldByEntity.TryGetValue(entity, out var prev) ? prev : world;

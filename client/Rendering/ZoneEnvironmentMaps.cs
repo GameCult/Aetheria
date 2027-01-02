@@ -27,10 +27,10 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     public const uint FogTintMipLevels = 10; // 512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1
 
     // Authored material defaults from Assets/Materials/Brushes/Sector Tint.mat and Fog Tint.mat.
-    private static readonly Vector3 SectorAmbientColor = new(0.28f, 0.36f, 0.92f);
-    private const float SectorAmbientDepth = 0.32f;
-    private const float SectorAmbientEdgeBrightness = 0.12f;
-    private static readonly Vector3 MauveNebulaBaseColor = new(0.68f, 0.20f, 0.56f);
+    private static readonly Vector3 SectorAmbientColor = new(0.18f, 0.24f, 0.68f);
+    private const float SectorAmbientDepth = 0.38f;
+    private const float SectorAmbientEdgeBrightness = 0.08f;
+    private static readonly Vector3 MauveNebulaBaseColor = new(0.56f, 0.14f, 0.74f);
 
     private readonly BindlessHeap _bindless;
     private readonly FensalirDevice _fensalirDevice;
@@ -76,6 +76,12 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
     /// <summary>Maps RH world XZ -> [0,1] UV: uv = worldPos.xz * xy + zw.</summary>
     public Vector4 GridTransform { get; private set; } = new(1f / 1000f, 1f / 1000f, 0.5f, 0.5f);
+
+    /// <summary>RH XZ center of the baked zone maps.</summary>
+    public Vector2 MapCenterRh => _mapCenterRh;
+
+    /// <summary>Half-extent (meters) of the square baked zone maps.</summary>
+    public float MapHalfExtent => _mapHalfExtent;
 
     /// <summary>Dominant zone nebula hue sampled from additive ambient + suns.</summary>
     public Vector3 DominantTintColor { get; private set; } = new(0.62f, 0.52f, 0.88f);
@@ -327,11 +333,12 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         FillHeightAndPatchMaps(wellTerms, exaggeration, populatedRadius, playerRh);
         Console.WriteLine(
             $"[ZoneEnvMaps] Baked {zone.GalaxyZone?.Name ?? "?"}: wells={wellCount}, suns={suns.Count}, " +
-            $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (player={PlayerSurfaceHeight:F1}), " +
-            $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), halfExtent={_mapHalfExtent:F0}");
+            $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (playerY={playerRh.Y:F1}), " +
+            $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), " +
+            $"sun0={(suns.Count > 0 ? $"({suns[0].Color.X:F2},{suns[0].Color.Y:F2},{suns[0].Color.Z:F2})@{suns[0].Radius:F0}" : "none")}, halfExtent={_mapHalfExtent:F0}");
 
         // Bake 4: FogTint mip 0 (512x512 RGBA16F) painted additively from AmbientBrush + mauve base + SunData.FogTintColor.
-        FillFogTintMip0(suns, populatedRadius);
+        FillFogTintMip0(suns, populatedRadius, new Vector2(centreX, centreY));
 
         // Upload all 4 maps via staging buffers.
         UploadTex2D(commandList, _surfaceHeightTex, _surfaceHeightUpload, _surfaceHeightFootprint);
@@ -457,9 +464,13 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 // rolling nebula waves along the horizon instead of an opaque wall enveloping the camera.
                 var deltaH = h / exaggeration - playerSurfaceRaw;
                 var surfaceH = float.IsFinite(deltaH) ? Math.Clamp(deltaH * 0.14f, -45f, 10f) : 0f;
-                surfRow[x] = surfaceH;
-                if (surfaceH < minH) minH = surfaceH;
-                if (surfaceH > maxH) maxH = surfaceH;
+                // Keep SurfaceHeightTex in the same absolute world-Y datum as PatchHeightTex and worldPos.y,
+                // dropped well below the ship plane so the billowing ridges sculpt undulating valleys and crests
+                // cleanly beneath Naga-Vayu without submerging the hull or saturating flat against SafetyDistance.
+                var worldSurfaceH = float.IsFinite(playerY - 62f + surfaceH) ? playerY - 62f + surfaceH : 0f;
+                surfRow[x] = worldSurfaceH;
+                if (worldSurfaceH < minH) minH = worldSurfaceH;
+                if (worldSurfaceH > maxH) maxH = worldSurfaceH;
 
                 // Low-frequency layered banks matching Aetheria's Sector Patch Depth layers.
                 var nx = simX * envScale * 2.1f;
@@ -471,8 +482,8 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
                 var distNorm = MathF.Sqrt(simX * simX + simY * simY) * envScale;
                 var rimLift = Math.Clamp((distNorm - 0.25f) * 0.7f, 0f, 0.65f);
-                var patchDensity = Math.Clamp(0.28f + fbm * 0.72f + rimLift, 0.08f, 1.0f);
-                var rawPatchHeight = playerY - 4f + surfaceH + fbm * 12f;
+                var patchDensity = Math.Clamp(0.18f + fbm * 0.82f + rimLift, 0.04f, 1.0f);
+                var rawPatchHeight = playerY - 2f + surfaceH + fbm * 14f;
                 var patchHeight = float.IsFinite(rawPatchHeight) ? Math.Clamp(rawPatchHeight, -65000f, 65000f) : 0f;
 
                 patchRow[x] = (Half)patchDensity;
@@ -488,7 +499,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         _patchHeightUpload.Unmap(0);
     }
 
-    private void FillFogTintMip0(List<SunStamp> suns, float populatedRadius)
+    private void FillFogTintMip0(List<SunStamp> suns, float populatedRadius, Vector2 wellCentreSim)
     {
         void* ptr = null;
         _fogTintUpload.Map(0, null, &ptr);
@@ -512,25 +523,30 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 var worldX = _mapCenterRh.X + (u - 0.5f) * span;
                 var simX = -worldX;
 
-                // 1. AmbientBrush Gaussian (Sector Tint.mat periwinkle/indigo base).
-                var rNorm = MathF.Sqrt(simX * simX + simY * simY) * invPopRadius;
+                // 1. AmbientBrush Gaussian (Sector Tint.mat periwinkle/indigo base) centered on zone.Wells.Centre.
+                var ambDx = simX - wellCentreSim.X;
+                var ambDy = simY - wellCentreSim.Y;
+                var rNorm = MathF.Sqrt(ambDx * ambDx + ambDy * ambDy) * invPopRadius;
                 var gauss = MathF.Exp(-rNorm * rNorm * kAmbient);
-                var color = SectorAmbientColor * (SectorAmbientDepth * (0.28f + 0.92f * gauss));
+                var color = SectorAmbientColor * (SectorAmbientDepth * (0.20f + 0.85f * gauss));
 
                 // 2. Subtle mauve/magenta nebula cloud wash (Fog Tint.mat).
-                var swirl = ValueNoise2(simX * invPopRadius * 3.2f + 3.1f, simY * invPopRadius * 3.2f - 1.9f);
-                color += MauveNebulaBaseColor * (0.12f + 0.42f * swirl * swirl);
+                var swirl = ValueNoise2(simX * invPopRadius * 3.8f + 3.1f, simY * invPopRadius * 3.8f - 1.9f);
+                color += MauveNebulaBaseColor * (0.08f + 0.46f * swirl * swirl);
 
-                // 3. Additive SunObject.FogTint stamps (Blend One One).
+                // 3. Additive SunObject.FogTint stamps (Blend One One): cap effective stamp radius to a fraction
+                //    of the zone span so a huge LightRadius (e.g. 3700m vs 1488m halfExtent) doesn't wash out the
+                //    entire lightmap into flat uniform tint; dense cores stay sharp while tendrils fade to violet/magenta.
                 for (var s = 0; s < suns.Count; s++)
                 {
                     var sun = suns[s];
                     var dx = simX - sun.X;
                     var dy = simY - sun.Y;
                     var d2 = dx * dx + dy * dy;
-                    var r2 = sun.Radius * sun.Radius;
-                    var falloff = MathF.Exp(-d2 / MathF.Max(r2 * 0.42f, 1f));
-                    color += sun.Color * (falloff * 1.15f);
+                    var effectiveR = MathF.Min(sun.Radius, MathF.Max(populatedRadius * 0.55f, 360f));
+                    var r2 = effectiveR * effectiveR;
+                    var falloff = MathF.Exp(-d2 / MathF.Max(r2 * 0.35f, 1f));
+                    color += sun.Color * (falloff * 1.55f);
                 }
 
                 // Clamp cleanly inside finite half-float HDR range.

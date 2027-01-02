@@ -155,7 +155,7 @@ float4 main(PsIn input) : SV_Target0
     // Below-horizon rays attenuate smoothly into a deep violet-indigo basin so VolumetricPass
     // composites its illuminated nebula cloud sea cleanly without double-brightening into whiteout.
     float aboveHorizon = smoothstep(-0.18f, 0.10f, elev);
-    float belowFactor = smoothstep(0.08f, -0.20f, elev);
+    float belowFactor = 1.0f - smoothstep(-0.20f, 0.08f, elev);
     float3 basinColor = p.ZenithTint * 0.65f + float3(0.015f, 0.006f, 0.025f);
     skyGrad = lerp(skyGrad, basinColor, belowFactor);
 

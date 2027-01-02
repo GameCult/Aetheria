@@ -67,7 +67,8 @@ public sealed class AetheriaSession : IDisposable
     public static AetheriaSession BootDemoTerminus(
         string dataRootOverride = null,
         uint? seedOverride = null,
-        Action<string> log = null)
+        Action<string> log = null,
+        string hullNameOverride = null)
     {
         log ??= Console.WriteLine;
         var dataRoot = ResolveDataRoot(dataRootOverride);
@@ -114,13 +115,16 @@ public sealed class AetheriaSession : IDisposable
             var galaxy = RunStart.Generate(scenario, stage);
             var failures = new List<string>();
             Zone entranceZone = null;
+            var startingHull = string.IsNullOrWhiteSpace(hullNameOverride)
+                ? settings.StartingHullName
+                : hullNameOverride;
             var staged = RunStart.Begin(
                 items,
                 settings.ZoneSettings,
                 settings.PlanetSettings,
                 galaxy,
                 scenario,
-                settings.StartingHullName,
+                startingHull,
                 failures,
                 enter: () => entranceZone = galaxy.Entrance.Contents);
 
@@ -134,6 +138,55 @@ public sealed class AetheriaSession : IDisposable
             if (entranceZone == null)
                 throw new InvalidOperationException("DemoTerminus produced no live entrance Zone.");
 
+            var playerShip = staged.Player;
+            if (!string.IsNullOrWhiteSpace(hullNameOverride) &&
+                !string.Equals(playerShip.HullData?.Name, hullNameOverride, StringComparison.OrdinalIgnoreCase))
+            {
+                var altName = hullNameOverride.Replace(' ', '-');
+                HullData matchedHull = null;
+                foreach (var hull in cache.GetAll<HullData>())
+                {
+                    if (string.Equals(hull.Name, hullNameOverride, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(hull.Name, altName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedHull = hull;
+                        break;
+                    }
+                }
+
+                if (matchedHull == null)
+                    throw new InvalidOperationException($"Hull override '{hullNameOverride}' was not found in the composed catalog.");
+
+                var spawnPos = new CultMath.float2(playerShip.Position.x, playerShip.Position.z);
+                var spawnFacing = playerShip.Direction;
+                var summonFailures = new List<string>();
+                var spawned = ZoneStage.Summon(
+                    items,
+                    entranceZone,
+                    stage => stage.Place(stage.Generated(matchedHull.Name, playerShip.Faction) ?? stage.Bare(matchedHull.Name), spawnPos, facing: spawnFacing, piloted: false),
+                    summonFailures);
+
+                if (spawned == null || spawned.Count == 0 || spawned[0] is not Ship replacement)
+                {
+                    summonFailures.Clear();
+                    spawned = ZoneStage.Summon(
+                        items,
+                        entranceZone,
+                        stage => stage.Place(stage.Bare(matchedHull.Name), spawnPos, facing: spawnFacing, piloted: false),
+                        summonFailures);
+                }
+
+                if (spawned == null || spawned.Count == 0 || spawned[0] is not Ship nextShip)
+                {
+                    var detail = summonFailures.Count > 0 ? string.Join("; ", summonFailures) : "unknown failure";
+                    throw new InvalidOperationException($"Failed to spawn hull override '{matchedHull.Name}': {detail}");
+                }
+
+                entranceZone.Remove(playerShip);
+                playerShip = nextShip;
+                log($"[AetheriaSession] Starter hull overridden to '{playerShip.HullData?.Name}' (from '{staged.Player.HullData?.Name}').");
+            }
+
             return new AetheriaSession(
                 dataRoot,
                 modsRoot,
@@ -145,7 +198,7 @@ public sealed class AetheriaSession : IDisposable
                 items,
                 galaxy,
                 entranceZone,
-                staged.Player,
+                playerShip,
                 staged.Credits,
                 seed);
         }
