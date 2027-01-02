@@ -108,22 +108,15 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, IReadOnlyCollection<Zone> warmZones) =>
         zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
-    // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and priority-tier
-    // power supply (draining bus capacitors once per station by total active bus deficit across all tiers, matching
-    // PowerBus.Step) and accruing steady-state thermal wear when operating outside the thermal plateau.
+    // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and sustained
+    // priority-tier power supply (draining bus capacitors once per station across plant wear-death breakpoints in
+    // double precision) and accruing steady-state thermal wear when operating outside the thermal plateau.
+    // Entities without active installed plant (e.g., cold-zone ships) exit untouched without draining capacitors.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
-        var powerSnapshot = entity.ComputeLivePowerSnapshot();
-        var totalBusDeficit = powerSnapshot.TotalDemandRate - powerSnapshot.TotalGenRate;
-        var capSeconds = 0.0;
-        var capDrainTotal = 0.0;
-        if (totalBusDeficit > 1e-6f && powerSnapshot.TotalCapCharge > 1e-4f)
-        {
-            capSeconds = Math.Min(seconds, powerSnapshot.TotalCapCharge / (double) totalBusDeficit);
-            capDrainTotal = Math.Min(powerSnapshot.TotalCapCharge, totalBusDeficit * seconds);
-        }
 
+        var plantUnits = new List<(EquippedItem unit, float wearRate, double wearLimit, double demandRate)>();
         foreach (var unit in entity.Equipment)
         {
             var hasInstalledWork = false;
@@ -135,18 +128,75 @@ public static class RegionClock
                     break;
                 }
             }
-            if (!hasInstalledWork) continue;
-
-            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, capSeconds);
-            if (!(poweredSeconds > 0)) continue;
+            if (!hasInstalledWork || !entity.IsItemThermallyOnline(unit)) continue;
 
             // Use steady-state thermal wear only; never read unit.Wear, which freezes the last on-screen tick's
             // transient deltaTemp cooling shock and would destroy optimal-temperature rim facilities off-screen.
             var wearRate = unit.SteadyThermalWearRate();
-            var activeSeconds = poweredSeconds;
-            if (wearRate > 0f && unit.Data.Durability > 0f)
-                activeSeconds = Math.Min(poweredSeconds, unit.EquippableItem.Durability / wearRate);
-            if (!(activeSeconds > 0)) continue;
+            var wearLimit = wearRate > 0f && unit.Data.Durability > 0f
+                ? Math.Min(seconds, unit.EquippableItem.Durability / (double) wearRate)
+                : seconds;
+            var demandRate = entity.GetUnitLiveDemandRate(unit, includeTransientBuffers: false);
+            plantUnits.Add((unit, wearRate, wearLimit, demandRate));
+        }
+        if (plantUnits.Count == 0) return;
+
+        var powerSnapshot = entity.ComputeLivePowerSnapshot(includeTransientBuffers: false);
+        var totalPlantDemand = 0.0;
+        for (var i = 0; i < plantUnits.Count; i++) totalPlantDemand += plantUnits[i].demandRate;
+        var nonPlantDemand = Math.Max(0.0, powerSnapshot.TotalDemandRate - totalPlantDemand);
+
+        var capSeconds = 0.0;
+        var capDrainTotal = 0.0;
+        if (powerSnapshot.TotalCapCharge > 1e-4d)
+        {
+            var breakpoints = new List<double> { seconds };
+            for (var i = 0; i < plantUnits.Count; i++)
+            {
+                var w = plantUnits[i].wearLimit;
+                if (w > 1e-12 && w < seconds - 1e-12) breakpoints.Add(w);
+            }
+            breakpoints.Sort();
+
+            var capRemaining = powerSnapshot.TotalCapCharge;
+            capSeconds = seconds;
+            var tPrev = 0.0;
+            for (var b = 0; b < breakpoints.Count; b++)
+            {
+                var tNext = breakpoints[b];
+                var dt = tNext - tPrev;
+                if (dt <= 1e-12) continue;
+
+                var activeDemand = nonPlantDemand;
+                for (var i = 0; i < plantUnits.Count; i++)
+                    if (plantUnits[i].wearLimit > tPrev + 1e-12)
+                        activeDemand += plantUnits[i].demandRate;
+
+                var deficit = activeDemand - powerSnapshot.TotalGenRate;
+                if (deficit > 0.0)
+                {
+                    var need = deficit * dt;
+                    if (need >= capRemaining)
+                    {
+                        capSeconds = tPrev + capRemaining / deficit;
+                        capRemaining = 0.0;
+                        break;
+                    }
+                    capRemaining -= need;
+                }
+                tPrev = tNext;
+            }
+            capDrainTotal = powerSnapshot.TotalCapCharge - capRemaining;
+        }
+
+        for (var p = 0; p < plantUnits.Count; p++)
+        {
+            var (unit, wearRate, wearLimit, _) = plantUnits[p];
+            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, capSeconds);
+            if (!(poweredSeconds > 0.0)) continue;
+
+            var activeSeconds = Math.Min(poweredSeconds, wearLimit);
+            if (!(activeSeconds > 0.0)) continue;
 
             foreach (var behavior in unit.Behaviors)
             {
