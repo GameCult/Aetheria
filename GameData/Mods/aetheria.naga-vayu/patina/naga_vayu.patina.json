@@ -16,42 +16,42 @@
       "id": "z1_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[1, 0]], "count": 1, "seed": 1 },
+      "params": { "columns": 6, "rows": 1, "cells": [[0, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {
       "id": "z2_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[2, 0]], "count": 1, "seed": 2 },
+      "params": { "columns": 6, "rows": 1, "cells": [[1, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {
       "id": "z3_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[3, 0]], "count": 1, "seed": 3 },
+      "params": { "columns": 6, "rows": 1, "cells": [[2, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {
       "id": "z4_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[4, 0]], "count": 1, "seed": 4 },
+      "params": { "columns": 6, "rows": 1, "cells": [[3, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {
       "id": "z5_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[5, 0]], "count": 1, "seed": 5 },
+      "params": { "columns": 6, "rows": 1, "cells": [[4, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {
       "id": "z6_mask",
       "type": "pick_cells",
       "version": 1,
-      "params": { "columns": 8, "rows": 1, "cells": [[6, 0]], "count": 1, "seed": 6 },
+      "params": { "columns": 6, "rows": 1, "cells": [[5, 0]], "count": 0, "seed": 0 },
       "inputs": { "id": "mesh:id.out" }
     },
     {

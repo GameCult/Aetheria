@@ -6,6 +6,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Text.Json;
 using Fensalir.D3D12.Patina;
+using SharpGLTF.Schema2;
 using StbImageSharp;
 
 namespace Aetheria.Client.Tests;
@@ -14,13 +15,13 @@ public sealed class PatinaLiveryGraphTests
 {
     private const int ExpectedMapSize = 2048;
 
-    private static string FindPatinaDir()
+    private static string FindNagaVayuModDir()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         for (var i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
         {
-            var candidate = Path.Combine(dir.FullName, "GameData", "Mods", "aetheria.naga-vayu", "patina");
-            if (Directory.Exists(candidate))
+            var candidate = Path.Combine(dir.FullName, "GameData", "Mods", "aetheria.naga-vayu");
+            if (Directory.Exists(Path.Combine(candidate, "patina")))
             {
                 return candidate;
             }
@@ -31,12 +32,13 @@ public sealed class PatinaLiveryGraphTests
     }
 
     [Fact]
-    public void NagaVayu_PatinaIrGraph_LoadsCleanly_WithCanonicalOutputs_AtlasFeeds_AndLiveryBindings()
+    public void NagaVayu_PatinaIrGraph_LoadsCleanly_WithCanonicalOutputs_AtlasFeeds_AndAll21LiveryBindings()
     {
-        var patinaDir = FindPatinaDir();
+        var patinaDir = Path.Combine(FindNagaVayuModDir(), "patina");
         var irPath = Path.Combine(patinaDir, "naga_vayu.patina.json");
         Assert.True(File.Exists(irPath), $"Missing Patina IR graph: {irPath}");
 
+        // Cover all 21 exposed livery and weathering parameters.
         IReadOnlyList<PatinaParamBinding> bindings =
         [
             new("hull_color", "hull_color.value", 0.0f, 1.0f),
@@ -47,16 +49,29 @@ public sealed class PatinaLiveryGraphTests
             new("stripe_roughness", "stripe_roughness.value", 0.0f, 1.0f),
             new("trim_color", "trim_color.value", 0.0f, 1.0f),
             new("trim_metallic", "trim_metallic.value", 0.0f, 1.0f),
+            new("trim_roughness", "trim_roughness.value", 0.0f, 1.0f),
+            new("gunmetal_color", "gunmetal_color.value", 0.0f, 1.0f),
+            new("gunmetal_metallic", "gunmetal_metallic.value", 0.0f, 1.0f),
+            new("gunmetal_roughness", "gunmetal_roughness.value", 0.0f, 1.0f),
+            new("radiator_color", "radiator_color.value", 0.0f, 1.0f),
+            new("radiator_metallic", "radiator_metallic.value", 0.0f, 1.0f),
+            new("radiator_roughness", "radiator_roughness.value", 0.0f, 1.0f),
+            new("canopy_color", "canopy_color.value", 0.0f, 1.0f),
+            new("canopy_metallic", "canopy_metallic.value", 0.0f, 1.0f),
+            new("canopy_roughness", "canopy_roughness.value", 0.0f, 1.0f),
             new("wear_amount", "wear_amount.value", 0.0f, 1.0f),
             new("grime_amount", "grime_amount.value", 0.0f, 1.0f),
             new("dust_amount", "dust_amount.value", 0.0f, 1.0f),
         ];
 
-        var graph = PatinaGraph.LoadIrFile(irPath, bindings);
+        Assert.Equal(21, bindings.Count);
+
+        var graph = PatinaGraph.LoadIrFile(irPath, bindings, PatinaNormalConvention.OpenGl);
 
         Assert.Equal(1, graph.SourceDocument.PatinaIrVersion);
         Assert.Equal("material", graph.SourceDocument.Kind);
         Assert.False(graph.SourceDocument.Wrap);
+        Assert.Equal(PatinaNormalConvention.OpenGl, graph.NormalConvention);
 
         // Verify all 4 mesh atlas feeds are declared, typed, and actively consumed by graph nodes.
         string[] expectedFeeds = ["mesh:id", "mesh:curvature", "mesh:ao", "mesh:normal_os"];
@@ -72,6 +87,33 @@ public sealed class PatinaLiveryGraphTests
         Assert.Equal(PatinaFieldType.Gray, graph.GetOutputType(new PatinaNodeRef("mesh:ao", "out")));
         Assert.Equal(PatinaFieldType.Vec3, graph.GetOutputType(new PatinaNodeRef("mesh:normal_os", "out")));
 
+        // Verify pick_cells 1-based cell ID semantics: id = 1 + row * columns + col, count == 0 (no extra random cells).
+        var nodesById = graph.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
+        for (var k = 1; k <= 6; k++)
+        {
+            var nodeId = $"z{k}_mask";
+            Assert.True(nodesById.TryGetValue(nodeId, out var zNode), $"Missing zone selector node '{nodeId}'.");
+            Assert.Equal("pick_cells", zNode.Type);
+            Assert.Equal(new PatinaNodeRef("mesh:id", "out"), zNode.Inputs["id"]);
+
+            var cols = Convert.ToInt32(zNode.Params["columns"]);
+            var rows = Convert.ToInt32(zNode.Params["rows"]);
+            var count = Convert.ToInt32(zNode.Params["count"]);
+            Assert.Equal(6, cols);
+            Assert.Equal(1, rows);
+            Assert.Equal(0, count);
+
+            var cells = Assert.IsAssignableFrom<IReadOnlyList<object>>(zNode.Params["cells"]);
+            Assert.Single(cells);
+            var cell = Assert.IsAssignableFrom<IReadOnlyList<object>>(cells[0]);
+            Assert.Equal(2, cell.Count);
+            var col = Convert.ToInt32(cell[0]);
+            var row = Convert.ToInt32(cell[1]);
+            Assert.Equal(k - 1, col);
+            Assert.Equal(0, row);
+            Assert.Equal(k, 1 + row * cols + col);
+        }
+
         // Verify all 6 canonical material outputs exist with exact PatinaFieldType.
         foreach (var ch in PatinaGraph.CanonicalMaterialOutputs)
         {
@@ -85,7 +127,20 @@ public sealed class PatinaLiveryGraphTests
         Assert.Equal(PatinaFieldType.Gray, graph.GetOutputType(graph.Outputs["ao"]));
         Assert.Equal(PatinaFieldType.Gray, graph.GetOutputType(graph.Outputs["height"]));
 
-        // Verify every livery parameter binding resolved cleanly with expected node, param, and kind.
+        // Verify graph.Outputs["normal"] traces through OpenGL normal_from_height -> stack_decode_normal
+        // and NEVER depends on mesh:normal_os (which drives dorsal dust only).
+        var normalOutRef = graph.Outputs["normal"];
+        var normalNode = nodesById[normalOutRef.NodeId];
+        Assert.Equal("stack_decode_normal", normalNode.Type);
+        var encNode = nodesById[normalNode.Inputs["enc"].NodeId];
+        Assert.Equal("normal_from_height", encNode.Type);
+        Assert.Equal("gl", encNode.Params["convention"]);
+
+        var normalAncestors = CollectUpstreamNodeIds(normalOutRef.NodeId, nodesById);
+        Assert.Contains(encNode.Id, normalAncestors);
+        Assert.DoesNotContain("mesh:normal_os", normalAncestors);
+
+        // Verify every livery/weathering parameter binding resolved cleanly with expected node, param, and kind.
         Assert.Equal(bindings.Count, graph.ResolvedBindings.Count);
         foreach (var b in bindings)
         {
@@ -119,18 +174,16 @@ public sealed class PatinaLiveryGraphTests
             Assert.Equal("Float", resolved.ParamType);
             Assert.InRange(scalar, resolved.Binding.Min!.Value, resolved.Binding.Max!.Value);
         }
-
-        // Also confirm DirectX normal convention loads cleanly.
-        var dxGraph = PatinaGraph.LoadIrFile(irPath, bindings, PatinaNormalConvention.DirectX);
-        Assert.Equal(PatinaNormalConvention.DirectX, dxGraph.NormalConvention);
-        Assert.Equal(graph.Outputs.Count, dxGraph.Outputs.Count);
     }
 
     [Fact]
-    public void NagaVayu_BakedPatinaMaps_Exist_Are2048x2048_NonBlank_AndMatchLiveryZones()
+    public void NagaVayu_BakedPatinaMaps_Exist_Are2048x2048_NonBlank_AndAlignWithShipGlbUvsAndNormals()
     {
-        var patinaDir = FindPatinaDir();
+        var modDir = FindNagaVayuModDir();
+        var patinaDir = Path.Combine(modDir, "patina");
+        var glbPath = Path.Combine(modDir, "ship.glb");
         var zonesPath = Path.Combine(patinaDir, "livery_zones.json");
+        Assert.True(File.Exists(glbPath), $"Missing ship.glb: {glbPath}");
         Assert.True(File.Exists(zonesPath), $"Missing livery_zones.json: {zonesPath}");
 
         var declaredIds = new HashSet<byte>();
@@ -138,7 +191,11 @@ public sealed class PatinaLiveryGraphTests
         {
             var root = zonesDoc.RootElement;
             Assert.Equal("aetheria.naga-vayu", root.GetProperty("asset_id").GetString());
-            Assert.Equal("Encoded01", root.GetProperty("coordinate_frame").GetProperty("normal_encoding").GetString());
+            var coordFrame = root.GetProperty("coordinate_frame");
+            Assert.Equal("Encoded01", coordFrame.GetProperty("normal_encoding").GetString());
+            Assert.Contains("+X=port", coordFrame.GetProperty("axes").GetString() ?? string.Empty);
+            Assert.Contains("-X=starboard", coordFrame.GetProperty("axes").GetString() ?? string.Empty);
+            Assert.Contains("[-1, 1]", coordFrame.GetProperty("graph_feed_contract").GetString() ?? string.Empty);
 
             foreach (var zoneEl in root.GetProperty("zones").EnumerateArray())
             {
@@ -217,12 +274,14 @@ public sealed class PatinaLiveryGraphTests
         var dorsalUpPixels = 0;
         var ventralDownPixels = 0;
 
-        var data = nrmImg.Data;
-        for (var i = 0; i < data.Length; i += 3)
+        var nrmData = nrmImg.Data;
+        var liveryData = liveryImg.Data;
+        for (var px = 0; px < liveryData.Length; px++)
         {
-            var r = data[i];
-            var g = data[i + 1];
-            var b = data[i + 2];
+            var i = px * 3;
+            var r = nrmData[i];
+            var g = nrmData[i + 1];
+            var b = nrmData[i + 2];
             if (r < minR) minR = r;
             if (r > maxR) maxR = r;
             if (g < minG) minG = g;
@@ -236,8 +295,13 @@ public sealed class PatinaLiveryGraphTests
             var len = MathF.Sqrt(nx * nx + ny * ny + nz * nz);
             if (len < minLen) minLen = len;
             if (len > maxLen) maxLen = len;
-            if (ny > 0.80f) dorsalUpPixels++;
-            if (ny < -0.80f) ventralDownPixels++;
+
+            // Mask by non-background livery ID so neutral (0, +1, 0) gutter fill is excluded.
+            if (liveryData[px] != 0)
+            {
+                if (ny > 0.80f) dorsalUpPixels++;
+                if (ny < -0.80f) ventralDownPixels++;
+            }
         }
 
         Assert.True(minR < 40 && maxR > 215, $"normal_os.png X channel range too narrow: [{minR}, {maxR}].");
@@ -245,8 +309,106 @@ public sealed class PatinaLiveryGraphTests
         Assert.True(minB < 40 && maxB > 215, $"normal_os.png Z channel range too narrow: [{minB}, {maxB}].");
         Assert.InRange(minLen, 0.95f, 1.05f);
         Assert.InRange(maxLen, 0.95f, 1.05f);
-        Assert.True(dorsalUpPixels > 200_000, $"Expected large dorsal +Y hull footprint, got {dorsalUpPixels} px.");
-        Assert.True(ventralDownPixels > 200_000, $"Expected large ventral -Y belly footprint, got {ventralDownPixels} px.");
+        Assert.True(dorsalUpPixels > 200_000, $"Expected large covered dorsal +Y hull footprint, got {dorsalUpPixels} px.");
+        Assert.True(ventralDownPixels > 200_000, $"Expected large covered ventral -Y belly footprint, got {ventralDownPixels} px.");
+
+        // 5. Spatial 1:1 UV & coordinate-frame correspondence against ship.glb's NagaVayu_HeroHull
+        //    (falsifies V-flip, transpose, or scrambled/permuted maps immediately).
+        var glbModel = ModelRoot.Load(glbPath);
+        var heroNode = glbModel.LogicalNodes.Single(n => string.Equals(n.Name, "NagaVayu_HeroHull", StringComparison.Ordinal));
+        Assert.NotNull(heroNode.Mesh);
+        var prim = Assert.Single(heroNode.Mesh.Primitives);
+        var uvs = prim.GetVertexAccessor("TEXCOORD_0")!.AsVector2Array();
+        var normals = prim.GetVertexAccessor("NORMAL")!.AsVector3Array();
+        var indices = prim.GetIndices();
+        Assert.True(indices.Count >= 30_000 && indices.Count % 3 == 0, $"Unexpected HeroHull index count: {indices.Count}.");
+
+        var triCount = indices.Count / 3;
+        var bgCentroids = 0;
+        var dotsDirect = new List<float>(triCount);
+        var dotsVFlipped = new List<float>(triCount);
+
+        for (var t = 0; t < triCount; t++)
+        {
+            var i0 = (int)indices[t * 3 + 0];
+            var i1 = (int)indices[t * 3 + 1];
+            var i2 = (int)indices[t * 3 + 2];
+
+            var uv = (uvs[i0] + uvs[i1] + uvs[i2]) / 3.0f;
+            var pxX = Math.Clamp((int)MathF.Floor(uv.X * ExpectedMapSize), 0, ExpectedMapSize - 1);
+            var pxY = Math.Clamp((int)MathF.Floor(uv.Y * ExpectedMapSize), 0, ExpectedMapSize - 1);
+            var pxYFlip = ExpectedMapSize - 1 - pxY;
+
+            var flatIdx = pxY * ExpectedMapSize + pxX;
+            if (liveryData[flatIdx] == 0)
+            {
+                bgCentroids++;
+            }
+
+            var nTri = normals[i0] + normals[i1] + normals[i2];
+            var nTriLenSq = nTri.LengthSquared();
+            if (nTriLenSq < 1e-8f)
+            {
+                continue;
+            }
+            nTri /= MathF.Sqrt(nTriLenSq);
+
+            var sampledDirect = DecodeNormalPixel(nrmData, flatIdx);
+            var sampledFlip = DecodeNormalPixel(nrmData, pxYFlip * ExpectedMapSize + pxX);
+            dotsDirect.Add(Vector3.Dot(nTri, sampledDirect));
+            dotsVFlipped.Add(Vector3.Dot(nTri, sampledFlip));
+        }
+
+        Assert.Equal(0, bgCentroids);
+
+        dotsDirect.Sort();
+        dotsVFlipped.Sort();
+        var medianDot = dotsDirect[dotsDirect.Count / 2];
+        var medianDotVFlipped = dotsVFlipped[dotsVFlipped.Count / 2];
+        Assert.True(
+            medianDot > 0.98f,
+            $"normal_os.png misaligned with ship.glb NagaVayu_HeroHull vertex normals (median dot={medianDot:F5}).");
+        Assert.True(
+            medianDotVFlipped < 0.50f,
+            $"V-flip sensitivity check failed (vFlipped median dot={medianDotVFlipped:F5} unexpectedly high).");
+    }
+
+    private static HashSet<string> CollectUpstreamNodeIds(
+        string startNodeId,
+        IReadOnlyDictionary<string, PatinaIrNode> nodesById)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var stack = new Stack<string>();
+        stack.Push(startNodeId);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (!visited.Add(cur))
+            {
+                continue;
+            }
+
+            if (nodesById.TryGetValue(cur, out var node))
+            {
+                foreach (var inRef in node.Inputs.Values)
+                {
+                    stack.Push(inRef.NodeId);
+                }
+            }
+        }
+
+        return visited;
+    }
+
+    private static Vector3 DecodeNormalPixel(byte[] rgbData, int pixelIndex)
+    {
+        var off = pixelIndex * 3;
+        var v = new Vector3(
+            rgbData[off + 0] / 255.0f * 2.0f - 1.0f,
+            rgbData[off + 1] / 255.0f * 2.0f - 1.0f,
+            rgbData[off + 2] / 255.0f * 2.0f - 1.0f);
+        var lenSq = v.LengthSquared();
+        return lenSq > 1e-8f ? v / MathF.Sqrt(lenSq) : Vector3.UnitY;
     }
 
     private static void AssertPngHeader(

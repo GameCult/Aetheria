@@ -12,9 +12,10 @@
   "margin_px": 8,
   "coordinate_frame": {
     "space": "gltf_2_0_object_space_y_up",
-    "axes": "+X=starboard, +Y=dorsal_up, +Z=forward",
+    "axes": "+X=port, -X=starboard, +Y=dorsal_up, +Z=forward",
     "normal_encoding": "Encoded01",
-    "normal_formula": "n * 0.5 + 0.5"
+    "normal_formula": "n * 0.5 + 0.5",
+    "graph_feed_contract": "mesh:normal_os expects decoded signed-unit [-1, 1] normals (PatinaNormalEncoding.Encoded01 decoded via n * 2.0 - 1.0 on upload)"
   },
   "maps": {
     "livery_id": {
@@ -62,6 +63,8 @@
       "file": "normal_os.png",
       "format": "PNG_RGB8",
       "atlas_feed": "mesh:normal_os",
+      "disk_encoding": "Encoded01",
+      "graph_feed_range": "signed_unit_[-1,1]_decoded_on_upload",
       "covered_min_xyz": [
         -1.0,
         -1.0,

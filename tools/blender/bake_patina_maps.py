@@ -716,7 +716,8 @@ def _make_normal_os_shader(name: str, bake_img):
     """
     Emits Object-Space normals matching ship.glb's glTF 2.0 Y-up coordinate frame:
       Blender Z-up normal (nx_b, ny_b, nz_b) -> glTF Y-up normal (nx_b, nz_b, -ny_b).
-    Encoded as n * 0.5 + 0.5 (PatinaNormalEncoding.Encoded01).
+    Encoded on disk as n * 0.5 + 0.5 (PatinaNormalEncoding.Encoded01); the graph feed
+    mesh:normal_os expects signed-unit [-1, 1] normals decoded on upload.
     """
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
@@ -737,7 +738,7 @@ def _make_normal_os_shader(name: str, bake_img):
     neg_y.inputs[1].default_value = -1.0
     nt.links.new(sep.outputs["Y"], neg_y.inputs[0])
 
-    # glTF Y-up object space: (+X right, +Y dorsal up, +Z forward)
+    # glTF Y-up object space: (+X port, -X starboard, +Y dorsal up, +Z forward)
     comb_gltf = nt.nodes.new("ShaderNodeCombineXYZ")
     nt.links.new(sep.outputs["X"], comb_gltf.inputs["X"])
     nt.links.new(sep.outputs["Z"], comb_gltf.inputs["Y"])
@@ -1186,9 +1187,10 @@ def bake_patina_maps(
         "margin_px": margin,
         "coordinate_frame": {
             "space": "gltf_2_0_object_space_y_up",
-            "axes": "+X=starboard, +Y=dorsal_up, +Z=forward",
+            "axes": "+X=port, -X=starboard, +Y=dorsal_up, +Z=forward",
             "normal_encoding": "Encoded01",
             "normal_formula": "n * 0.5 + 0.5",
+            "graph_feed_contract": "mesh:normal_os expects decoded signed-unit [-1, 1] normals (PatinaNormalEncoding.Encoded01 decoded via n * 2.0 - 1.0 on upload)",
         },
         "maps": {
             "livery_id": {
@@ -1228,6 +1230,8 @@ def bake_patina_maps(
                 "file": "normal_os.png",
                 "format": "PNG_RGB8",
                 "atlas_feed": "mesh:normal_os",
+                "disk_encoding": "Encoded01",
+                "graph_feed_range": "signed_unit_[-1,1]_decoded_on_upload",
                 "covered_min_xyz": [round(float(nrm_cov_dec[:, i].min()), 4) for i in range(3)],
                 "covered_max_xyz": [round(float(nrm_cov_dec[:, i].max()), 4) for i in range(3)],
                 "covered_mean_xyz": [round(float(nrm_cov_dec[:, i].mean()), 4) for i in range(3)],
