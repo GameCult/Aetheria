@@ -195,6 +195,9 @@ namespace Aetheria.Aetherlight.Weaver
         private readonly Dictionary<AnchorSlotKey, FictionalMinutes> _maxFiredAtByAnchor =
             new Dictionary<AnchorSlotKey, FictionalMinutes>();
 
+        private readonly Dictionary<AnchorSlotKey, int> _anchorCounts =
+            new Dictionary<AnchorSlotKey, int>();
+
         private readonly int _maxEntries;
 
         public SeenBeatLedger(int maxEntries = DefaultMaxEntries)
@@ -206,6 +209,8 @@ namespace Aetheria.Aetherlight.Weaver
         public int MaxEntries => _maxEntries;
 
         public int Count => _entries.Count;
+
+        internal int AnchorIndexCount => _maxFiredAtByAnchor.Count;
 
         public bool IsEligible(
             SubjectId observer,
@@ -282,6 +287,12 @@ namespace Aetheria.Aetherlight.Weaver
             }
 
             var anchorKey = new AnchorSlotKey(record.Observer, record.StoryletId, record.AnchorSubject);
+            if (isNewEntry)
+            {
+                _anchorCounts.TryGetValue(anchorKey, out int anchorCount);
+                _anchorCounts[anchorKey] = anchorCount + 1;
+            }
+
             if (!_maxFiredAtByAnchor.TryGetValue(anchorKey, out FictionalMinutes existing)
                 || record.LastFiredAt.Value > existing.Value)
             {
@@ -325,6 +336,46 @@ namespace Aetheria.Aetherlight.Weaver
                         else
                         {
                             _deliveredThreadSurfaceCounts[tsKey] = count - 1;
+                        }
+                    }
+                }
+
+                var anchorKey = new AnchorSlotKey(victimRecord.Observer, victimRecord.StoryletId, victimRecord.AnchorSubject);
+                if (_anchorCounts.TryGetValue(anchorKey, out int anchorCount))
+                {
+                    if (anchorCount <= 1)
+                    {
+                        _anchorCounts.Remove(anchorKey);
+                        _maxFiredAtByAnchor.Remove(anchorKey);
+                    }
+                    else
+                    {
+                        _anchorCounts[anchorKey] = anchorCount - 1;
+                        if (_maxFiredAtByAnchor.TryGetValue(anchorKey, out FictionalMinutes curMax)
+                            && victimRecord.LastFiredAt.Value >= curMax.Value)
+                        {
+                            FictionalMinutes recomputed = default;
+                            bool found = false;
+                            foreach (SeenBeatRecord remaining in _entries.Values)
+                            {
+                                if (remaining.Observer == anchorKey.Observer
+                                    && remaining.StoryletId == anchorKey.StoryletId
+                                    && remaining.AnchorSubject == anchorKey.AnchorSubject
+                                    && (!found || remaining.LastFiredAt.Value > recomputed.Value))
+                                {
+                                    recomputed = remaining.LastFiredAt;
+                                    found = true;
+                                }
+                            }
+
+                            if (found)
+                            {
+                                _maxFiredAtByAnchor[anchorKey] = recomputed;
+                            }
+                            else
+                            {
+                                _maxFiredAtByAnchor.Remove(anchorKey);
+                            }
                         }
                     }
                 }

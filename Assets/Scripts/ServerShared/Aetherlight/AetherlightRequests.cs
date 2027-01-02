@@ -1621,6 +1621,9 @@ namespace Aetheria.Aetherlight
         public static NarrativeCommand ForgetKnowledge(SubjectId subject, EntityId fact) =>
             new ForgetKnowledgeCommand(subject, fact);
 
+        public static NarrativeCommand ForgetKnowledgeBatch(SubjectId subject, IReadOnlyList<EntityId> facts) =>
+            new ForgetKnowledgeBatchCommand(subject, facts);
+
         public static NarrativeCommand GrantAuthority(SubjectId holder, AuthorityKindName kind, AuthorityTarget over) =>
             new GrantAuthorityCommand(holder, kind, over);
 
@@ -1886,6 +1889,18 @@ namespace Aetheria.Aetherlight
             public ForgetKnowledgeCommand(SubjectId subject, EntityId fact) { Subject = subject; Fact = fact; }
         }
 
+        public sealed class ForgetKnowledgeBatchCommand : NarrativeCommand
+        {
+            public SubjectId Subject { get; }
+            public IReadOnlyList<EntityId> Facts { get; }
+
+            public ForgetKnowledgeBatchCommand(SubjectId subject, IReadOnlyList<EntityId> facts)
+            {
+                Subject = subject;
+                Facts = facts ?? Array.Empty<EntityId>();
+            }
+        }
+
         public sealed class GrantAuthorityCommand : NarrativeCommand
         {
             public SubjectId Holder { get; }
@@ -2127,6 +2142,9 @@ namespace Aetheria.Aetherlight
         public static SystemQuery PullDeltas(ulong fromRevision, uint maxCommits) =>
             new PullDeltasQuery(fromRevision, maxCommits);
 
+        public static SystemQuery PullArchivedOrders(ulong fromIndex, uint maxItems) =>
+            new PullArchivedOrdersQuery(fromIndex, maxItems);
+
         public static SystemQuery SubjectsAtPlace(EntityId place) =>
             new SubjectsAtPlaceQuery(place);
 
@@ -2151,6 +2169,18 @@ namespace Aetheria.Aetherlight
             {
                 FromRevision = fromRevision;
                 MaxCommits = maxCommits;
+            }
+        }
+
+        public sealed class PullArchivedOrdersQuery : SystemQuery
+        {
+            public ulong FromIndex { get; }
+            public uint MaxItems { get; }
+
+            public PullArchivedOrdersQuery(ulong fromIndex, uint maxItems)
+            {
+                FromIndex = fromIndex;
+                MaxItems = maxItems;
             }
         }
 

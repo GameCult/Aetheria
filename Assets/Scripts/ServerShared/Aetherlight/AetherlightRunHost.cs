@@ -878,9 +878,19 @@ namespace Aetheria.Aetherlight
             _entityToSubject[entity] = subject;
             if (entity.Zone != null
                 && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment)
+                && entity.Zone.Entities.Contains(entity)
                 && !(entity is Ship dockedShip && dockedShip.Parent != null))
             {
                 EnsureEntityWatched(entity.Zone, attachment, entity);
+            }
+        }
+
+        internal int EntityDisplayNameCount
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _entityDisplayNames.Count;
             }
         }
 
@@ -941,6 +951,7 @@ namespace Aetheria.Aetherlight
             foreach (Entity boundEntity in _entityToSubject.Keys)
             {
                 if (ReferenceEquals(boundEntity.Zone, zone)
+                    && zone.Entities.Contains(boundEntity)
                     && !(boundEntity is Ship dockedShip && dockedShip.Parent != null))
                 {
                     EnsureEntityWatched(zone, attachment, boundEntity);
@@ -1047,6 +1058,12 @@ namespace Aetheria.Aetherlight
         {
             ThrowIfDisposed();
             return _bridge.PullDeltas(fromRevision, maxCommits);
+        }
+
+        internal ArchivedOrderBatch PullArchivedOrders(ulong fromIndex, uint maxItems)
+        {
+            ThrowIfDisposed();
+            return _bridge.PullArchivedOrders(fromIndex, maxItems);
         }
 
         internal LookupImportKeyResult LookupImportKey(ImportKey key)
@@ -2173,7 +2190,10 @@ namespace Aetheria.Aetherlight
             for (int i = 0; i < resolved.Facts.Count; i++)
             {
                 ResolvedFact fact = resolved.Facts[i];
-                _entityDisplayNames[fact.EntityId] = fact.Label;
+                if (_sifter.Projection.Facts.ContainsKey(fact.EntityId))
+                {
+                    _entityDisplayNames[fact.EntityId] = fact.Label;
+                }
             }
 
             for (int i = 0; i < resolved.Channels.Count; i++)
@@ -2555,13 +2575,23 @@ namespace Aetheria.Aetherlight
             {
                 watch.DeathSub = entity.Death.Subscribe(cause =>
                 {
-                    OnEntityDeath(entity, cause);
-                    attachment.WatchedEntities.Remove(entity);
-                    if (attachment.EntityWatches.Remove(entity, out EntityWatchState completedWatch))
+                    try
                     {
-                        completedWatch.DisposeAll();
+                        OnEntityDeath(entity, cause);
                     }
-                    _entityToSubject.Remove(entity);
+                    finally
+                    {
+                        attachment.WatchedEntities.Remove(entity);
+                        if (attachment.EntityWatches.Remove(entity, out EntityWatchState completedWatch))
+                        {
+                            completedWatch.DisposeAll();
+                        }
+                        else
+                        {
+                            watch.DisposeAll();
+                        }
+                        _entityToSubject.Remove(entity);
+                    }
                 });
             }
 
@@ -2571,17 +2601,23 @@ namespace Aetheria.Aetherlight
                 {
                     watch.DockedSub = ship.Docked.Subscribe(station =>
                     {
-                        OnShipDocked(ship, station);
-                        if (!zone.Entities.Contains(ship))
+                        try
                         {
-                            attachment.WatchedEntities.Remove(ship);
-                            if (attachment.EntityWatches.Remove(ship, out EntityWatchState dockedWatch))
+                            OnShipDocked(ship, station);
+                        }
+                        finally
+                        {
+                            if (!zone.Entities.Contains(ship))
                             {
-                                dockedWatch.DisposeAll();
-                            }
-                            else
-                            {
-                                watch.DisposeAll();
+                                attachment.WatchedEntities.Remove(ship);
+                                if (attachment.EntityWatches.Remove(ship, out EntityWatchState dockedWatch))
+                                {
+                                    dockedWatch.DisposeAll();
+                                }
+                                else
+                                {
+                                    watch.DisposeAll();
+                                }
                             }
                         }
                     });

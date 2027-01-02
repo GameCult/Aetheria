@@ -54,7 +54,7 @@ namespace Aetheria.Aetherlight.Sifter
 
         public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
         {
-            if (commit.Revision < 1UL)
+            if (commit.Revision <= context.Projection.BaselineRevision)
             {
                 return;
             }
@@ -435,12 +435,13 @@ namespace Aetheria.Aetherlight.Sifter
 
         public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
         {
-            if (commit.Revision < 1UL)
+            ulong baselineRev = context.Projection.BaselineRevision;
+            if (commit.Revision <= baselineRev)
             {
                 return;
             }
 
-            if (commit.Revision == 1UL)
+            if (commit.Revision == baselineRev + 1UL)
             {
                 SeedGenesisCommitments(context);
             }
@@ -467,16 +468,17 @@ namespace Aetheria.Aetherlight.Sifter
                         new ThreadBindingEntry(SiftRole.Creditor, RoleValue.Subject(cc.Counterparty.Value)),
                         new ThreadBindingEntry(SiftRole.Commitment, RoleValue.Commitment(cc.Key)));
 
+                    ulong createdRev = cc.CreatedAtRevision ?? commit.Revision;
                     context.UpsertPartial(new PartialEntry(
                         Id,
                         partialKey,
-                        commit.Revision,
+                        createdRev,
                         commit.Revision,
                         matchedStages: 1,
                         specificity: 1,
                         bonusScore: 0u,
                         bindings,
-                        new[] { commit.Revision }));
+                        new[] { createdRev }));
                 }
                 else if (op is ResolvedOp.VacateOfficeOp
                     && context.TryGetVacatedIncumbent(opIndex, out SubjectId debtorFromVacate))
@@ -589,7 +591,7 @@ namespace Aetheria.Aetherlight.Sifter
             var seeded = new List<CommitmentEntry>();
             foreach (CommitmentEntry entry in context.Projection.Commitments.Values)
             {
-                if (entry.CreatedAtRevision == baselineRev
+                if (entry.CreatedAtRevision <= baselineRev
                     && entry.Kind == CommitmentKind.Obligation
                     && entry.Counterparty.HasValue
                     && entry.Counterparty.Value != entry.Subject
@@ -623,13 +625,13 @@ namespace Aetheria.Aetherlight.Sifter
                 context.UpsertPartial(new PartialEntry(
                     Id,
                     partialKey,
-                    anchorRevision: 0UL,
-                    lastAdvancedRevision: 0UL,
+                    anchorRevision: cc.CreatedAtRevision,
+                    lastAdvancedRevision: baselineRev,
                     matchedStages: 1,
                     specificity: 1,
                     bonusScore: 0u,
                     bindings,
-                    new[] { 0UL }));
+                    new[] { cc.CreatedAtRevision }));
             }
         }
 
@@ -799,12 +801,13 @@ namespace Aetheria.Aetherlight.Sifter
 
         public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
         {
-            if (commit.Revision < 1UL)
+            ulong baselineRev = context.Projection.BaselineRevision;
+            if (commit.Revision <= baselineRev)
             {
                 return;
             }
 
-            if (commit.Revision == 1UL)
+            if (commit.Revision == baselineRev + 1UL)
             {
                 SeedGenesisLeverage(commit.Revision, context);
             }
@@ -964,10 +967,11 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void SeedGenesisLeverage(ulong commitRevision, SiftPatternContext context)
         {
+            ulong baselineRev = context.Projection.BaselineRevision;
             var seeds = new List<(SubjectId Holder, SubjectId Implicated, FactEntry Fact)>();
             foreach (KeyValuePair<(SubjectId Subject, EntityId Fact), KnowledgeEntry> kvp in context.Projection.Knowledge)
             {
-                if (kvp.Value.AcquiredAtRevision != 0UL)
+                if (kvp.Value.AcquiredAtRevision > baselineRev)
                 {
                     continue;
                 }
@@ -980,7 +984,7 @@ namespace Aetheria.Aetherlight.Sifter
                 }
 
                 if (!context.Projection.Facts.TryGetValue(factId, out FactEntry factEntry)
-                    || factEntry.DeclaredAtRevision != 0UL
+                    || factEntry.DeclaredAtRevision > baselineRev
                     || !context.Projection.TryGetLinkedSubjects(factId, out IReadOnlyCollection<SubjectId> linked))
                 {
                     continue;
@@ -1026,7 +1030,7 @@ namespace Aetheria.Aetherlight.Sifter
                         holder,
                         implicated,
                         factEntry,
-                        new[] { 0UL, commitRevision },
+                        new[] { factEntry.DeclaredAtRevision, commitRevision },
                         commitRevision,
                         dedupKey,
                         context);
@@ -1041,13 +1045,13 @@ namespace Aetheria.Aetherlight.Sifter
                     context.UpsertPartial(new PartialEntry(
                         Id,
                         dedupKey,
-                        anchorRevision: 0UL,
-                        lastAdvancedRevision: 0UL,
+                        anchorRevision: factEntry.DeclaredAtRevision,
+                        lastAdvancedRevision: baselineRev,
                         matchedStages: 1,
                         specificity: 2,
                         bonusScore: 0u,
                         bindings,
-                        new[] { 0UL }));
+                        new[] { factEntry.DeclaredAtRevision }));
                 }
             }
         }
@@ -1104,12 +1108,13 @@ namespace Aetheria.Aetherlight.Sifter
 
         public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
         {
-            if (commit.Revision < 1UL)
+            ulong baselineRev = context.Projection.BaselineRevision;
+            if (commit.Revision <= baselineRev)
             {
                 return;
             }
 
-            if (commit.Revision == 1UL)
+            if (commit.Revision == baselineRev + 1UL)
             {
                 SeedGenesisArmedPartials(context);
             }
@@ -1278,6 +1283,7 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            ulong baselineRev = context.Projection.BaselineRevision;
             var targets = new SortedSet<SubjectId>();
             foreach (KeyValuePair<SubjectId, ulong> kvp in context.Projection.GenesisPressureByTarget)
             {
@@ -1291,7 +1297,7 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 if (context.Projection.GetTotalPressure(target) >= context.Options.SqueezePressureThreshold)
                 {
-                    TryUpsertArmedPartial(0UL, target, context, maxDeclaredRevision: 0UL);
+                    TryUpsertArmedPartial(baselineRev, target, context, maxDeclaredRevision: baselineRev);
                 }
             }
         }
@@ -1647,7 +1653,7 @@ namespace Aetheria.Aetherlight.Sifter
 
         public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
         {
-            if (commit.Revision < 1UL)
+            if (commit.Revision <= context.Projection.BaselineRevision)
             {
                 return;
             }

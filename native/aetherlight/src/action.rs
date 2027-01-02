@@ -871,15 +871,28 @@ fn check_proposals(
 /// `total_weight / 2^64`, and a rejection loop would need its counter in the
 /// preimage, which is a second entropy shape for a rounding error nobody can
 /// measure.
-fn select_band(
+pub(crate) fn verify_invocation_shape(
     state: &WorldState,
+    actor: SubjectId,
+    entry: &Affordance,
+    invocation: &DecisionInvocation,
+) -> bool {
+    let mut rejections = Vec::new();
+    let _ = bind_roles(state, actor, entry, invocation, &mut rejections);
+    check_proposals(entry, invocation, &mut rejections);
+    rejections.is_empty()
+}
+
+pub(crate) fn select_band_at_revision(
+    world_id: WorldId,
+    expected_revision: u64,
     command_id: CommandId,
     affordance: AffordanceId,
     entry: &Affordance,
 ) -> Result<usize, KernelError> {
     let draw = digest(&BandPreimage {
-        world_id: state.header.world_id,
-        revision: state.revision,
+        world_id,
+        revision: expected_revision,
         command_id,
         affordance,
         band_count: entry.outcome_bands.len(),
@@ -910,6 +923,21 @@ fn select_band(
     Err(KernelError::Invariant(
         "band weights did not cover the draw".into(),
     ))
+}
+
+fn select_band(
+    state: &WorldState,
+    command_id: CommandId,
+    affordance: AffordanceId,
+    entry: &Affordance,
+) -> Result<usize, KernelError> {
+    select_band_at_revision(
+        state.header.world_id,
+        state.revision,
+        command_id,
+        affordance,
+        entry,
+    )
 }
 
 /// Stage 7. One arm per `ComponentOpKind`, every referent read from the slot's

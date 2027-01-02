@@ -1621,6 +1621,12 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         return false;
     }
 
+    internal bool HasSeenRecordId(Nj.RecordId id)
+    {
+        EnsureNotDisposed();
+        return _seenRecordIds.Contains(id);
+    }
+
     public IReadOnlyDictionary<Nj.RecordId, Nj.StrategicRecord> SnapshotRecords()
     {
         EnsureNotDisposed();
@@ -2753,12 +2759,20 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                 return cmp != 0 ? cmp : a.Fact.CompareTo(b.Fact);
             });
 
+            const int MaxForgetBatchOps = 128;
             int excess = entries.Count - _maxRetainedStrategicRecordsPerOffice;
+            var forgetBatch = new List<Al.EntityId>(Math.Min(excess, MaxForgetBatchOps));
             for (int e = 0; e < excess; e++)
             {
-                Al.SubmitReceipt forgetReceipt = SubmitCommand(Al.NarrativeCommand.ForgetKnowledge(incumbentId, entries[e].Fact));
-                latestStateDigest = forgetReceipt.ResultingStateDigest;
+                forgetBatch.Add(entries[e].Fact);
                 (candidatePrunedKeys ??= new HashSet<Al.ImportKey>()).Add(entries[e].ImportKey);
+                if (forgetBatch.Count == MaxForgetBatchOps || e == excess - 1)
+                {
+                    Al.SubmitReceipt forgetReceipt = SubmitCommand(
+                        Al.NarrativeCommand.ForgetKnowledgeBatch(incumbentId, forgetBatch.ToArray()));
+                    latestStateDigest = forgetReceipt.ResultingStateDigest;
+                    forgetBatch.Clear();
+                }
             }
 
             startIndex = excess;
@@ -2845,12 +2859,102 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             }
         }
 
+        Al.HeadSnapshot kernelHead = Observer.GetHead();
+        if ((ulong)expectedLogicalTick != kernelHead.TimeAdvanceCount)
+        {
+            throw new ArgumentException(
+                $"Journal logical tick count ({kernelHead.TimeAdvanceCount}) does not match currentTick ({expectedLogicalTick}).",
+                "currentTick");
+        }
+
         var pendingObligationsByStmt = new Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)>(StringComparer.Ordinal);
         var lastSettlementStatus = new Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus>();
+        var placeKeysByText = new Dictionary<string, Nj.PlaceKey>(StringComparer.Ordinal);
         long replayTick = 0L;
         bool isCompactedReplay = false;
         bool sawAnyCommit = false;
         List<Al.CommitDelta> compactedBuffer = null;
+
+        void ReplayArchivedOrders()
+        {
+            ulong archIdx = 0UL;
+            bool archMore = true;
+            while (archMore)
+            {
+                Al.ArchivedOrderBatch archBatch = PullArchivedOrdersInternal(archIdx, 256u);
+                for (int i = 0; i < archBatch.Items.Count; i++)
+                {
+                    Al.ArchivedOrderAct archived = archBatch.Items[i];
+                    if (archived.OrderPayload == null || archived.OrderPayload.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    if (!_bridgeOrderAffordanceIds.Contains(archived.Affordance))
+                    {
+                        continue;
+                    }
+
+                    AetherlightDecodedOrder decoded = AetherlightOrderCodec.Decode(archived.OrderPayload);
+                    _seenOrderIds.Add(decoded.OrderId);
+
+                    if (decoded.Payload is Nj.PostObligationOrder post && archived.DischargedCommitments.Count > 0)
+                    {
+                        string expectedStmt = FormatCommitmentStatement(decoded.Commitment);
+                        for (int d = 0; d < archived.DischargedCommitments.Count; d++)
+                        {
+                            Al.ArchivedDischargedCommitment dc = archived.DischargedCommitments[d];
+                            if (!string.Equals(dc.Statement.Value, expectedStmt, StringComparison.Ordinal))
+                            {
+                                continue;
+                            }
+
+                            Nj.CommitmentStatus initialStatus = lastSettlementStatus.TryGetValue(decoded.Commitment, out Nj.CommitmentStatus prevStatus)
+                                ? prevStatus
+                                : Nj.CommitmentStatus.Discharged;
+                            var rec = new Nj.CommitmentRecord(
+                                decoded.Commitment,
+                                post.CommitmentKind,
+                                post.Counterparty,
+                                post.DueAt,
+                                post.Period,
+                                post.Dormancy,
+                                post.DormancyRecipient,
+                                post.EscrowReward,
+                                post.EscrowCell,
+                                initialStatus);
+                            _commitments[decoded.Commitment] = new TrackedCommitment(rec, dc.Key);
+                            _commitmentsByAlKey[dc.Key] = decoded.Commitment;
+                            _seenCommitmentKeys.Add(decoded.Commitment);
+                            break;
+                        }
+                    }
+                    else if (decoded.Payload is Nj.ContractSettlementOrder settle)
+                    {
+                        lastSettlementStatus[decoded.Commitment] = settle.FinalStatus;
+                        if (_commitments.TryGetValue(decoded.Commitment, out TrackedCommitment tracked) &&
+                            tracked.Record.Status != Nj.CommitmentStatus.Active)
+                        {
+                            Nj.CommitmentRecord old = tracked.Record;
+                            tracked.Record = new Nj.CommitmentRecord(
+                                old.Key,
+                                old.Kind,
+                                old.Counterparty,
+                                old.DueAt,
+                                old.Period,
+                                old.Dormancy,
+                                old.DormancyRecipient,
+                                old.EscrowAmount,
+                                old.EscrowCell,
+                                settle.FinalStatus);
+                        }
+                    }
+                }
+
+                archIdx = archBatch.NextIndex;
+                archMore = archBatch.HasMore;
+            }
+        }
 
         void ReplayCommit(Al.CommitDelta delta)
         {
@@ -2862,6 +2966,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                         carriedByImportKey,
                         pendingObligationsByStmt,
                         lastSettlementStatus,
+                        placeKeysByText,
                         world,
                         worldStationsByOrbit,
                         galaxyStationZoneByOrbit,
@@ -2874,6 +2979,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                         carriedByImportKey,
                         pendingObligationsByStmt,
                         lastSettlementStatus,
+                        placeKeysByText,
                         world,
                         worldStationsByOrbit,
                         galaxyStationZoneByOrbit,
@@ -3010,9 +3116,14 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
             }
 
             replayTick = expectedLogicalTick - tailTimeAdvances;
-            for (int i = 0; i < compactedBuffer.Count; i++)
+            if (compactedBuffer.Count > 0)
             {
-                ReplayCommit(compactedBuffer[i]);
+                ReplayCommit(compactedBuffer[0]);
+                ReplayArchivedOrders();
+                for (int i = 1; i < compactedBuffer.Count; i++)
+                {
+                    ReplayCommit(compactedBuffer[i]);
+                }
             }
         }
         else if (replayTick != expectedLogicalTick)
@@ -3053,6 +3164,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         Dictionary<Al.ImportKey, Nj.StrategicRecord> carriedByImportKey,
         Dictionary<string, (Nj.OrderId OrderId, Nj.CommitmentKey Commitment, Nj.PostObligationOrder Post)> pendingObligationsByStmt,
         Dictionary<Nj.CommitmentKey, Nj.CommitmentStatus> lastSettlementStatus,
+        Dictionary<string, Nj.PlaceKey> placeKeysByText,
         AetheriaNjordrWorld world,
         Dictionary<string, Nj.PlaceKey> worldStationsByOrbit,
         Dictionary<string, int> galaxyStationZoneByOrbit,
@@ -3126,6 +3238,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                         _placeEntities[place] = ent.EntityId;
                         _entityToPlace[ent.EntityId] = place;
                         _placeCells[place] = containerCell;
+                        placeKeysByText[place.ToString()] = place;
                     }
                     else if (galaxyStationZoneByOrbit != null && galaxyStationZoneByOrbit.TryGetValue(orbitKey, out int galaxyZoneIdx))
                     {
@@ -3146,6 +3259,7 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                     Nj.PlaceKey place = ParseStationPlaceKey(ik.RecordKey);
                     _placeEntities[place] = ent.EntityId;
                     _entityToPlace[ent.EntityId] = place;
+                    placeKeysByText[place.ToString()] = place;
                     if (ent.Container.HasValue && _entityToCell.TryGetValue(ent.Container.Value, out Nj.CellKey cell))
                     {
                         _placeCells[place] = cell;
@@ -3205,7 +3319,8 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         {
             Al.ResolvedFact rf = resolved.Facts[i];
             if (!rf.ImportKey.HasValue ||
-                !string.Equals(rf.ImportKey.Value.Schema, RecordFactSchema, StringComparison.Ordinal))
+                !string.Equals(rf.ImportKey.Value.Schema, RecordFactSchema, StringComparison.Ordinal) ||
+                Al.AetherlightRunHost.IsTacticalEconomyRecordKey(rf.ImportKey.Value.RecordKey))
             {
                 continue;
             }
@@ -3230,6 +3345,10 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                         _pendingSettlementCommitments.Remove(ps.Commitment);
                     }
                 }
+            }
+            else if (TryParseRecordIdFromKey(rf.ImportKey.Value.RecordKey, placeKeysByText, out Nj.RecordId parsedId))
+            {
+                _seenRecordIds.Add(parsedId);
             }
         }
 
@@ -3308,6 +3427,25 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
                             old.EscrowAmount,
                             old.EscrowCell,
                             finalStatus);
+                        _pendingSettlementCommitments.Remove(disCk);
+                        if (_pendingSettlements.Count > 0)
+                        {
+                            List<Nj.OrderId> settledOrders = null;
+                            foreach (KeyValuePair<Nj.OrderId, PendingSettlement> psKvp in _pendingSettlements)
+                            {
+                                if (psKvp.Value.Commitment == disCk)
+                                {
+                                    (settledOrders ??= new List<Nj.OrderId>()).Add(psKvp.Key);
+                                }
+                            }
+                            if (settledOrders != null)
+                            {
+                                for (int s = 0; s < settledOrders.Count; s++)
+                                {
+                                    _pendingSettlements.Remove(settledOrders[s]);
+                                }
+                            }
+                        }
                     }
                     break;
             }
@@ -3365,6 +3503,59 @@ public sealed class AetherlightTickBridge : Nj.IAuthorityGate, IDisposable
         return _attachedHost != null
             ? _attachedHost.PullDeltas(fromRevision, maxCommits)
             : _system.PullDeltas(fromRevision, maxCommits);
+    }
+
+    private Al.ArchivedOrderBatch PullArchivedOrdersInternal(ulong fromIndex, uint maxItems)
+    {
+        return _attachedHost != null
+            ? _attachedHost.PullArchivedOrders(fromIndex, maxItems)
+            : _system.PullArchivedOrders(fromIndex, maxItems);
+    }
+
+    private static bool TryParseRecordIdFromKey(
+        string recordKey,
+        Dictionary<string, Nj.PlaceKey> placeKeysByText,
+        out Nj.RecordId recordId)
+    {
+        recordId = default;
+        if (string.IsNullOrEmpty(recordKey))
+        {
+            return false;
+        }
+
+        int hashIdx = recordKey.LastIndexOf('#');
+        if (hashIdx <= 0 || hashIdx + 1 >= recordKey.Length)
+        {
+            return false;
+        }
+
+        int atIdx = recordKey.LastIndexOf('@', hashIdx - 1);
+        if (atIdx <= 0 || atIdx + 1 >= hashIdx)
+        {
+            return false;
+        }
+
+        if (!uint.TryParse(recordKey.Substring(hashIdx + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out uint ordinal))
+        {
+            return false;
+        }
+
+        if (!long.TryParse(recordKey.Substring(atIdx + 1, hashIdx - atIdx - 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long issuedAt))
+        {
+            return false;
+        }
+
+        string placeText = recordKey.Substring(0, atIdx);
+        if (!placeKeysByText.TryGetValue(placeText, out Nj.PlaceKey placeKey))
+        {
+            int colon = placeText.IndexOf(':');
+            placeKey = colon > 0 && colon + 1 < placeText.Length
+                ? new Nj.PlaceKey(new Nj.ImportKey(placeText.Substring(0, colon), placeText.Substring(colon + 1)))
+                : new Nj.PlaceKey(placeText);
+        }
+
+        recordId = new Nj.RecordId(placeKey, new Nj.FictionalMinutes(issuedAt), ordinal);
+        return true;
     }
 
     private Al.LookupImportKeyResult LookupImportKeyInternal(Al.ImportKey key)

@@ -233,6 +233,14 @@ namespace Aetheria.Aetherlight
             return AetherlightObserverView.DecodeOk<DeltaBatch>(result, "al_query(system.pull_deltas)");
         }
 
+        public ArchivedOrderBatch PullArchivedOrders(ulong fromIndex, uint maxItems = 256)
+        {
+            byte[] reqBytes = AetherlightCodec.Encode(
+                QueryRequest.System(SystemQuery.PullArchivedOrders(fromIndex, maxItems)));
+            AlCallResult result = _gate.Query(reqBytes);
+            return AetherlightObserverView.DecodeOk<ArchivedOrderBatch>(result, "al_query(system.pull_archived_orders)");
+        }
+
         public SubjectsAtPlace SubjectsAtPlace(EntityId place)
         {
             byte[] reqBytes = AetherlightCodec.Encode(

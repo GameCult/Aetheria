@@ -427,19 +427,22 @@ namespace Aetheria.Aetherlight
         public FictionalMinutes Now { get; }
         public string StateDigest { get; }
         public string LastCommitDigest { get; }
+        public ulong TimeAdvanceCount { get; }
 
         public HeadSnapshot(
             WorldId worldId,
             ulong revision,
             FictionalMinutes now,
             string stateDigest,
-            string lastCommitDigest = null)
+            string lastCommitDigest = null,
+            ulong timeAdvanceCount = 0UL)
         {
             WorldId = worldId;
             Revision = revision;
             Now = now;
             StateDigest = stateDigest ?? throw new ArgumentNullException(nameof(stateDigest));
             LastCommitDigest = lastCommitDigest;
+            TimeAdvanceCount = timeAdvanceCount;
         }
     }
 
@@ -1483,6 +1486,7 @@ namespace Aetheria.Aetherlight
             public FictionalMinutes Due { get; }
             public TickMinutes? Period { get; }
             public Statement Statement { get; }
+            public ulong? CreatedAtRevision { get; }
 
             public CreateCommitmentOp(
                 SubjectId subject,
@@ -1491,7 +1495,8 @@ namespace Aetheria.Aetherlight
                 SubjectId? counterparty,
                 FictionalMinutes due,
                 TickMinutes? period,
-                Statement statement)
+                Statement statement,
+                ulong? createdAtRevision = null)
             {
                 Subject = subject;
                 Key = key;
@@ -1500,6 +1505,7 @@ namespace Aetheria.Aetherlight
                 Due = due;
                 Period = period;
                 Statement = statement;
+                CreatedAtRevision = createdAtRevision;
             }
         }
 
@@ -1583,6 +1589,57 @@ namespace Aetheria.Aetherlight
                 Subject = subject;
                 Affordance = affordance;
             }
+        }
+    }
+
+    public sealed class ArchivedDischargedCommitment
+    {
+        public SubjectId Subject { get; }
+        public CommitmentKey Key { get; }
+        public Statement Statement { get; }
+
+        public ArchivedDischargedCommitment(SubjectId subject, CommitmentKey key, Statement statement)
+        {
+            Subject = subject;
+            Key = key;
+            Statement = statement;
+        }
+    }
+
+    public sealed class ArchivedOrderAct
+    {
+        public ulong Revision { get; }
+        public SubjectId Actor { get; }
+        public AffordanceId Affordance { get; }
+        public byte[] OrderPayload { get; }
+        public IReadOnlyList<ArchivedDischargedCommitment> DischargedCommitments { get; }
+
+        public ArchivedOrderAct(
+            ulong revision,
+            SubjectId actor,
+            AffordanceId affordance,
+            byte[] orderPayload,
+            IReadOnlyList<ArchivedDischargedCommitment> dischargedCommitments)
+        {
+            Revision = revision;
+            Actor = actor;
+            Affordance = affordance;
+            OrderPayload = orderPayload ?? Array.Empty<byte>();
+            DischargedCommitments = dischargedCommitments ?? Array.Empty<ArchivedDischargedCommitment>();
+        }
+    }
+
+    public sealed class ArchivedOrderBatch
+    {
+        public IReadOnlyList<ArchivedOrderAct> Items { get; }
+        public ulong NextIndex { get; }
+        public bool HasMore { get; }
+
+        public ArchivedOrderBatch(IReadOnlyList<ArchivedOrderAct> items, ulong nextIndex, bool hasMore)
+        {
+            Items = items ?? Array.Empty<ArchivedOrderAct>();
+            NextIndex = nextIndex;
+            HasMore = hasMore;
         }
     }
 

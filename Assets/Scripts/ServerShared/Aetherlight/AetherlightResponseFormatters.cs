@@ -53,6 +53,9 @@ namespace Aetheria.Aetherlight
                 RegisterClass(map, new CommitEffectFormatter());
                 RegisterClass(map, new CommitDeltaFormatter());
                 RegisterClass(map, new DeltaBatchFormatter());
+                RegisterClass(map, new ArchivedDischargedCommitmentFormatter());
+                RegisterClass(map, new ArchivedOrderActFormatter());
+                RegisterClass(map, new ArchivedOrderBatchFormatter());
 
                 RegisterClass(map, new SubjectsAtPlaceFormatter());
                 RegisterClass(map, new ImportKeyTargetFormatter());
@@ -770,13 +773,14 @@ namespace Aetheria.Aetherlight
         public void Serialize(ref MessagePackWriter writer, HeadSnapshot value, MessagePackSerializerOptions options)
         {
             if (value == null) { writer.WriteNil(); return; }
-            writer.WriteMapHeader(5);
+            writer.WriteMapHeader(6);
             writer.Write("world_id"); Rfc4122Guid.Write(ref writer, value.WorldId.Value);
             writer.Write("revision"); writer.Write(value.Revision);
             writer.Write("now"); writer.Write(value.Now.Value);
             writer.Write("state_digest"); writer.Write(value.StateDigest);
             writer.Write("last_commit_digest");
             if (value.LastCommitDigest == null) writer.WriteNil(); else writer.Write(value.LastCommitDigest);
+            writer.Write("time_advance_count"); writer.Write(value.TimeAdvanceCount);
         }
 
         public HeadSnapshot Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
@@ -786,6 +790,7 @@ namespace Aetheria.Aetherlight
             FictionalMinutes now = default; bool hasNow = false;
             string stateDigest = null;
             string lastCommitDigest = null; bool hasLast = false;
+            ulong timeAdvanceCount = 0;
 
             var map = new MsgPackMapReader(ref reader);
             while (map.TryReadKey(ref reader, out string key))
@@ -800,6 +805,7 @@ namespace Aetheria.Aetherlight
                         lastCommitDigest = reader.TryReadNil() ? null : MsgPackMap.ReadStringRequired(ref reader, "last_commit_digest");
                         hasLast = true;
                         break;
+                    case "time_advance_count": timeAdvanceCount = reader.ReadUInt64(); break;
                     default: reader.Skip(); break;
                 }
             }
@@ -809,7 +815,7 @@ namespace Aetheria.Aetherlight
             MsgPackMap.Require(hasNow, "now");
             MsgPackMap.Require(stateDigest != null, "state_digest");
             MsgPackMap.Require(hasLast, "last_commit_digest");
-            return new HeadSnapshot(worldId, revision, now, stateDigest, lastCommitDigest);
+            return new HeadSnapshot(worldId, revision, now, stateDigest, lastCommitDigest, timeAdvanceCount);
         }
     }
 
@@ -2172,7 +2178,7 @@ namespace Aetheria.Aetherlight
                     break;
                 case ResolvedOp.CreateCommitmentOp op:
                     MsgPackTagged.WriteHeader(ref writer, "create_commitment");
-                    writer.WriteMapHeader(7);
+                    writer.WriteMapHeader(op.CreatedAtRevision.HasValue ? 8 : 7);
                     writer.Write("subject"); Rfc4122Guid.Write(ref writer, op.Subject.Value);
                     writer.Write("key"); options.Resolver.GetFormatterWithVerify<CommitmentKey>().Serialize(ref writer, op.Key, options);
                     writer.Write("kind"); options.Resolver.GetFormatterWithVerify<CommitmentKind>().Serialize(ref writer, op.Kind, options);
@@ -2180,6 +2186,10 @@ namespace Aetheria.Aetherlight
                     writer.Write("due"); writer.Write(op.Due.Value);
                     writer.Write("period"); MsgPackMap.WriteNullableStruct(ref writer, op.Period, options.Resolver.GetFormatterWithVerify<TickMinutes>(), options);
                     writer.Write("statement"); writer.Write(op.Statement.Value);
+                    if (op.CreatedAtRevision.HasValue)
+                    {
+                        writer.Write("created_at_revision"); writer.Write(op.CreatedAtRevision.Value);
+                    }
                     break;
                 case ResolvedOp.DischargeCommitmentOp op:
                     MsgPackTagged.WriteHeader(ref writer, "discharge_commitment");
@@ -2581,6 +2591,7 @@ namespace Aetheria.Aetherlight
                     FictionalMinutes due = default; bool hasDue = false;
                     TickMinutes? period = null; bool hasPeriod = false;
                     string stmt = null;
+                    ulong? createdAtRev = null;
                     while (map.TryReadKey(ref data, out string key))
                     {
                         switch (key)
@@ -2592,6 +2603,9 @@ namespace Aetheria.Aetherlight
                             case "due": due = new FictionalMinutes(data.ReadUInt64()); hasDue = true; break;
                             case "period": period = MsgPackMap.ReadNullableStruct(ref data, options.Resolver.GetFormatterWithVerify<TickMinutes>(), options); hasPeriod = true; break;
                             case "statement": stmt = MsgPackMap.ReadStringRequired(ref data, "statement"); break;
+                            case "created_at_revision":
+                                createdAtRev = data.TryReadNil() ? (ulong?)null : data.ReadUInt64();
+                                break;
                             default: data.Skip(); break;
                         }
                     }
@@ -2599,7 +2613,7 @@ namespace Aetheria.Aetherlight
                     MsgPackMap.Require(hasKind, "kind"); MsgPackMap.Require(hasCp, "counterparty");
                     MsgPackMap.Require(hasDue, "due"); MsgPackMap.Require(hasPeriod, "period");
                     MsgPackMap.Require(stmt != null, "statement");
-                    return new ResolvedOp.CreateCommitmentOp(sub, keyVal, kind, cp, due, period, new Statement(stmt));
+                    return new ResolvedOp.CreateCommitmentOp(sub, keyVal, kind, cp, due, period, new Statement(stmt), createdAtRev);
                 }
                 case "discharge_commitment":
                 {
@@ -3071,6 +3085,134 @@ namespace Aetheria.Aetherlight
             MsgPackMap.Require(hasNext, "next_revision");
             MsgPackMap.Require(hasMoreKey, "has_more");
             return new DeltaBatch(commits, nextRev, hasMore);
+        }
+    }
+
+    internal sealed class ArchivedDischargedCommitmentFormatter : IMessagePackFormatter<ArchivedDischargedCommitment>
+    {
+        public void Serialize(ref MessagePackWriter writer, ArchivedDischargedCommitment value, MessagePackSerializerOptions options)
+        {
+            if (value == null) { writer.WriteNil(); return; }
+            writer.WriteMapHeader(3);
+            writer.Write("subject"); Rfc4122Guid.Write(ref writer, value.Subject.Value);
+            writer.Write("key"); options.Resolver.GetFormatterWithVerify<CommitmentKey>().Serialize(ref writer, value.Key, options);
+            writer.Write("statement"); writer.Write(value.Statement.Value);
+        }
+
+        public ArchivedDischargedCommitment Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+        {
+            SubjectId subject = default; bool hasSubject = false;
+            CommitmentKey keyVal = default; bool hasKey = false;
+            string stmt = null;
+
+            var map = new MsgPackMapReader(ref reader);
+            while (map.TryReadKey(ref reader, out string key))
+            {
+                switch (key)
+                {
+                    case "subject": subject = new SubjectId(Rfc4122Guid.Read(ref reader)); hasSubject = true; break;
+                    case "key": keyVal = options.Resolver.GetFormatterWithVerify<CommitmentKey>().Deserialize(ref reader, options); hasKey = true; break;
+                    case "statement": stmt = MsgPackMap.ReadStringRequired(ref reader, "statement"); break;
+                    default: reader.Skip(); break;
+                }
+            }
+
+            MsgPackMap.Require(hasSubject, "subject");
+            MsgPackMap.Require(hasKey, "key");
+            MsgPackMap.Require(stmt != null, "statement");
+            return new ArchivedDischargedCommitment(subject, keyVal, new Statement(stmt));
+        }
+    }
+
+    internal sealed class ArchivedOrderActFormatter : IMessagePackFormatter<ArchivedOrderAct>
+    {
+        public void Serialize(ref MessagePackWriter writer, ArchivedOrderAct value, MessagePackSerializerOptions options)
+        {
+            if (value == null) { writer.WriteNil(); return; }
+            writer.WriteMapHeader(5);
+            writer.Write("revision"); writer.Write(value.Revision);
+            writer.Write("actor"); Rfc4122Guid.Write(ref writer, value.Actor.Value);
+            writer.Write("affordance"); Rfc4122Guid.Write(ref writer, value.Affordance.Value);
+            writer.Write("order_payload"); writer.Write(value.OrderPayload);
+            writer.Write("discharged_commitments");
+            MsgPackMap.WriteArray(ref writer, value.DischargedCommitments, options.Resolver.GetFormatterWithVerify<ArchivedDischargedCommitment>(), options);
+        }
+
+        public ArchivedOrderAct Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+        {
+            ulong revision = 0; bool hasRev = false;
+            SubjectId actor = default; bool hasActor = false;
+            AffordanceId affordance = default; bool hasAff = false;
+            byte[] payload = null;
+            ArchivedDischargedCommitment[] discharged = Array.Empty<ArchivedDischargedCommitment>();
+
+            var map = new MsgPackMapReader(ref reader);
+            while (map.TryReadKey(ref reader, out string key))
+            {
+                switch (key)
+                {
+                    case "revision": revision = reader.ReadUInt64(); hasRev = true; break;
+                    case "actor": actor = new SubjectId(Rfc4122Guid.Read(ref reader)); hasActor = true; break;
+                    case "affordance": affordance = new AffordanceId(Rfc4122Guid.Read(ref reader)); hasAff = true; break;
+                    case "order_payload":
+                        if (reader.NextMessagePackType == MessagePackType.Binary)
+                        {
+                            payload = ByteArrayFormatter.Instance.Deserialize(ref reader, options);
+                        }
+                        else
+                        {
+                            throw new MessagePackSerializationException(
+                                $"order_payload must be MessagePack bin, got {reader.NextMessagePackType}.");
+                        }
+                        break;
+                    case "discharged_commitments":
+                        discharged = MsgPackMap.ReadArray(ref reader, options.Resolver.GetFormatterWithVerify<ArchivedDischargedCommitment>(), options);
+                        break;
+                    default: reader.Skip(); break;
+                }
+            }
+
+            MsgPackMap.Require(hasRev, "revision");
+            MsgPackMap.Require(hasActor, "actor");
+            MsgPackMap.Require(hasAff, "affordance");
+            MsgPackMap.Require(payload != null, "order_payload");
+            return new ArchivedOrderAct(revision, actor, affordance, payload, discharged);
+        }
+    }
+
+    internal sealed class ArchivedOrderBatchFormatter : IMessagePackFormatter<ArchivedOrderBatch>
+    {
+        public void Serialize(ref MessagePackWriter writer, ArchivedOrderBatch value, MessagePackSerializerOptions options)
+        {
+            if (value == null) { writer.WriteNil(); return; }
+            writer.WriteMapHeader(3);
+            writer.Write("items"); MsgPackMap.WriteArray(ref writer, value.Items, options.Resolver.GetFormatterWithVerify<ArchivedOrderAct>(), options);
+            writer.Write("next_index"); writer.Write(value.NextIndex);
+            writer.Write("has_more"); writer.Write(value.HasMore);
+        }
+
+        public ArchivedOrderBatch Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+        {
+            ArchivedOrderAct[] items = null;
+            ulong nextIndex = 0; bool hasNext = false;
+            bool hasMore = false; bool hasMoreKey = false;
+
+            var map = new MsgPackMapReader(ref reader);
+            while (map.TryReadKey(ref reader, out string key))
+            {
+                switch (key)
+                {
+                    case "items": items = MsgPackMap.ReadArray(ref reader, options.Resolver.GetFormatterWithVerify<ArchivedOrderAct>(), options); break;
+                    case "next_index": nextIndex = reader.ReadUInt64(); hasNext = true; break;
+                    case "has_more": hasMore = reader.ReadBoolean(); hasMoreKey = true; break;
+                    default: reader.Skip(); break;
+                }
+            }
+
+            MsgPackMap.Require(items != null, "items");
+            MsgPackMap.Require(hasNext, "next_index");
+            MsgPackMap.Require(hasMoreKey, "has_more");
+            return new ArchivedOrderBatch(items, nextIndex, hasMore);
         }
     }
 

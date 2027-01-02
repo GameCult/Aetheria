@@ -69,7 +69,7 @@ pub(super) fn lz4_compress(input: &[u8]) -> Vec<u8> {
     if input.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(input.len() / 2 + 32);
+    let mut out = Vec::with_capacity(input.len().min(65_536));
     let mut table = vec![0u32; LZ4_HASH_SIZE];
     let limit = input.len().saturating_sub(LZ4_MF_LIMIT);
     let match_limit = input.len().saturating_sub(LZ4_LAST_LITERALS);
@@ -145,8 +145,12 @@ pub(super) fn lz4_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8
         ));
     }
 
-    let mut out = Vec::with_capacity(expected_len);
+    let initial_cap = expected_len
+        .min(input.len().saturating_mul(4))
+        .min(65_536);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut pos = 0usize;
+    let mut had_match = false;
 
     loop {
         if pos >= input.len() {
@@ -196,6 +200,11 @@ pub(super) fn lz4_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8
                     "lz4 final sequence carries non-zero match nibble".into(),
                 ));
             }
+            if had_match && lit_len < LZ4_LAST_LITERALS {
+                return Err(JournalError::Corrupt(
+                    "lz4 final sequence violates minimum 5 trailing literals".into(),
+                ));
+            }
             break;
         }
 
@@ -237,11 +246,20 @@ pub(super) fn lz4_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8
                 "lz4 match output exceeds declared uncompressed length".into(),
             ));
         }
+        if out_after_match
+            .checked_add(LZ4_LAST_LITERALS)
+            .is_none_or(|min_end| min_end > expected_len)
+        {
+            return Err(JournalError::Corrupt(
+                "lz4 match overlaps minimum 5 trailing literals".into(),
+            ));
+        }
         let start = out.len() - offset;
         for i in 0..match_len {
             let byte = out[start + i];
             out.push(byte);
         }
+        had_match = true;
     }
 
     if out.len() != expected_len {
@@ -301,10 +319,47 @@ struct Export {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct RetainedAct {
     pub(super) revision: u64,
+    pub(super) previous_state_digest: String,
+    pub(super) previous_commit_digest: String,
     pub(super) state_digest: String,
     pub(super) commit_digest: String,
     pub(super) invocation: super::DecisionInvocation,
     pub(super) event: super::DecisionEvent,
+}
+
+/// A commitment created from an order-carrying act that was discharged before
+/// compaction, preserved so hosts retain commitment dedup and final-state
+/// history without re-emitting stale deltas.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ArchivedDischargedCommitment {
+    pub(super) subject: super::SubjectId,
+    pub(super) key: super::CommitmentKey,
+    pub(super) statement: super::Statement,
+}
+
+/// One retained order-carrying `Act` grouped with all live commitments created
+/// in its immediately following `PatchAdmitted` commit (`act.revision + 1`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct RetainedOrderGroup {
+    pub(super) act: RetainedAct,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) commitments: Vec<(super::SubjectId, super::CommitmentKey)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) discharged_commitments: Vec<ArchivedDischargedCommitment>,
+}
+
+/// Compact pre-checkpoint historical order act (prior tick, zero live
+/// commitments remaining) retained for order-id and discharged-commitment
+/// deduplication without re-emitting stale deltas.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ArchivedOrderAct {
+    pub(super) revision: u64,
+    pub(super) actor: super::SubjectId,
+    pub(super) affordance: super::AffordanceId,
+    #[serde(with = "msgpack_bytes")]
+    pub(super) order_payload: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) discharged_commitments: Vec<ArchivedDischargedCommitment>,
 }
 
 /// Verified world-state checkpoint for compacted `aetherlight.journal.v2`
@@ -316,6 +371,7 @@ pub(super) struct JournalCheckpoint {
     pub(super) commit_schema: String,
     pub(super) header: super::WorldHeader,
     pub(super) revision: u64,
+    pub(super) time_advance_count: u64,
     pub(super) state_digest: String,
     pub(super) last_commit_digest: Option<String>,
     pub(super) subjects: Vec<(super::SubjectId, super::SubjectState)>,
@@ -339,37 +395,57 @@ pub(super) struct JournalCheckpoint {
     pub(super) affordance_grants: Vec<(super::SubjectId, Vec<super::AffordanceId>)>,
     pub(super) minted_at: Vec<(super::EntityId, u64)>,
     pub(super) last_acted_at: Vec<(super::SubjectId, u64)>,
-    pub(super) active_commitment_acts: Vec<((super::SubjectId, super::CommitmentKey), RetainedAct)>,
-    pub(super) current_tick_order_acts: Vec<RetainedAct>,
+    pub(super) commitment_created_at: Vec<((super::SubjectId, super::CommitmentKey), u64)>,
+    pub(super) retained_order_groups: Vec<RetainedOrderGroup>,
+    pub(super) archived_order_acts: Vec<ArchivedOrderAct>,
 }
 
 impl JournalCheckpoint {
     fn from_state(state: &WorldState, journal: &WorldJournal) -> Self {
-        let mut active_commitment_acts: Vec<((super::SubjectId, super::CommitmentKey), RetainedAct)> =
-            journal
-                .active_commitment_acts
-                .iter()
-                .filter(|((subject, key), _)| {
+        let mut retained_order_groups = Vec::new();
+        let mut archived_map = journal.archived_order_acts.clone();
+
+        for (rev, live) in &journal.live_orders {
+            let mut live_commitments: Vec<(super::SubjectId, super::CommitmentKey)> = live
+                .active_commitments
+                .keys()
+                .copied()
+                .filter(|(subject, key)| {
                     state
                         .commitments
                         .get(subject)
                         .is_some_and(|held| held.contains_key(key))
                 })
-                .map(|(k, v)| (*k, v.clone()))
                 .collect();
-        active_commitment_acts.sort_by(|a, b| a.0.cmp(&b.0));
+            live_commitments.sort();
 
-        let active_revs: BTreeSet<u64> = active_commitment_acts
-            .iter()
-            .map(|(_, act)| act.revision)
-            .collect();
-        let mut current_tick_order_acts: Vec<RetainedAct> = journal
-            .current_tick_order_acts
-            .iter()
-            .filter(|act| !active_revs.contains(&act.revision))
-            .cloned()
-            .collect();
-        current_tick_order_acts.sort_by_key(|act| act.revision);
+            let mut discharged = live.discharged_commitments.clone();
+            discharged.sort_by(|a, b| (a.subject, a.key).cmp(&(b.subject, b.key)));
+
+            let keep_live =
+                !live_commitments.is_empty() || journal.current_tick_order_revs.contains(rev);
+            if keep_live {
+                retained_order_groups.push(RetainedOrderGroup {
+                    act: live.act.clone(),
+                    commitments: live_commitments,
+                    discharged_commitments: discharged,
+                });
+            } else if let Some(payload) = &live.act.invocation.order_payload {
+                archived_map.insert(
+                    *rev,
+                    ArchivedOrderAct {
+                        revision: *rev,
+                        actor: live.act.event.actor,
+                        affordance: live.act.event.affordance,
+                        order_payload: payload.clone(),
+                        discharged_commitments: discharged,
+                    },
+                );
+            }
+        }
+        retained_order_groups.sort_by_key(|group| group.act.revision);
+
+        let archived_order_acts: Vec<ArchivedOrderAct> = archived_map.into_values().collect();
 
         let minted_at: Vec<(super::EntityId, u64)> = journal
             .minted_at
@@ -383,11 +459,25 @@ impl JournalCheckpoint {
             .filter(|(subj_id, _)| state.subjects.contains_key(subj_id))
             .map(|(k, v)| (*k, *v))
             .collect();
+        let mut commitment_created_at: Vec<((super::SubjectId, super::CommitmentKey), u64)> =
+            Vec::new();
+        for (subject, held) in state.commitments.as_map() {
+            for key in held.keys() {
+                let created_at = journal
+                    .commitment_created_at
+                    .get(&(*subject, *key))
+                    .copied()
+                    .unwrap_or(0);
+                commitment_created_at.push(((*subject, *key), created_at));
+            }
+        }
+        commitment_created_at.sort_by(|a, b| a.0.cmp(&b.0));
 
         Self {
             commit_schema: COMMIT_SCHEMA.to_owned(),
             header: (*state.header).clone(),
             revision: state.revision,
+            time_advance_count: journal.time_advance_count,
             state_digest: state.state_digest.clone(),
             last_commit_digest: state.last_commit_digest.clone(),
             subjects: state
@@ -488,13 +578,18 @@ impl JournalCheckpoint {
                 .collect(),
             minted_at,
             last_acted_at,
-            active_commitment_acts,
-            current_tick_order_acts,
+            commitment_created_at,
+            retained_order_groups,
+            archived_order_acts,
         }
     }
 
     pub(super) fn preamble_len(&self) -> usize {
-        1 + 2 * self.active_commitment_acts.len() + self.current_tick_order_acts.len()
+        let mut len = 1usize;
+        for group in &self.retained_order_groups {
+            len += if group.commitments.is_empty() { 1 } else { 2 };
+        }
+        len
     }
 }
 
@@ -587,16 +682,26 @@ fn encode_v2(
     .map_err(|error| KernelError::Serialization(error.to_string()))
 }
 
+struct LiveOrderRecord {
+    act: RetainedAct,
+    active_commitments: BTreeMap<(super::SubjectId, super::CommitmentKey), super::Statement>,
+    discharged_commitments: Vec<ArchivedDischargedCommitment>,
+}
+
 /// The only record of a world: either its full commit chain from genesis
 /// (`base == None`) or a verified checkpoint plus all subsequent commits.
 pub(super) struct WorldJournal {
     base: Option<JournalCheckpoint>,
     pub(super) commits: Vec<WorldCommit>,
+    time_advance_count: u64,
     minted_at: BTreeMap<super::EntityId, u64>,
     last_acted_at: BTreeMap<super::SubjectId, u64>,
-    active_commitment_acts: BTreeMap<(super::SubjectId, super::CommitmentKey), RetainedAct>,
-    current_tick_order_acts: Vec<RetainedAct>,
-    last_order_act: Option<RetainedAct>,
+    commitment_created_at: BTreeMap<(super::SubjectId, super::CommitmentKey), u64>,
+    live_orders: BTreeMap<u64, LiveOrderRecord>,
+    commitment_to_order_rev: BTreeMap<(super::SubjectId, super::CommitmentKey), u64>,
+    current_tick_order_revs: BTreeSet<u64>,
+    archived_order_acts: BTreeMap<u64, ArchivedOrderAct>,
+    last_order_act_rev: Option<u64>,
     approx_commits_v1_bytes: usize,
 }
 
@@ -605,15 +710,62 @@ impl WorldJournal {
         let mut journal = Self {
             base: None,
             commits: Vec::with_capacity(1),
+            time_advance_count: 0,
             minted_at: BTreeMap::new(),
             last_acted_at: BTreeMap::new(),
-            active_commitment_acts: BTreeMap::new(),
-            current_tick_order_acts: Vec::new(),
-            last_order_act: None,
+            commitment_created_at: BTreeMap::new(),
+            live_orders: BTreeMap::new(),
+            commitment_to_order_rev: BTreeMap::new(),
+            current_tick_order_revs: BTreeSet::new(),
+            archived_order_acts: BTreeMap::new(),
+            last_order_act_rev: None,
             approx_commits_v1_bytes: 0,
         };
         journal.append(genesis);
         journal
+    }
+
+    fn archive_order_if_idle(&mut self, rev: u64) {
+        if self.current_tick_order_revs.contains(&rev) {
+            return;
+        }
+        let should_archive = self
+            .live_orders
+            .get(&rev)
+            .is_some_and(|rec| rec.active_commitments.is_empty());
+        if should_archive
+            && let Some(mut rec) = self.live_orders.remove(&rev)
+            && let Some(payload) = rec.act.invocation.order_payload
+        {
+            rec.discharged_commitments
+                .sort_by(|a, b| (a.subject, a.key).cmp(&(b.subject, b.key)));
+            self.archived_order_acts.insert(
+                rev,
+                ArchivedOrderAct {
+                    revision: rev,
+                    actor: rec.act.event.actor,
+                    affordance: rec.act.event.affordance,
+                    order_payload: payload,
+                    discharged_commitments: rec.discharged_commitments,
+                },
+            );
+        }
+    }
+
+    fn record_discharge(&mut self, subject: super::SubjectId, key: super::CommitmentKey) {
+        self.commitment_created_at.remove(&(subject, key));
+        if let Some(act_rev) = self.commitment_to_order_rev.remove(&(subject, key)) {
+            if let Some(rec) = self.live_orders.get_mut(&act_rev)
+                && let Some(statement) = rec.active_commitments.remove(&(subject, key))
+            {
+                rec.discharged_commitments.push(ArchivedDischargedCommitment {
+                    subject,
+                    key,
+                    statement,
+                });
+            }
+            self.archive_order_if_idle(act_rev);
+        }
     }
 
     fn record_commit_metadata(&mut self, commit: &WorldCommit) {
@@ -632,45 +784,96 @@ impl WorldJournal {
                 if event.revision > *entry {
                     *entry = event.revision;
                 }
+                for op in &event.effects {
+                    match op {
+                        super::ResolvedOp::CreateCommitment { subject, key, .. } => {
+                            self.commitment_created_at
+                                .insert((*subject, *key), commit.resulting_revision);
+                        }
+                        super::ResolvedOp::DischargeCommitment { subject, key } => {
+                            self.record_discharge(*subject, *key);
+                        }
+                        _ => {}
+                    }
+                }
                 if invocation.order_payload.is_some() {
                     let retained = RetainedAct {
                         revision: commit.resulting_revision,
+                        previous_state_digest: commit
+                            .previous_state_digest
+                            .clone()
+                            .unwrap_or_default(),
+                        previous_commit_digest: commit
+                            .previous_commit_digest
+                            .clone()
+                            .unwrap_or_default(),
                         state_digest: commit.resulting_state_digest.clone(),
                         commit_digest: commit.digest.clone(),
                         invocation: invocation.clone(),
                         event: event.clone(),
                     };
-                    self.last_order_act = Some(retained.clone());
-                    self.current_tick_order_acts.push(retained);
+                    self.live_orders.insert(
+                        commit.resulting_revision,
+                        LiveOrderRecord {
+                            act: retained,
+                            active_commitments: BTreeMap::new(),
+                            discharged_commitments: Vec::new(),
+                        },
+                    );
+                    self.current_tick_order_revs.insert(commit.resulting_revision);
+                    self.last_order_act_rev = Some(commit.resulting_revision);
                 } else {
-                    self.last_order_act = None;
+                    self.last_order_act_rev = None;
                 }
             }
             WorldEffect::PatchAdmitted { resolved } => {
+                let linked_act_rev = self
+                    .last_order_act_rev
+                    .filter(|r| r.checked_add(1) == Some(commit.resulting_revision));
                 for op in &resolved.operations {
                     match op {
-                        super::ResolvedOp::CreateCommitment { subject, key, .. } => {
-                            if let Some(prev) = &self.last_order_act
-                                && prev.revision.checked_add(1) == Some(commit.resulting_revision)
+                        super::ResolvedOp::CreateCommitment {
+                            subject,
+                            key,
+                            commitment,
+                        } => {
+                            self.commitment_created_at
+                                .insert((*subject, *key), commit.resulting_revision);
+                            if let Some(act_rev) = linked_act_rev
+                                && let Some(rec) = self.live_orders.get_mut(&act_rev)
                             {
-                                self.active_commitment_acts
-                                    .insert((*subject, *key), prev.clone());
+                                rec.active_commitments
+                                    .insert((*subject, *key), commitment.statement.clone());
+                                self.commitment_to_order_rev
+                                    .insert((*subject, *key), act_rev);
                             }
                         }
                         super::ResolvedOp::DischargeCommitment { subject, key } => {
-                            self.active_commitment_acts.remove(&(*subject, *key));
+                            self.record_discharge(*subject, *key);
                         }
                         _ => {}
                     }
                 }
-                self.last_order_act = None;
+                self.last_order_act_rev = None;
             }
             WorldEffect::TimeAdvanced { .. } => {
-                self.current_tick_order_acts.clear();
-                self.last_order_act = None;
+                self.time_advance_count = self.time_advance_count.saturating_add(1);
+                let prev_tick_revs: Vec<u64> =
+                    self.current_tick_order_revs.iter().copied().collect();
+                self.current_tick_order_revs.clear();
+                for rev in prev_tick_revs {
+                    self.archive_order_if_idle(rev);
+                }
+                self.last_order_act_rev = None;
             }
-            WorldEffect::WorldCreated { .. } => {
-                self.last_order_act = None;
+            WorldEffect::WorldCreated { resolved, .. } => {
+                for op in &resolved.operations {
+                    if let super::ResolvedOp::CreateCommitment { subject, key, .. } = op {
+                        self.commitment_created_at
+                            .insert((*subject, *key), commit.resulting_revision);
+                    }
+                }
+                self.last_order_act_rev = None;
             }
         }
     }
@@ -678,6 +881,10 @@ impl WorldJournal {
     pub(super) fn append(&mut self, commit: WorldCommit) {
         self.record_commit_metadata(&commit);
         self.commits.push(commit);
+    }
+
+    pub(super) fn time_advance_count(&self) -> u64 {
+        self.time_advance_count
     }
 
     pub(super) fn minted_at(&self) -> &BTreeMap<super::EntityId, u64> {
@@ -716,11 +923,11 @@ impl WorldJournal {
             if self.commits.is_empty() {
                 return encode_v2(base, &[]);
             }
-            if self.approx_commits_v1_bytes <= COMPACT_TAIL_TRIGGER_BYTES {
-                let with_tail = encode_v2(base, &self.commits)?;
-                if with_tail.len() <= max_v1_bytes {
-                    return Ok(with_tail);
-                }
+            if self.approx_commits_v1_bytes <= COMPACT_TAIL_TRIGGER_BYTES
+                && let Ok(with_tail) = encode_v2(base, &self.commits)
+                && with_tail.len() <= max_v1_bytes
+            {
+                return Ok(with_tail);
             }
             let fresh = JournalCheckpoint::from_state(state, self);
             return encode_v2(&fresh, &[]);
@@ -760,11 +967,15 @@ impl WorldJournal {
         let mut journal = Self {
             base: None,
             commits: Vec::with_capacity(export.commits.len()),
+            time_advance_count: 0,
             minted_at: BTreeMap::new(),
             last_acted_at: BTreeMap::new(),
-            active_commitment_acts: BTreeMap::new(),
-            current_tick_order_acts: Vec::new(),
-            last_order_act: None,
+            commitment_created_at: BTreeMap::new(),
+            live_orders: BTreeMap::new(),
+            commitment_to_order_rev: BTreeMap::new(),
+            current_tick_order_revs: BTreeSet::new(),
+            archived_order_acts: BTreeMap::new(),
+            last_order_act_rev: None,
             approx_commits_v1_bytes: 0,
         };
         for commit in export.commits {
@@ -782,28 +993,44 @@ impl WorldJournal {
             )));
         }
         let uncompressed = lz4_decompress(&export.payload, export.uncompressed_len as usize)?;
+        // Decode structured payload BEFORE canonical LZ4 re-compression so
+        // adversarial zero-bombs fail cheaply without doubling allocation.
+        let payload: ExportV2Payload = decode(&uncompressed)?;
         if lz4_compress(&uncompressed) != export.payload {
             return Err(JournalError::Corrupt(
                 "compressed checkpoint payload is not canonical".into(),
             ));
         }
-        let payload: ExportV2Payload = decode(&uncompressed)?;
-        let (state, minted_at, last_acted_at, active_commitment_acts, current_tick_order_acts) =
-            verify_checkpoint_and_tail(&payload.checkpoint, &payload.commits)?;
+        drop(uncompressed);
+
+        let verified = verify_checkpoint_and_tail(&payload.checkpoint, &payload.commits)?;
+        let last_order_act_rev = payload
+            .checkpoint
+            .retained_order_groups
+            .last()
+            .filter(|g| {
+                g.act.revision == payload.checkpoint.revision && g.commitments.is_empty()
+            })
+            .map(|g| g.act.revision);
+
         let mut journal = Self {
             base: Some(payload.checkpoint),
             commits: Vec::with_capacity(payload.commits.len()),
-            minted_at,
-            last_acted_at,
-            active_commitment_acts,
-            current_tick_order_acts,
-            last_order_act: None,
+            time_advance_count: verified.time_advance_count,
+            minted_at: verified.minted_at,
+            last_acted_at: verified.last_acted_at,
+            commitment_created_at: verified.commitment_created_at,
+            live_orders: verified.live_orders,
+            commitment_to_order_rev: verified.commitment_to_order_rev,
+            current_tick_order_revs: verified.current_tick_order_revs,
+            archived_order_acts: verified.archived_order_acts,
+            last_order_act_rev,
             approx_commits_v1_bytes: 0,
         };
         for commit in payload.commits {
             journal.append(commit);
         }
-        Ok((journal, state))
+        Ok((journal, verified.state))
     }
 
     pub(super) fn base_checkpoint(&self) -> Option<&JournalCheckpoint> {
@@ -874,19 +1101,85 @@ fn require_strictly_sorted_items<T: Ord>(items: &[T], label: &str) -> Result<(),
     Ok(())
 }
 
+fn is_sha256_digest(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+struct VerifiedCheckpoint {
+    state: WorldState,
+    time_advance_count: u64,
+    minted_at: BTreeMap<super::EntityId, u64>,
+    last_acted_at: BTreeMap<super::SubjectId, u64>,
+    commitment_created_at: BTreeMap<(super::SubjectId, super::CommitmentKey), u64>,
+    live_orders: BTreeMap<u64, LiveOrderRecord>,
+    commitment_to_order_rev: BTreeMap<(super::SubjectId, super::CommitmentKey), u64>,
+    current_tick_order_revs: BTreeSet<u64>,
+    archived_order_acts: BTreeMap<u64, ArchivedOrderAct>,
+}
+
 fn verify_retained_act(
     state: &WorldState,
+    checkpoint: &JournalCheckpoint,
+    last_acted_at: &BTreeMap<super::SubjectId, u64>,
+    minted_at: &BTreeMap<super::EntityId, u64>,
     act: &RetainedAct,
-    max_revision: u64,
 ) -> Result<(), JournalError> {
-    if act.revision > max_revision
+    if act.revision == 0
+        || act.revision > checkpoint.revision
         || act.event.revision != act.revision
         || act.invocation.affordance != act.event.affordance
-        || !state.subjects.contains_key(&act.event.actor)
-        || !state.affordance_catalog.contains_key(&act.event.affordance)
     {
         return Err(JournalError::Corrupt(
-            "checkpoint retained act references invalid revision, actor, or affordance".into(),
+            "checkpoint retained act has invalid revision or affordance".into(),
+        ));
+    }
+    if !is_sha256_digest(&act.previous_state_digest)
+        || !is_sha256_digest(&act.previous_commit_digest)
+        || !is_sha256_digest(&act.state_digest)
+        || !is_sha256_digest(&act.commit_digest)
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act carries empty or malformed digest".into(),
+        ));
+    }
+    if act.revision == checkpoint.revision
+        && (act.state_digest != checkpoint.state_digest
+            || checkpoint.last_commit_digest.as_deref() != Some(act.commit_digest.as_str()))
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint head retained act does not match checkpoint digests".into(),
+        ));
+    }
+    if !state.subjects.contains_key(&act.event.actor)
+        || super::is_retired(state, act.event.actor)
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act actor is unknown or retired".into(),
+        ));
+    }
+    let Some(entry) = state.affordance_catalog.get(&act.event.affordance) else {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act affordance is absent from catalog".into(),
+        ));
+    };
+    if !entry.carries_order {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act affordance does not carry orders".into(),
+        ));
+    }
+    if !state
+        .affordance_grants
+        .get(&act.event.actor)
+        .is_some_and(|grants| grants.contains(&act.event.affordance))
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act actor does not hold affordance grant".into(),
         ));
     }
     let Some(payload) = &act.invocation.order_payload else {
@@ -905,31 +1198,213 @@ fn verify_retained_act(
             "checkpoint retained act order_payload_digest mismatch".into(),
         ));
     }
+    if !crate::action::verify_invocation_shape(state, act.event.actor, entry, &act.invocation) {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act invocation violates affordance schema".into(),
+        ));
+    }
+    if act.invocation.speech.is_some() != act.event.speech.is_some()
+        || act.invocation.display.is_some() != act.event.display.is_some()
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act speech/display presence mismatch".into(),
+        ));
+    }
+    for fact_id in act.event.speech.into_iter().chain(act.event.display) {
+        let valid_fact = state.facts.get(&fact_id).is_some_and(|f| {
+            matches!(
+                f.standing,
+                super::patch::FactStanding::Claimed { by } if by == act.event.actor
+            )
+        });
+        if !valid_fact || minted_at.get(&fact_id) != Some(&act.revision) {
+            return Err(JournalError::Corrupt(
+                "checkpoint retained act minted claim does not match state".into(),
+            ));
+        }
+    }
+    if last_acted_at.get(&act.event.actor).copied().unwrap_or(0) < act.revision {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act revision exceeds actor last_acted_at".into(),
+        ));
+    }
+
+    let expected_revision = act.revision - 1;
+    let command = super::CommandEnvelope {
+        world_id: state.header.world_id,
+        expected_revision,
+        caller: super::CallerId::Play,
+        body: super::CommandBody::Act {
+            actor: act.event.actor,
+            invocation: act.invocation.clone(),
+        },
+    };
+    let command_id = command.id();
+    if act.event.id != super::EventId::for_command(command_id) {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act event id does not derive from its invocation".into(),
+        ));
+    }
+    let expected_band = crate::action::select_band_at_revision(
+        state.header.world_id,
+        expected_revision,
+        command_id,
+        act.event.affordance,
+        entry,
+    )
+    .map_err(kernel_error)?;
+    if act.event.band != expected_band {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act outcome band does not derive from its command".into(),
+        ));
+    }
+    let reconstructed = WorldCommit {
+        schema: COMMIT_SCHEMA.to_owned(),
+        world_id: state.header.world_id,
+        previous_revision: Some(expected_revision),
+        resulting_revision: act.revision,
+        previous_state_digest: Some(act.previous_state_digest.clone()),
+        resulting_state_digest: act.state_digest.clone(),
+        previous_commit_digest: Some(act.previous_commit_digest.clone()),
+        command: CommittedCommand::WorldCommand(command),
+        effect: WorldEffect::Acted {
+            invocation: act.invocation.clone(),
+            event: act.event.clone(),
+        },
+        digest: act.commit_digest.clone(),
+    };
+    if commit_digest(&reconstructed).map_err(kernel_error)? != act.commit_digest {
+        return Err(JournalError::Corrupt(
+            "checkpoint retained act commit digest does not match reconstructed commit".into(),
+        ));
+    }
     Ok(())
 }
 
-#[allow(clippy::type_complexity)]
+fn verify_archived_order_act(
+    state: &WorldState,
+    checkpoint: &JournalCheckpoint,
+    last_acted_at: &BTreeMap<super::SubjectId, u64>,
+    archived: &ArchivedOrderAct,
+) -> Result<(), JournalError> {
+    if archived.revision == 0 || archived.revision > checkpoint.revision {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act revision is out of range".into(),
+        ));
+    }
+    if !state.subjects.contains_key(&archived.actor) {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act actor is unknown".into(),
+        ));
+    }
+    let Some(entry) = state.affordance_catalog.get(&archived.affordance) else {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act affordance is absent from catalog".into(),
+        ));
+    };
+    if !entry.carries_order {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act affordance does not carry orders".into(),
+        ));
+    }
+    if !super::is_retired(state, archived.actor)
+        && !state
+            .affordance_grants
+            .get(&archived.actor)
+            .is_some_and(|grants| grants.contains(&archived.affordance))
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act actor does not hold affordance grant".into(),
+        ));
+    }
+    if archived.order_payload.is_empty()
+        || archived.order_payload.len() > crate::action::MAX_ORDER_PAYLOAD_BYTES
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act payload length is out of range".into(),
+        ));
+    }
+    if last_acted_at.get(&archived.actor).copied().unwrap_or(0) < archived.revision {
+        return Err(JournalError::Corrupt(
+            "checkpoint archived order act revision exceeds actor last_acted_at".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_discharged_commitments(
+    state: &WorldState,
+    list: &[ArchivedDischargedCommitment],
+    seen_discharged: &mut BTreeSet<(super::SubjectId, super::CommitmentKey)>,
+) -> Result<(), JournalError> {
+    for window in list.windows(2) {
+        if (window[0].subject, window[0].key) >= (window[1].subject, window[1].key) {
+            return Err(JournalError::Corrupt(
+                "checkpoint discharged commitments are duplicate or out of order".into(),
+            ));
+        }
+    }
+    for dc in list {
+        if !state.subjects.contains_key(&dc.subject) {
+            return Err(JournalError::Corrupt(
+                "checkpoint discharged commitment names unknown subject".into(),
+            ));
+        }
+        if state
+            .commitments
+            .get(&dc.subject)
+            .is_some_and(|held| held.contains_key(&dc.key))
+        {
+            return Err(JournalError::Corrupt(
+                "checkpoint discharged commitment is still active in state".into(),
+            ));
+        }
+        if !super::patch::is_canonical_text(dc.statement.as_str()) {
+            return Err(JournalError::Corrupt(
+                "checkpoint discharged commitment statement is noncanonical".into(),
+            ));
+        }
+        if !seen_discharged.insert((dc.subject, dc.key)) {
+            return Err(JournalError::Corrupt(
+                "checkpoint discharged commitment is duplicated across orders".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_checkpoint_and_tail(
     checkpoint: &JournalCheckpoint,
     tail: &[WorldCommit],
-) -> Result<
-    (
-        WorldState,
-        BTreeMap<super::EntityId, u64>,
-        BTreeMap<super::SubjectId, u64>,
-        BTreeMap<(super::SubjectId, super::CommitmentKey), RetainedAct>,
-        Vec<RetainedAct>,
-    ),
-    JournalError,
-> {
+) -> Result<VerifiedCheckpoint, JournalError> {
     require_commit_schema_str(&checkpoint.commit_schema)?;
-    if checkpoint
+    if !checkpoint
         .last_commit_digest
         .as_deref()
-        .is_none_or(|d| d.is_empty())
+        .is_some_and(is_sha256_digest)
     {
         return Err(JournalError::Corrupt(
-            "checkpoint is missing last_commit_digest".into(),
+            "checkpoint is missing or has malformed last_commit_digest".into(),
+        ));
+    }
+    if checkpoint.time_advance_count > checkpoint.revision {
+        return Err(JournalError::Corrupt(
+            "checkpoint time_advance_count exceeds checkpoint revision".into(),
+        ));
+    }
+    if checkpoint.header.now.0 == 0 {
+        if checkpoint.time_advance_count != 0 {
+            return Err(JournalError::Corrupt(
+                "checkpoint has non-zero time_advance_count at now == 0".into(),
+            ));
+        }
+    } else if checkpoint.time_advance_count == 0
+        || checkpoint.header.now.0 < checkpoint.time_advance_count
+        || u128::from(checkpoint.header.now.0)
+            > u128::from(checkpoint.time_advance_count) * u128::from(crate::patch::MAX_ROUTE_COST)
+    {
+        return Err(JournalError::Corrupt(
+            "checkpoint time_advance_count is inconsistent with header.now".into(),
         ));
     }
     if (checkpoint.preamble_len() as u64) > checkpoint.revision.saturating_add(1) {
@@ -956,14 +1431,25 @@ fn verify_checkpoint_and_tail(
     require_strictly_sorted_pairs(&checkpoint.affordance_grants, "affordance_grants")?;
     require_strictly_sorted_pairs(&checkpoint.minted_at, "minted_at")?;
     require_strictly_sorted_pairs(&checkpoint.last_acted_at, "last_acted_at")?;
-    require_strictly_sorted_pairs(
-        &checkpoint.active_commitment_acts,
-        "active_commitment_acts",
-    )?;
-    for window in checkpoint.current_tick_order_acts.windows(2) {
+    require_strictly_sorted_pairs(&checkpoint.commitment_created_at, "commitment_created_at")?;
+    for window in checkpoint.retained_order_groups.windows(2) {
+        if window[0].act.revision >= window[1].act.revision {
+            return Err(JournalError::Corrupt(
+                "checkpoint retained_order_groups revisions are duplicate or out of order".into(),
+            ));
+        }
+        if !window[0].commitments.is_empty()
+            && window[0].act.revision.saturating_add(1) >= window[1].act.revision
+        {
+            return Err(JournalError::Corrupt(
+                "checkpoint retained_order_groups commitment patch collides with next act".into(),
+            ));
+        }
+    }
+    for window in checkpoint.archived_order_acts.windows(2) {
         if window[0].revision >= window[1].revision {
             return Err(JournalError::Corrupt(
-                "checkpoint current_tick_order_acts revisions are duplicate or out of order".into(),
+                "checkpoint archived_order_acts revisions are duplicate or out of order".into(),
             ));
         }
     }
@@ -1071,43 +1557,132 @@ fn verify_checkpoint_and_tail(
         last_acted_at.insert(*subj_id, *rev);
     }
 
-    let mut active_commitment_acts = BTreeMap::new();
-    let mut active_revs = BTreeSet::new();
-    for ((subject, key), act) in &checkpoint.active_commitment_acts {
-        if !state
-            .commitments
-            .get(subject)
-            .is_some_and(|held| held.contains_key(key))
+    let mut total_live_commitments = 0usize;
+    for held in state.commitments.values() {
+        total_live_commitments += held.len();
+    }
+    let mut commitment_created_at = BTreeMap::new();
+    for ((subject, key), rev) in &checkpoint.commitment_created_at {
+        if *rev > checkpoint.revision
+            || !state
+                .commitments
+                .get(subject)
+                .is_some_and(|held| held.contains_key(key))
         {
             return Err(JournalError::Corrupt(
-                "checkpoint active_commitment_acts references absent commitment".into(),
+                "checkpoint commitment_created_at entry is absent or out of range".into(),
             ));
         }
-        verify_retained_act(&state, act, checkpoint.revision)?;
-        active_revs.insert(act.revision);
-        active_commitment_acts.insert((*subject, *key), act.clone());
+        commitment_created_at.insert((*subject, *key), *rev);
+    }
+    if commitment_created_at.len() != total_live_commitments {
+        return Err(JournalError::Corrupt(
+            "checkpoint commitment_created_at does not cover all live commitments".into(),
+        ));
     }
 
-    let mut current_tick_order_acts = Vec::with_capacity(checkpoint.current_tick_order_acts.len());
-    for act in &checkpoint.current_tick_order_acts {
-        if active_revs.contains(&act.revision) {
+    let mut live_orders = BTreeMap::new();
+    let mut commitment_to_order_rev = BTreeMap::new();
+    let mut current_tick_order_revs = BTreeSet::new();
+    let mut occupied_revs = BTreeSet::new();
+    let mut seen_event_ids = BTreeSet::new();
+    let mut seen_discharged = BTreeSet::new();
+
+    for group in &checkpoint.retained_order_groups {
+        verify_retained_act(&state, checkpoint, &last_acted_at, &minted_at, &group.act)?;
+        if !seen_event_ids.insert(group.act.event.id) {
             return Err(JournalError::Corrupt(
-                "checkpoint current_tick_order_acts duplicates active_commitment_acts".into(),
+                "checkpoint retained_order_groups contains duplicate event_id".into(),
             ));
         }
-        verify_retained_act(&state, act, checkpoint.revision)?;
-        current_tick_order_acts.push(act.clone());
+        occupied_revs.insert(group.act.revision);
+        require_strictly_sorted_items(&group.commitments, "retained_order_groups.commitments")?;
+        verify_discharged_commitments(&state, &group.discharged_commitments, &mut seen_discharged)?;
+
+        let mut active_commitments = BTreeMap::new();
+        if !group.commitments.is_empty() {
+            let patch_rev = group
+                .act
+                .revision
+                .checked_add(1)
+                .filter(|r| *r <= checkpoint.revision)
+                .ok_or_else(|| {
+                    JournalError::Corrupt(
+                        "checkpoint retained order commitment patch exceeds checkpoint revision"
+                            .into(),
+                    )
+                })?;
+            occupied_revs.insert(patch_rev);
+            for (subject, key) in &group.commitments {
+                let Some(commitment) = state
+                    .commitments
+                    .get(subject)
+                    .and_then(|held| held.get(key))
+                else {
+                    return Err(JournalError::Corrupt(
+                        "checkpoint retained_order_groups references absent commitment".into(),
+                    ));
+                };
+                if commitment_created_at.get(&(*subject, *key)) != Some(&patch_rev) {
+                    return Err(JournalError::Corrupt(
+                        "checkpoint retained order commitment created_at does not match act.revision + 1".into(),
+                    ));
+                }
+                if commitment_to_order_rev
+                    .insert((*subject, *key), group.act.revision)
+                    .is_some()
+                {
+                    return Err(JournalError::Corrupt(
+                        "checkpoint retained_order_groups duplicates commitment across groups"
+                            .into(),
+                    ));
+                }
+                active_commitments.insert((*subject, *key), commitment.statement.clone());
+            }
+        } else {
+            current_tick_order_revs.insert(group.act.revision);
+        }
+
+        live_orders.insert(
+            group.act.revision,
+            LiveOrderRecord {
+                act: group.act.clone(),
+                active_commitments,
+                discharged_commitments: group.discharged_commitments.clone(),
+            },
+        );
+    }
+
+    let mut archived_order_acts = BTreeMap::new();
+    for archived in &checkpoint.archived_order_acts {
+        if occupied_revs.contains(&archived.revision) {
+            return Err(JournalError::Corrupt(
+                "checkpoint archived_order_acts collides with retained_order_groups revision"
+                    .into(),
+            ));
+        }
+        verify_archived_order_act(&state, checkpoint, &last_acted_at, archived)?;
+        verify_discharged_commitments(
+            &state,
+            &archived.discharged_commitments,
+            &mut seen_discharged,
+        )?;
+        archived_order_acts.insert(archived.revision, archived.clone());
     }
 
     replay_commits_onto(&mut state, tail)?;
     verify_state_shape(&state)?;
-    Ok((
+    Ok(VerifiedCheckpoint {
         state,
+        time_advance_count: checkpoint.time_advance_count,
         minted_at,
         last_acted_at,
-        active_commitment_acts,
-        current_tick_order_acts,
-    ))
+        commitment_created_at,
+        live_orders,
+        commitment_to_order_rev,
+        current_tick_order_revs,
+        archived_order_acts,
+    })
 }
 
 fn replay_commits_onto(replay: &mut WorldState, commits: &[WorldCommit]) -> Result<(), JournalError> {
@@ -1553,12 +2128,20 @@ pub(super) fn verify_state_shape(state: &WorldState) -> Result<(), JournalError>
             ));
         }
     }
-    // Every stored entry still passes the declaration validator, so a forged
-    // catalog row cannot install an entry the resolver would have refused.
+    // Every stored entry still passes the declaration validator and bound
+    // grammar, so a forged catalog row cannot install an entry the resolver
+    // would have refused.
     for entry in state.affordance_catalog.values() {
         if !super::patch::entry_is_admissible(entry) {
             return Err(JournalError::Corrupt(
                 "stored affordance entry is not admissible".into(),
+            ));
+        }
+        if let Some(grammar) = &state.header.grammar
+            && grammar.refusal(&entry.kind, &entry.roles).is_some()
+        {
+            return Err(JournalError::Corrupt(
+                "stored affordance entry violates the bound grammar".into(),
             ));
         }
     }
@@ -3356,13 +3939,21 @@ mod custody_tests {
             assert_eq!(lz4_compress(&decompressed), compressed, "canonical lz4");
         }
 
-        // Reject zip-bomb declaration, truncated frame, zero offset, out-of-bounds offset, and length mismatch.
+        // Reject zip-bomb declaration, truncated frame, zero offset, out-of-bounds offset,
+        // trailing-literals violation, and length mismatch.
         assert!(lz4_decompress(&[], MAX_CHECKPOINT_UNCOMPRESSED_BYTES + 1).is_err());
+        // Upfront allocation DoS guard: 2-byte truncated input declaring 256 MiB fails cheaply.
+        assert!(lz4_decompress(&[0x10], MAX_CHECKPOINT_UNCOMPRESSED_BYTES).is_err());
         assert!(lz4_decompress(&[0x00], 0).is_err());
         assert!(lz4_decompress(&[0x10], 1).is_err());
         assert!(lz4_decompress(&[0x10, 0x41, 0x00, 0x00], 5).is_err());
         assert!(lz4_decompress(&[0x10, 0x41, 0x05, 0x00], 5).is_err());
         assert!(lz4_decompress(&[0x10, 0x41], 2).is_err());
+        // Match reaching into the last 5 bytes violates the LZ4 minimum 5 trailing literals rule:
+        // 1 literal ('A'), match offset=1 len=4 -> 5 bytes total, 0 trailing literals.
+        assert!(lz4_decompress(&[0x10, b'A', 0x01, 0x00, 0x00], 5).is_err());
+        // 1 literal ('A'), match offset=1 len=4, then only 4 trailing literals -> 9 bytes total (<5 trailing).
+        assert!(lz4_decompress(&[0x10, b'A', 0x01, 0x00, 0x40, b'B', b'C', b'D', b'E'], 9).is_err());
     }
 
     #[test]
@@ -3464,6 +4055,255 @@ mod custody_tests {
             WorldJournal::open(&unsorted_bytes),
             Err(JournalError::Corrupt(_))
         ));
+
+        // 5. P0 #2: Forged RetainedAct (revision 0, speak affordance, empty digests) MUST be rejected
+        // even when state_digest and revision match the original ExpectedHead.
+        let mut payload_forged_act: ExportV2Payload = decode(&raw).unwrap();
+        let actor = payload_forged_act.checkpoint.subjects[0].0;
+        let speak_aff = payload_forged_act
+            .checkpoint
+            .affordance_catalog
+            .iter()
+            .find(|(_, a)| !a.carries_order)
+            .expect("non-order affordance exists")
+            .0;
+        let forged_bytes = b"forged-order-payload".to_vec();
+        let forged_digest = format!("sha256:{:x}", Sha256::digest(&forged_bytes));
+        payload_forged_act.checkpoint.retained_order_groups.push(RetainedOrderGroup {
+            act: RetainedAct {
+                revision: 0,
+                previous_state_digest: String::new(),
+                previous_commit_digest: String::new(),
+                state_digest: String::new(),
+                commit_digest: String::new(),
+                invocation: crate::DecisionInvocation {
+                    affordance: speak_aff,
+                    bindings: Vec::new(),
+                    proposed: Vec::new(),
+                    speech: None,
+                    display: None,
+                    order_payload: Some(forged_bytes),
+                },
+                event: crate::DecisionEvent {
+                    id: crate::EventId::for_command(crate::CommandId::issue()),
+                    actor,
+                    affordance: speak_aff,
+                    band: 0,
+                    revision: 0,
+                    speech: None,
+                    display: None,
+                    order_payload_digest: Some(forged_digest),
+                    effects: Vec::new(),
+                },
+            },
+            commitments: Vec::new(),
+            discharged_commitments: Vec::new(),
+        });
+        let forged_act_bytes =
+            encode_v2(&payload_forged_act.checkpoint, &payload_forged_act.commits).unwrap();
+        assert!(matches!(
+            WorldJournal::open(&forged_act_bytes),
+            Err(JournalError::Corrupt(_))
+        ));
+
+        // 6. P0 #3: Forged time_advance_count (e.g. 0 when header.now > 0) -> Corrupt.
+        let mut payload_bad_ticks: ExportV2Payload = decode(&raw).unwrap();
+        if payload_bad_ticks.checkpoint.header.now.0 > 0 {
+            payload_bad_ticks.checkpoint.time_advance_count = 0;
+            let bad_ticks_bytes =
+                encode_v2(&payload_bad_ticks.checkpoint, &payload_bad_ticks.commits).unwrap();
+            assert!(matches!(
+                WorldJournal::open(&bad_ticks_bytes),
+                Err(JournalError::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn compacted_v2_groups_multi_commitment_patch_and_preserves_last_order_act_and_grammar() {
+        use crate::grammar::{GrammarBinding, GrammarVerb, RenderPath};
+        use crate::patch::{AffordanceDeclaration, AffordanceKindName, OutcomeBand};
+        use crate::tests::{auth_principal, operations, owner, submit_play, tick_body};
+        use crate::{
+            CommandBody, CommitmentKind, ComponentOp, CreateWorld, DecisionInvocation, Declaration,
+            DraftHandle, FictionalMinutes, Ref, Statement, SubjectDeclaration, SubjectKind,
+            WorldPatch,
+        };
+
+        // 1. Multi-commitment patch after 1 order Act (at rev 1 -> patch at rev 2 creating 3 commitments):
+        // previously blew preamble_len = 7 > revision + 1 = 3 and duplicated Acted deltas!
+        let (mut kernel, _) = WorldKernel::create(
+            CreateWorld {
+                owner: owner(),
+                title: "MultiCommitment".into(),
+                grammar: None,
+                patch: WorldPatch {
+                    declarations: vec![
+                        Declaration::Affordance(AffordanceDeclaration {
+                            handle: DraftHandle::new("dispatch"),
+                            kind: AffordanceKindName("dispatch".into()),
+                            roles: Vec::new(),
+                            preconditions: Vec::new(),
+                            effect_slots: Vec::new(),
+                            outcome_bands: vec![OutcomeBand {
+                                weight: 1,
+                                effects: Vec::new(),
+                            }],
+                            carries_speech: false,
+                            carries_order: true,
+                        }),
+                        Declaration::Subject(SubjectDeclaration {
+                            handle: DraftHandle::new("actor"),
+                            label: "Actor".into(),
+                            kind: SubjectKind::Person,
+                            affordances: BTreeSet::from([Ref::Draft(DraftHandle::new("dispatch"))]),
+                            position: None,
+                            import_key: None,
+                        }),
+                    ],
+                    operations: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            },
+            &auth_principal(owner()),
+        )
+        .unwrap();
+
+        let snap = kernel.snapshot().unwrap();
+        let actor = snap.subjects[0].id;
+        let dispatch = snap
+            .affordances
+            .iter()
+            .find(|a| a.entry.kind.0 == "dispatch")
+            .expect("dispatch affordance")
+            .id;
+
+        // Rev 1: order act
+        submit_play(
+            &mut kernel,
+            &snap,
+            CommandBody::Act {
+                actor,
+                invocation: DecisionInvocation {
+                    affordance: dispatch,
+                    bindings: Vec::new(),
+                    proposed: Vec::new(),
+                    speech: None,
+                    display: None,
+                    order_payload: Some(b"multi-commitment-order-1".to_vec()),
+                },
+            },
+        );
+
+        // P2 #8: Export & reopen RIGHT AFTER Act (before CreateCommitment) preserves last_order_act!
+        let v2_mid = kernel.journal.export_with_v1_limit(&kernel.state, 1).unwrap();
+        let mut reopened_mid = WorldKernel::open(&v2_mid).expect("reopen mid-order");
+        let snap_mid = reopened_mid.snapshot().unwrap();
+
+        // Rev 2: ONE AdmitPatch with 3 CreateCommitment ops!
+        let multi_cc = operations(vec![
+            ComponentOp::CreateCommitment {
+                subject: Ref::Existing(actor),
+                counterparty: None,
+                kind: CommitmentKind::Goal,
+                due: FictionalMinutes(10),
+                period: None,
+                checks: Vec::new(),
+                statement: Statement::new("First promise.").unwrap(),
+            },
+            ComponentOp::CreateCommitment {
+                subject: Ref::Existing(actor),
+                counterparty: None,
+                kind: CommitmentKind::Goal,
+                due: FictionalMinutes(20),
+                period: None,
+                checks: Vec::new(),
+                statement: Statement::new("Second promise.").unwrap(),
+            },
+            ComponentOp::CreateCommitment {
+                subject: Ref::Existing(actor),
+                counterparty: None,
+                kind: CommitmentKind::Goal,
+                due: FictionalMinutes(30),
+                period: None,
+                checks: Vec::new(),
+                statement: Statement::new("Third promise.").unwrap(),
+            },
+        ]);
+        submit_play(&mut reopened_mid, &snap_mid, multi_cc);
+
+        // Compact at rev 2: preamble_len MUST be 3 (1 WorldCreated + 1 Act + 1 grouped Patch) == rev + 1!
+        let v2_multi = reopened_mid
+            .journal
+            .export_with_v1_limit(&reopened_mid.state, 1)
+            .expect("multi-commitment v2 export");
+        let mut reopened_multi = WorldKernel::open(&v2_multi).expect("multi-commitment v2 open");
+        let cp = reopened_multi.journal.base_checkpoint().expect("v2 checkpoint");
+        assert_eq!(cp.retained_order_groups.len(), 1);
+        assert_eq!(cp.retained_order_groups[0].commitments.len(), 3);
+        assert_eq!(cp.preamble_len(), 3);
+        assert_eq!(cp.commitment_created_at.len(), 3);
+        for (_, created_rev) in &cp.commitment_created_at {
+            assert_eq!(*created_rev, 2);
+        }
+
+        // Discharge all 3 + AdvanceTime -> order act moves into archived_order_acts with 3 discharged commitments!
+        let keys: Vec<crate::CommitmentKey> = reopened_multi
+            .state
+            .commitments
+            .get(&actor)
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        let snap2 = reopened_multi.snapshot().unwrap();
+        submit_play(
+            &mut reopened_multi,
+            &snap2,
+            operations(
+                keys.into_iter()
+                    .map(|key| ComponentOp::DischargeCommitment {
+                        subject: Ref::Existing(actor),
+                        key,
+                    })
+                    .collect(),
+            ),
+        );
+        let snap3 = reopened_multi.snapshot().unwrap();
+        submit_play(&mut reopened_multi, &snap3, tick_body(15));
+
+        let v2_archived = reopened_multi
+            .journal
+            .export_with_v1_limit(&reopened_multi.state, 1)
+            .expect("archived v2 export");
+        let reopened_archived = WorldKernel::open(&v2_archived).expect("archived v2 open");
+        let cp_arch = reopened_archived.journal.base_checkpoint().unwrap();
+        assert_eq!(cp_arch.time_advance_count, 1);
+        assert!(cp_arch.retained_order_groups.is_empty());
+        assert_eq!(cp_arch.archived_order_acts.len(), 1);
+        assert_eq!(cp_arch.archived_order_acts[0].discharged_commitments.len(), 3);
+
+        // 2. P2 #8: verify_state_shape enforces header.grammar refusal on stored affordances!
+        let grammar = GrammarBinding::new(
+            "test.grammar.v1",
+            1,
+            [(
+                "speak".to_owned(),
+                GrammarVerb {
+                    render_path: RenderPath::Conversation,
+                    roles: Vec::new(),
+                },
+            )],
+        )
+        .unwrap();
+        let mut forged_state = reopened_archived.state.clone();
+        let mut bad_header = (*forged_state.header).clone();
+        bad_header.grammar = Some(grammar);
+        forged_state.header = Tracked::absent(bad_header);
+        assert!(
+            matches!(verify_state_shape(&forged_state), Err(JournalError::Corrupt(_))),
+            "catalog entry outside bound grammar must be rejected by verify_state_shape"
+        );
     }
 
 }

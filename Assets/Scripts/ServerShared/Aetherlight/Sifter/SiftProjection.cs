@@ -413,6 +413,7 @@ namespace Aetheria.Aetherlight.Sifter
         private readonly Dictionary<EntityId, int> _factKnowledgeHolders =
             new Dictionary<EntityId, int>();
         private readonly Queue<EntityId> _forgottenFactOrder = new Queue<EntityId>();
+        private readonly HashSet<EntityId> _forgottenFactQueued = new HashSet<EntityId>();
         private readonly int _maxRetainedFacts;
         private Action<EntityId> _onFactEvicted;
 
@@ -468,6 +469,7 @@ namespace Aetheria.Aetherlight.Sifter
             _reputationEventRefs.Clear();
             _factKnowledgeHolders.Clear();
             _forgottenFactOrder.Clear();
+            _forgottenFactQueued.Clear();
             BaselineRevision = 0UL;
         }
 
@@ -833,8 +835,9 @@ namespace Aetheria.Aetherlight.Sifter
                 ApplyTimeAdvanced(timed);
             }
 
-            if (delta.Revision == 0UL && _pressuresByTarget.Count > 0)
+            if (delta.Effect is CommitEffect.WorldCreatedEffect && _pressuresByTarget.Count > 0)
             {
+                _genesisPressureByTarget.Clear();
                 foreach (KeyValuePair<SubjectId, Dictionary<PressureSourceKey, uint>> kvp in _pressuresByTarget)
                 {
                     ulong total = 0UL;
@@ -925,6 +928,27 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 transitions.Add(ApplyOperation(i, patch.Operations[i], revision));
             }
+
+            if (patch.Facts.Count > 0)
+            {
+                bool enqueuedAny = false;
+                for (int i = 0; i < patch.Facts.Count; i++)
+                {
+                    EntityId factId = patch.Facts[i].EntityId;
+                    if (!_factKnowledgeHolders.TryGetValue(factId, out int holders) || holders <= 0)
+                    {
+                        if (EnqueueUnheldFact(factId))
+                        {
+                            enqueuedAny = true;
+                        }
+                    }
+                }
+
+                if (enqueuedAny)
+                {
+                    PruneForgottenFactsIfOverCap();
+                }
+            }
         }
 
         private void ApplyActedEffect(
@@ -967,6 +991,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             if (mintedFacts.Count > 0)
             {
+                bool enqueuedAny = false;
                 for (int f = 0; f < mintedFacts.Count; f++)
                 {
                     EntityId factId = mintedFacts[f];
@@ -978,6 +1003,19 @@ namespace Aetheria.Aetherlight.Sifter
                             LinkFactSubject(factId, st.Id, fromActedEffect: true);
                         }
                     }
+
+                    if (!_factKnowledgeHolders.TryGetValue(factId, out int holders) || holders <= 0)
+                    {
+                        if (EnqueueUnheldFact(factId))
+                        {
+                            enqueuedAny = true;
+                        }
+                    }
+                }
+
+                if (enqueuedAny)
+                {
+                    PruneForgottenFactsIfOverCap();
                 }
             }
         }
@@ -1149,6 +1187,7 @@ namespace Aetheria.Aetherlight.Sifter
             }
             else if (op is ResolvedOp.CreateCommitmentOp createCommitment)
             {
+                ulong createdAt = createCommitment.CreatedAtRevision ?? revision;
                 var entry = new CommitmentEntry(
                     createCommitment.Subject,
                     createCommitment.Key,
@@ -1156,7 +1195,7 @@ namespace Aetheria.Aetherlight.Sifter
                     createCommitment.Counterparty,
                     createCommitment.Due,
                     createCommitment.Period,
-                    revision);
+                    createdAt);
                 _commitments[(createCommitment.Subject, createCommitment.Key)] = entry;
                 if (!_commitmentsBySubject.TryGetValue(createCommitment.Subject, out List<CommitmentEntry> list))
                 {
@@ -1274,8 +1313,10 @@ namespace Aetheria.Aetherlight.Sifter
                 if (next <= 0)
                 {
                     _factKnowledgeHolders.Remove(fact);
-                    _forgottenFactOrder.Enqueue(fact);
-                    PruneForgottenFactsIfOverCap();
+                    if (EnqueueUnheldFact(fact))
+                    {
+                        PruneForgottenFactsIfOverCap();
+                    }
                 }
                 else
                 {
@@ -1284,11 +1325,28 @@ namespace Aetheria.Aetherlight.Sifter
             }
         }
 
+        private bool EnqueueUnheldFact(EntityId fact)
+        {
+            if (!_facts.TryGetValue(fact, out FactEntry entry) || entry.Key is ParsedFactKey.ReputationKey)
+            {
+                return false;
+            }
+
+            if (_forgottenFactQueued.Add(fact))
+            {
+                _forgottenFactOrder.Enqueue(fact);
+                return true;
+            }
+
+            return false;
+        }
+
         private void PruneForgottenFactsIfOverCap()
         {
             while (_facts.Count > _maxRetainedFacts && _forgottenFactOrder.Count > 0)
             {
                 EntityId candidate = _forgottenFactOrder.Dequeue();
+                _forgottenFactQueued.Remove(candidate);
                 if (_factKnowledgeHolders.TryGetValue(candidate, out int holders) && holders > 0)
                 {
                     continue;

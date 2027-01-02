@@ -126,6 +126,17 @@ impl AlStatus {
     }
 }
 
+pub(crate) mod bin_bytes {
+    use serde::Serializer;
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+}
+
 pub(crate) mod opt_bin_bytes {
     use serde::de::Visitor;
     use serde::{Deserializer, Serializer};
@@ -2560,6 +2571,10 @@ enum NarrativeCommand {
         subject: SubjectId,
         fact: EntityId,
     },
+    ForgetKnowledgeBatch {
+        subject: SubjectId,
+        facts: Vec<EntityId>,
+    },
     GrantAuthority {
         holder: SubjectId,
         kind: String,
@@ -2673,6 +2688,10 @@ enum SystemQuery {
         from_revision: u64,
         max_commits: u32,
     },
+    PullArchivedOrders {
+        from_index: u64,
+        max_items: u32,
+    },
     SubjectsAtPlace {
         place: EntityId,
     },
@@ -2720,6 +2739,7 @@ struct HeadDto {
     now: FictionalMinutes,
     state_digest: String,
     last_commit_digest: Option<String>,
+    time_advance_count: u64,
 }
 
 #[derive(Serialize)]
@@ -2989,6 +3009,30 @@ struct DeltaBatchDto {
 }
 
 #[derive(Serialize)]
+struct ArchivedDischargedCommitmentDto {
+    subject: SubjectId,
+    key: CommitmentKey,
+    statement: Statement,
+}
+
+#[derive(Serialize)]
+struct ArchivedOrderActDto {
+    revision: u64,
+    actor: SubjectId,
+    affordance: AffordanceId,
+    #[serde(with = "bin_bytes")]
+    order_payload: Vec<u8>,
+    discharged_commitments: Vec<ArchivedDischargedCommitmentDto>,
+}
+
+#[derive(Serialize)]
+struct ArchivedOrderBatchDto {
+    items: Vec<ArchivedOrderActDto>,
+    next_index: u64,
+    has_more: bool,
+}
+
+#[derive(Serialize)]
 struct CommitDeltaDto {
     revision: u64,
     world_id: WorldId,
@@ -3250,6 +3294,8 @@ enum ResolvedOpDto {
         due: FictionalMinutes,
         period: Option<TickMinutes>,
         statement: Statement,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at_revision: Option<u64>,
     },
     DischargeCommitment {
         subject: SubjectId,
@@ -3836,6 +3882,26 @@ fn lower_narrative_command(command: NarrativeCommand) -> Result<CommandBody, Abi
             }],
             Vec::new(),
         ),
+        NarrativeCommand::ForgetKnowledgeBatch { subject, facts } => {
+            if facts.is_empty() || facts.len() > patch::MAX_PATCH_OPERATIONS {
+                return Err(AbiError::new(
+                    AlStatus::BadInput,
+                    format!(
+                        "ForgetKnowledgeBatch requires 1..={} facts, got {}",
+                        patch::MAX_PATCH_OPERATIONS,
+                        facts.len()
+                    ),
+                ));
+            }
+            let ops = facts
+                .into_iter()
+                .map(|fact| ComponentOp::Forget {
+                    subject: Ref::Existing(subject),
+                    fact: Ref::Existing(fact),
+                })
+                .collect();
+            single_patch(Vec::new(), ops, Vec::new())
+        }
         NarrativeCommand::GrantAuthority { holder, kind, over } => single_patch(
             Vec::new(),
             vec![ComponentOp::GrantAuthority {
@@ -4220,6 +4286,7 @@ fn lower_resolved_op(op: &ResolvedOp) -> ResolvedOpDto {
             due: commitment.due,
             period: commitment.period,
             statement: commitment.statement.clone(),
+            created_at_revision: None,
         },
         ResolvedOp::DischargeCommitment { subject, key } => ResolvedOpDto::DischargeCommitment {
             subject: *subject,
@@ -4447,10 +4514,12 @@ fn lower_checkpoint_world_created(
         .map(|(s, list)| (*s, list.iter().copied().collect()))
         .collect();
     let active_commitment_keys: BTreeSet<(SubjectId, CommitmentKey)> = cp
-        .active_commitment_acts
+        .retained_order_groups
         .iter()
-        .map(|(k, _)| *k)
+        .flat_map(|group| group.commitments.iter().copied())
         .collect();
+    let commitment_created_at: BTreeMap<(SubjectId, CommitmentKey), u64> =
+        cp.commitment_created_at.iter().copied().collect();
 
     let mut non_fact_entities: Vec<(usize, EntityId, &crate::EntityRecord)> = cp
         .entities
@@ -4553,6 +4622,15 @@ fn lower_checkpoint_world_created(
         .collect();
 
     let mut operations = Vec::new();
+    for (holder, rows) in &cp.holdings {
+        for (resource, qty) in rows {
+            operations.push(ResolvedOpDto::Mint {
+                holder: *holder,
+                resource: *resource,
+                qty: *qty,
+            });
+        }
+    }
     for (inst, offices) in &cp.selection {
         for (office_name, office) in offices {
             operations.push(ResolvedOpDto::OpenOffice {
@@ -4593,10 +4671,16 @@ fn lower_checkpoint_world_created(
         }
     }
     for ((subject, fact), held) in &cp.knowledge {
+        let source = match held.source {
+            KnowledgeSource::Evidenced => AuthoredSource::Evidenced,
+            KnowledgeSource::Witnessed
+            | KnowledgeSource::Told { .. }
+            | KnowledgeSource::Seen { .. } => AuthoredSource::Witnessed,
+        };
         operations.push(ResolvedOpDto::AcquireKnowledge {
             subject: *subject,
             fact: *fact,
-            source: AuthoredSource::Evidenced.into(),
+            source: source.into(),
             confidence: held.confidence,
         });
     }
@@ -4622,6 +4706,7 @@ fn lower_checkpoint_world_created(
                 due: commitment.due,
                 period: commitment.period,
                 statement: commitment.statement.clone(),
+                created_at_revision: commitment_created_at.get(&(*subject, *key)).copied(),
             });
         }
     }
@@ -4705,23 +4790,27 @@ fn lower_retained_act(
 
 fn lower_checkpoint_commitment_patch(
     cp: &crate::journal::JournalCheckpoint,
-    subject: SubjectId,
-    key: CommitmentKey,
+    commitments: &[(SubjectId, CommitmentKey)],
     revision: u64,
 ) -> CommitDeltaDto {
-    let mut operations = Vec::new();
-    if let Some((_, list)) = cp.commitments.iter().find(|(s, _)| *s == subject)
-        && let Some((_, commitment)) = list.iter().find(|(k, _)| *k == key)
-    {
-        operations.push(ResolvedOpDto::CreateCommitment {
-            subject,
-            key,
-            kind: commitment.kind,
-            counterparty: commitment.counterparty,
-            due: commitment.due,
-            period: commitment.period,
-            statement: commitment.statement.clone(),
-        });
+    let commitment_created_at: BTreeMap<(SubjectId, CommitmentKey), u64> =
+        cp.commitment_created_at.iter().copied().collect();
+    let mut operations = Vec::with_capacity(commitments.len());
+    for &(subject, key) in commitments {
+        if let Some((_, list)) = cp.commitments.iter().find(|(s, _)| *s == subject)
+            && let Some((_, commitment)) = list.iter().find(|(k, _)| *k == key)
+        {
+            operations.push(ResolvedOpDto::CreateCommitment {
+                subject,
+                key,
+                kind: commitment.kind,
+                counterparty: commitment.counterparty,
+                due: commitment.due,
+                period: commitment.period,
+                statement: commitment.statement.clone(),
+                created_at_revision: commitment_created_at.get(&(subject, key)).copied(),
+            });
+        }
     }
     CommitDeltaDto {
         revision,
@@ -4742,6 +4831,12 @@ fn lower_checkpoint_commitment_patch(
     }
 }
 
+enum PreambleSlot<'a> {
+    WorldCreated,
+    RetainedAct(&'a crate::journal::RetainedAct),
+    CommitmentPatch(&'a [(SubjectId, CommitmentKey)]),
+}
+
 fn pull_deltas_for_checkpoint(
     kernel: &WorldKernel,
     cp: &crate::journal::JournalCheckpoint,
@@ -4758,32 +4853,36 @@ fn pull_deltas_for_checkpoint(
         };
     }
 
-    let preamble_len = cp.preamble_len() as u64;
+    let mut slots = Vec::with_capacity(cp.preamble_len());
+    slots.push(PreambleSlot::WorldCreated);
+    for group in &cp.retained_order_groups {
+        slots.push(PreambleSlot::RetainedAct(&group.act));
+        if !group.commitments.is_empty() {
+            slots.push(PreambleSlot::CommitmentPatch(&group.commitments));
+        }
+    }
+
+    let preamble_len = slots.len() as u64;
     let start_rev = cp.revision.saturating_add(1).saturating_sub(preamble_len);
     let effective_from = from_revision.max(start_rev);
     let end_rev = effective_from
         .saturating_add(max_usize as u64)
         .min(total);
-    let act_pairs_len = 2 * cp.active_commitment_acts.len();
 
     let mut commits = Vec::with_capacity((end_rev - effective_from) as usize);
     for rev in effective_from..end_rev {
-        if rev == start_rev {
-            commits.push(lower_checkpoint_world_created(cp, rev));
-        } else if rev <= cp.revision {
-            let offset = (rev - start_rev - 1) as usize;
-            if offset < act_pairs_len {
-                let pair_idx = offset / 2;
-                let ((subject, key), retained) = &cp.active_commitment_acts[pair_idx];
-                if offset % 2 == 0 {
-                    commits.push(lower_retained_act(kernel, cp, retained, rev));
-                } else {
-                    commits.push(lower_checkpoint_commitment_patch(cp, *subject, *key, rev));
+        if rev <= cp.revision {
+            let slot_idx = (rev - start_rev) as usize;
+            match slots[slot_idx] {
+                PreambleSlot::WorldCreated => {
+                    commits.push(lower_checkpoint_world_created(cp, rev));
                 }
-            } else {
-                let extra_idx = offset - act_pairs_len;
-                let retained = &cp.current_tick_order_acts[extra_idx];
-                commits.push(lower_retained_act(kernel, cp, retained, rev));
+                PreambleSlot::RetainedAct(retained) => {
+                    commits.push(lower_retained_act(kernel, cp, retained, rev));
+                }
+                PreambleSlot::CommitmentPatch(commitments) => {
+                    commits.push(lower_checkpoint_commitment_patch(cp, commitments, rev));
+                }
             }
         } else {
             let tail_idx = (rev - cp.revision - 1) as usize;
@@ -4800,6 +4899,120 @@ fn pull_deltas_for_checkpoint(
     }
 }
 
+fn pull_archived_orders(
+    kernel: &WorldKernel,
+    from_index: u64,
+    max_items: u32,
+) -> Result<ArchivedOrderBatchDto, AbiError> {
+    let max_usize = max_items as usize;
+    if max_items == 0 || max_usize > MAX_DELTA_BATCH {
+        return Err(AbiError::new(
+            AlStatus::BadInput,
+            format!("max_items must be 1..={MAX_DELTA_BATCH}, got {max_items}"),
+        ));
+    }
+    let Some(cp) = kernel.journal.base_checkpoint() else {
+        if from_index > 0 {
+            return Err(AbiError::new(
+                AlStatus::BadInput,
+                format!("from_index {from_index} exceeds archived order count 0"),
+            ));
+        }
+        return Ok(ArchivedOrderBatchDto {
+            items: Vec::new(),
+            next_index: 0,
+            has_more: false,
+        });
+    };
+
+    let mut all_refs: Vec<(
+        u64,
+        SubjectId,
+        AffordanceId,
+        &[u8],
+        &[crate::journal::ArchivedDischargedCommitment],
+    )> = Vec::with_capacity(cp.archived_order_acts.len());
+    for archived in &cp.archived_order_acts {
+        all_refs.push((
+            archived.revision,
+            archived.actor,
+            archived.affordance,
+            archived.order_payload.as_slice(),
+            archived.discharged_commitments.as_slice(),
+        ));
+    }
+    for group in &cp.retained_order_groups {
+        if !group.discharged_commitments.is_empty()
+            && let Some(payload) = &group.act.invocation.order_payload
+        {
+            all_refs.push((
+                group.act.revision,
+                group.act.event.actor,
+                group.act.event.affordance,
+                payload.as_slice(),
+                group.discharged_commitments.as_slice(),
+            ));
+        }
+    }
+    all_refs.sort_by_key(|(rev, ..)| *rev);
+
+    let total = all_refs.len() as u64;
+    if from_index > total {
+        return Err(AbiError::new(
+            AlStatus::BadInput,
+            format!("from_index {from_index} exceeds archived order count {total}"),
+        ));
+    }
+    if from_index == total {
+        return Ok(ArchivedOrderBatchDto {
+            items: Vec::new(),
+            next_index: total,
+            has_more: false,
+        });
+    }
+
+    const MAX_PAGE_PAYLOAD_BYTES: usize = 512 * 1024;
+    let start = from_index as usize;
+    let mut items = Vec::new();
+    let mut approx_bytes = 0usize;
+    for &(revision, actor, affordance, payload, discharged) in &all_refs[start..] {
+        let entry_est = 160
+            + payload.len()
+            + discharged
+                .iter()
+                .map(|dc| 96 + dc.statement.as_str().len())
+                .sum::<usize>();
+        if !items.is_empty()
+            && (items.len() >= max_usize || approx_bytes + entry_est > MAX_PAGE_PAYLOAD_BYTES)
+        {
+            break;
+        }
+        items.push(ArchivedOrderActDto {
+            revision,
+            actor,
+            affordance,
+            order_payload: payload.to_vec(),
+            discharged_commitments: discharged
+                .iter()
+                .map(|dc| ArchivedDischargedCommitmentDto {
+                    subject: dc.subject,
+                    key: dc.key,
+                    statement: dc.statement.clone(),
+                })
+                .collect(),
+        });
+        approx_bytes += entry_est;
+    }
+
+    let next_index = from_index + items.len() as u64;
+    let has_more = next_index < total;
+    Ok(ArchivedOrderBatchDto {
+        items,
+        next_index,
+        has_more,
+    })
+}
+
 fn head_dto(kernel: &WorldKernel) -> HeadDto {
     HeadDto {
         world_id: kernel.state.header.world_id,
@@ -4807,6 +5020,7 @@ fn head_dto(kernel: &WorldKernel) -> HeadDto {
         now: kernel.state.header.now,
         state_digest: kernel.state.state_digest.clone(),
         last_commit_digest: kernel.state.last_commit_digest.clone(),
+        time_advance_count: kernel.journal.time_advance_count(),
     }
 }
 
@@ -5001,6 +5215,13 @@ fn handle_query(kernel: &WorldKernel, req: QueryRequest) -> Result<Vec<u8>, AbiE
                 next_revision,
                 has_more,
             })
+        }
+        QueryRequest::System(SystemQuery::PullArchivedOrders {
+            from_index,
+            max_items,
+        }) => {
+            let batch = pull_archived_orders(kernel, from_index, max_items)?;
+            encode_response(&batch)
         }
         QueryRequest::System(SystemQuery::SubjectsAtPlace { place }) => {
             if !kernel

@@ -1322,4 +1322,630 @@ public sealed class AetherlightSaltyWave2Tests : IClassFixture<ArenaAssetsFixtur
             CleanupScratch(tempDir);
         }
     }
+
+    // =========================================================================
+    // Soul P0 #1: BaselineRevision > 0 seeds all 3 genesis patterns AND preserves
+    // original commitment AnchorRevision / ThreadId for OncePerThread dedup!
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P0_1_CompactedBaseline_SeedsAllThreeGenesisPatterns_AndPreservesCommitmentThreadIdOncePerThread()
+    {
+        var worldId = new WorldId(new Guid("a0000001-1111-2222-3333-444444444444"));
+        var zone = new EntityId(new Guid("a0000001-0000-0000-0000-000000000010"));
+        var station = new EntityId(new Guid("a0000001-0000-0000-0000-000000000011"));
+        var resource = new EntityId(new Guid("a0000001-0000-0000-0000-000000000012"));
+        var debtor = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000101"));
+        var creditor = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000102"));
+        var holder = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000103"));
+        var implicated = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000104"));
+        var employer = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000105"));
+        var squeezeTarget = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000106"));
+        var aggressor = new SubjectId(new Guid("a0000001-0000-0000-0000-000000000107"));
+        var claimFact = new EntityId(new Guid("a0000001-0000-0000-0000-000000000201"));
+        var econFact = new EntityId(new Guid("a0000001-0000-0000-0000-000000000202"));
+        var ckBaseline = new Al.CommitmentKey(new CommandId(new Guid("a0000001-0000-0000-0000-000000000301")), 0u);
+        var ckPreamble = new Al.CommitmentKey(new CommandId(new Guid("a0000001-0000-0000-0000-000000000302")), 0u);
+
+        // 1. Live uncompacted reference sifter: ckBaseline created at rev 12, ckPreamble created at rev 42.
+        var liveSifter = new AetherlightDeltaSifter(StarterPatterns.CreateAll(), new SifterOptions(maxIdleCommits: 1000));
+        liveSifter.Fold(new CommitDelta(
+            0UL, worldId, "ls0", "lc0",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@test"), "Live",
+                new ResolvedPatch(
+                    subjects: new[]
+                    {
+                        new ResolvedSubject(debtor, "Debtor", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(creditor, "Creditor", SubjectKind.Person, null, null, station),
+                    },
+                    entities: new[]
+                    {
+                        new ResolvedEntity(zone, "Zone", EntityKind.Place, null, new Al.ImportKey("aetheria.installation", "zone:0")),
+                        new ResolvedEntity(station, "Station", EntityKind.Place, zone, new Al.ImportKey("aetheria.installation", "station:alpha")),
+                    },
+                    null, null, null, null, null))));
+        for (ulong r = 1UL; r <= 501UL; r++)
+        {
+            ResolvedOp[] ops = r == 12UL
+                ? new ResolvedOp[] { new ResolvedOp.CreateCommitmentOp(debtor, ckBaseline, Al.CommitmentKind.Obligation, creditor, new Al.FictionalMinutes(100), null, new Statement("Baseline debt")) }
+                : r == 42UL
+                    ? new ResolvedOp[] { new ResolvedOp.CreateCommitmentOp(debtor, ckPreamble, Al.CommitmentKind.Obligation, creditor, new Al.FictionalMinutes(100), null, new Statement("Preamble debt")) }
+                    : Array.Empty<ResolvedOp>();
+            liveSifter.Fold(new CommitDelta(
+                r, worldId, $"ls{r}", $"lc{r}",
+                new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(null, null, null, null, null, null, ops))));
+        }
+
+        liveSifter.Fold(new CommitDelta(
+            502UL, worldId, "ls502", "lc502",
+            new CommitEffect.TimeAdvancedEffect(
+                10u,
+                new Al.FictionalMinutes(200),
+                Array.Empty<RoutineFulfilled>(),
+                new[]
+                {
+                    new PressureWritten(debtor, PressureSource.Commitment(debtor, ckBaseline), new PressureMagnitude(1u)),
+                    new PressureWritten(debtor, PressureSource.Commitment(debtor, ckPreamble), new PressureMagnitude(1u)),
+                })));
+
+        DetectedArc liveBaselineArc = liveSifter.GetRankedThreads()
+            .Single(a => a.PatternId == StarterPatternIds.FavorCalledOrEvaporating
+                && a.Bindings.GetCommitment(SiftRole.Commitment) == ckBaseline);
+        DetectedArc livePreambleArc = liveSifter.GetRankedThreads()
+            .Single(a => a.PatternId == StarterPatternIds.FavorCalledOrEvaporating
+                && a.Bindings.GetCommitment(SiftRole.Commitment) == ckPreamble);
+        Assert.Equal(12UL, liveBaselineArc.AnchorRevision);
+        Assert.Equal(42UL, livePreambleArc.AnchorRevision);
+
+        // Mark both delivered in SeenBeatLedger (OncePerThread).
+        var ledger = new SeenBeatLedger();
+        var storyletId = new StoryletId("favor_called");
+        ledger.MarkDelivered(creditor, storyletId, liveBaselineArc.ThreadId, debtor, DeliverySurface.ContractBoard, StoryletRepeatability.OncePerThread, new Al.FictionalMinutes(200), 502UL);
+        ledger.MarkDelivered(creditor, storyletId, livePreambleArc.ThreadId, debtor, DeliverySurface.ContractBoard, StoryletRepeatability.OncePerThread, new Al.FictionalMinutes(200), 502UL);
+
+        // 2. Compacted sifter starting at BaselineRevision = 500UL with tight partialMaxAgeRevisions = 10UL
+        // (proving SeedGenesis* sets lastAdvancedRevision = BaselineRevision = 500UL, NOT 0UL!).
+        var compactedSifter = new AetherlightDeltaSifter(
+            StarterPatterns.CreateAll(),
+            new SifterOptions(maxIdleCommits: 10, squeezePressureThreshold: 2u));
+
+        compactedSifter.Fold(new CommitDelta(
+            500UL, worldId, "cs500", "cc500",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@test"), "Compacted",
+                new ResolvedPatch(
+                    subjects: new[]
+                    {
+                        new ResolvedSubject(debtor, "Debtor", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(creditor, "Creditor", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(holder, "Holder", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(implicated, "Implicated", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(employer, "Employer", SubjectKind.Institution, null, null, station),
+                        new ResolvedSubject(squeezeTarget, "Target", SubjectKind.Person, null, null, station),
+                        new ResolvedSubject(aggressor, "Aggressor", SubjectKind.Person, null, null, station),
+                    },
+                    entities: new[]
+                    {
+                        new ResolvedEntity(zone, "Zone", EntityKind.Place, null, new Al.ImportKey("aetheria.installation", "zone:0")),
+                        new ResolvedEntity(station, "Station", EntityKind.Place, zone, new Al.ImportKey("aetheria.installation", "station:alpha")),
+                        new ResolvedEntity(resource, "Ore", EntityKind.Resource, null, null),
+                    },
+                    routes: null,
+                    affordances: null,
+                    facts: new[]
+                    {
+                        new ResolvedFact(claimFact, "Compromising claim", null, new Statement("Implicated broke protocol"), FactStandingView.Claimed(implicated)),
+                        new ResolvedFact(econFact, $"econ-Shortage:{squeezeTarget.Value:D}", new Al.ImportKey("aetheria.record", $"about:{squeezeTarget.Value:D}/shortage-0"), new Statement("Shortage"), FactStandingView.Ruled),
+                    },
+                    channels: null,
+                    operations: new ResolvedOp[]
+                    {
+                        new ResolvedOp.OpenOfficeOp(employer, new OfficeName("factor"), new[] { new AuthorityKindName("trade") }),
+                        new ResolvedOp.AcquireKnowledgeOp(holder, claimFact, AuthoredSource.Witnessed, Confidence.Certain),
+                        new ResolvedOp.AcquireKnowledgeOp(squeezeTarget, econFact, AuthoredSource.Witnessed, Confidence.Certain),
+                        new ResolvedOp.AdvancePressureOp(PressureSource.Subject(aggressor), squeezeTarget, new PressureMagnitude(2u)),
+                        new ResolvedOp.CreateCommitmentOp(debtor, ckBaseline, Al.CommitmentKind.Obligation, creditor, new Al.FictionalMinutes(100), null, new Statement("Baseline debt"), createdAtRevision: 12UL),
+                    }))));
+
+        Assert.Equal(500UL, compactedSifter.Projection.BaselineRevision);
+        Assert.True(compactedSifter.Projection.GenesisPressureByTarget.TryGetValue(squeezeTarget, out ulong baselinePress));
+        Assert.Equal(2UL, baselinePress);
+
+        // Rev 501 (BaselineRevision + 1): triggers all 3 SeedGenesis* methods AND delivers ckPreamble with createdAtRevision = 42UL.
+        compactedSifter.Fold(new CommitDelta(
+            501UL, worldId, "cs501", "cc501",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                operations: new ResolvedOp[]
+                {
+                    new ResolvedOp.CreateCommitmentOp(debtor, ckPreamble, Al.CommitmentKind.Obligation, creditor, new Al.FictionalMinutes(100), null, new Statement("Preamble debt"), createdAtRevision: 42UL),
+                }))));
+
+        // None of the seeded partials may be expired at rev 501!
+        Assert.Equal(0L, compactedSifter.Diagnostics.ExpiredPartials);
+
+        // Rev 502: trigger all 3 patterns!
+        compactedSifter.Fold(new CommitDelta(
+            502UL, worldId, "cs502", "cc502",
+            new CommitEffect.TimeAdvancedEffect(
+                10u,
+                new Al.FictionalMinutes(200),
+                Array.Empty<RoutineFulfilled>(),
+                new[]
+                {
+                    new PressureWritten(debtor, PressureSource.Commitment(debtor, ckBaseline), new PressureMagnitude(1u)),
+                    new PressureWritten(debtor, PressureSource.Commitment(debtor, ckPreamble), new PressureMagnitude(1u)),
+                })));
+
+        compactedSifter.Fold(new CommitDelta(
+            503UL, worldId, "cs503", "cc503",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                operations: new ResolvedOp[]
+                {
+                    new ResolvedOp.InstallIncumbentOp(employer, new OfficeName("factor"), implicated),
+                    new ResolvedOp.TransferOp(squeezeTarget, aggressor, resource, new Quantity(5UL)),
+                }))));
+
+        IReadOnlyList<DetectedArc> compactedArcs = compactedSifter.GetRankedThreads();
+        DetectedArc compactedBaselineArc = compactedArcs.Single(a =>
+            a.PatternId == StarterPatternIds.FavorCalledOrEvaporating
+            && a.Bindings.GetCommitment(SiftRole.Commitment) == ckBaseline);
+        DetectedArc compactedPreambleArc = compactedArcs.Single(a =>
+            a.PatternId == StarterPatternIds.FavorCalledOrEvaporating
+            && a.Bindings.GetCommitment(SiftRole.Commitment) == ckPreamble);
+
+        // Exact AnchorRevision AND ThreadId parity across compaction -> SeenBeatLedger OncePerThread deduplicates!
+        Assert.Equal(12UL, compactedBaselineArc.AnchorRevision);
+        Assert.Equal(liveBaselineArc.ThreadId, compactedBaselineArc.ThreadId);
+        Assert.Equal(42UL, compactedPreambleArc.AnchorRevision);
+        Assert.Equal(livePreambleArc.ThreadId, compactedPreambleArc.ThreadId);
+        Assert.False(ledger.IsEligible(creditor, storyletId, compactedBaselineArc.ThreadId, debtor, DeliverySurface.ContractBoard, StoryletRepeatability.OncePerThread, 0UL, new Al.FictionalMinutes(250)));
+        Assert.False(ledger.IsEligible(creditor, storyletId, compactedPreambleArc.ThreadId, debtor, DeliverySurface.ContractBoard, StoryletRepeatability.OncePerThread, 0UL, new Al.FictionalMinutes(250)));
+
+        // Both DangerousKnowledgeLeverage AND PredatorySqueezeEscalation seeded from BaselineRevision=500 fired!
+        Assert.Contains(compactedArcs, a => a.PatternId == StarterPatternIds.DangerousKnowledgeLeverage);
+        Assert.Contains(compactedArcs, a => a.PatternId == StarterPatternIds.PredatorySqueezeEscalation);
+    }
+
+    // =========================================================================
+    // Soul P0 #3: Compacted TickBridge preserves _seenOrderIds, _seenCommitmentKeys,
+    // discharged status, exact currentTick verification, and unwitnessed/pruned RecordIds
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P0_3_CompactedTickBridge_PreservesOrderAndCommitmentDedup_DischargedStatus_TickCheck_AndUnwitnessedReconciliation()
+    {
+        var (world, scratchDir, rootSeed, rules, baseBands) = CreateNjordrWorld(horizonMinutes: 50_000L);
+        try
+        {
+            var (office, place, cell, side0, side1, comm) = PickOwnedStation(world, baseBands);
+            Faction pilotFaction = world.GetSideFaction(0);
+
+            // Find an uncontested cell (0 office incumbents -> unwitnessed facts!) if present, else use any cell.
+            CellKey unwitnessedCell = world.AllCells.FirstOrDefault(c => !world.ContestedCells.Contains(c));
+            if (unwitnessedCell.IsEmpty)
+            {
+                unwitnessedCell = cell;
+            }
+
+            using var host = AetherlightRunHost.CreateForRun(
+                world.Cache,
+                world.Galaxy,
+                pilots: new[] { new RunPilotSeed("p03-pilot", "P03Pilot", pilotFaction, zoneIndex: 0) },
+                extraAffordances: AetherlightTickBridge.CreateOrderAffordanceDeclarations());
+
+            using var bridge = AetherlightTickBridge.AttachToRunHost(host, world);
+            bridge.MaxRetainedStrategicRecordsPerOffice = 2;
+
+            var dischargedCk = new Nj.CommitmentKey(side0, "p03-discharged-ck", 0u);
+            var orderPost = new OrderId(office, "p03-post", 0u);
+            var orderBand = new OrderId(office, "p03-band", 1u);
+            var orderSettle = new OrderId(office, "p03-settle", 0u);
+            RecordId unwitnessedRecId = new RecordId(place, new Nj.FictionalMinutes(3), 777u);
+            RecordId deliveryRecId = default;
+            bool injectDuplicateRecord = false;
+
+            var injectingWorld = new InjectingWorldProxy(world, (tick, now) =>
+            {
+                if (injectDuplicateRecord)
+                {
+                    return new[]
+                    {
+                        StrategicRecord.CreateOrigin(
+                            deliveryRecId,
+                            side0,
+                            unwitnessedCell,
+                            1.0,
+                            KnowledgeSource.Witnessed(),
+                            new MarketReportRecord(comm, 10L, 20L, 30L, 0L)),
+                    };
+                }
+
+                if (tick == 3)
+                {
+                    // World itself emits the real DeliveryReceipt for orderSettle (discharging dischargedCk as Defaulted).
+                    // Inject an unwitnessed record + 3 newer witnessed records so the real DeliveryReceipt gets pruned!
+                    return new[]
+                    {
+                        StrategicRecord.CreateOrigin(
+                            unwitnessedRecId,
+                            side0,
+                            unwitnessedCell,
+                            1.0,
+                            KnowledgeSource.Witnessed(),
+                            new MarketReportRecord(comm, 10L, 20L, 30L, 0L)),
+                        StrategicRecord.CreateOrigin(
+                            new RecordId(place, now, 780u), side0, cell, 1.0, KnowledgeSource.Witnessed(),
+                            new MarketReportRecord(comm, 11L, 21L, 31L, 0L)),
+                        StrategicRecord.CreateOrigin(
+                            new RecordId(place, now, 781u), side0, cell, 1.0, KnowledgeSource.Witnessed(),
+                            new MarketReportRecord(comm, 12L, 22L, 32L, 0L)),
+                        StrategicRecord.CreateOrigin(
+                            new RecordId(place, now, 782u), side0, cell, 1.0, KnowledgeSource.Witnessed(),
+                            new MarketReportRecord(comm, 13L, 23L, 33L, 0L)),
+                    };
+                }
+
+                return Array.Empty<StrategicRecord>();
+            });
+
+            var driver = new NjordrTickDriver(injectingWorld, bridge, rootSeed, Nj.TickMinutes.OneMinute, rules);
+            var replayAttempt = false;
+            var brains = PassiveBrains(world, office, facts =>
+            {
+                if (facts.Tick == 1)
+                {
+                    return new[]
+                    {
+                        MakePostObligation(office, "p03-post", 0u, dischargedCk, place, side1, new Nj.FictionalMinutes(40_000), comm, escrow: 50L, escrowCell: cell),
+                        new StrategicOrderDraft(orderBand, new Nj.CommitmentKey(side0, "p03-band-ck", 0u), new PriceBandOrder(place, comm, 10L, 100L, 50L)),
+                    };
+                }
+
+                if (facts.Tick == 2)
+                {
+                    return new[]
+                    {
+                        MakeContractSettlement(office, "p03-settle", 0u, dischargedCk, place, side1, 50L, CommitmentStatus.Defaulted),
+                    };
+                }
+
+                if (replayAttempt)
+                {
+                    return new[]
+                    {
+                        // Replay pre-checkpoint OrderId -> MUST be denied DuplicateOrderId!
+                        new StrategicOrderDraft(orderBand, new Nj.CommitmentKey(side0, "p03-band-ck-retry", 0u), new PriceBandOrder(place, comm, 10L, 100L, 50L)),
+                        // Re-post pre-checkpoint discharged CommitmentKey with fresh OrderId -> MUST be denied InvalidCommitment!
+                        MakePostObligation(office, "p03-repost-discharged", 0u, dischargedCk, place, side1, new Nj.FictionalMinutes(40_000), comm, escrow: 50L, escrowCell: cell),
+                    };
+                }
+
+                return Array.Empty<StrategicOrderDraft>();
+            });
+
+            driver.Step(brains); // tick 1
+            driver.Step(brains); // tick 2
+            NjordrTickResult tick3 = driver.Step(brains); // tick 3: settles & discharges dischargedCk as Defaulted; prunes real DeliveryReceipt
+            deliveryRecId = tick3.FactsOut.Single(r => r.Payload is DeliveryReceiptRecord dr && dr.Order == orderSettle).Id;
+
+            Assert.True(bridge.TryGetCommitment(dischargedCk, out CommitmentRecord liveRec));
+            Assert.Equal(CommitmentStatus.Defaulted, liveRec.Status);
+
+            // Force journal past 16 MiB compaction trigger.
+            SubjectId pilot = host.LookupPilot("p03-pilot");
+            AffordanceId acceptAff = host.Observer.GetKnowledge(pilot).Affordances.Single(a => a.Kind.Value == "accept_contract").Id;
+            byte[] pad = new byte[4096];
+            for (int i = 0; i < 4_600; i++)
+            {
+                pad[0] = (byte)(i & 0xff);
+                pad[1] = (byte)((i >> 8) & 0xff);
+                host.SubmitPlay(NarrativeCommand.Act(pilot, acceptAff, orderPayload: pad));
+            }
+
+            driver.Step(brains); // tick 4 -> archives pre-tick orders cleanly
+
+            AetherlightRunState saved = host.CaptureRunState();
+            Assert.True(saved.JournalBytes.Length < 1_048_576, $"Expected compacted v2 journal, got {saved.JournalBytes.Length} bytes.");
+            IReadOnlyDictionary<RecordId, StrategicRecord> carried = bridge.SnapshotRecords();
+            Assert.False(carried.ContainsKey(unwitnessedRecId));
+
+            // 1. Standalone Open MUST reject wrong currentTick (0 or 3) on compacted journal!
+            Assert.Throws<ArgumentException>(() =>
+                AetherlightTickBridge.Open(
+                    saved.JournalBytes,
+                    new Al.OpenMeta(new Al.ExpectedHead(saved.ExpectedRevision, saved.ExpectedStateDigest)),
+                    currentTick: 0L,
+                    carried,
+                    out _));
+            Assert.Throws<ArgumentException>(() =>
+                AetherlightTickBridge.Open(
+                    saved.JournalBytes,
+                    new Al.OpenMeta(new Al.ExpectedHead(saved.ExpectedRevision, saved.ExpectedStateDigest)),
+                    currentTick: 3L,
+                    carried,
+                    out _));
+
+            // Exact currentTick=4 succeeds and preserves discharged CommitmentStatus.Defaulted + unwitnessed/pruned RecordIds!
+            using (var standalone = AetherlightTickBridge.Open(
+                saved.JournalBytes,
+                new Al.OpenMeta(new Al.ExpectedHead(saved.ExpectedRevision, saved.ExpectedStateDigest)),
+                currentTick: 4L,
+                carried,
+                out HeadSnapshot openHead))
+            {
+                Assert.Equal(4UL, openHead.TimeAdvanceCount);
+                Assert.True(standalone.TryGetCommitment(dischargedCk, out CommitmentRecord reopenedRec));
+                Assert.Equal(CommitmentStatus.Defaulted, reopenedRec.Status);
+                Assert.Equal(liveRec.EscrowAmount, reopenedRec.EscrowAmount);
+                Assert.True(standalone.HasSeenRecordId(unwitnessedRecId));
+                Assert.True(standalone.HasSeenRecordId(deliveryRecId));
+            }
+
+            // 2. Reattach compacted RunHost and prove pre-checkpoint OrderId & discharged CommitmentKey are DENIED!
+            var stubSavedGame = world.Cache.GetGlobal<SavedGame>() ?? new SavedGame { Seed = 1u };
+            RunSave.Commit(world.Cache, stubSavedGame, Array.Empty<SavedZone>(), new ProvenanceLedger(), saved);
+            using var reloadedHost = AetherlightRunHost.Load(world.Cache);
+            bridge.ReattachRunHost(reloadedHost, world, carried);
+
+            Assert.True(bridge.TryGetCommitment(dischargedCk, out CommitmentRecord reattachedRec));
+            Assert.Equal(CommitmentStatus.Defaulted, reattachedRec.Status);
+            Assert.True(bridge.HasSeenRecordId(unwitnessedRecId));
+            Assert.True(bridge.HasSeenRecordId(deliveryRecId));
+
+            replayAttempt = true;
+            NjordrTickResult tick5 = driver.Step(brains);
+            Assert.Contains(tick5.DeniedOrders, d => d.OrderId == orderBand && d.Reason == OrderDenialReason.DuplicateOrderId);
+            Assert.Contains(tick5.DeniedOrders, d => d.OrderId == new OrderId(office, "p03-repost-discharged", 0u) && d.Reason == OrderDenialReason.InvalidCommitment);
+            replayAttempt = false;
+
+            // 3. End-to-end: re-submitting pruned DeliveryReceipt RecordId after compacted reload throws duplicate ArgumentException!
+            injectDuplicateRecord = true;
+            ArgumentException dupEx = Assert.Throws<ArgumentException>(() => driver.Step(brains));
+            Assert.Contains(deliveryRecId.ToString(), dupEx.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            world.Dispose();
+            CleanupScratch(scratchDir);
+        }
+    }
+
+    // =========================================================================
+    // Soul P1 #5: SiftProjection caps unwitnessed & compacted zero-holder facts,
+    // and AetherlightRunHost._entityDisplayNames never re-inserts evicted facts
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P1_5_SiftProjection_CapsUnwitnessedAndCompactedZeroHolderFacts_AndEntityDisplayNamesNeverLeaks()
+    {
+        var worldId = new WorldId(new Guid("a0000005-1111-2222-3333-444444444444"));
+        var holder = new SubjectId(new Guid("a0000005-0000-0000-0000-000000000001"));
+
+        // 1. Live unwitnessed facts (0 holders) MUST be evicted past MaxRetainedFacts!
+        var liveSifter = new AetherlightDeltaSifter(Array.Empty<ISiftPattern>(), new SifterOptions(maxRetainedFacts: 12));
+        var evictedLive = new HashSet<EntityId>();
+        liveSifter.Projection.SetFactEvictedCallback(id => evictedLive.Add(id));
+
+        liveSifter.Fold(new CommitDelta(
+            0UL, worldId, "s0", "c0",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@test"), "UnwitnessedCap",
+                new ResolvedPatch(new[] { new ResolvedSubject(holder, "Holder", SubjectKind.Person, null, null, null) }, null, null, null, null, null, null))));
+
+        for (ulong r = 1; r <= 60; r++)
+        {
+            byte[] b = new byte[16];
+            BitConverter.GetBytes(r).CopyTo(b, 0);
+            b[15] = 0x51;
+            var fid = new EntityId(new Guid(b));
+            liveSifter.Fold(new CommitDelta(
+                r, worldId, $"s{r}", $"c{r}",
+                new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                    null, null, null, null,
+                    facts: new[] { new ResolvedFact(fid, $"Unwitnessed-{r}", new Al.ImportKey("aetheria.record", $"unw-{r}"), new Statement($"U{r}"), FactStandingView.Ruled) },
+                    null,
+                    operations: Array.Empty<ResolvedOp>()))));
+        }
+
+        Assert.True(liveSifter.Projection.Facts.Count <= 12, $"Expected <= 12 facts, got {liveSifter.Projection.Facts.Count}");
+        Assert.True(evictedLive.Count >= 48);
+
+        // 2. Compacted WorldCreated baseline at rev 500 with 60 zero-holder facts + 4 held facts MUST cap at 12 and keep all 4 held!
+        var compactedSifter = new AetherlightDeltaSifter(Array.Empty<ISiftPattern>(), new SifterOptions(maxRetainedFacts: 12));
+        var baselineFacts = new List<ResolvedFact>();
+        var baselineOps = new List<ResolvedOp>();
+        var heldIds = new List<EntityId>();
+        for (int i = 1; i <= 64; i++)
+        {
+            byte[] b = new byte[16];
+            BitConverter.GetBytes(i).CopyTo(b, 0);
+            b[15] = 0x52;
+            var fid = new EntityId(new Guid(b));
+            baselineFacts.Add(new ResolvedFact(fid, $"Base-{i}", new Al.ImportKey("aetheria.record", $"base-{i}"), new Statement($"B{i}"), FactStandingView.Ruled));
+            if (i <= 4)
+            {
+                heldIds.Add(fid);
+                baselineOps.Add(new ResolvedOp.AcquireKnowledgeOp(holder, fid, AuthoredSource.Witnessed, Confidence.Certain));
+            }
+        }
+
+        compactedSifter.Fold(new CommitDelta(
+            500UL, worldId, "cs500", "cc500",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@test"), "CompactedCap",
+                new ResolvedPatch(
+                    subjects: new[] { new ResolvedSubject(holder, "Holder", SubjectKind.Person, null, null, null) },
+                    null, null, null,
+                    facts: baselineFacts,
+                    null,
+                    operations: baselineOps))));
+
+        Assert.True(compactedSifter.Projection.Facts.Count <= 12, $"Expected <= 12 compacted facts, got {compactedSifter.Projection.Facts.Count}");
+        foreach (EntityId held in heldIds)
+        {
+            Assert.True(compactedSifter.Projection.Facts.ContainsKey(held), "Held fact must survive baseline eviction");
+        }
+
+        // 3. AetherlightRunHost._entityDisplayNames must NOT re-insert facts evicted in the same Fold(commit)!
+        using CombatFixture fx = BuildCombatFixture();
+        using var host = AetherlightRunHost.CreateForRun(
+            fx.Cache,
+            fx.Galaxy,
+            pilots: new[] { new RunPilotSeed("p15-pilot", "P15Pilot", fx.FreewayFaction, zoneIndex: 0) });
+
+        int baseDisplayCount = host.EntityDisplayNameCount;
+        // Declare 8,250 unwitnessed facts in batches of 64 (> 8192 default MaxRetainedFacts).
+        const int totalFacts = 8_256;
+        for (int offset = 0; offset < totalFacts; offset += 64)
+        {
+            var items = new List<FactBatchItem>(64);
+            for (int j = 0; j < 64; j++)
+            {
+                int idx = offset + j;
+                items.Add(new FactBatchItem(
+                    label: $"unw-label-{idx}",
+                    statement: new Statement($"Unwitnessed fact {idx}"),
+                    standing: FactBatchStanding.Ruled,
+                    confidence: Confidence.Believed,
+                    handle: new DraftHandle($"u_{j}"),
+                    key: FactKey.EconomyRecord($"unw_{idx}")));
+            }
+            host.SubmitPlay(NarrativeCommand.DeclareFactsBatch(items));
+        }
+
+        int defaultMaxFacts = new SifterOptions().MaxRetainedFacts;
+        Assert.True(
+            host.EntityDisplayNameCount <= baseDisplayCount + defaultMaxFacts,
+            $"Expected EntityDisplayNameCount <= {baseDisplayCount + defaultMaxFacts}, got {host.EntityDisplayNameCount} (evicted facts leaked back into _entityDisplayNames).");
+    }
+
+    // =========================================================================
+    // Soul P1 #6: SeenBeatLedger prunes _maxFiredAtByAnchor & matches FromRecords
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P1_6_SeenBeatLedger_EvictionPrunesAnchorIndex_AndMatchesCaptureFromRecords()
+    {
+        var ledger = new SeenBeatLedger(maxEntries: 6);
+        var obs = new SubjectId(new Guid("a0000006-0000-0000-0000-000000000001"));
+        var sid = new StoryletId("p16_storylet");
+        var anchors = new SubjectId[20];
+
+        for (int i = 0; i < 20; i++)
+        {
+            byte[] b = new byte[16];
+            BitConverter.GetBytes(i + 1).CopyTo(b, 0);
+            b[15] = 0x61;
+            anchors[i] = new SubjectId(new Guid(b));
+        }
+
+        // Insert 2 entries on anchors[0] where the earlier-revision entry has a HIGHER firedAt (1000m)
+        // and the later-revision entry has a LOWER firedAt (500m), then push 6 more unique anchors so
+        // the earlier-revision entry on anchors[0] is evicted -> maxFiredAt for anchors[0] must recompute to 500m!
+        ledger.MarkDelivered(obs, sid, new ThreadId(1, 0, 0, 1), anchors[0], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, new Al.FictionalMinutes(1000), firedRevision: 1UL);
+        ledger.MarkDelivered(obs, sid, new ThreadId(2, 0, 0, 1), anchors[0], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, new Al.FictionalMinutes(500), firedRevision: 100UL);
+
+        for (int i = 1; i < 20; i++)
+        {
+            ledger.MarkDelivered(
+                obs,
+                sid,
+                new ThreadId((ulong)(i + 10), 0, 0, 1),
+                anchors[i],
+                DeliverySurface.ZoneRadio,
+                StoryletRepeatability.OncePerThread,
+                new Al.FictionalMinutes((ulong)(i * 20)),
+                firedRevision: (ulong)(i + 10));
+        }
+
+        Assert.Equal(6, ledger.Count);
+        Assert.True(ledger.AnchorIndexCount <= 6, $"Expected AnchorIndexCount <= 6, got {ledger.AnchorIndexCount}");
+
+        SeenBeatLedger restored = SeenBeatLedger.FromRecords(ledger.CaptureRecords(), maxEntries: 6);
+        Assert.Equal(ledger.Count, restored.Count);
+        Assert.Equal(ledger.AnchorIndexCount, restored.AnchorIndexCount);
+
+        // Live and CaptureRecords->FromRecords MUST agree on IsEligible for EVERY anchor across timestamps!
+        ulong[] probeTimes = { 100UL, 400UL, 550UL, 900UL, 1050UL, 2000UL };
+        for (int i = 0; i < anchors.Length; i++)
+        {
+            for (int t = 0; t < probeTimes.Length; t++)
+            {
+                var probeThread = new ThreadId(9999UL, 0, 0, (ulong)(i + 1));
+                bool liveEligible = ledger.IsEligible(obs, sid, probeThread, anchors[i], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, cooldownMinutes: 100UL, now: new Al.FictionalMinutes(probeTimes[t]));
+                bool restoredEligible = restored.IsEligible(obs, sid, probeThread, anchors[i], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, cooldownMinutes: 100UL, now: new Al.FictionalMinutes(probeTimes[t]));
+                Assert.Equal(liveEligible, restoredEligible);
+            }
+        }
+
+        // Specifically verify anchors[0] recomputed from 1000m down to 500m (eligible at t=650 with cooldown=100)!
+        Assert.True(ledger.IsEligible(obs, sid, new ThreadId(8888UL, 0, 0, 1), anchors[0], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, cooldownMinutes: 100UL, now: new Al.FictionalMinutes(650)));
+        Assert.False(ledger.IsEligible(obs, sid, new ThreadId(8888UL, 0, 0, 1), anchors[0], DeliverySurface.ZoneRadio, StoryletRepeatability.OncePerThread, cooldownMinutes: 100UL, now: new Al.FictionalMinutes(550)));
+    }
+
+    // =========================================================================
+    // Soul P1 #7: RunHost does not watch unadmitted/removed bound entities
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P1_7_RunHost_DoesNotWatchUnadmittedOrRemovedBoundEntities_AndCleansUpInFinally()
+    {
+        using CombatFixture fx = BuildCombatFixture();
+
+        Ship MakeUnadmittedShip(Faction faction, string name)
+        {
+            var lot = fx.Items.CreateLot(fx.SkiffHull, fx.Cache.RefOf(faction), 0.5f);
+            var hull = (EquippableItem)fx.Items.CreateInstance(lot);
+            return new Ship(fx.Items, fx.Zone0, hull, new EntitySettings())
+            {
+                Name = name,
+                Faction = faction,
+            };
+        }
+
+        // Create two ships whose constructor sets Zone = fx.Zone0 WITHOUT admitting them to fx.Zone0.Entities.
+        Ship unadmittedBefore = MakeUnadmittedShip(fx.FreewayFaction, "UnadmittedBefore");
+        Ship unadmittedAfter = MakeUnadmittedShip(fx.HarborFaction, "UnadmittedAfter");
+        Ship admittedShip = SpawnShip(fx, fx.FreewayFaction, "AdmittedLive");
+        Assert.Same(fx.Zone0, unadmittedBefore.Zone);
+        Assert.False(fx.Zone0.Entities.Contains(unadmittedBefore));
+
+        using var host = AetherlightRunHost.CreateForRun(
+            fx.Cache,
+            fx.Galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("p17-before", "Before", fx.FreewayFaction, zoneIndex: 0),
+                new RunPilotSeed("p17-after", "After", fx.HarborFaction, zoneIndex: 0),
+                new RunPilotSeed("p17-live", "Live", fx.FreewayFaction, zoneIndex: 0),
+            });
+
+        SubjectId subjBefore = host.LookupPilot("p17-before");
+        SubjectId subjAfter = host.LookupPilot("p17-after");
+        SubjectId subjLive = host.LookupPilot("p17-live");
+
+        // Bind unadmittedBefore BEFORE Attach(zone).
+        host.BindEntity(unadmittedBefore, subjBefore);
+        host.BindEntity(admittedShip, subjLive);
+
+        host.Attach(fx.Zone0);
+        int watchedAfterAttach = host.GetWatchedEntityCount(fx.Zone0);
+        Assert.Equal(fx.Zone0.Entities.Count, watchedAfterAttach);
+
+        // Bind unadmittedAfter AFTER Attach(zone) -> MUST NOT leak a watch!
+        host.BindEntity(unadmittedAfter, subjAfter);
+        Assert.Equal(watchedAfterAttach, host.GetWatchedEntityCount(fx.Zone0));
+
+        // Remove admittedShip from zone (Zone.Remove leaves Zone set on entity) and re-bind -> MUST NOT leak a watch!
+        fx.Zone0.Remove(admittedShip);
+        Assert.False(fx.Zone0.Entities.Contains(admittedShip));
+        int watchedAfterRemove = host.GetWatchedEntityCount(fx.Zone0);
+        Assert.Equal(watchedAfterAttach - 1, watchedAfterRemove);
+
+        host.BindEntity(admittedShip, subjLive);
+        Assert.Equal(watchedAfterRemove, host.GetWatchedEntityCount(fx.Zone0));
+    }
 }

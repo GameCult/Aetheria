@@ -165,7 +165,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             try
             {
-                if (delta.Revision >= 1UL && !(delta.Effect is CommitEffect.WorldCreatedEffect))
+                if (delta.Revision > _projection.BaselineRevision && !(delta.Effect is CommitEffect.WorldCreatedEffect))
                 {
                     for (int i = 0; i < _patterns.Length; i++)
                     {

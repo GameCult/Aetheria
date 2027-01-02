@@ -2587,11 +2587,14 @@ fn compacted_export_stays_under_max_journal_bytes_and_round_trips_pull_deltas() 
         head.get("state_digest").unwrap().as_str(),
         Some(full_digest.as_str())
     );
+    assert_eq!(head.get("time_advance_count").unwrap().as_u64(), Some(8));
 
-    // PullDeltas paginates cleanly with max_commits=1 from rev 0 through head + 1.
+    // PullDeltas paginates cleanly with max_commits=1 from rev 0 through head + 1,
+    // and preserves original created_at_revision=2 on the active commitment!
     let mut cursor = 0u64;
     let mut saw_world_created = false;
     let mut saw_retained_act = false;
+    let mut saw_preserved_commitment_rev = false;
     let mut pulled_count = 0usize;
     let mut last_rev = None;
     loop {
@@ -2616,18 +2619,35 @@ fn compacted_export_stays_under_max_journal_bytes_and_round_trips_pull_deltas() 
             assert_eq!(c_rev, prev + 1, "preamble revisions must be strictly contiguous");
         }
         last_rev = Some(c_rev);
-        let eff_type = commits[0]
-            .get("effect")
-            .unwrap()
-            .get("type")
-            .unwrap()
-            .as_str()
-            .unwrap();
+        let eff = commits[0].get("effect").unwrap();
+        let eff_type = eff.get("type").unwrap().as_str().unwrap();
         if pulled_count == 0 {
             assert_eq!(eff_type, "world_created");
             saw_world_created = true;
         } else if eff_type == "acted" {
             saw_retained_act = true;
+        } else if eff_type == "patch_admitted" {
+            let ops = eff
+                .get("data")
+                .unwrap()
+                .get("resolved")
+                .unwrap()
+                .get("operations")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            for op in ops {
+                if op.get("type").and_then(Msg::as_str) == Some("create_commitment") {
+                    assert_eq!(
+                        op.get("data")
+                            .and_then(|d| d.get("created_at_revision"))
+                            .and_then(Msg::as_u64),
+                        Some(2),
+                        "active commitment must preserve original creation revision 2 across compaction"
+                    );
+                    saw_preserved_commitment_rev = true;
+                }
+            }
         }
         pulled_count += 1;
         cursor = batch.get("next_revision").unwrap().as_u64().unwrap();
@@ -2637,7 +2657,37 @@ fn compacted_export_stays_under_max_journal_bytes_and_round_trips_pull_deltas() 
     }
     assert!(saw_world_created);
     assert!(saw_retained_act);
+    assert!(saw_preserved_commitment_rev);
     assert_eq!(cursor, full_rev + 1);
+
+    // PullArchivedOrders paginates cleanly through all pre-checkpoint historical orders!
+    let mut arch_cursor = 0u64;
+    let mut arch_total = 0usize;
+    loop {
+        let abatch = ffi_query(
+            &reopened,
+            Msg::tagged(
+                "system",
+                Msg::tagged(
+                    "pull_archived_orders",
+                    Msg::map(vec![
+                        ("from_index", Msg::Uint(arch_cursor)),
+                        ("max_items", Msg::Uint(256)),
+                    ]),
+                ),
+            ),
+        )
+        .unwrap();
+        let items = abatch.get("items").unwrap().as_array().unwrap();
+        arch_total += items.len();
+        arch_cursor = abatch.get("next_index").unwrap().as_u64().unwrap();
+        if !abatch.get("has_more").unwrap().as_bool().unwrap() {
+            break;
+        }
+    }
+    // 2,000 orders before the 8th advance_time are archived; the last 200 are current-tick retained.
+    assert_eq!(arch_total, 2_000);
+    assert_eq!(arch_cursor, 2_000);
 
     // Submitting a new commit after reopening compacted journal matches original state digest.
     let r_orig = ffi_submit(

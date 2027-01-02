@@ -3372,6 +3372,12 @@ namespace Aetheria.Aetherlight
                     writer.Write("subject"); Rfc4122Guid.Write(ref writer, fk.Subject.Value);
                     writer.Write("fact"); Rfc4122Guid.Write(ref writer, fk.Fact.Value);
                     break;
+                case NarrativeCommand.ForgetKnowledgeBatchCommand fkb:
+                    MsgPackTagged.WriteHeader(ref writer, "forget_knowledge_batch");
+                    writer.WriteMapHeader(2);
+                    writer.Write("subject"); Rfc4122Guid.Write(ref writer, fkb.Subject.Value);
+                    writer.Write("facts"); MsgPackMap.WriteArray(ref writer, fkb.Facts, options.Resolver.GetFormatterWithVerify<EntityId>(), options);
+                    break;
                 case NarrativeCommand.GrantAuthorityCommand gau:
                     MsgPackTagged.WriteHeader(ref writer, "grant_authority");
                     writer.WriteMapHeader(3);
@@ -3740,6 +3746,21 @@ namespace Aetheria.Aetherlight
                     MsgPackMap.Require(hasSubject, "subject"); MsgPackMap.Require(hasFact, "fact");
                     return NarrativeCommand.ForgetKnowledge(subject, fact);
                 }
+                case "forget_knowledge_batch":
+                {
+                    SubjectId subject = default; bool hasSubject = false; EntityId[] facts = null;
+                    while (map.TryReadKey(ref data, out string key))
+                    {
+                        switch (key)
+                        {
+                            case "subject": subject = new SubjectId(Rfc4122Guid.Read(ref data)); hasSubject = true; break;
+                            case "facts": facts = MsgPackMap.ReadArray(ref data, options.Resolver.GetFormatterWithVerify<EntityId>(), options); break;
+                            default: data.Skip(); break;
+                        }
+                    }
+                    MsgPackMap.Require(hasSubject, "subject"); MsgPackMap.Require(facts != null, "facts");
+                    return NarrativeCommand.ForgetKnowledgeBatch(subject, facts);
+                }
                 case "grant_authority":
                 case "revoke_authority":
                 {
@@ -4058,6 +4079,12 @@ namespace Aetheria.Aetherlight
                     writer.Write("from_revision"); writer.Write(pd.FromRevision);
                     writer.Write("max_commits"); writer.Write(pd.MaxCommits);
                     break;
+                case SystemQuery.PullArchivedOrdersQuery pao:
+                    MsgPackTagged.WriteHeader(ref writer, "pull_archived_orders");
+                    writer.WriteMapHeader(2);
+                    writer.Write("from_index"); writer.Write(pao.FromIndex);
+                    writer.Write("max_items"); writer.Write(pao.MaxItems);
+                    break;
                 case SystemQuery.SubjectsAtPlaceQuery sap:
                     MsgPackTagged.WriteHeader(ref writer, "subjects_at_place");
                     writer.WriteMapHeader(1);
@@ -4108,6 +4135,21 @@ namespace Aetheria.Aetherlight
                     }
                     MsgPackMap.Require(hasFrom, "from_revision"); MsgPackMap.Require(hasMax, "max_commits");
                     return SystemQuery.PullDeltas(fromRev, maxCommits);
+                }
+                case "pull_archived_orders":
+                {
+                    ulong fromIndex = 0; bool hasFrom = false; uint maxItems = 0; bool hasMax = false;
+                    while (map.TryReadKey(ref data, out string key))
+                    {
+                        switch (key)
+                        {
+                            case "from_index": fromIndex = data.ReadUInt64(); hasFrom = true; break;
+                            case "max_items": maxItems = data.ReadUInt32(); hasMax = true; break;
+                            default: data.Skip(); break;
+                        }
+                    }
+                    MsgPackMap.Require(hasFrom, "from_index"); MsgPackMap.Require(hasMax, "max_items");
+                    return SystemQuery.PullArchivedOrders(fromIndex, maxItems);
                 }
                 case "subjects_at_place":
                 {
