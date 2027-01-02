@@ -1213,6 +1213,15 @@ public sealed class AudioRuntimeTests
             for (int i = 0; i < 16; i++) engine.MixFrames(buf, 2);
             Assert.Equal(0f, ComputeRms(buf));
 
+            // Soul r2 P1 #1: Calling RefreshContinuousLease() AFTER a lease has already expired must NEVER
+            // resurrect silenced voices — only a fresh SetContinuous() may re-arm an expired lease.
+            for (int i = 0; i < 10; i++)
+            {
+                engine.RefreshContinuousLease();
+                engine.MixFrames(buf, 2);
+                Assert.Equal(0f, ComputeRms(buf));
+            }
+
             // Refreshing SetContinuous re-engages cleanly.
             engine.SetContinuous(active);
             for (int i = 0; i < 2; i++) engine.MixFrames(buf, 2);

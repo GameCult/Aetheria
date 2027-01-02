@@ -29,6 +29,8 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
     private PlayerAudioSettings _lastSettings;
     private Vector3 _listenerPosition;
     private Vector3 _listenerRight = Vector3.right;
+    private long _lastSimClockSteps = -1;
+    private float _lastSimClockLead = float.NaN;
 
     public AquaSynthVoiceEngine Engine => Volatile.Read(ref _engine);
 
@@ -164,9 +166,23 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
             return;
         }
 
-        // Keep an active flight lease alive during slow-motion (e.g. Tactical View at 0.01x timeScale where
-        // Clock.Advance ticks once every 3.33 real seconds) without resurrecting zeroed/paused/docked voices.
-        engine?.RefreshContinuousLease();
+        // Tactical View slows ActionGameManager.Clock.Rate (not Time.timeScale), whereas _paused / IsLaunching /
+        // !RunLive freezes Clock.Advance(0f, ...) so both Steps and Lead stop changing. Only refresh an active
+        // continuous flight lease while the sim clock is actually advancing; otherwise let the 0.6 s lease expire.
+        var gm = ActionGameManager.Instance;
+        bool launching = gm != null && gm.MainMenu != null && gm.MainMenu.Launching;
+        var clock = ActionGameManager.Clock;
+        long steps = clock.Steps;
+        float lead = clock.Lead;
+        bool clockAdvanced = _lastSimClockSteps >= 0
+            && (steps != _lastSimClockSteps || lead != _lastSimClockLead);
+        _lastSimClockSteps = steps;
+        _lastSimClockLead = lead;
+
+        if (ActionGameManager.RunLive && !launching && clockAdvanced)
+        {
+            engine?.RefreshContinuousLease();
+        }
     }
 
     private static string ResolveFaustLibraryPath()

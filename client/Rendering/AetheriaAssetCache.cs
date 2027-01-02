@@ -54,6 +54,7 @@ public sealed class AetheriaAssetCache : IDisposable
     private GltfGpuMesh _fallbackShipMesh;
     private GltfGpuMesh _fallbackStationMesh;
     private ulong _lastSeenFrameId;
+    private int _zoneGeneration;
     private volatile bool _disposed;
 
     public int LoadedGlbCount => _glbMeshCache.Count;
@@ -253,11 +254,13 @@ public sealed class AetheriaAssetCache : IDisposable
     }
 
     /// <summary>
-    /// Discards queued departing-zone uploads before prewarming the incoming zone on zone swap.
+    /// Discards queued departing-zone uploads and invalidates any in-flight background decodes
+    /// from the departing zone before prewarming the incoming zone on zone swap.
     /// </summary>
     public void ClearPendingUploads()
     {
         if (_disposed) return;
+        Interlocked.Increment(ref _zoneGeneration);
         while (_readyUploads.TryDequeue(out _)) { }
         while (_failedDecodePaths.TryDequeue(out var failedPath))
             _failedPaths.Add(failedPath);
@@ -284,10 +287,12 @@ public sealed class AetheriaAssetCache : IDisposable
 
         DrainRetired(completedFrameId);
 
+        var currentGen = Volatile.Read(ref _zoneGeneration);
         var uploaded = 0;
         while (uploaded < maxUploadsPerFrame && _readyUploads.TryDequeue(out var item))
         {
             _pendingDecodePaths.Remove(item.CanonicalPath);
+            if (item.ZoneGeneration != currentGen) continue;
             if (_glbMeshCache.ContainsKey(item.CanonicalPath) || _failedPaths.Contains(item.CanonicalPath)) continue;
 
             try
@@ -365,14 +370,15 @@ public sealed class AetheriaAssetCache : IDisposable
             if (_pendingDecodePaths.Add(canonicalPath))
             {
                 var capturedPath = canonicalPath;
+                var capturedGen = Volatile.Read(ref _zoneGeneration);
                 _ = Task.Run(() =>
                 {
-                    if (_disposed) return;
+                    if (_disposed || Volatile.Read(ref _zoneGeneration) != capturedGen) return;
                     try
                     {
                         var decoded = GltfMeshLoader.DecodeFromFile(capturedPath);
-                        if (!_disposed)
-                            _readyUploads.Enqueue(new PendingGlbUpload(capturedPath, decoded));
+                        if (!_disposed && Volatile.Read(ref _zoneGeneration) == capturedGen)
+                            _readyUploads.Enqueue(new PendingGlbUpload(capturedPath, decoded, capturedGen));
                     }
                     catch (Exception ex)
                     {
@@ -710,7 +716,7 @@ public sealed class AetheriaAssetCache : IDisposable
         public ulong LastUsedFrame { get; set; } = lastUsedFrame;
     }
 
-    private readonly record struct PendingGlbUpload(string CanonicalPath, DecodedGltfAsset Decoded);
+    private readonly record struct PendingGlbUpload(string CanonicalPath, DecodedGltfAsset Decoded, int ZoneGeneration);
     private readonly record struct PendingProcUpload(
         string Key,
         PbrVertex[] Vertices,

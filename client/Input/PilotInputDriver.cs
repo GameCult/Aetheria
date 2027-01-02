@@ -45,6 +45,7 @@ public sealed class PilotInputDriver
     private bool _releasedForInactiveShip;
     private double _lastTargetVerbZoneTime = double.NaN;
     private TargetRef _lastTargetAtVerbSend = TargetRef.None;
+    private readonly Dictionary<ConstantWeapon, PowerLatchSnapshot> _beamPowerLatch = new();
 
     private bool _scripted;
     private float2 _scriptedMove;
@@ -72,6 +73,7 @@ public sealed class PilotInputDriver
             _pendingRelease = false;
             _releasedForInactiveShip = false;
             _pendingTargetVerbs.Clear();
+            _beamPowerLatch.Clear();
             _lastTargetVerbZoneTime = double.NaN;
             _lastTargetAtVerbSend = TargetRef.None;
         }
@@ -482,8 +484,15 @@ public sealed class PilotInputDriver
             _pendingRelease = false;
             var wasFiring = _firing;
             _firing = true;
+            if (!wasFiring)
+                _beamPowerLatch.Clear();
             foreach (var weapon in ship.Weapons)
             {
+                if (weapon is ConstantWeapon activeBeam && activeBeam.Firing)
+                {
+                    _beamPowerLatch.Remove(activeBeam);
+                    continue;
+                }
                 if (cmd.Pulls(weapon)) continue;
                 if (!wasFiring)
                 {
@@ -492,7 +501,7 @@ public sealed class PilotInputDriver
                 else if (!weapon.Firing && CanRePullWhileHeld(ship, weapon))
                 {
                     // Re-pull weapons whose Firing state dropped mid-hold (e.g. ConstantWeapon after swinging back into arc
-                    // or regaining power) ONLY when stance, arc, and power actually allow firing — preventing 30 Hz SFX storms.
+                    // or regaining power, or AutoWeapon after reload) ONLY when stance, arc, and power actually allow firing.
                     cmd.Pull(weapon);
                 }
             }
@@ -518,16 +527,19 @@ public sealed class PilotInputDriver
 
         _firing = false;
         _pendingRelease = false;
+        _beamPowerLatch.Clear();
         foreach (var weapon in ship.Weapons)
             cmd.Release(weapon);
     }
 
-    private static bool CanRePullWhileHeld(Ship ship, Weapon weapon)
+    private bool CanRePullWhileHeld(Ship ship, Weapon weapon)
     {
         if (ship == null || weapon == null) return false;
         if (!weapon.StanceAllowsFire || !weapon.ArcAllowsFire) return false;
         if (FireControl.Refuses(weapon, ship)) return false;
-        if (weapon.Item != null && ((!weapon.Item.Active.Value && weapon.Item.DurabilityOnline.Value) || weapon.Item.PowerSupply <= 1e-4f))
+        if (weapon.Item != null &&
+            (weapon.Item.EquippableItem.IsDestroyed ||
+             (!weapon.Item.Active.Value && weapon.Item.DurabilityOnline.Value)))
             return false;
 
         if (weapon is ConstantWeapon cw)
@@ -535,44 +547,121 @@ public sealed class PilotInputDriver
             // While reloading a magazine-fed beam, wait for reload to finish instead of re-pulling every tick.
             if (cw.Progress > 0f) return false;
 
-            // PowerBus resets idle tiers (demand == 0) to PowerSupply = 1f on the tick after StopFiring, so
-            // checking PowerSupply alone would oscillate at 15 Hz during a total blackout or higher-tier starvation.
-            if (cw.Item != null &&
-                cw.Data is ConstantWeaponData cwd &&
-                HasPowerBusStepped(ship.PowerBus))
+            if (cw.Item != null)
             {
-                var nominalEnergy = cw.Item.EvaluateNominalPower(cwd.Energy);
-                if (float.IsFinite(nominalEnergy) && nominalEnergy > 1e-6f)
+                var bus = ship.PowerBus;
+                var availNow = ComputeAvailableEnergy(ship);
+                var minHigherNow = ComputeMinHigherTierRatio(bus, cw);
+
+                // If the beam just dropped Firing with PowerSupply <= 1e-4f, latch its power snapshot so we never
+                // oscillate at 15 Hz on exact higher-tier saturation or trickle reactors after PowerBus resets
+                // the idle demand==0 tier to PowerSupply=1f on the following tick.
+                var demandNow = bus != null && float.IsFinite(bus.TotalDemand) ? bus.TotalDemand : 0f;
+                if (cw.Item.PowerSupply <= 1e-4f)
                 {
-                    var available = float.IsFinite(ship.PowerBus.TotalGeneration) ? ship.PowerBus.TotalGeneration : 0f;
-                    var equip = ship.Equipment;
-                    for (var i = 0; i < equip.Count; i++)
+                    if (!_beamPowerLatch.ContainsKey(cw))
                     {
-                        var behaviors = equip[i]?.Behaviors;
-                        if (behaviors == null) continue;
-                        for (var b = 0; b < behaviors.Length; b++)
+                        var ownStepDemand = cw.Data is ConstantWeaponData cwdOwn
+                            ? MathF.Max(0f, cw.Item.EvaluateNominalPower(cwdOwn.Energy)) * SimClock.GameStep
+                            : 0f;
+                        var estOtherDemand = MathF.Max(0f, demandNow - ownStepDemand);
+                        _beamPowerLatch[cw] = new PowerLatchSnapshot(
+                            HasIdleBaseline: false,
+                            AvailableEnergy: availNow,
+                            IdleDemand: estOtherDemand,
+                            MinHigherTierRatio: minHigherNow);
+                    }
+                    return false;
+                }
+
+                if (_beamPowerLatch.TryGetValue(cw, out var latch))
+                {
+                    if (!latch.HasIdleBaseline)
+                    {
+                        var improvedFromDrop = availNow > latch.AvailableEnergy + 1e-5f
+                            || demandNow < latch.IdleDemand - 1e-5f
+                            || minHigherNow > latch.MinHigherTierRatio + 1e-4f;
+                        if (!improvedFromDrop)
                         {
-                            if (behaviors[b] is Capacitor cap && float.IsFinite(cap.Charge) && cap.Charge > 0f)
-                                available += cap.Charge;
+                            // First idle tick after StopFiring: lock in true idle demand (excluding cw's own draw)
+                            // so exact higher-tier saturation does not look like a demand drop.
+                            _beamPowerLatch[cw] = new PowerLatchSnapshot(
+                                HasIdleBaseline: true,
+                                AvailableEnergy: availNow,
+                                IdleDemand: demandNow,
+                                MinHigherTierRatio: minHigherNow);
+                            return false;
                         }
                     }
-                    if (!(available > 1e-6f)) return false;
-
-                    var tier = cw.Item.EquippableItem.PowerTier;
-                    if (tier == PowerTiers.Unassigned) tier = cw.DefaultPowerTier;
-                    tier = Math.Clamp(tier, 0, PowerTiers.Count - 1);
-                    var ratios = ship.PowerBus.TierGrantRatio;
-                    for (var t = 0; t < tier; t++)
+                    else
                     {
-                        if (!float.IsNaN(ratios[t]) && ratios[t] < 1f - 1e-4f)
+                        var improved = availNow > latch.AvailableEnergy + 1e-5f
+                            || demandNow < latch.IdleDemand - 1e-5f
+                            || minHigherNow > latch.MinHigherTierRatio + 1e-4f;
+                        if (!improved)
                             return false;
                     }
                 }
+
+                if (cw.Data is ConstantWeaponData cwd && HasPowerBusStepped(bus))
+                {
+                    var nominalEnergy = cw.Item.EvaluateNominalPower(cwd.Energy);
+                    if (float.IsFinite(nominalEnergy) && nominalEnergy > 1e-6f)
+                    {
+                        var minStepEnergy = nominalEnergy * SimClock.GameStep * 1e-4f;
+                        if (!(availNow > minStepEnergy))
+                            return false;
+                        if (minHigherNow < 1f - 1e-4f)
+                            return false;
+                    }
+                }
+
+                _beamPowerLatch.Remove(cw);
             }
         }
 
         return true;
     }
+
+    private static float ComputeAvailableEnergy(Ship ship)
+    {
+        var bus = ship.PowerBus;
+        var available = bus != null && float.IsFinite(bus.TotalGeneration) ? bus.TotalGeneration : 0f;
+        var equip = ship.Equipment;
+        for (var i = 0; i < equip.Count; i++)
+        {
+            var behaviors = equip[i]?.Behaviors;
+            if (behaviors == null) continue;
+            for (var b = 0; b < behaviors.Length; b++)
+            {
+                if (behaviors[b] is Capacitor cap && float.IsFinite(cap.Charge) && cap.Charge > 0f)
+                    available += cap.Charge;
+            }
+        }
+        return available;
+    }
+
+    private static float ComputeMinHigherTierRatio(PowerBus bus, ConstantWeapon cw)
+    {
+        if (bus == null || cw.Item == null) return 1f;
+        var tier = cw.Item.EquippableItem.PowerTier;
+        if (tier == PowerTiers.Unassigned) tier = cw.DefaultPowerTier;
+        tier = Math.Clamp(tier, 0, PowerTiers.Count - 1);
+        var ratios = bus.TierGrantRatio;
+        var minRatio = 1f;
+        for (var t = 0; t < tier; t++)
+        {
+            if (!float.IsNaN(ratios[t]) && ratios[t] < minRatio)
+                minRatio = ratios[t];
+        }
+        return minRatio;
+    }
+
+    private readonly record struct PowerLatchSnapshot(
+        bool HasIdleBaseline,
+        float AvailableEnergy,
+        float IdleDemand,
+        float MinHigherTierRatio);
 
     private static bool HasPowerBusStepped(PowerBus bus)
     {

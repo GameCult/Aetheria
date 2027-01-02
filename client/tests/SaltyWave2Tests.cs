@@ -406,6 +406,246 @@ public sealed class SaltyWave2Tests
         Assert.False(secondTarget.Equals(firstTarget), "Double-tap Tab collapsed to a single target step!");
     }
 
+    // Soul r2 P1 #2:
+    // (a) 0-energy magazine-fed AutoWeapon reloading on a starved Tier-Low ship MUST re-pull while trigger stays held;
+    // (b) ConstantWeapon under exact higher-tier saturation AND trickle reactor (5e-5 J/tick vs 1 J/tick) MUST NOT
+    //     oscillate at 15 Hz/30 Hz, and MUST resume once higher-tier load drops while trigger stays held.
+    [Fact]
+    public void PilotInputDriver_ZeroEnergyAutoWeaponReloadsOnStarvedTierLow_AndBeamNoOscillationOnSaturationOrTrickle()
+    {
+        static PerformanceStat ConstStat(float v) => new PerformanceStat { Min = v, Max = v };
+        static Shape Solid(int w, int h)
+        {
+            var s = new Shape(w, h);
+            foreach (var c in s.AllCoordinates) s[c] = true;
+            return s;
+        }
+        static void SetItemEnabled(EquippedItem eq, bool enabled)
+        {
+            var prop = typeof(EquippedItem).GetProperty("Enabled", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(eq)!;
+            prop.GetType().GetProperty("Value")!.SetValue(prop, enabled);
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "aetheria-w2r2-power-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var cache = AetheriaStores.Open(Path.Combine(tempDir, "test.cc"), catalogWritable: true);
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            var gameplaySettings = new GameplaySettings { HeatRadiationMultiplier = 0f };
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), gameplaySettings, _ => { });
+
+            EquippableItem Mint(EquippableItemData data, int powerTier = PowerTiers.Unassigned) => new EquippableItem
+            {
+                Data = cache.RefOf<ItemData>(data),
+                Durability = MathF.Max(50f, data.Durability),
+                PowerTier = powerTier,
+                Lot = items.Lots.Add(new Lot { Design = cache.RefOf<ItemData>(data), Origin = new Attributed(), Quality = 0.5f, Roles = new List<RoleFill>() }),
+            };
+
+            var hull = new HullData
+            {
+                Name = "PowerTestHull",
+                HullType = HullType.Ship,
+                Shape = Solid(6, 6),
+                Durability = 200,
+                Mass = 1000,
+                Hardpoints =
+                {
+                    new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = Solid(1, 1), FiringArc = 360 },
+                    new HardpointData { Type = HardpointType.Energy, Position = new int2(1, 0), Shape = Solid(1, 1), FiringArc = 360 },
+                },
+            };
+            var ammoData = new SimpleCommodityData { Name = "Slug", Shape = Solid(1, 1), MaxStack = 100, Price = 1 };
+            cache.Upsert(ammoData);
+            var bayData = new CargoBayData { Name = "AmmoBay", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 50 };
+            var reactor10 = new GearData
+            {
+                Name = "Reactor10",
+                Hardpoint = HardpointType.Tool,
+                Shape = Solid(1, 1),
+                Durability = 100,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000,
+                Behaviors = { new ReactorData { Charge = ConstStat(10f), Efficiency = ConstStat(1f) } },
+            };
+            var trickleReactor = new GearData
+            {
+                Name = "TrickleReactor",
+                Hardpoint = HardpointType.Tool,
+                Shape = Solid(1, 1),
+                Durability = 100,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000,
+                // 5e-5 J/tick at 30 Hz = 1.5e-3 J/s (< 1e-4 of the 1 J/tick beam!)
+                Behaviors = { new ReactorData { Charge = ConstStat(5e-5f * SimClock.TickRate), Efficiency = ConstStat(1f) } },
+            };
+            // High-tier constant drain that draws exactly 10 J/s (exact saturation of Reactor10 -> TierGrantRatio[High]=1, Low=0).
+            var highDrainData = new GearData
+            {
+                Name = "HighDrain",
+                Hardpoint = HardpointType.Tool,
+                Shape = Solid(1, 1),
+                Durability = 100,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000,
+                Behaviors = { new EnergyDrawData { EnergyDraw = ConstStat(10f), PerSecond = true } },
+            };
+            var beamData = new WeaponItemData
+            {
+                Name = "Beam30",
+                Hardpoint = HardpointType.Energy,
+                Shape = Solid(1, 1),
+                Durability = 100,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000,
+                WeaponType = WeaponType.Laser,
+                WeaponFireTypes = WeaponFireType.Continuous,
+                // 30 J/s = 1.0 J/tick at 30 Hz.
+                Behaviors = { new ConstantWeaponData { Damage = ConstStat(5f), Range = ConstStat(200f), Energy = ConstStat(30f), Heat = ConstStat(0f) } },
+            };
+            var autoData = new WeaponItemData
+            {
+                Name = "ZeroEnergyAutocannon",
+                Hardpoint = HardpointType.Energy,
+                Shape = Solid(1, 1),
+                Durability = 100,
+                MinimumTemperature = -1000,
+                MaximumTemperature = 1000,
+                OptimalTemperature = 0,
+                PlateauWidth = 2000,
+                WeaponType = WeaponType.Laser,
+                WeaponFireTypes = WeaponFireType.Continuous,
+                Behaviors =
+                {
+                    new AutoWeaponData
+                    {
+                        Damage = ConstStat(5f),
+                        Range = ConstStat(200f),
+                        Energy = ConstStat(0f),
+                        Heat = ConstStat(0f),
+                        Count = ConstStat(1f),
+                        BurstTime = ConstStat(0f),
+                        Cooldown = ConstStat(0.05f),
+                        ReloadTime = 0.1f,
+                        MagazineSize = 2,
+                        AmmoType = cache.RefOf<SimpleCommodityData>(ammoData),
+                    },
+                },
+            };
+            cache.Upsert(hull);
+            cache.Upsert(ammoData);
+            cache.Upsert(bayData);
+            cache.Upsert(reactor10);
+            cache.Upsert(trickleReactor);
+            cache.Upsert(highDrainData);
+            cache.Upsert(beamData);
+            cache.Upsert(autoData);
+            cache.FlushAsync().Wait();
+
+            var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "PowerZone" }, null);
+
+            // (a) + (b1) Exact higher-tier saturation + 0-energy AutoWeapon reloading on starved Tier Low!
+            var ship = new Ship(items, zone, Mint(hull), new EntitySettings()) { Direction = new float2(0f, 1f) };
+            Assert.True(ship.TryEquip(Mint(reactor10)));
+            Assert.True(ship.TryEquip(Mint(highDrainData, PowerTiers.High)));
+            Assert.True(ship.TryEquip(Mint(beamData, PowerTiers.Low), 0, new int2(0, 0)));
+            Assert.True(ship.TryEquip(Mint(autoData, PowerTiers.Low), 0, new int2(1, 0)));
+            var ammoBay = new EquippedCargoBay(items, Mint(bayData), new int2(2, 0), ship, "ammo");
+            ammoBay.TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ammoData), Quantity = 20 });
+            ship.CargoBays.Add(ammoBay);
+            zone.Admit(ship, piloted: false);
+
+            var beam = ship.Weapons.OfType<ConstantWeapon>().Single();
+            var autoGun = ship.Weapons.OfType<AutoWeapon>().Single();
+            var highDrainItem = ship.Equipment.Single(e => e.Behaviors.OfType<EnergyDraw>().Any());
+
+            // Warm up bus: High tier saturates 100% of Reactor10 (ratio[High] == 1.0, totalGen == totalDemand == 10*dt).
+            zone.Update(SimClock.GameStep);
+            Assert.Equal(1f, ship.PowerBus.TierGrantRatio[PowerTiers.High], 4);
+
+            var beamStarts = 0;
+            var beamStops = 0;
+            var autoShots = 0;
+            var autoReloads = 0;
+            beam.OnStartFiring += () => beamStarts++;
+            beam.OnStopFiring += () => beamStops++;
+            autoGun.OnFire += _ => autoShots++;
+            autoGun.OnReloadComplete += () => autoReloads++;
+
+            var driver = new PilotInputDriver(windowHandle: 0);
+            driver.Bind(ship);
+            var input = new InputState();
+            input.SetFocused(true);
+            input.SetKey(KeyCode.Space, isDown: true);
+
+            // Hold fire across 30 sim ticks under exact higher-tier saturation:
+            // - ConstantWeapon stops once on tick 0 with ZERO 15 Hz / 30 Hz oscillation!
+            // - 0-energy AutoWeapon empties magazine 1, reloads, re-pulls while trigger stays held, and fires magazine 2+!
+            for (var t = 0; t < 30; t++)
+            {
+                input.BeginFrame();
+                driver.FeedCommand(input);
+                zone.Update(SimClock.GameStep);
+            }
+            Assert.False(beam.Firing, "Saturated ConstantWeapon must stay off.");
+            Assert.Equal(1, beamStarts);
+            Assert.Equal(1, beamStops);
+            Assert.True(autoReloads >= 1, $"0-energy AutoWeapon failed to complete reload while held on starved Tier Low (shots={autoShots}, reloads={autoReloads}).");
+            Assert.True(autoShots >= 4, $"0-energy AutoWeapon failed to re-pull and keep firing after reload on starved Tier Low (shots={autoShots}, reloads={autoReloads}).");
+
+            // Now disable the High-tier drain while trigger STAYS HELD -> beam must automatically unlatch and resume!
+            SetItemEnabled(highDrainItem, false);
+            for (var t = 0; t < 4 && !beam.Firing; t++)
+            {
+                input.BeginFrame();
+                driver.FeedCommand(input);
+                zone.Update(SimClock.GameStep);
+            }
+            Assert.True(beam.Firing, "Latched ConstantWeapon failed to resume when higher-tier load dropped while trigger stayed held.");
+            Assert.Equal(2, beamStarts);
+
+            // (b2) Trickle reactor (5e-5 J/tick vs 1 J/tick beam -> PowerSupply == 5e-5f <= 1e-4f): ZERO 15 Hz oscillation!
+            var trickleShip = new Ship(items, zone, Mint(hull), new EntitySettings()) { Direction = new float2(0f, 1f) };
+            Assert.True(trickleShip.TryEquip(Mint(trickleReactor)));
+            Assert.True(trickleShip.TryEquip(Mint(beamData, PowerTiers.Low), 0, new int2(0, 0)));
+            zone.Admit(trickleShip, piloted: false);
+            zone.Update(SimClock.GameStep);
+
+            var trickleBeam = trickleShip.Weapons.OfType<ConstantWeapon>().Single();
+            var trickleStarts = 0;
+            var trickleStops = 0;
+            trickleBeam.OnStartFiring += () => trickleStarts++;
+            trickleBeam.OnStopFiring += () => trickleStops++;
+
+            driver.Bind(trickleShip);
+            var trickleInput = new InputState();
+            trickleInput.SetFocused(true);
+            trickleInput.SetKey(KeyCode.Space, isDown: true);
+            for (var t = 0; t < 30; t++)
+            {
+                trickleInput.BeginFrame();
+                driver.FeedCommand(trickleInput);
+                zone.Update(SimClock.GameStep);
+            }
+            Assert.False(trickleBeam.Firing, "Trickle-powered ConstantWeapon must stay off.");
+            Assert.Equal(1, trickleStarts);
+            Assert.Equal(1, trickleStops);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
     // P1 #10: Default-boot Naga-Vayu override deactivates replaced starter Longinus (no active ghost ship rooted on Zone);
     // post-death camera anchor freezes without 30Hz sawtooth jitter; dead ship does not leak Command.Triggers;
     // Bind(otherShip) releases Movement & Turn even when not firing; HUD sanitizes NaN/+Inf and formats asteroid targets.
@@ -792,11 +1032,20 @@ public sealed class SaltyWave2GpuTests
         assets.ServiceUploadsAndRetirements(frameId: 1001UL, completedFrameId: 0UL, maxUploadsPerFrame: 4);
         Assert.Equal(failedBefore + 1, assets.FailedProcCount);
 
-        // Test ClearPendingUploads drains departing-zone queued uploads cleanly on zone swap.
+        // Test ClearPendingUploads drains departing-zone queued uploads and discards late stale-generation GLB decodes.
         readyProcQueue.GetType().GetMethod("Enqueue")!.Invoke(readyProcQueue, new[] { badPending });
         Assert.True(assets.PendingUploadCount > 0);
         assets.ClearPendingUploads();
         Assert.Equal(0, assets.PendingUploadCount);
+
+        var pendingGlbType = typeof(AetheriaAssetCache).GetNestedType("PendingGlbUpload", BindingFlags.NonPublic)!;
+        var staleGlb = Activator.CreateInstance(pendingGlbType, "C:\\stale\\departing.glb", null!, 0)!;
+        var readyGlbQueue = typeof(AetheriaAssetCache).GetField("_readyUploads", flags)!.GetValue(assets)!;
+        readyGlbQueue.GetType().GetMethod("Enqueue")!.Invoke(readyGlbQueue, new[] { staleGlb });
+        var loadedGlbsBefore = assets.LoadedGlbCount;
+        assets.ServiceUploadsAndRetirements(frameId: 1002UL, completedFrameId: 0UL, maxUploadsPerFrame: 4);
+        Assert.Equal(0, assets.PendingUploadCount);
+        Assert.Equal(loadedGlbsBefore, assets.LoadedGlbCount);
 
         // Test AetheriaAssetCache _disposed guards after renderer/cache disposal.
         assets.Dispose();

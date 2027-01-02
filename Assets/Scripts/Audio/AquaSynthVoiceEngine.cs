@@ -433,21 +433,35 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         Volatile.Write(ref _continuousTimeoutFrames, clamped);
     }
 
-    // Extends an active continuous flight lease without altering voice targets, so slow-motion modes
-    // (e.g. Tactical View at 0.01x timeScale where sim steps arrive every 3.33 real seconds) never pulse
-    // off and back on, while zeroed voices stay silent and a halted/paused host still expires cleanly.
+    // Extends an active, non-expired continuous flight lease without altering voice targets, so slow-motion
+    // modes (e.g. Tactical View where SimClock.Rate < 1 slows ticks) never pulse off and back on, while an
+    // already-expired lease or zeroed voice stays strictly silent until a fresh SetContinuous() re-arms it.
     public void RefreshContinuousLease()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
         int timeoutFrames = Volatile.Read(ref _continuousTimeoutFrames);
         if (timeoutFrames <= 0) return;
+        bool anyActive = false;
         for (int s = 0; s < ContinuousSlotCount; s++)
         {
             if (Volatile.Read(ref _continuousTargets[s]) > 0f)
             {
-                Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, Interlocked.Read(ref _mixedFrames) + timeoutFrames);
-                return;
+                anyActive = true;
+                break;
             }
+        }
+        if (!anyActive) return;
+
+        while (true)
+        {
+            long now = Interlocked.Read(ref _mixedFrames);
+            long cur = Interlocked.Read(ref _continuousLeaseDeadlineFrame);
+            // Refuse to resurrect an already-expired lease; only a fresh SetContinuous() may re-arm it.
+            if (now >= cur) return;
+            long next = now + timeoutFrames;
+            if (next <= cur) return;
+            if (Interlocked.CompareExchange(ref _continuousLeaseDeadlineFrame, next, cur) == cur)
+                return;
         }
     }
 
