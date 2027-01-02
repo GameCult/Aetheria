@@ -705,6 +705,8 @@ public sealed class BlastAndFuseTests : CombatFixture
         while (e.Zone.PendingShots.Any(s => s.ShotId == shotId)) e.Zone.Update(.05f);
 
         Assert.Equal(share, armour, 2); // the whole covered share landed on the cells
+        Assert.False(e.Target.Shield.CanTakeHit(DamageType.Kinetic, capacity - .1f)); // disabled shield cannot take hits
+        e.Target.Shield.Item.Enabled.Value = true;
         Assert.True(e.Target.Shield.CanTakeHit(DamageType.Kinetic, capacity - .1f)); // and the reserve was not charged
     }
 

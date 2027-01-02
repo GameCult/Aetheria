@@ -55,11 +55,11 @@ public static class FireControl
         var px = (double)toTarget.x;
         var pz = (double)toTarget.z;
         var planarLenSq = px * px + pz * pz;
-        if (planarLenSq < 1e-6)
+        if (planarLenSq < 1e-12)
         {
-            // Reject pure-vertical / non-planar vectors (e.g. Aim = (0, 1, 0)) so they cannot bypass firing arcs.
-            // Co-located planar vectors (0, 0, 0) still bear (Soul finding 11).
-            return Math.Abs((double)toTarget.y) < 1e-6;
+            // Reject any pure-vertical / non-planar vector (including tiny Y like (0, 1e-20f, 0)) so it cannot bypass arcs.
+            // Co-located exact planar zero (0, 0, 0) still bears (Soul finding 11).
+            return toTarget.y == 0f;
         }
         var arc = ArcFor(weapon);
         if (arc >= 360f) return true;

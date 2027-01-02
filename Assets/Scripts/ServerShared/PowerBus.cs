@@ -134,10 +134,10 @@ public class PowerBus
                 // power while Reactor.Execute (which emits the heat receipt) never ran: free, zero-heat power.
                 // Likewise, destroyed, disabled, thermally shut down, or thermostat-closed Capacitors must not remain
                 // operational stores on the bus.
-                case Reactor reactor when item.Active.Value && !IsClosedByThermostat(item, behavior):
+                case Reactor reactor when item.Active.Value && !item.EquippableItem.IsDestroyed && !IsClosedByThermostat(item, behavior):
                     reactors.Add(reactor);
                     break;
-                case Capacitor capacitor when item.Enabled.Value && !item.EquippableItem.IsDestroyed && !IsClosedByThermostat(item, behavior):
+                case Capacitor capacitor when item.Active.Value && !item.EquippableItem.IsDestroyed && !IsClosedByThermostat(item, behavior):
                     capacitors.Add(capacitor);
                     break;
             }

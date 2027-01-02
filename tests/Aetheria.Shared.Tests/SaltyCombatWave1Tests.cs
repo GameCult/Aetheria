@@ -1969,7 +1969,9 @@ public sealed class SaltyCombatWave1Tests : CombatFixture
         {
             cache.Upsert(new VerseGrammar { Revision = 1 });
             cache.Upsert(new HullData { Name = "Big", HullType = HullType.Ship, Shape = SolidShape(7, 7), Durability = 100, Mass = 1000 });
-            cache.Upsert(ToolGear("MegaCap", new CapacitorData { Capacity = Constant(1e6f), Efficiency = Constant(0.5f) }));
+            var megaCapGear = ToolGear("MegaCap", new CapacitorData { Capacity = Constant(1e6f), Efficiency = Constant(0.5f) });
+            megaCapGear.MaximumTemperature = 1e6f; // pre-charging 1e6 J @ 0.5 eff heats cell past 10k K; keep thermally online for DrainEvenly test
+            cache.Upsert(megaCapGear);
             cache.Upsert(ToolGear("SmallDrain", new EnergyDrawData { EnergyDraw = Constant(0.1f), PerSecond = true }));
             cache.FlushAsync().Wait();
 

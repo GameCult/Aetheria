@@ -81,6 +81,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     private float _restoreProgress;
     private float _offlineRestoreRequested;
     private float _offlineRestoreSupply;
+    private float _requestedFillThisTick;
 
     // Operator ruling, 2026-09-19: reserve capacity is now an authored number (Capacity), independent of
     // EnergyUsage (which stays the per-damage-point cost multiplier applied in CanTakeHit/TakeHit below). Rate
@@ -121,7 +122,9 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public float PowerRequest(float dt)
     {
         RefreshReserve();
-        return _reserve.RequestedFill(dt);
+        var req = _reserve.RequestedFill(dt);
+        _requestedFillThisTick = float.IsFinite(req) && req > 0f ? req : 0f;
+        return _requestedFillThisTick;
     }
 
     internal float OfflineRestorePowerRequest(float dt)
@@ -175,11 +178,14 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         // Item is non-null-checked the same way Execute's old version was: a null-Item (consumable-hosted)
         // instance never reaches PowerBus.Step and so never accrues charge -- see CanTakeHit's own comment.
         if (Item == null) return;
+        var billedFill = _requestedFillThisTick;
+        _requestedFillThisTick = 0f;
         RefreshReserve();
         var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
         if (IsOperational)
         {
-            var fill = _reserve.RequestedFill(safeDt) * Item.PowerSupply;
+            var supply = float.IsFinite(Item.PowerSupply) ? saturate(Item.PowerSupply) : 0f;
+            var fill = billedFill * supply;
             _reserve.AddCharge(fill);
             if (Broken)
             {
@@ -255,7 +261,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     {
         if (!float.IsFinite(damage) || damage < 0f) return false;
         if (Item == null) return true;
-        if (Broken || PowerBus.IsClosedByThermostat(Item, this)) return false;
+        if (Broken || !IsOperational) return false;
         var energyUsage = Evaluate(_data.EnergyUsage);
         if (!float.IsFinite(energyUsage) || energyUsage < 0f) return false;
         var cost = damage * energyUsage;
@@ -296,7 +302,11 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         }
         var efficiency = Evaluate(_data.Efficiency);
         if (efficiency > 0f && float.IsFinite(efficiency))
-            AddHeat(damage / efficiency);
+        {
+            var heat = damage / max(efficiency, 1e-4f);
+            if (float.IsFinite(heat) && heat > 0f)
+                AddHeat(heat);
+        }
     }
 
     public virtual float Progress => Item.ThermalPerformance;

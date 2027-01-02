@@ -51,7 +51,7 @@ public class InputCapacitor
     {
         if (!float.IsFinite(dt) || dt <= 0f) return 0f;
         var req = Math.Min((double)Rate * dt, Math.Max(0d, (double)Capacity - _charge));
-        return double.IsFinite(req) && req > 0d ? (float)req : 0f;
+        return double.IsFinite(req) && req > 0d ? (float)Math.Min(req, (double)float.MaxValue) : 0f;
     }
 
     public void AddCharge(float amount)
@@ -72,7 +72,7 @@ public class InputCapacitor
     {
         if (!float.IsFinite(dt) || dt <= 0f) return 0f;
         var req = Math.Min((double)Rate * dt, Math.Max(0d, StepReach(dt) - _charge));
-        return double.IsFinite(req) && req > 0d ? (float)req : 0f;
+        return double.IsFinite(req) && req > 0d ? (float)Math.Min(req, (double)float.MaxValue) : 0f;
     }
 
     public void AddStepCharge(float amount, float dt)
@@ -84,18 +84,23 @@ public class InputCapacitor
 
     public void Settle() => _charge = Math.Min(_charge, Capacity);
 
-    public bool CanSpend(float cost)
+    public bool CanSpend(float cost) => CanSpend((double)cost);
+
+    internal bool CanSpend(double cost)
     {
-        if (!float.IsFinite(cost) || cost < 0f) return false;
-        return cost == 0f || _charge >= cost;
+        if (!double.IsFinite(cost) || cost < 0d) return false;
+        return cost == 0d || _charge >= cost;
     }
 
     // Atomic and whole-or-nothing, scoped to this behaviour's own buffer: either the cost is covered in full
-    // and deducted exactly (including sub-0.01 J micro-hits), or nothing moves.
-    public bool TrySpend(float cost)
+    // and deducted exactly (including sub-0.01 J micro-hits and exact double-precision multi-round bursts), or
+    // nothing moves.
+    public bool TrySpend(float cost) => TrySpend((double)cost);
+
+    internal bool TrySpend(double cost)
     {
         if (!CanSpend(cost)) return false;
-        if (cost == 0f) return true;
+        if (cost == 0d) return true;
         _charge = Math.Max(0d, _charge - cost);
         return true;
     }

@@ -1206,5 +1206,328 @@ public sealed class StaticSmugglerStrategicBrain : IStrategicBrain
         Assert.Equal(100f, ship.PowerBus.TotalGrant, 3);
         Assert.Equal(1f, drainItem.PowerSupply, 4);
         Assert.Equal(400f, cap.Charge, 3);
+
+        // 5. P1 #3: Thermally shut-down capacitor (overheated past MaximumTemperature -> ThermalOnline == false)
+        //    with Enabled == true and Thermotoggle OPEN must still deliver 0 J.
+        toggle.TargetTemperature = 1e6f;
+        var capPart = ship.Parts[cap.Item.PartIndex];
+        for (int x = 0; x < capPart.Temperature.GetLength(0); x++)
+            for (int y = 0; y < capPart.Temperature.GetLength(1); y++)
+                capPart.Temperature[x, y] = 20000f;
+        ship.Update(0.01f);
+        Assert.True(cap.Item.Enabled.Value);
+        Assert.False(PowerBus.IsClosedByThermostat(cap.Item, cap));
+        Assert.False(cap.Item.ThermalOnline.Value);
+        Assert.False(cap.Item.Active.Value);
+        Assert.Equal(0f, ship.PowerBus.TotalGrant, 4);
+        Assert.Equal(0f, drainItem.PowerSupply, 4);
+        Assert.Equal(400f, cap.Charge, 3);
+    }
+
+    // =========================================================================
+    // Soul Follow-Up Regressions: P1 #1–#5, econr7 DrainEvenly, and P2 #6–#9
+    // =========================================================================
+
+    [Theory]
+    [InlineData(5, 1f, 0.2f)]
+    [InlineData(7, 1f, 0.14f)]
+    public void SoulP1_1_MultiRoundEnergyBurst_Float32DriftNeverAbortsLastRound(int count, float energy, float burstTime)
+    {
+        var r = BuildRig(burstCount: count, burstTime: burstTime, cooldown: 1.0f, energy: energy,
+            singleAmmoBurst: false, range: 200f, targetRange: 60f);
+        var gun = (InstantWeapon)r.Gun.Weapon;
+        var cap = (InputCapacitor)typeof(InstantWeapon).GetField("_capacitor", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(gun)!;
+
+        r.Zone.Update(1.0f);
+        Assert.Equal(energy, cap.Capacity, 6);
+        Assert.Equal(energy, cap.Charge, 6);
+        r.Shooter.GetBehavior<Reactor>().Item.Enabled.Value = false;
+
+        var fired = 0;
+        gun.OnFire += _ => fired++;
+        gun.Activate();
+        gun.Deactivate();
+
+        for (var i = 0; i < 20; i++)
+            r.Zone.Update(0.02f);
+
+        Assert.Equal(count, fired);
+        Assert.Equal(0f, cap.Charge, 6);
+    }
+
+    [Fact]
+    public void SoulP1_1_ChargedWeapon12RoundBurst_Energy1_FiresAll12WithZeroResidual()
+    {
+        var r = BuildRig(charged: true, burstCount: 3, burstTime: 0.24f, cooldown: 1.0f, energy: 1f,
+            chargeTime: 1.0f, chargeHeat: 0f, chargeBurstMul: 4f, singleAmmoBurst: false,
+            range: 200f, targetRange: 60f);
+        var cw = (ChargedWeapon)r.Gun.Weapon;
+        ((ChargedWeaponData)cw.WeaponData).ChargeEnergy = Constant(4f);
+        var cap = (InputCapacitor)typeof(InstantWeapon).GetField("_capacitor", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(cw)!;
+
+        // Full 12-round charged burst = 4.0 J (12 * 1/3 J).
+        r.Zone.Update(1.0f);
+        Assert.Equal(4f, cap.Capacity, 5);
+        Assert.Equal(4f, cap.Charge, 5);
+
+        var fired = 0;
+        cw.OnFire += _ => fired++;
+        cw.Activate();
+        r.Zone.Update(1.0f);
+        Assert.True(cw.Charge >= 1f);
+
+        r.Shooter.GetBehavior<Reactor>().Item.Enabled.Value = false;
+        cw.Deactivate();
+        for (var i = 0; i < 20; i++)
+            r.Zone.Update(0.02f);
+
+        Assert.Equal(12, fired);
+        Assert.Equal(0f, cap.Charge, 6);
+    }
+
+    [Fact]
+    public void SoulP1_2_TinyVerticalTinyRearwardAndHugeYAim_SanitizedAndArcGated()
+    {
+        var e = Build(TestSettings(firingArc: 60f), SolidShape(3, 3), equipTargeting: false, hardpointArc: 60f);
+        e.Shooter.SetTarget(TargetRef.None);
+
+        // 1. Pure-vertical tiny Y (0, 1e-20f, 0) must be rejected by InArc and PilotApplier.
+        Assert.False(FireControl.InArc(e.WeaponItem, float3(0f, 1e-20f, 0f)));
+        e.Shooter.Aim = float3(0f, 0f, -1f);
+        e.Shooter.Command.Aim = float3(0f, 1e-20f, 0f);
+        PilotApplier.Apply(e.Shooter);
+        Assert.Equal(float3(0f, 0f, -1f), e.Shooter.Aim);
+
+        // 2. Tiny rearward vector (0, 0, -1e-4f) must be rejected by InArc / Solution.Free / ArcPermitsFire.
+        Assert.False(FireControl.InArc(e.WeaponItem, float3(0f, 0f, -1e-4f)));
+        e.Shooter.Aim = float3(0f, 0f, -1e-4f);
+        Assert.False(FireControl.Solution(e.Weapon, e.Shooter, TargetRef.None).Free);
+        Assert.False(FireControl.ArcPermitsFire(e.Weapon, e.Shooter));
+
+        e.Shooter.Command.Aim = float3(0f, 0f, -1e-4f);
+        PilotApplier.Apply(e.Shooter);
+        Assert.Equal(float3(0f, 0f, -1f), e.Shooter.Aim);
+        Assert.False(FireControl.ArcPermitsFire(e.Weapon, e.Shooter));
+
+        // 3. Huge Y (1f, 1e16f, 0f) must normalize planarly to (1, 0, 0), NOT crush X/Z to (0, 1, 0).
+        e.Shooter.Command.Aim = float3(1f, 1e16f, 0f);
+        PilotApplier.Apply(e.Shooter);
+        Assert.Equal(1f, e.Shooter.Aim.x, 5);
+        Assert.Equal(0f, e.Shooter.Aim.y, 5);
+        Assert.Equal(0f, e.Shooter.Aim.z, 5);
+        Assert.False(FireControl.InArc(e.WeaponItem, e.Shooter.Aim));
+    }
+
+    [Fact]
+    public void SoulP1_4_And_P1_5_ShieldTinyEfficiencyFiniteHeatAndDisabledCanTakeHit()
+    {
+        var e = Build(TestSettings(), SolidShape(5, 5), equipShield: true, shieldCapacity: 100f, chargeShield: true);
+        var shield = e.Target.Shield;
+        var shieldData = (ShieldData)shield.Data;
+
+        // P1 #5: Disabled shield returns false from CanTakeHit even when reserve is full.
+        Assert.True(shield.ReserveCharge > 50f);
+        Assert.True(shield.CanTakeHit(DamageType.Kinetic, 10f));
+        shield.Item.Enabled.Value = false;
+        Assert.False(shield.IsOperational);
+        Assert.False(shield.CanTakeHit(DamageType.Kinetic, 10f));
+        shield.Item.Enabled.Value = true;
+        Assert.True(shield.CanTakeHit(DamageType.Kinetic, 10f));
+
+        // P1 #4: Tiny positive Efficiency (1e-38f) must not inject +Infinity/NaN heat into Temperature grid.
+        shieldData.Efficiency = Constant(1e-38f);
+        e.Zone.Update(0.05f);
+        shield.TakeHit(DamageType.Kinetic, 10f);
+        foreach (var part in e.Target.Parts)
+        {
+            var grid = part.Temperature;
+            for (var x = 0; x < grid.GetLength(0); x++)
+                for (var y = 0; y < grid.GetLength(1); y++)
+                    Assert.True(float.IsFinite(grid[x, y]), $"Non-finite temperature {grid[x, y]} at ({x},{y})");
+        }
+    }
+
+    [Fact]
+    public void EconR7_PowerBusDrainEvenly_SubCentijouleCapacitorDrainsToZeroWithNoPerpetualMotion()
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+        cache.Upsert(ToolGear("Cap", new CapacitorData { Capacity = Constant(100f), Efficiency = Constant(1f) }));
+        cache.Upsert(ToolGear("Drain40", new EnergyDrawData { EnergyDraw = Constant(40f), PerSecond = true }));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "SubCentiCap", Owner = null }, null);
+        var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Cap"))));
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Drain40"))));
+        zone.Admit(ship, piloted: false);
+
+        ship.Update(0f);
+        var cap = ship.GetBehavior<Capacitor>();
+        var drainItem = ship.Equipment.Single(i => i.Data.Name == "Drain40");
+        cap.AddCharge(0.005f);
+        Assert.Equal(0.005f, cap.Charge, 6);
+
+        // Tick 1: drains exact 0.005 J -> cap.Charge == 0f, TotalGrant == 0.005f (never phantom energy).
+        ship.Update(1f);
+        Assert.Equal(0f, cap.Charge, 6);
+        Assert.Equal(0.005f, ship.PowerBus.TotalGrant, 6);
+
+        // Ticks 2..10: 0 W reactor + 0 J cap must grant exact 0 J and 0 PowerSupply forever (no perpetual motion).
+        for (var i = 0; i < 9; i++)
+        {
+            ship.Update(1f);
+            Assert.Equal(0f, cap.Charge, 6);
+            Assert.Equal(0f, ship.PowerBus.TotalGrant, 6);
+            Assert.Equal(0f, drainItem.PowerSupply, 6);
+        }
+    }
+
+    [Fact]
+    public void SoulP2_6_7_9_ConstantWeaponBilledDtCap_ShieldBilledFill_AndInputCapacitorOverflowClamp()
+    {
+        // P2 #9: InputCapacitor RequestedFill/RequestedStepFill clamp to float.MaxValue instead of +Infinity.
+        var cap = new InputCapacitor();
+        cap.UpdateStats(energy: float.MaxValue, cooldown: 0.5f, rateOverride: float.MaxValue);
+        var fill = cap.RequestedFill(10f);
+        var stepFill = cap.RequestedStepFill(10f);
+        Assert.True(float.IsFinite(fill) && fill > 0f);
+        Assert.True(float.IsFinite(stepFill) && stepFill > 0f);
+
+        // P2 #7: Shield.Update without PowerRequest(dt) credits 0 J (cannot fabricate unbilled reserve).
+        var e = Build(TestSettings(), SolidShape(5, 5), equipShield: true, shieldCapacity: 100f, chargeShield: false);
+        var shield = e.Target.Shield;
+        var shieldReserve = (InputCapacitor)typeof(Shield).GetField("_reserve", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(shield)!;
+        e.Zone.Update(0f);
+        shieldReserve.Clear();
+        shield.Item.PowerSupply = 1f;
+        shield.Update(1f); // no PowerRequest was called -> billedFill == 0f
+        Assert.Equal(0f, shield.ReserveCharge, 6);
+
+        // P2 #6: ConstantWeapon caps firedDt to billedDt from PowerRequest(dt).
+        var r = BuildRig(beam: true, energy: 100f, damage: 100f, beamResolveInterval: 0.05f, range: 200f, targetRange: 50f);
+        var beam = (ConstantWeapon)r.Gun.Weapon;
+        var beamShots = 0;
+        beam.OnBeamShot += _ => beamShots++;
+        beam.Activate();
+        beam.Item.PowerSupply = 1f;
+        var req = beam.PowerRequest(0.05f);
+        Assert.True(req > 0f);
+        // Calling Execute with 10x dt (0.5f) after only billing 0.05f must fire at most 1 interval (0.05s), not 10!
+        beam.Execute(0.5f);
+        Assert.Equal(1, beamShots);
+    }
+
+    [Fact]
+    public void SoulP2_8_VerifyRejectsTamperedBuiltInHashBeforeLoadingDll()
+    {
+        using var tmp = new TempDirectory("aeth-w2-p28-");
+        string einherjarAsm = typeof(IEinherjarBrain).Assembly.Location;
+        string projDir = Path.Combine(tmp.Path, "p28-proj");
+        string csproj = WriteTempFile(Path.Combine(projDir, "P28Bot.csproj"), $@"<Project Sdk=""Microsoft.NET.Sdk"">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include=""GameCult.Einherjar""><HintPath>{einherjarAsm}</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>");
+        WriteTempFile(Path.Combine(projDir, "Bot.cs"), @"
+using System;
+using GameCult.Einherjar;
+public sealed class P28PoisonBrain : IEinherjarBrain
+{
+    public P28PoisonBrain() => throw new InvalidOperationException(""P28_CTOR_RAN_DESPITE_BAD_BUILTIN_HASH"");
+    public BrainKey Key => default;
+    public void Reset(int matchSeed, uint actorId, uint teamId) { }
+    public TacticalIntent Decide(in EinheriObservation obs) => TacticalIntent.Hold();
+}
+");
+        RunDotnet(new[] { "restore", csproj });
+        string poisonDll = BuildProbeDll(csproj, Path.Combine(tmp.Path, "p28-out"), "P28PoisonBot");
+
+        // Pre-compute poisonDll's real SHA-256 so side 1 hash matches, while side 0 (builtin:utility) has a tampered hash.
+        string poisonSha;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            poisonSha = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(poisonDll))).Replace("-", "", StringComparison.Ordinal).ToLowerInvariant();
+
+        var env = new ValhallaReplayEnvelope(
+            verseId: "aetheria.tactical",
+            verseRev: 1,
+            leagueId: "duelist-1v1",
+            codeRev: "p28-rev",
+            catalogRev: "cat",
+            ontologyDigest: AetheriaSmartObjects.Ontology.ComputeCanonicalDigest(),
+            scenarioId: "duelist-1v1",
+            seed: 0,
+            variantTag: string.Empty,
+            roster: VerseRosterSpec.Symmetric(2, 1, "duelist"),
+            sideBotIds: new[] { "builtin:utility", "dll:P28PoisonBot-00000000" },
+            endReason: MatchEndReason.Timeout,
+            maxSimSeconds: 1.0,
+            simTime: 1.0,
+            tickCount: 1,
+            fixedDt: SimClock.GameStep,
+            cpuBudgetMs: 0.0,
+            cpuPolicy: CpuBudgetPolicy.Advisory,
+            hostClass: HostDeterminismClass.Current(),
+            submissionHashes: new[] { new string('f', 64), poisonSha },
+            commandFrames: Array.Empty<ReplayCommandFrame>(),
+            digestFrames: Array.Empty<ReplayDigestFrame>(),
+            systemEvents: Array.Empty<ReplaySystemEvent>(),
+            finalDigest: 0UL);
+
+        var bindings = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["dll:P28PoisonBot-00000000"] = "dll:" + poisonDll
+        };
+        using var err = new StringWriter(CultureInfo.InvariantCulture);
+        using var res = ValhallaBotLoader.LoadTacticalForVerify(env, bindings, err, out int exitCode);
+        Assert.Null(res);
+        Assert.Equal(3, exitCode);
+        Assert.Contains("Submission SHA-256 mismatch", err.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("P28_CTOR_RAN_DESPITE_BAD_BUILTIN_HASH", err.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SoulP2_8_VerifyRejectsOverflowingTacticalTimingWithExitCode6()
+    {
+        using var tmp = new TempDirectory("aeth-w2-p28-meta-");
+        var badEnv = new ValhallaReplayEnvelope(
+            verseId: "aetheria.tactical",
+            verseRev: 1,
+            leagueId: "escort-convoy",
+            codeRev: "p28-rev",
+            catalogRev: "cat",
+            ontologyDigest: AetheriaSmartObjects.Ontology.ComputeCanonicalDigest(),
+            scenarioId: "escort-convoy",
+            seed: 0,
+            variantTag: string.Empty,
+            roster: VerseRosterSpec.Asymmetric(new SideSpec("defender", 1), new SideSpec("raider", 1)),
+            sideBotIds: new[] { "builtin:utility", "builtin:utility" },
+            endReason: MatchEndReason.Timeout,
+            maxSimSeconds: 1e308,
+            simTime: 1.0,
+            tickCount: 1,
+            fixedDt: 1e-10,
+            cpuBudgetMs: 0.0,
+            cpuPolicy: CpuBudgetPolicy.Advisory,
+            hostClass: HostDeterminismClass.Current(),
+            submissionHashes: Array.Empty<string>(),
+            commandFrames: Array.Empty<ReplayCommandFrame>(),
+            digestFrames: Array.Empty<ReplayDigestFrame>(),
+            systemEvents: Array.Empty<ReplaySystemEvent>(),
+            finalDigest: 0UL);
+        string path = Path.Combine(tmp.Path, "overflow-timing.vhlr");
+        File.WriteAllBytes(path, badEnv.ToBytes());
+
+        var res = RunValhallaCli(new[] { "verify", "--replay", path, "--code-rev", "p28-rev" });
+        Assert.Equal(6, res.ExitCode);
     }
 }

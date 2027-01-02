@@ -38,7 +38,7 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
     private float _ammoInterval;
     private float _reload;
     private bool _reloading;
-    private bool _powerBilledThisTick;
+    private float _powerBilledDtThisTick;
     // Cut 4 (docs/fire-control-cut.md): accumulates while firing; rolled off every time it reaches
     // GameplaySettings.BeamResolveInterval, through FireControl.Fire/Step exactly like a discrete shot.
     private float _beamTimer;
@@ -137,14 +137,14 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     public float PowerRequest(float dt)
     {
-        _powerBilledThisTick = false;
+        _powerBilledDtThisTick = 0f;
         if (!float.IsFinite(dt) || dt <= 0f) return 0f;
         if (!_firing || _reloading || !MayFire || !HasAmmoToFire()) return 0f;
         var energy = EvaluateNominalPower(_data.Energy);
         if (!float.IsFinite(energy) || energy <= 0f) return 0f;
         var request = energy * dt;
         if (!float.IsFinite(request) || request <= 0f) return 0f;
-        _powerBilledThisTick = true;
+        _powerBilledDtThisTick = dt;
         return request;
     }
 
@@ -160,8 +160,8 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     public override bool Execute(float dt)
     {
-        var billedThisTick = _powerBilledThisTick;
-        _powerBilledThisTick = false;
+        var billedDt = _powerBilledDtThisTick;
+        _powerBilledDtThisTick = 0f;
         base.Execute(dt);
         if (!float.IsFinite(dt) || dt < 0f) return false;
         if (dt == 0f) return true;
@@ -202,14 +202,15 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             // Evaluate(_data.Damage), so a Damage stat carrying a PowerSupply term already fires this tick for
             // less under a partial grant -- the weapon no longer safes itself off (the "flicking off gear" bug
             // the ruling names) just because the grant fell short of 1. Only true zero supply still stops it.
-            // P0 #6 conservation: if this beam requires power and was activated AFTER PowerBus.Step(dt) (e.g.
-            // by TurretController equipped ahead of this beam), PowerBus billed 0 J for it this tick; defer
-            // firing until the next tick when PowerBus.Step(dt) bills its demand and assigns a real grant.
+            // P0 #6 / P2 #6 conservation: if this beam requires power and was activated AFTER PowerBus.Step(dt)
+            // (e.g. by TurretController equipped ahead of this beam), PowerBus billed 0 s for it this tick; defer
+            // firing until the next tick when PowerBus.Step(dt) bills its demand, and cap firedDt to billedDt.
+            var requiresPower = false;
             if (Item != null)
             {
                 var nominalEnergy = EvaluateNominalPower(_data.Energy);
-                var requiresPower = float.IsFinite(nominalEnergy) && nominalEnergy > 0f;
-                if (requiresPower && !billedThisTick)
+                requiresPower = float.IsFinite(nominalEnergy) && nominalEnergy > 0f;
+                if (requiresPower && !(billedDt > 0f))
                     return true;
                 if (Item.PowerSupply <= 1e-4f)
                 {
@@ -218,7 +219,7 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                 }
             }
 
-            var firedDt = dt;
+            var firedDt = requiresPower ? min(dt, billedDt) : dt;
             var ranDry = false;
             var needsReload = false;
             if (_data.AmmoType.IsSet())

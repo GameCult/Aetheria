@@ -1005,6 +1005,29 @@ public static class ValhallaCommand
 
     private static bool TryValidateTacticalEnvelopeRoster(ValhallaReplayEnvelope expected, out ReplayVerifyResult failResult)
     {
+        if (!double.IsFinite(expected.FixedDt) || expected.FixedDt <= 0.0)
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"Tactical replay requires finite FixedDt > 0, found {expected.FixedDt}.");
+            return true;
+        }
+        if (!double.IsFinite(expected.MaxSimSeconds) || expected.MaxSimSeconds <= 0.0 ||
+            !double.IsFinite(expected.MaxSimSeconds / expected.FixedDt))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"Tactical replay requires finite MaxSimSeconds > 0, found {expected.MaxSimSeconds}.");
+            return true;
+        }
+        for (int i = 0; i < expected.Roster.SideCount; i++)
+        {
+            if (expected.Roster.Sides[i].UnitCount < 1)
+            {
+                failResult = ReplayVerifyResult.MetadataMismatch(
+                    $"Tactical replay Sides[{i}] requires UnitCount >= 1, found {expected.Roster.Sides[i].UnitCount}.");
+                return true;
+            }
+        }
+
         switch (expected.LeagueId)
         {
             case "duelist-1v1":
@@ -1030,12 +1053,24 @@ public static class ValhallaCommand
                         $"Escort replay requires SideCount == 2, found {expected.Roster.SideCount}.");
                     return true;
                 }
+                if (expected.Roster.Sides[0].UnitCount < 1 || expected.Roster.Sides[1].UnitCount < 1)
+                {
+                    failResult = ReplayVerifyResult.MetadataMismatch(
+                        "Escort replay requires DefenderShipCount >= 1 and RaiderShipCount >= 1.");
+                    return true;
+                }
                 break;
             case "facility-raid":
                 if (expected.Roster.SideCount != 2)
                 {
                     failResult = ReplayVerifyResult.MetadataMismatch(
                         $"Raid replay requires SideCount == 2, found {expected.Roster.SideCount}.");
+                    return true;
+                }
+                if (expected.Roster.Sides[0].UnitCount < 1 || expected.Roster.Sides[1].UnitCount < 1)
+                {
+                    failResult = ReplayVerifyResult.MetadataMismatch(
+                        "Raid replay requires AttackerShipCount >= 1 and DefenderShipCount >= 1.");
                     return true;
                 }
                 break;

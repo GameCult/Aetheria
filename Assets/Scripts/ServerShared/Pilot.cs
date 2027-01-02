@@ -220,19 +220,21 @@ public static class PilotApplier
         var ay = (double)aim.y;
         var az = (double)aim.z;
         var planarLenSq = ax * ax + az * az;
-        if (planarLenSq < 1e-6)
+        if (planarLenSq < 1e-12)
         {
-            // Reject non-planar / pure-vertical aim vectors (e.g. (0, 1, 0)) so they cannot poison Aim or bypass arcs.
-            if (Math.Abs(ay) >= 1e-6) return false;
+            // Reject any non-planar / pure-vertical aim vector (including tiny Y like (0, 1e-20f, 0)).
+            if (ay != 0d) return false;
             sanitized = float3.zero;
             return true;
         }
         var maxComp = Math.Max(Math.Abs(ax), Math.Max(Math.Abs(ay), Math.Abs(az)));
-        if (maxComp > 1e15)
+        if (maxComp > 1e15 || planarLenSq < 1e-6)
         {
-            var len = Math.Sqrt(ax * ax + ay * ay + az * az);
-            if (!double.IsFinite(len) || !(len > 0d)) return false;
-            sanitized = new float3((float)(ax / len), (float)(ay / len), (float)(az / len));
+            // Normalize planarly so huge Y (e.g. (1, 1e16, 0)) cannot crush X/Z to zero and tiny planar
+            // directions (e.g. (0, 0, -1e-4f)) preserve their exact planar heading through downstream AimDirection.
+            var planarLen = Math.Sqrt(planarLenSq);
+            if (!double.IsFinite(planarLen) || !(planarLen > 0d)) return false;
+            sanitized = new float3((float)(ax / planarLen), 0f, (float)(az / planarLen));
             return true;
         }
         sanitized = aim;

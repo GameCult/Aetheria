@@ -703,8 +703,16 @@ public static class ValhallaBotLoader
             string sideBotId = expected.SideBotIds[i];
             if (builtInResolver(sideBotId, out string builtInSha, out Func<TBrain> builtInFactory))
             {
-                if (actualHashes != null)
+                if (hasSubmissionHashes)
                 {
+                    string expectedBuiltInHash = expected.SubmissionHashes[i];
+                    if (!string.Equals(builtInSha, expectedBuiltInHash, StringComparison.Ordinal))
+                    {
+                        stderr.WriteLine(
+                            $"Submission SHA-256 mismatch for '{sideBotId}' at side {i}: expected '{expectedBuiltInHash}', got '{builtInSha}'.");
+                        errorExitCode = 3;
+                        return null;
+                    }
                     actualHashes[i] = builtInSha;
                 }
                 builtInFactories[i] = builtInFactory;

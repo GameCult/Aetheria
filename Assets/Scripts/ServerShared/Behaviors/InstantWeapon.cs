@@ -87,9 +87,9 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     private bool _burstStarted;
     private float _burstTimer;
     private float _burstInterval;
-    private float _perRoundEnergy;
-    private float _burstRoundEnergy;
-    private float _burstEnergyRemaining;
+    private double _perRoundEnergy;
+    private double _burstRoundEnergy;
+    private double _burstEnergyRemaining;
     private float _requestedFillThisTick;
     protected float _cooldown; // Normalized
     private int _ammo = 0;
@@ -181,8 +181,8 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         _burstRemaining = burstCount;
         _burstInterval = BurstTime > 0f && float.IsFinite(BurstTime) ? BurstTime / _burstRemaining : 0f;
         _burstTimer = 0;
-        _burstRoundEnergy = 0f;
-        _burstEnergyRemaining = 0f;
+        _burstRoundEnergy = 0d;
+        _burstEnergyRemaining = 0d;
         // The cooldown starts with the burst's first round that is not refused (Execute), not here: a burst whose
         // every round is refused fires nothing and leaves no cooldown behind.
         _burstStarted = false;
@@ -230,26 +230,31 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         var baseBurstCount = InstantWeaponData.SafeBurstCount(nominalCount);
         var maxBurstCount = MaxBurstCount(nominalCount);
         var nominalEnergy = EvaluateNominalPower(_data.Energy);
-        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? nominalEnergy : 0f;
-        _perRoundEnergy = (float)((double)safeBurstEnergy / baseBurstCount);
-        var fullBurstEnergy = maxBurstCount == baseBurstCount
+        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? (double)nominalEnergy : 0d;
+        _perRoundEnergy = safeBurstEnergy / baseBurstCount;
+        var fullBurstEnergyD = maxBurstCount == baseBurstCount
             ? safeBurstEnergy
-            : (float)((double)safeBurstEnergy * maxBurstCount / baseBurstCount);
+            : safeBurstEnergy * maxBurstCount / baseBurstCount;
+        var fullBurstEnergy = double.IsFinite(fullBurstEnergyD) && fullBurstEnergyD > 0d
+            ? (float)Math.Min(fullBurstEnergyD, (double)float.MaxValue)
+            : 0f;
+        if (fullBurstEnergy > 0f && (double)fullBurstEnergy < fullBurstEnergyD && fullBurstEnergy < float.MaxValue)
+            fullBurstEnergy = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(fullBurstEnergy) + 1);
         var cooldown = ClampCooldown(EvaluateNominalPower(_data.Cooldown));
         _capacitor.UpdateStats(fullBurstEnergy, cooldown, rateOverride: RateOverride);
     }
 
-    private float BurstEnergyFor(int rounds)
+    private double BurstEnergyFor(int rounds)
     {
-        if (rounds <= 0) return 0f;
+        if (rounds <= 0) return 0d;
         var nominalCount = EvaluateNominalPower(_data.Count);
         var baseBurstCount = InstantWeaponData.SafeBurstCount(nominalCount);
         var nominalEnergy = EvaluateNominalPower(_data.Energy);
-        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? nominalEnergy : 0f;
-        if (safeBurstEnergy <= 0f) return 0f;
+        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? (double)nominalEnergy : 0d;
+        if (safeBurstEnergy <= 0d) return 0d;
         return rounds == baseBurstCount
             ? safeBurstEnergy
-            : (float)((double)safeBurstEnergy * rounds / baseBurstCount);
+            : safeBurstEnergy * rounds / baseBurstCount;
     }
 
     // What the capacitor asks the bus for this step: a weapon held through it may fire several rounds in it, so it asks for
@@ -280,9 +285,9 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
 
     protected bool TrySpendActivationEnergy() => Item == null || _capacitor.TrySpend(_capacitor.Capacity);
 
-    private bool CanSpendEnergy(float cost) => Item == null || cost <= 0f || _capacitor.CanSpend(cost);
+    private bool CanSpendEnergy(double cost) => Item == null || cost <= 0d || _capacitor.CanSpend(cost);
 
-    private bool TrySpendEnergy(float cost) => Item == null || cost <= 0f || _capacitor.TrySpend(cost);
+    private bool TrySpendEnergy(double cost) => Item == null || cost <= 0d || _capacitor.TrySpend(cost);
 
     // Ends the countdown once it is below zero, keeping what it ran past zero (at most one step) for the next one.
     // True when it ended the countdown now.
@@ -408,8 +413,8 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
             // reload never burns capacitor charge, and an undercharged capacitor never burns magazine ammo.
             if (!refused && !_burstPaid)
             {
-                float requiredEnergy;
-                float spendEnergy;
+                double requiredEnergy;
+                double spendEnergy;
                 if (_data.SingleAmmoBurst)
                 {
                     var burstCost = BurstEnergyFor(_burstRemaining);
@@ -420,13 +425,13 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
                 {
                     var burstCost = BurstEnergyFor(_burstRemaining);
                     requiredEnergy = burstCost;
-                    spendEnergy = _burstRemaining == 1 ? burstCost : min(_perRoundEnergy, burstCost);
+                    spendEnergy = _burstRemaining == 1 ? burstCost : Math.Min(_perRoundEnergy, burstCost);
                 }
                 else
                 {
                     var roundCost = _burstRemaining == 1
-                        ? min(_burstRoundEnergy, _burstEnergyRemaining)
-                        : _burstRoundEnergy;
+                        ? _burstEnergyRemaining
+                        : Math.Min(_burstRoundEnergy, _burstEnergyRemaining);
                     requiredEnergy = roundCost;
                     spendEnergy = roundCost;
                 }
@@ -434,7 +439,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
                 if (!CanSpendEnergy(requiredEnergy) || !UseAmmo(dt))
                 {
                     _burstRemaining = 0;
-                    _burstEnergyRemaining = 0f;
+                    _burstEnergyRemaining = 0d;
                     return false;
                 }
                 TrySpendEnergy(spendEnergy);
@@ -443,11 +448,11 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
                     if (!_burstStarted)
                     {
                         _burstRoundEnergy = _perRoundEnergy;
-                        _burstEnergyRemaining = max(0f, requiredEnergy - spendEnergy);
+                        _burstEnergyRemaining = Math.Max(0d, requiredEnergy - spendEnergy);
                     }
                     else
                     {
-                        _burstEnergyRemaining = max(0f, _burstEnergyRemaining - spendEnergy);
+                        _burstEnergyRemaining = Math.Max(0d, _burstEnergyRemaining - spendEnergy);
                     }
                 }
             }
@@ -463,9 +468,9 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
                     _coolingDown = true;
                 }
             }
-            else if (_burstStarted && !_data.SingleAmmoBurst && _burstEnergyRemaining > 0f)
+            else if (_burstStarted && !_data.SingleAmmoBurst && _burstEnergyRemaining > 0d)
             {
-                _burstEnergyRemaining = max(0f, _burstEnergyRemaining - _burstRoundEnergy);
+                _burstEnergyRemaining = Math.Max(0d, _burstEnergyRemaining - _burstRoundEnergy);
             }
 
             _burstRemaining--;
