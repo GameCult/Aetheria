@@ -124,18 +124,26 @@ public static class EntitySerializer
     private static void RestoreStack(ItemManager itemManager, EquippedCargoBay bay, int2 position, ItemInstance item,
         List<(EquippedCargoBay home, ItemInstance rest)> spill)
     {
+        if (item == null)
+        {
+            itemManager.Log($"Dropped null saved item at {position}.");
+            return;
+        }
         if (item is ICommodityStack stack && stack.Quantity > itemManager.MaxStack(item) && itemManager.MaxStack(item) >= 1)
         {
             var maxStack = itemManager.MaxStack(item);
             var first = stack.Split(maxStack);
             var rest = stack.Split(stack.Quantity - maxStack);
-            if (!bay.TryStore(first, position)) ((ICommodityStack) rest).Quantity += maxStack;
+            // A refused TryStore(first, position) may still have partially merged into an existing stack and
+            // decremented first.Quantity; only add what actually remained unplaced.
+            if (!bay.TryStore(first, position)) ((ICommodityStack) rest).Quantity += ((ICommodityStack) first).Quantity;
             spill.Add((bay, rest));
             return;
         }
         if (bay.TryStore(item, position)) return;
+        var name = itemManager.GetData(item)?.Name ?? item.Data.Key.Value ?? "unknown";
         var quantity = item is ICommodityStack c ? $" x{c.Quantity}" : "";
-        itemManager.Log($"Dropped a saved item the bay refused at {position}: {itemManager.GetData(item).Name}{quantity}");
+        itemManager.Log($"Dropped a saved item the bay refused at {position}: {name}{quantity}");
     }
 
     // Places the units an oversize saved stack left over, in stacks of at most MaxStack: the stack's own bay first, then
@@ -145,18 +153,16 @@ public static class EntitySerializer
     {
         foreach (var (home, rest) in spill)
         {
-            var maxStack = itemManager.MaxStack(rest);
-            var remaining = ((ICommodityStack) rest).Quantity;
-            while (remaining > 0)
+            var maxStack = Math.Max(1, itemManager.MaxStack(rest));
+            var ordered = new List<EquippedCargoBay>(bays.Count);
+            if (home != null) ordered.Add(home);
+            for (var i = 0; i < bays.Count; i++)
+                if (bays[i] != null && !ReferenceEquals(bays[i], home)) ordered.Add(bays[i]);
+            var remaining = SpillCommodityIntoBays(ordered, (ICommodityStack) rest, maxStack);
+            if (remaining > 0)
             {
-                var chunk = ((ICommodityStack) rest).Split(Math.Min(remaining, maxStack));
-                var chunkStack = (ICommodityStack) chunk;
-                var placed = home.TryStore(chunk) || bays.Where(b => b != home).Any(b => b.TryStore(chunk));
-                // A refused store may still have topped up a stack; what is left in the chunk found no room.
-                remaining -= Math.Min(remaining, maxStack) - (placed ? 0 : chunkStack.Quantity);
-                if (placed) continue;
-                itemManager.Log($"Dropped saved units no bay has room for: {itemManager.GetData(rest).Name} x{remaining}");
-                break;
+                var name = itemManager.GetData(rest)?.Name ?? rest.Data.Key.Value ?? "unknown";
+                itemManager.Log($"Dropped saved units no bay has room for: {name} x{remaining}");
             }
         }
     }
@@ -176,21 +182,26 @@ public static class EntitySerializer
     {
 
         var entity = new Ship(itemManager, zone, pack.Hull, pack.Settings);
-        Restore(itemManager, zone, pack, entity);
         entity.Position = pack.Position;
         entity.Direction = pack.Direction;
         entity.IsPlayerShip = pack.IsPlayerShip;
+        Restore(itemManager, zone, pack, entity);
         return entity;
     }
 
     private static OrbitalEntity Unpack(ItemManager itemManager, Zone zone, OrbitalEntityPack pack)
     {
         var entity = new OrbitalEntity(itemManager, zone, pack.Hull, pack.Orbit.Key, pack.Settings);
-        Restore(itemManager, zone, pack, entity);
+        if (zone != null && pack.Orbit.Key.IsSet() && zone.Orbits.ContainsKey(pack.Orbit.Key))
+        {
+            var xz = zone.GetOrbitPosition(pack.Orbit.Key);
+            entity.Position = new float3(xz.x, entity.RideHeight(xz), xz.y);
+        }
         entity.SecurityLevel = pack.SecurityLevel;
         entity.SecurityRadius = pack.SecurityRadius;
         entity.Kind = pack.Kind;
         if (pack.Story >= 0) entity.Story = zone.GalaxyZone.Locations[pack.Story];
+        Restore(itemManager, zone, pack, entity);
         return entity;
     }
 
@@ -202,14 +213,27 @@ public static class EntitySerializer
         entity.HaulSeen = pack.HaulSeen?.Copy();
         entity.SupplyChainIntel = pack.SupplyChainIntel?.Copy();
         entity.Faction = itemManager.ItemData.Get(pack.Faction);
-        entity.Children = pack.Children.Select(c =>
+        var packChildren = pack.Children ?? Array.Empty<EntityPack>();
+        var restoredChildren = new Entity[packChildren.Length];
+        entity.Children = new List<Entity>(packChildren.Length);
+        for (var i = 0; i < packChildren.Length; i++)
         {
-            var child = Unpack(itemManager, zone, c);
-            child.Parent = entity;
-            return child;
-        }).ToList();
-        var restoredEquipment = new List<EquippedItem>(pack.Equipment.Length);
-        foreach (var (position, item) in pack.Equipment)
+            var child = Unpack(itemManager, zone, packChildren[i]);
+            restoredChildren[i] = child;
+            if (child != null)
+            {
+                // Attach via SetParent so host Entity.Mass includes restored children and RemoveParent()
+                // during undock or ejection never corrupts host mass below hull+equipment mass.
+                child.SetParent(entity);
+                // Bubble any unassignable ships from a nested docked carrier up to the enclosing host so they
+                // are surfaced to callers or admitted when the root host enters the zone.
+                foreach (var nested in child.DrainUnassignedDockedShips())
+                    entity.RecordUnassignedDockedShip(nested);
+            }
+        }
+        var packEquipment = pack.Equipment ?? Array.Empty<(int2 position, EquippableItem item)>();
+        var restoredEquipment = new List<EquippedItem>(packEquipment.Length);
+        foreach (var (position, item) in packEquipment)
         {
             var countBefore = entity.Equipment.Count;
             restoredEquipment.Add(entity.TryEquip(item, position) && entity.Equipment.Count > countBefore
@@ -249,56 +273,164 @@ public static class EntitySerializer
             return -1;
         }
 
-        for (var i = 0; i < pack.CargoBays.Length; i++)
+        var packCargoBays = pack.CargoBays ?? Array.Empty<(int2 position, EquippableItem item)>();
+        var restoredCargoBays = new EquippedCargoBay[packCargoBays.Length];
+        for (var i = 0; i < packCargoBays.Length; i++)
         {
-            var (position, item) = pack.CargoBays[i];
+            var (position, item) = packCargoBays[i];
             var partId = pack.CargoBayParts != null && i < pack.CargoBayParts.Length ? pack.CargoBayParts[i] : null;
             var partIndex = ResolvePartIndex(partId);
-            if (partIndex >= 0) entity.TryEquip(item, partIndex, position);
-        }
-        for (var i = 0; i < pack.DockingBays.Length; i++)
-        {
-            var (position, item) = pack.DockingBays[i];
-            var partId = pack.DockingBayParts != null && i < pack.DockingBayParts.Length ? pack.DockingBayParts[i] : null;
-            var partIndex = ResolvePartIndex(partId);
-            if (partIndex >= 0) entity.TryEquip(item, partIndex, position);
+            var countBefore = entity.CargoBays.Count;
+            if (item != null && partIndex >= 0 && entity.TryEquip(item, partIndex, position) && entity.CargoBays.Count > countBefore)
+                restoredCargoBays[i] = entity.CargoBays[entity.CargoBays.Count - 1];
+            else
+                itemManager.Log($"Failed to equip saved cargo bay {i} ({(item != null ? itemManager.GetData(item)?.Name ?? item.Data.Key.Value : "null")}) at {position} (part '{partId ?? "core"}').");
         }
 
-        for (var i = 0; i < pack.DockingBayAssignments.Length; i++)
+        var packDockingBays = pack.DockingBays ?? Array.Empty<(int2 position, EquippableItem item)>();
+        var restoredDockingBays = new EquippedDockingBay[packDockingBays.Length];
+        for (var i = 0; i < packDockingBays.Length; i++)
         {
-            if (pack.DockingBayAssignments[i] != -1)
-                entity.DockingBays[i].DockedShip = entity.Children[pack.DockingBayAssignments[i]] as Ship;
+            var (position, item) = packDockingBays[i];
+            var partId = pack.DockingBayParts != null && i < pack.DockingBayParts.Length ? pack.DockingBayParts[i] : null;
+            var partIndex = ResolvePartIndex(partId);
+            var countBefore = entity.DockingBays.Count;
+            if (item != null && partIndex >= 0 && entity.TryEquip(item, partIndex, position) && entity.DockingBays.Count > countBefore)
+                restoredDockingBays[i] = entity.DockingBays[entity.DockingBays.Count - 1];
+            else
+                itemManager.Log($"Failed to equip saved docking bay {i} ({(item != null ? itemManager.GetData(item)?.Name ?? item.Data.Key.Value : "null")}) at {position} (part '{partId ?? "core"}').");
+        }
+
+        // Preserve original pack.Children and bay-ordinal indices in pass 1 so a failed child or failed bay
+        // cannot shift, duplicate, or steal another bay's docked ship.
+        var packAssignments = pack.DockingBayAssignments ?? Array.Empty<int>();
+        var assignedShips = new HashSet<Ship>();
+        var orphanedDockedShips = new List<(int bayIndex, Ship ship)>();
+        for (var i = 0; i < packAssignments.Length; i++)
+        {
+            var childIndex = packAssignments[i];
+            if (childIndex == -1) continue;
+            if (childIndex < 0 || childIndex >= restoredChildren.Length)
+            {
+                itemManager.Log($"Saved docking bay {i} references out-of-range child index {childIndex} (children: {restoredChildren.Length}).");
+                continue;
+            }
+            var ship = restoredChildren[childIndex] as Ship;
+            if (ship == null)
+            {
+                itemManager.Log($"Saved docking bay {i} references child index {childIndex} which could not be restored as a ship.");
+                continue;
+            }
+            if (!assignedShips.Add(ship))
+            {
+                itemManager.Log($"Saved docking bay {i} references duplicate child index {childIndex} ('{ship.Name}'); ignoring duplicate assignment.");
+                continue;
+            }
+            if (i < restoredDockingBays.Length && restoredDockingBays[i] != null)
+                restoredDockingBays[i].DockedShip = ship;
+            else
+                orphanedDockedShips.Add((i, ship));
+        }
+        // Any restored child ship not claimed by DockingBayAssignments must not remain stranded in entity.Children.
+        foreach (var child in entity.Children.ToArray())
+        {
+            if (child is Ship unreferenced && assignedShips.Add(unreferenced))
+                orphanedDockedShips.Add((-1, unreferenced));
+        }
+        foreach (var (bayIndex, ship) in orphanedDockedShips)
+        {
+            var fallback = entity.DockingBays.FirstOrDefault(b => b.DockedShip == null);
+            if (fallback != null)
+            {
+                fallback.DockedShip = ship;
+                itemManager.Log($"Saved docking bay {bayIndex} could not be restored; reassigned docked ship '{ship.Name}' to '{fallback.Name}'.");
+            }
+            else
+            {
+                // Detach cleanly (keeping host Entity.Mass balanced) and surface on entity.UnassignedDockedShips
+                // without prematurely mutating Zone during Unpack; Zone.Admit drains and releases them at the
+                // host's final world position (including loot/grandchildren if destroyed), and zone == null
+                // callers retain full references without silent deletion.
+                ship.RemoveParent();
+                ship.Zone = zone;
+                entity.RecordUnassignedDockedShip(ship);
+                itemManager.Log($"Saved docking bay {bayIndex} could not be restored and no free docking bay is available for docked ship '{ship.Name}'; detached for ejection.");
+            }
         }
 
         var spill = new List<(EquippedCargoBay home, ItemInstance rest)>();
-        for (var bayIndex = 0; bayIndex < pack.CargoContents.Length; bayIndex++)
-            if(entity.CargoBays.Count >= bayIndex + 1)
-                foreach (var (position, item) in pack.CargoContents[bayIndex])
-                    RestoreStack(itemManager, entity.CargoBays[bayIndex], position, item, spill);
+        var orphanedItems = new List<(string source, int bayIndex, ItemInstance item)>();
+        var packCargoContents = pack.CargoContents ?? Array.Empty<(int2 position, ItemInstance item)[]>();
+        for (var bayIndex = 0; bayIndex < packCargoContents.Length; bayIndex++)
+        {
+            var entries = packCargoContents[bayIndex];
+            if (entries == null) continue;
+            var targetBay = bayIndex < restoredCargoBays.Length ? restoredCargoBays[bayIndex] : null;
+            if (targetBay != null)
+                foreach (var (position, item) in entries)
+                    RestoreStack(itemManager, targetBay, position, item, spill);
+            else
+                foreach (var (_, item) in entries)
+                    orphanedItems.Add(("cargo bay", bayIndex, item));
+        }
 
-        for (var bayIndex = 0; bayIndex < pack.DockingBayContents.Length; bayIndex++)
-            if(entity.DockingBays.Count >= bayIndex + 1)
-                foreach (var (position, item) in pack.DockingBayContents[bayIndex])
-                    RestoreStack(itemManager, entity.DockingBays[bayIndex], position, item, spill);
+        var packDockingContents = pack.DockingBayContents ?? Array.Empty<(int2 position, ItemInstance item)[]>();
+        for (var bayIndex = 0; bayIndex < packDockingContents.Length; bayIndex++)
+        {
+            var entries = packDockingContents[bayIndex];
+            if (entries == null) continue;
+            var targetBay = bayIndex < restoredDockingBays.Length ? restoredDockingBays[bayIndex] : null;
+            if (targetBay != null)
+                foreach (var (position, item) in entries)
+                    RestoreStack(itemManager, targetBay, position, item, spill);
+            else
+                foreach (var (_, item) in entries)
+                    orphanedItems.Add(("docking bay", bayIndex, item));
+        }
 
         var bays = entity.CargoBays.Cast<EquippedCargoBay>().Concat(entity.DockingBays).ToList();
+        // Consolidate saved fragments BEFORE spilling so freed cells are available to oversize and orphaned items.
+        foreach (var bay in bays) bay.Consolidate();
         SpillOversize(itemManager, bays, spill);
-        // Fragments saved before the bay merged them, and the parts a spill placed, fold into the stacks that take them.
+        SpillOrphaned(itemManager, bays, orphanedItems);
+        // Fold any parts a spill placed into stacks that can take them.
         foreach (var bay in bays) bay.Consolidate();
 
-        entity.Temperature = pack.Temperature;
+        var hullData = itemManager.GetData(entity.Hull);
+        if (pack.Temperature != null &&
+            pack.Temperature.GetLength(0) == hullData.Shape.Width &&
+            pack.Temperature.GetLength(1) == hullData.Shape.Height)
+            entity.Temperature = pack.Temperature;
+        else if (pack.Temperature != null && pack.Temperature.Length > 0)
+            itemManager.Log($"Saved core Temperature dimensions ({pack.Temperature.GetLength(0)}x{pack.Temperature.GetLength(1)}) do not match hull '{hullData.Name}' ({hullData.Shape.Width}x{hullData.Shape.Height}); keeping default temperature.");
 
-        entity.Armor = pack.Armor;
+        if (pack.Armor != null &&
+            pack.Armor.GetLength(0) == hullData.Shape.Width &&
+            pack.Armor.GetLength(1) == hullData.Shape.Height)
+            entity.Armor = pack.Armor;
+        else if (pack.Armor != null && pack.Armor.Length > 0)
+            itemManager.Log($"Saved core Armor dimensions ({pack.Armor.GetLength(0)}x{pack.Armor.GetLength(1)}) do not match hull '{hullData.Name}' ({hullData.Shape.Width}x{hullData.Shape.Height}); keeping default armor.");
+
         if (entity.Parts != null && entity.Parts.Length > 0 && entity.Parts[0].IsTwoSided &&
             pack.CoreInnerArmor != null &&
             pack.CoreInnerArmor.GetLength(0) == entity.Parts[0].Shape.Width &&
             pack.CoreInnerArmor.GetLength(1) == entity.Parts[0].Shape.Height)
             entity.Parts[0].InnerArmor = pack.CoreInnerArmor;
+        else if (entity.Parts != null && entity.Parts.Length > 0 && entity.Parts[0].IsTwoSided &&
+            pack.CoreInnerArmor != null && pack.CoreInnerArmor.Length > 0)
+            itemManager.Log($"Saved core InnerArmor dimensions ({pack.CoreInnerArmor.GetLength(0)}x{pack.CoreInnerArmor.GetLength(1)}) do not match hull '{hullData.Name}' ({entity.Parts[0].Shape.Width}x{entity.Parts[0].Shape.Height}); keeping default inner armor.");
 
-        var hullData = itemManager.GetData(entity.Hull);
-
-        foreach(var v in hullData.Shape.Coordinates)
-            entity.HullConductivity[v.x,v.y] = pack.Conductivity[v.x,v.y];
+        if (pack.Conductivity != null &&
+            pack.Conductivity.GetLength(0) == hullData.Shape.Width &&
+            pack.Conductivity.GetLength(1) == hullData.Shape.Height)
+        {
+            foreach (var v in hullData.Shape.Coordinates)
+                entity.HullConductivity[v.x, v.y] = pack.Conductivity[v.x, v.y];
+        }
+        else if (pack.Conductivity != null && pack.Conductivity.Length > 0)
+        {
+            itemManager.Log($"Saved core Conductivity dimensions ({pack.Conductivity.GetLength(0)}x{pack.Conductivity.GetLength(1)}) do not match hull '{hullData.Name}' ({hullData.Shape.Width}x{hullData.Shape.Height}); keeping default conductivity.");
+        }
 
         if (pack.JointPoses != null)
         {
@@ -319,14 +451,20 @@ public static class EntitySerializer
                     partPack.Temperature.GetLength(0) == part.Shape.Width &&
                     partPack.Temperature.GetLength(1) == part.Shape.Height)
                     part.Temperature = partPack.Temperature;
+                else if (partPack.Temperature != null && partPack.Temperature.Length > 0)
+                    itemManager.Log($"Saved part '{part.Id}' Temperature dimensions ({partPack.Temperature.GetLength(0)}x{partPack.Temperature.GetLength(1)}) do not match ({part.Shape.Width}x{part.Shape.Height}); keeping default temperature.");
                 if (partPack.Armor != null &&
                     partPack.Armor.GetLength(0) == part.Shape.Width &&
                     partPack.Armor.GetLength(1) == part.Shape.Height)
                     part.Armor = partPack.Armor;
+                else if (partPack.Armor != null && partPack.Armor.Length > 0)
+                    itemManager.Log($"Saved part '{part.Id}' Armor dimensions ({partPack.Armor.GetLength(0)}x{partPack.Armor.GetLength(1)}) do not match ({part.Shape.Width}x{part.Shape.Height}); keeping default armor.");
                 if (part.IsTwoSided && partPack.InnerArmor != null &&
                     partPack.InnerArmor.GetLength(0) == part.Shape.Width &&
                     partPack.InnerArmor.GetLength(1) == part.Shape.Height)
                     part.InnerArmor = partPack.InnerArmor;
+                else if (part.IsTwoSided && partPack.InnerArmor != null && partPack.InnerArmor.Length > 0)
+                    itemManager.Log($"Saved part '{part.Id}' InnerArmor dimensions ({partPack.InnerArmor.GetLength(0)}x{partPack.InnerArmor.GetLength(1)}) do not match ({part.Shape.Width}x{part.Shape.Height}); keeping default inner armor.");
                 if (partPack.Conductivity != null &&
                     partPack.Conductivity.GetLength(0) == part.Shape.Width &&
                     partPack.Conductivity.GetLength(1) == part.Shape.Height)
@@ -334,17 +472,97 @@ public static class EntitySerializer
                     foreach (var v in part.Shape.Coordinates)
                         part.HullConductivity[v.x, v.y] = partPack.Conductivity[v.x, v.y];
                 }
+                else if (partPack.Conductivity != null && partPack.Conductivity.Length > 0)
+                {
+                    itemManager.Log($"Saved part '{part.Id}' Conductivity dimensions ({partPack.Conductivity.GetLength(0)}x{partPack.Conductivity.GetLength(1)}) do not match ({part.Shape.Width}x{part.Shape.Height}); keeping default conductivity.");
+                }
             }
         }
 
-        entity.WeaponGroups = pack.WeaponGroups.Select(itemIndices =>
+        // Sync ThermalOnline/DurabilityOnline to the restored temperature grids before admission or off-screen ticks
+        // so direct Unpack -> AdvanceInstalled sees restored temperatures and Zone.Admit emits no spurious cue edges.
+        foreach (var item in entity.Equipment) item.RefreshOnlineState();
+        foreach (var bay in entity.CargoBays) bay.RefreshOnlineState();
+        foreach (var bay in entity.DockingBays) bay.RefreshOnlineState();
+
+        entity.WeaponGroups = (pack.WeaponGroups ?? Array.Empty<int[]>()).Select(itemIndices =>
         {
-            var items = itemIndices
+            var items = (itemIndices ?? Array.Empty<int>())
                 .Where(i => i >= 0 && i < restoredEquipment.Count && restoredEquipment[i] != null)
                 .Select(i => restoredEquipment[i])
                 .ToList();
             return (items.Select(i => i.GetBehavior<Weapon>()).Where(w => w != null).ToList(), items);
         }).ToArray();
+    }
+
+    // Tops up partial existing stacks across `bays` first, then places remaining units into empty cells in
+    // MaxStack chunks, returning the number of units that could not fit anywhere.
+    private static int SpillCommodityIntoBays(IReadOnlyList<EquippedCargoBay> bays, ICommodityStack stack, int maxStack)
+    {
+        var remaining = stack.Quantity;
+        if (remaining < 1) return 0;
+
+        for (var i = 0; i < bays.Count && remaining > 0; i++)
+        {
+            var bay = bays[i];
+            if (bay == null) continue;
+            foreach (var held in bay.Cargo.Keys.ToArray())
+            {
+                if (remaining <= 0) break;
+                if (!stack.StacksWith(held) || !(held is ICommodityStack heldStack)) continue;
+                var free = maxStack - heldStack.Quantity;
+                if (free <= 0) continue;
+                var add = Math.Min(remaining, free);
+                var part = stack.Split(add);
+                if (bay.TryStore(part, bay.Cargo[held])) remaining -= add;
+            }
+        }
+
+        while (remaining > 0)
+        {
+            var chunkSize = Math.Min(remaining, maxStack);
+            var chunk = stack.Split(chunkSize);
+            if (!bays.Any(b => b != null && b.TryStore(chunk))) break;
+            remaining -= chunkSize;
+        }
+
+        return remaining;
+    }
+
+    // Relocates items from any saved bay that failed to equip into surviving bays after surviving bays have
+    // claimed their own cells, logging every spill or drop so saved cargo is never silently lost.
+    private static void SpillOrphaned(ItemManager itemManager, IReadOnlyList<EquippedCargoBay> bays,
+        List<(string source, int bayIndex, ItemInstance item)> orphaned)
+    {
+        foreach (var (source, bayIndex, item) in orphaned)
+        {
+            if (item == null) continue;
+            var name = itemManager.GetData(item)?.Name ?? item.Data.Key.Value ?? "unknown";
+            if (item is ICommodityStack stack)
+            {
+                if (stack.Quantity < 1)
+                {
+                    itemManager.Log($"Dropped invalid saved item from unequipped {source} {bayIndex}: {name} x{stack.Quantity}");
+                    continue;
+                }
+                var maxStack = Math.Max(1, itemManager.MaxStack(item));
+                var total = stack.Quantity;
+                var remaining = SpillCommodityIntoBays(bays, stack, maxStack);
+                var spilled = total - remaining;
+                if (spilled > 0)
+                    itemManager.Log($"Spilled saved item from unequipped {source} {bayIndex} into surviving bays: {name} x{spilled}");
+                if (remaining > 0)
+                    itemManager.Log($"Dropped saved units from unequipped {source} {bayIndex} with no room: {name} x{remaining}");
+            }
+            else if (bays.Any(b => b.TryStore(item)))
+            {
+                itemManager.Log($"Spilled saved item from unequipped {source} {bayIndex} into surviving bays: {name}");
+            }
+            else
+            {
+                itemManager.Log($"Dropped saved item from unequipped {source} {bayIndex} with no room: {name}");
+            }
+        }
     }
 
     // Every item instance an entity pack carries, recursively through its children: hull, equipment, cargo and

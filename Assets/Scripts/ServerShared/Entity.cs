@@ -651,6 +651,11 @@ public abstract class Entity
         _active = true;
         Heatstroke = 0;
 
+        // Refresh boolean thermal/durability online flags from current hull temperatures and durabilities so
+        // freshly activated or restored entities immediately expose real operational state without perturbing
+        // unticked ThermalPerformance/DurabilityPerformance readings before tick 1.
+        foreach (var item in _orderedEquipment) item.RefreshOnlineState();
+
         PresencePermitted?.Dispose();
         // The entity's presence is permitted when its faction owns the zone, or the current security level at its location is low enough
         PresencePermitted = new ReadOnlyReactiveProperty<bool>(CurrentSecurityLevel.Select(security =>
@@ -2032,7 +2037,7 @@ public abstract class Entity
     public EquippableItem TryUnequip(EquippedItem item)
     {
         // Don't allow unequipping when the entity is active
-        if (_active) return null;
+        if (_active || item == null) return null;
         
         if (item.EquippableItem == null)
         {
@@ -2040,8 +2045,15 @@ public abstract class Entity
             return null;
         }
 
+        if (item == EquippedHull)
+        {
+            ItemManager.Log("Attempted to unequip the entity's hull!");
+            return null;
+        }
+
         if (item is EquippedDockingBay dockingBay)
         {
+            if (!DockingBays.Contains(dockingBay)) return null;
             if (dockingBay.DockedShip != null)
             {
                 ItemManager.Log("Attempted to remove docking bay that has a docked ship!");
@@ -2058,6 +2070,7 @@ public abstract class Entity
         }
         else if (item is EquippedCargoBay cargoBay)
         {
+            if (!CargoBays.Contains(cargoBay)) return null;
             if(cargoBay.Cargo.Count > 0)
             {
                 ItemManager.Log("Attempted to remove cargo bay that is not empty! Please check first before doing this!");
@@ -2067,9 +2080,11 @@ public abstract class Entity
             CargoBays.Remove(cargoBay);
             CargoChanged();
         }
-        
-        Equipment.Remove(item);
-        _orderedEquipment = Equipment.ToArray();
+        else
+        {
+            if (!Equipment.Remove(item)) return null;
+            _orderedEquipment = Equipment.ToArray();
+        }
         
         var part = Parts[item.PartIndex];
         var itemData = ItemManager.GetData(item.EquippableItem);
@@ -2089,11 +2104,11 @@ public abstract class Entity
             }
             if (b is Radiator heatsink)
                 _heatsinks.Remove(heatsink);
-            if (b is Shield)
+            if (b is Shield shield && ReferenceEquals(Shield, shield))
                 Shield = null;
-            if (b is Cockpit)
+            if (b is Cockpit cockpit && ReferenceEquals(Cockpit, cockpit))
                 Cockpit = null;
-            if (b is Sensor)
+            if (b is Sensor sensor && ReferenceEquals(Sensor, sensor))
                 Sensor = null;
         }
 
@@ -2631,15 +2646,38 @@ public abstract class Entity
                     totalTemp += tempGrid[v.x, v.y + 1] * conductivity;
                 }
 
-                newTempGrid[v.x, v.y] = totalTemp / totalConductivity;
+                var cellTemp = totalTemp / totalConductivity;
+                if (!float.IsFinite(cellTemp) || cellTemp < 0f) cellTemp = 0f;
+                newTempGrid[v.x, v.y] = cellTemp;
 
                 var r = 0f;
-                if (Parent == null && !interior[v])
+                if (Parent == null && !interior[v] && cellTemp > 0f)
                 {
-                    var rad = pow(newTempGrid[v.x, v.y], ItemManager.GameplaySettings.HeatRadiationExponent) *
-                              ItemManager.GameplaySettings.HeatRadiationMultiplier;
-                    newTempGrid[v.x, v.y] -= rad * delta;
-                    r += rad;
+                    var mult = ItemManager.GameplaySettings.HeatRadiationMultiplier;
+                    if (mult > 0f)
+                    {
+                        var rad = pow(cellTemp, ItemManager.GameplaySettings.HeatRadiationExponent) * mult;
+                        if (delta > 0f)
+                        {
+                            var loss = rad * delta;
+                            if (float.IsFinite(loss) && loss >= 0f && loss <= cellTemp)
+                            {
+                                newTempGrid[v.x, v.y] = cellTemp - loss;
+                                r = rad;
+                            }
+                            else
+                            {
+                                // Clamp explicit Euler cooling to absolute zero so high temperatures or steep
+                                // radiation exponents cannot overshoot negative and diverge to +/-Inf or NaN.
+                                newTempGrid[v.x, v.y] = 0f;
+                                r = cellTemp / delta;
+                            }
+                        }
+                        else if (float.IsFinite(rad) && rad > 0f)
+                        {
+                            r = rad;
+                        }
+                    }
                 }
 
                 radiation += r;
@@ -2664,6 +2702,349 @@ public abstract class Entity
     public void SetMessage(string message)
     {
         Messages[message] = ItemManager.GameplaySettings.MessageDuration;
+    }
+
+    // Ships detached from failed/corrupt docking bays during EntitySerializer.Restore when no free fallback bay
+    // existed: surfaced here so zone == null callers never lose references, and drained into Zone on Zone.Admit.
+    private readonly List<Ship> _unassignedDockedShips = new List<Ship>();
+    public IReadOnlyList<Ship> UnassignedDockedShips => _unassignedDockedShips;
+
+    internal void RecordUnassignedDockedShip(Ship ship)
+    {
+        if (ship != null && !_unassignedDockedShips.Contains(ship))
+            _unassignedDockedShips.Add(ship);
+    }
+
+    internal Ship[] DrainUnassignedDockedShips()
+    {
+        if (_unassignedDockedShips.Count == 0) return Array.Empty<Ship>();
+        var drained = _unassignedDockedShips.ToArray();
+        _unassignedDockedShips.Clear();
+        return drained;
+    }
+
+    // Live thermal/liveness check for any equipped unit on this entity, verifying both the online flags and the
+    // unit's current hull temperature against Settings.ShutdownPerformance.
+    internal bool IsItemThermallyOnline(EquippedItem unit)
+    {
+        if (unit?.EquippableItem == null || !ReferenceEquals(unit.Entity, this)) return false;
+        if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) return false;
+        if (!unit.ThermalOnline.Value || !unit.Active.Value) return false;
+
+        var thermalPerformance = unit.Data.Performance(unit.Temperature);
+        return thermalPerformance > Settings.ShutdownPerformance || (OverrideShutdown && unit.EquippableItem.OverrideShutdown);
+    }
+
+    private static bool IsClosedByThermostat(EquippedItem item, Behavior consumer)
+    {
+        if (!item.BehaviorGroups.TryGetValue(consumer.Data.Group, out var group)) return false;
+        for (var i = 0; i < group.Behaviors.Length; i++)
+        {
+            var b = group.Behaviors[i];
+            if (ReferenceEquals(b, consumer)) return false;
+            if (b is Thermotoggle { Open: false }) return true;
+        }
+        return false;
+    }
+
+    private static int ResolveConsumerTier(EquippedItem item, IPowerConsumer consumer)
+    {
+        var tier = item.EquippableItem.PowerTier;
+        if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
+        return clamp(tier, 0, PowerTiers.Count - 1);
+    }
+
+    internal readonly struct LivePowerSnapshot
+    {
+        public readonly double TotalGenRate;
+        public readonly double TotalCapCharge;
+        public readonly double TotalDemandRate;
+        public readonly double[] TierDemand;
+        public readonly List<Capacitor> Capacitors;
+
+        public LivePowerSnapshot(double totalGenRate, double totalCapCharge, double totalDemandRate, double[] tierDemand, List<Capacitor> capacitors)
+        {
+            TotalGenRate = totalGenRate;
+            TotalCapCharge = totalCapCharge;
+            TotalDemandRate = totalDemandRate;
+            TierDemand = tierDemand;
+            Capacitors = capacitors;
+        }
+    }
+
+    private static readonly System.Reflection.FieldInfo SensorCapacitorField =
+        typeof(Sensor).GetField("_capacitor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo InstantWeaponCapacitorField =
+        typeof(InstantWeapon).GetField("_capacitor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    // Pure live demand rate (J/s) for an active consumer behavior evaluated against live temperature and durability,
+    // avoiding InputCapacitor mutation and cooldown < 1s clamping while capping one-shot InputCapacitor refill rates
+    // by remaining missing charge over SimClock.GameStep. When `includeTransientBuffers` is false (sustained
+    // off-screen plant spans), one-shot refill buffers and on-screen flight/combat draws return 0 because they
+    // neither persist charge across saves nor execute/recharge off-screen.
+    private static float LiveConsumerRate(EquippedItem item, Behavior behavior, IPowerConsumer consumer, bool includeTransientBuffers)
+    {
+        if (behavior.Data is EnergyDrawData ed)
+        {
+            var val = max(0f, item.EvaluateLiveNominal(ed.EnergyDraw));
+            return ed.PerSecond ? val : val / SimClock.GameStep;
+        }
+        if (behavior is Radiator rad && behavior.Data is RadiatorData radData)
+        {
+            var pumpedHeat = item.EvaluateLiveNominal(radData.PumpedHeat);
+            var wasteHeat = item.EvaluateLiveNominal(radData.WasteHeat);
+            var temp = max(1e-3f, item.Temperature);
+            var tempRatio = max(rad.RadiatorTemperature / temp, 1f);
+            if (wasteHeat > 0f && tempRatio > pumpedHeat / wasteHeat) return 0f;
+            return max(0f, item.EvaluateLiveNominal(radData.EnergyUsage) * tempRatio);
+        }
+        if (behavior is Shield shield && behavior.Data is ShieldData sd)
+        {
+            if (!includeTransientBuffers) return 0f;
+            var cap = max(0f, item.EvaluateLiveNominal(sd.Capacity));
+            var missing = cap - shield.ReserveCharge;
+            if (cap <= 0f || missing <= 1e-5f) return 0f;
+            var dur = shield.Broken ? item.EvaluateLiveNominal(sd.RestoreDuration) : item.EvaluateLiveNominal(sd.RefillDuration);
+            var rate = dur > 0f ? cap / dur : cap;
+            return min(rate, missing / SimClock.GameStep);
+        }
+        if (behavior is Sensor sensor && behavior.Data is SensorData sensorData)
+        {
+            if (!includeTransientBuffers) return 0f;
+            if (sensorData.PingEnergy == null) return 0f;
+            var energy = max(0f, item.EvaluateLiveNominal(sensorData.PingEnergy));
+            if (energy <= 0f) return 0f;
+            var cap = SensorCapacitorField?.GetValue(sensor) as InputCapacitor;
+            var charge = cap != null ? cap.Charge : 0f;
+            var missing = energy - charge;
+            if (missing <= 1e-5f) return 0f;
+            var cd = sensorData.PingCooldown != null ? item.EvaluateLiveNominal(sensorData.PingCooldown) : 0f;
+            var rate = cd > 0f ? energy / cd : energy;
+            return min(rate, missing / SimClock.GameStep);
+        }
+        if (behavior is InstantWeapon iw && behavior.Data is InstantWeaponData iwData)
+        {
+            if (!includeTransientBuffers) return 0f;
+            var burstCount = max(1, (int) item.EvaluateLiveNominal(iwData.Count));
+            var perShot = max(0f, item.EvaluateLiveNominal(iwData.Energy)) / burstCount;
+            if (perShot <= 0f) return 0f;
+            var cap = InstantWeaponCapacitorField?.GetValue(iw) as InputCapacitor;
+            var charge = cap != null ? cap.Charge : 0f;
+            var repeating = iw is AutoWeapon && iw.Firing;
+            float rate;
+            if (iw is ChargedWeapon && iwData is ChargedWeaponData cwData)
+            {
+                var rateOverride = max(0f, item.EvaluateLiveNominal(cwData.ChargeEnergy));
+                if (rateOverride > 0f)
+                {
+                    rate = rateOverride;
+                }
+                else
+                {
+                    var rawCd = item.EvaluateLiveNominal(iwData.Cooldown);
+                    var cd = iwData.Automatic ? rawCd : max(InstantWeaponData.ShortestSemiAutoCooldown, rawCd);
+                    rate = cd > 0f ? perShot / cd : perShot;
+                }
+            }
+            else
+            {
+                var rawCd = item.EvaluateLiveNominal(iwData.Cooldown);
+                var cd = iwData.Automatic ? rawCd : max(InstantWeaponData.ShortestSemiAutoCooldown, rawCd);
+                rate = cd > 0f ? perShot / cd : perShot;
+            }
+            // InputCapacitor.UpdateStats clamps Charge to [0, perShot] before RequestedStepFill(dt), so a repeating
+            // AutoWeapon always requests its full sustained fill rate (`min(rate*dt, rate*dt + perShot - charge)/dt == rate`).
+            if (repeating) return rate;
+            var missing = perShot - charge;
+            if (missing <= 1e-5f) return 0f;
+            return min(rate, missing / SimClock.GameStep);
+        }
+        if (behavior is Thruster)
+            return includeTransientBuffers ? item.LivePowerRequest(consumer, 1f) / SimClock.GameStep : 0f;
+        if (behavior is ConstantWeapon)
+            return includeTransientBuffers ? item.LivePowerRequest(consumer, 1f) : 0f;
+        return item.LivePowerRequest(consumer, SimClock.GameStep) / SimClock.GameStep;
+    }
+
+    internal LivePowerSnapshot ComputeLivePowerSnapshot(bool includeTransientBuffers = true)
+    {
+        var totalGenRate = 0.0;
+        var totalCapCharge = 0.0;
+        var totalDemandRate = 0.0;
+        var tierDemand = new double[PowerTiers.Count];
+        var capacitors = new List<Capacitor>();
+
+        for (var i = 0; i < Equipment.Count; i++)
+        {
+            var item = Equipment[i];
+            if (item?.EquippableItem == null) continue;
+            var online = IsItemThermallyOnline(item);
+            for (var j = 0; j < item.Behaviors.Length; j++)
+            {
+                var behavior = item.Behaviors[j];
+                if (behavior is Reactor reactor && online)
+                {
+                    var gen = behavior.Data is ReactorData rd
+                        ? item.EvaluateLiveNominal(rd.Charge)
+                        : reactor.Generation(1f);
+                    if (gen > 0f) totalGenRate += gen;
+                }
+                else if (behavior is Capacitor cap && !item.EquippableItem.IsDestroyed)
+                {
+                    capacitors.Add(cap);
+                    if (cap.Charge > 0f) totalCapCharge += cap.Charge;
+                }
+
+                if (behavior is IPowerConsumer consumer && online && !IsClosedByThermostat(item, behavior))
+                {
+                    var req = LiveConsumerRate(item, behavior, consumer, includeTransientBuffers);
+                    if (req > 0f)
+                    {
+                        tierDemand[ResolveConsumerTier(item, consumer)] += req;
+                        totalDemandRate += req;
+                    }
+                }
+            }
+        }
+
+        return new LivePowerSnapshot(totalGenRate, totalCapCharge, totalDemandRate, tierDemand, capacitors);
+    }
+
+    private uint GetUnitLiveDemandTierMask(EquippedItem unit, bool includeTransientBuffers)
+    {
+        uint mask = 0;
+        for (var i = 0; i < unit.Behaviors.Length; i++)
+        {
+            var behavior = unit.Behaviors[i];
+            if (!(behavior is IPowerConsumer consumer) || IsClosedByThermostat(unit, behavior)) continue;
+            if (LiveConsumerRate(unit, behavior, consumer, includeTransientBuffers) > 0f)
+                mask |= 1u << ResolveConsumerTier(unit, consumer);
+        }
+        return mask;
+    }
+
+    internal int FillUnitTierDemand(EquippedItem unit, double[] tierDemand, bool includeTransientBuffers)
+    {
+        var lowestPriorityTier = -1;
+        for (var i = 0; i < unit.Behaviors.Length; i++)
+        {
+            var behavior = unit.Behaviors[i];
+            if (!(behavior is IPowerConsumer consumer) || IsClosedByThermostat(unit, behavior)) continue;
+            var req = LiveConsumerRate(unit, behavior, consumer, includeTransientBuffers);
+            if (req > 0f)
+            {
+                var tier = ResolveConsumerTier(unit, consumer);
+                tierDemand[tier] += req;
+                if (tier > lowestPriorityTier) lowestPriorityTier = tier;
+            }
+        }
+        return lowestPriorityTier;
+    }
+
+    // Mirrors PowerBus.AllocateTiers in double precision: grant ratio [0, 1] for `tier` given available power/energy
+    // and per-tier demand rates scaled by `scale` (1.0 for steady W, SimClock.GameStep for single-tick J).
+    internal static double TierGrantRatio(double available, double[] tierDemand, int tier, double scale = 1.0)
+    {
+        var remaining = available;
+        for (var t = 0; t < tier; t++)
+            remaining = Math.Max(0.0, remaining - tierDemand[t] * scale);
+        var demand = tierDemand[tier] * scale;
+        if (demand <= 0.0) return 1.0;
+        return Math.Max(0.0, Math.Min(1.0, remaining / demand));
+    }
+
+    // Exact float32 threshold matching EnergyDraw.Execute (`Item.PowerSupply > 1e-4f`).
+    internal const double PowerGrantRatioThreshold = 1e-4f;
+
+    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation):
+    // requires live host hull, enabled/intact unit, live thermal bounds, and grant ratio > 1e-4f
+    // (matching PowerBus.AllocateTiers + EnergyDraw.Execute).
+    internal bool IsUnitOperational(EquippedItem unit)
+    {
+        if (Hull != null && Hull.IsDestroyed) return false;
+        if (!IsItemThermallyOnline(unit)) return false;
+
+        var tierMask = GetUnitLiveDemandTierMask(unit, includeTransientBuffers: true);
+        if (tierMask == 0) return true;
+
+        var snapshot = ComputeLivePowerSnapshot(includeTransientBuffers: true);
+        var lowestPriorityTier = 0;
+        for (var t = 0; t < PowerTiers.Count; t++)
+            if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
+
+        if (TierGrantRatio(snapshot.TotalGenRate, snapshot.TierDemand, lowestPriorityTier) > PowerGrantRatioThreshold)
+            return true;
+
+        var tickDt = (double) SimClock.GameStep;
+        if (snapshot.TotalCapCharge > 0.0 &&
+            TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > PowerGrantRatioThreshold)
+            return true;
+
+        return false;
+    }
+
+    internal static float StepDownFloat(float value)
+    {
+        if (!(value > 0f)) return 0f;
+        var bits = BitConverter.SingleToInt32Bits(value);
+        return BitConverter.Int32BitsToSingle(bits - 1);
+    }
+
+    // Drains `cap.Charge` down to exact IEEE-754 float `target` (>= 0) using only negative AddCharge steps
+    // so heat is never double-counted and `prev - target` never suffers float32 catastrophic cancellation.
+    internal static void DrainCapToTarget(Capacitor cap, float target)
+    {
+        if (target <= 0f)
+        {
+            if (cap.Charge > 0f) cap.AddCharge(-cap.Charge);
+            return;
+        }
+        for (var iter = 0; iter < 8 && cap.Charge > target; iter++)
+        {
+            var prev = cap.Charge;
+            var d = (float) ((double) prev - (double) target);
+            if (d <= 0f) d = prev - StepDownFloat(prev);
+            if (prev - d < target) d = StepDownFloat(d);
+            if (d <= 0f) break;
+            cap.AddCharge(-d);
+            if (cap.Charge >= prev) break;
+        }
+    }
+
+    internal static void DrainCapacitorsEvenly(List<Capacitor> capacitors, float amount)
+    {
+        if (capacitors == null || capacitors.Count == 0 || !(amount > 0f)) return;
+        double remaining = amount;
+        var absorbed = new bool[capacitors.Count];
+        for (var pass = 0; pass < capacitors.Count * 2 + 2 && remaining > 0.0; pass++)
+        {
+            var chargedCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
+                if (!absorbed[i] && capacitors[i].Charge > 0f) chargedCount++;
+            if (chargedCount == 0) break;
+            var share = remaining / chargedCount;
+            var passDrained = 0.0;
+            for (var i = 0; i < capacitors.Count; i++)
+            {
+                if (absorbed[i]) continue;
+                var cap = capacitors[i];
+                if (cap.Charge <= 0f) continue;
+                var before = cap.Charge;
+                var target = (float) Math.Max(0.0, (double) before - share);
+                DrainCapToTarget(cap, target);
+                var actual = (double) before - (double) cap.Charge;
+                if (actual > 0.0)
+                {
+                    remaining = Math.Max(0.0, remaining - actual);
+                    passDrained += actual;
+                }
+                else
+                {
+                    absorbed[i] = true;
+                }
+            }
+            if (passDrained <= 0.0 && chargedCount == 1) break;
+        }
     }
 }
 
@@ -2878,7 +3259,12 @@ public class EquippedItem : IStatContext
             ? entity.Parts[partIndex].Shape
             : itemManager.GetData(entity.Hull).Shape;
         InsetShape = partShape.Inset(Data.Shape, position, item.Rotation);
-        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null) oldTemperature = Temperature;
+        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null)
+        {
+            oldTemperature = Temperature;
+            ThermalOnline.Value = Data.Performance(oldTemperature) > Entity.Settings.ShutdownPerformance || Entity.OverrideShutdown && EquippableItem.OverrideShutdown;
+        }
+        DurabilityOnline.Value = !EquippableItem.IsDestroyed;
 
         Online = new ReadOnlyReactiveProperty<bool>(ThermalOnline
             .CombineLatest(DurabilityOnline, (thermal, durability) => thermal && durability).DistinctUntilChanged());
@@ -2967,7 +3353,20 @@ public class EquippedItem : IStatContext
     // Bypasses the resolver's (owner, stat) cache the same way ConditionRatio's NominalContext below does and for
     // the same reason: the cache key is (this, stat) alone, so resolving a second, different context under that
     // key would clobber whatever Execute's own real Evaluate(stat) call cached for this same tick.
-    public float EvaluateNominalPower(PerformanceStat stat) => stat.Evaluate(new PowerRequestContext(this));
+    private bool _evaluateNominalLive;
+
+    public float EvaluateNominalPower(PerformanceStat stat) =>
+        _evaluateNominalLive ? EvaluateLiveNominal(stat) : stat.Evaluate(new PowerRequestContext(this));
+
+    // Evaluates an IPowerConsumer's request over `dt` against this item's live temperature and durability without
+    // mutating ThermalPerformance, DurabilityPerformance, or the entity's StatResolver cache.
+    internal float LivePowerRequest(IPowerConsumer consumer, float dt)
+    {
+        if (consumer == null) return 0f;
+        _evaluateNominalLive = true;
+        try { return max(0f, consumer.PowerRequest(dt)); }
+        finally { _evaluateNominalLive = false; }
+    }
 
     // Real-condition view of this same item for EvaluateNominalPower above: everything but PowerSupply is
     // forwarded to the real item, including ScaleModifier/ConstantModifier -- deliberately NOT pinned, so a
@@ -3055,6 +3454,61 @@ public class EquippedItem : IStatContext
     {
         foreach(var hullCoord in InsetShape.Coordinates)
             Entity.AddHeat(PartIndex, hullCoord, heat / InsetShape.Coordinates.Length, ignoreThermalMass);
+    }
+
+    // Pure read of a stat against this item's live temperature and durability (nominal PowerSupply = 1),
+    // without mutating ThermalPerformance, DurabilityPerformance, or the entity's StatResolver cache.
+    // Used by IsUnitOperational so unticked items before tick 1 evaluate Heat/Durability-termed power stats truthfully.
+    internal float EvaluateLiveNominal(PerformanceStat stat)
+    {
+        if (stat == null) return 0f;
+        var heatPerf = Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null
+            ? Data.Performance(Temperature)
+            : 1f;
+        var durPerf = Data.Durability > 0f ? saturate(EquippableItem.Durability / Data.Durability) : 1f;
+        return stat.Evaluate(new LiveNominalContext(this, heatPerf, durPerf));
+    }
+
+    private readonly struct LiveNominalContext : IStatContext
+    {
+        private readonly EquippedItem _item;
+        private readonly float _heatPerf;
+        private readonly float _durPerf;
+        public LiveNominalContext(EquippedItem item, float heatPerf, float durPerf)
+        {
+            _item = item;
+            _heatPerf = heatPerf;
+            _durPerf = durPerf;
+        }
+        public Lot Lot => _item.Lot;
+        public float HeatFactor(float exponent) => pow(_heatPerf, _item.ThermalExponent * exponent);
+        public float DurabilityFactor(float exponent) => pow(_durPerf, _item.DurabilityExponent * exponent);
+        public float ConsumableProgressFactor(float exponent) => 1f;
+        public float PowerSupplyFactor(float exponent) => 1f;
+        public float ScaleModifier(PerformanceStat stat) => _item.ScaleModifier(stat);
+        public float ConstantModifier(PerformanceStat stat) => _item.ConstantModifier(stat);
+    }
+
+    internal void RefreshOnlineState()
+    {
+        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null)
+        {
+            var temp = Temperature;
+            oldTemperature = temp;
+            ThermalOnline.Value = Data.Performance(temp) > Entity.Settings.ShutdownPerformance || Entity.OverrideShutdown && EquippableItem.OverrideShutdown;
+        }
+        DurabilityOnline.Value = !EquippableItem.IsDestroyed;
+    }
+
+    // Steady-state thermal wear rate at this unit's current temperature (zero across the thermal plateau).
+    internal float SteadyThermalWearRate()
+    {
+        if (Data.Durability <= 0f || Data.ThermalResilience <= 0f) return 0f;
+        var perf = Data.Performance(Temperature);
+        if (perf >= 1f) return 0f;
+        return (1f - pow(max(0f, perf),
+            (1f - pow(Lot.EffectiveQuality(), ItemManager.GameplaySettings.QualityWearExponent)) *
+            ItemManager.GameplaySettings.ThermalWearExponent)) * Data.Durability / Data.ThermalResilience;
     }
 
     public void UpdatePerformance()
@@ -3261,6 +3715,7 @@ public class EquippedCargoBay : EquippedItem
     // the bay as it was, so no caller, loot, pickup or restore has to check for it.
     private bool TryStoreStack(ItemInstance item, int2 cargoCoord)
     {
+        if (item == null || Cargo.ContainsKey(item)) return false;
         var stack = (ICommodityStack) item;
         var itemData = ItemManager.GetData(item);
         var maxStack = ItemManager.MaxStack(item);
@@ -3279,7 +3734,7 @@ public class EquippedCargoBay : EquippedItem
                 ItemsOfType[item.Data.Key] = new List<ItemInstance>();
             ItemsOfType[item.Data.Key].Add(item);
         }
-        else if (Occupancy[cargoCoord.x, cargoCoord.y] is ICommodityStack held && stack.StacksWith(Occupancy[cargoCoord.x, cargoCoord.y]))
+        else if (Data.InteriorShape[cargoCoord] && Occupancy[cargoCoord.x, cargoCoord.y] is ICommodityStack held && stack.StacksWith(Occupancy[cargoCoord.x, cargoCoord.y]))
         {
             Entity.CargoChanged();
             if (held.Quantity + stack.Quantity <= maxStack)
@@ -3305,12 +3760,12 @@ public class EquippedCargoBay : EquippedItem
     }
 
     // Try to store the given item anywhere it will fit, returns true when the item was successfully stored
-    private bool TryStoreUnit(CraftedItemInstance item) => TryFindUnitSpace(item, out var position) && TryStoreUnit(item, position);
+    private bool TryStoreUnit(CraftedItemInstance item) => item != null && !Cargo.ContainsKey(item) && TryFindUnitSpace(item, out var position) && TryStoreUnit(item, position);
 
     // Try to store the given item at the given position, returns true when the item was successfully stored
     private bool TryStoreUnit(CraftedItemInstance item, int2 cargoCoord)
     {
-        if (!ItemFits(item, cargoCoord)) return false;
+        if (item == null || Cargo.ContainsKey(item) || !ItemFits(item, cargoCoord)) return false;
 
         var itemData = ItemManager.GetData(item);
         foreach (var p in itemData.Shape.Coordinates)
@@ -3418,7 +3873,7 @@ public class EquippedCargoBay : EquippedItem
     // behind; whole or nothing: a refusal puts the part back where it came from.
     public bool TryTransferItem(EquippedCargoBay target, ItemInstance item, int quantity)
     {
-        if (quantity < 1) return false;
+        if (target == null || ReferenceEquals(target, this) || item == null || quantity < 1) return false;
         if (!Cargo.ContainsKey(item))
         {
             ItemManager.Log("Attempted to remove item from a cargo bay that it wasn't even in! Something went wrong here!");

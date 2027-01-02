@@ -432,12 +432,12 @@ public class Zone
             ordinal++;
             var entity = EntitySerializer.Unpack(_itemManager, this, entityPack);
             var ship = entity as Ship;
-            Admit(entity, piloted: ship is {IsPlayerShip: false});
-            // Generation placement, not admission: a ship packed at the origin is scattered across the zone, on the
-            // zone's own dice, so nothing drawn from the item stream can move it.
+            // Generation placement, not admission: scatter origin-packed non-player ships BEFORE Admit so any
+            // unassignable docked ships released during Admit appear at the carrier's scattered position.
             if (ship is {IsPlayerShip: false} && lengthsq(ship.Position) < 1)
                 ship.Position = SimulationDice.For(CombatSeed, SimulationDice.ScatterStream, ordinal)
                     .NextFloat3(float3(-pack.Radius * .5f), float3(pack.Radius * .5f));
+            Admit(entity, piloted: ship is {IsPlayerShip: false});
         }
 
         // TODO: Associate planets with stored entities for planetary colonies
@@ -453,9 +453,10 @@ public class Zone
     {
         if (_entities.Contains(entity)) throw new InvalidOperationException("entity: already a member of this zone");
         _entities.Add(entity);
-        _deathWatches.Add(entity, entity.Death.Subscribe(_ => { EntityDying.OnNext(entity); DropLoot(entity); Remove(entity); entity.Deactivate(); }));
+        _deathWatches.Add(entity, entity.Death.Subscribe(_ => { EntityDying.OnNext(entity); DropLoot(entity); Remove(entity); entity.Deactivate(); EjectDockedShips(entity); }));
         entity.Activate();
         if (piloted) Agents.Add(CreateAgent((Ship) entity, task));
+        ReleasePendingEjected(entity);
     }
 
     // The one removal from this zone (death, dock, jump): membership and its death watch leave together, and so does the
@@ -862,7 +863,8 @@ public class Zone
     // Called from the death subscription, before the entity leaves the zone: one generator per death. Each equipped
     // item but the hull drops on a LootDropProbability draw; every cargo stack drops whole. Each drop leaves from the
     // dead entity's position at a random heading. Draw order: Equipment order (the probability draw, then the heading
-    // of a dropped item), then each cargo bay's stacks in CargoBays order (a heading each).
+    // of a dropped item), then each cargo bay's stacks in CargoBays order (a heading each), then each docking bay's
+    // cargo in DockingBays order.
     private void DropLoot(Entity dead)
     {
         var settings = _itemManager.GameplaySettings;
@@ -877,6 +879,85 @@ public class Zone
         foreach (var bay in dead.CargoBays.ToArray())
             foreach (var stack in bay.Cargo.Keys.ToArray())
                 Release(stack, at, Heading() * settings.LootDropVelocity);
+        foreach (var bay in dead.DockingBays.ToArray())
+            foreach (var stack in bay.Cargo.Keys.ToArray())
+            {
+                bay.Remove(stack);
+                Release(stack, at, Heading() * settings.LootDropVelocity);
+            }
+    }
+
+    // Releases unassignable docked ships detached during EntitySerializer.Restore at the host's live world position
+    // once the host is admitted into this zone (matching EjectDockedShips for both surviving and destroyed ships).
+    private void ReleasePendingEjected(Entity host)
+    {
+        var pending = host.DrainUnassignedDockedShips();
+        if (pending.Length == 0) return;
+        var hostPos = host.Position;
+        if (host is OrbitalEntity orbital && orbital.OrbitData.IsSet() && Orbits.ContainsKey(orbital.OrbitData) && lengthsq(hostPos) < 1e-6f)
+        {
+            var xz = GetOrbitPosition(orbital.OrbitData);
+            hostPos = new float3(xz.x, host.RideHeight(xz), xz.y);
+            orbital.Position = hostPos;
+        }
+        var visited = new HashSet<Entity> { host };
+        for (var i = 0; i < pending.Length; i++)
+        {
+            var ship = pending[i];
+            if (ship == null) continue;
+            ship.RemoveParent();
+            ship.Zone = this;
+            ship.Position = new float3(hostPos.x, ship.RideHeight(hostPos.xz), hostPos.z);
+            ship.Velocity = host.Velocity;
+            if (ship.Hull != null && ship.Hull.IsDestroyed)
+            {
+                DropLoot(ship);
+                EjectDockedShips(ship, visited);
+            }
+            else if (!_entities.Contains(ship))
+            {
+                Admit(ship, piloted: !ship.IsPlayerShip);
+            }
+        }
+    }
+
+    // Releases every ship docked inside a dying carrier or station back into the zone so no ship is orphaned in
+    // limbo with a dead parent. Called right after the dead carrier leaves the zone and deactivates.
+    private void EjectDockedShips(Entity dead, HashSet<Entity> visited = null)
+    {
+        visited ??= new HashSet<Entity>();
+        if (dead == null || !visited.Add(dead)) return;
+        var ejected = new List<Ship>();
+        foreach (var bay in dead.DockingBays.ToArray())
+        {
+            var docked = bay.DockedShip;
+            if (docked == null) continue;
+            bay.DockedShip = null;
+            if (!ejected.Contains(docked)) ejected.Add(docked);
+        }
+        foreach (var child in dead.Children.ToArray())
+        {
+            if (child is Ship childShip && !ejected.Contains(childShip))
+                ejected.Add(childShip);
+        }
+        foreach (var ship in ejected)
+        {
+            ship.RemoveParent();
+            ship.Zone = this;
+            ship.Position = new float3(dead.Position.x, ship.RideHeight(dead.Position.xz), dead.Position.z);
+            ship.Velocity = dead.Velocity;
+            if (ship.Hull != null && ship.Hull.IsDestroyed)
+            {
+                DropLoot(ship);
+                EjectDockedShips(ship, visited);
+            }
+            else
+            {
+                if (!_entities.Contains(ship))
+                    Admit(ship, piloted: !ship.IsPlayerShip);
+                ship.Undocked.OnNext(dead);
+            }
+        }
     }
 
     // After StepClouds and before FireControl.Step: each floating item drifts as a KinematicBody on the zone's force

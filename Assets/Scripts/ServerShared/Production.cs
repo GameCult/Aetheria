@@ -70,6 +70,10 @@ public interface IGradedProductionHold : IProductionHold
 // the strategic tick calls it with a longer span. It reads no random, no clock and no crew.
 public static class Production
 {
+    // Authored baseline quality for a design role filled by a lotless simple commodity (matching ProductRole.Mean):
+    // fungible bulk never escalates for free to a high-grade facility's assembly quality.
+    public const float SimpleCommodityRoleQuality = 0.5f;
+
     // A recipe a facility can run: simple commodities (raw or processed) and crafted items other than Station and Turret hulls.
     public static bool Runs(CultCache catalog, RecipeData recipe)
     {
@@ -163,25 +167,33 @@ public static class Production
     public static (FacilityRun run, Stall stall) Advance(CultCache catalog, IReadOnlyList<RecipeData> runList, FacilityRun run,
         double seconds, IProductionHold hold, int facilityLot = 0)
     {
+        var (nextRun, stall, _) = AdvanceWithRemainder(catalog, runList, run, seconds, hold, facilityLot);
+        return (nextRun, stall);
+    }
+
+    internal static (FacilityRun run, Stall stall, double unspent) AdvanceWithRemainder(CultCache catalog,
+        IReadOnlyList<RecipeData> runList, FacilityRun run, double seconds, IProductionHold hold, int facilityLot = 0,
+        bool singleCycle = false)
+    {
         // A run whose recipe the catalog no longer has, or no longer runs here (a save outliving a catalog edit), is dropped: its
         // progress is gone and the inputs it took stay consumed, as they are taken whole at cycle start and the recipe that named
         // them is not there to return them against. The facility then starts its next recipe. Nothing below can meet a run that is not
         // live: a start is of a recipe the catalog holds and runs, so Advance never throws on one and never spins.
         var cycles = run?.Cycles ?? 0;
         if (run != null && run.Progress > 0 && Live(catalog, run.Recipe) == null) run = null;
-        if (runList.Count == 0) return (run, Stall.Unrunnable);
+        if (runList.Count == 0) return (run, Stall.Unrunnable, Math.Max(0.0, seconds));
         var raw = runList.All(recipe => Recipes.IsRaw(catalog, recipe));
         while (true)
         {
             if (run == null || run.Progress <= 0)
             {
-                if (seconds <= 0) return (run, Stall.None);
+                if (seconds <= 0) return (run, Stall.None, 0.0);
                 var cursor = run == null ? -1 : IndexOf(runList, run.Recipe.Key);
                 if (raw)
                 {
                     // The cursor sits one before the pick, so the pick is the first candidate.
                     var pick = Pick(runList, cycles, hold);
-                    if (pick < 0) return (run, Stall.Barren);
+                    if (pick < 0) return (run, Stall.Barren, seconds);
                     cursor = pick - 1;
                 }
                 RecipeData start = null;
@@ -213,27 +225,37 @@ public static class Production
                         if (!gradedHold.TryTakeGraded(slots, out var consumed)) continue;
                         var facilityQuality = gradedHold.ItemManager.Lots[facilityLot].EffectiveQuality();
                         var assemblyQuality = facilityQuality;
+                        var isRoleRecipe = Recipes.IsRoleRecipe(catalog, candidate);
                         foreach (var (role, _, lot, _) in consumed)
-                            if (role == null && lot > 0)
+                            if (lot > 0 && (role == null || !isRoleRecipe))
                                 assemblyQuality = Math.Min(assemblyQuality, gradedHold.ItemManager.Lots[lot].EffectiveQuality());
                         startedInputLots = consumed.Where(entry => entry.lot > 0).Select(entry => entry.lot).Distinct().ToArray();
                         startedRoleFills = new List<RoleFill>();
-                        foreach (var roleInput in Recipes.RoleInputsOf(catalog, candidate))
+                        if (isRoleRecipe)
                         {
-                            var minQuality = float.MaxValue;
-                            var minLot = 0;
-                            foreach (var (role, _, lot, _) in consumed)
+                            var lotlessBaseline = Math.Min(SimpleCommodityRoleQuality, facilityQuality);
+                            foreach (var roleInput in Recipes.RoleInputsOf(catalog, candidate))
                             {
-                                if (role != roleInput.Name || lot <= 0) continue;
-                                var q = gradedHold.ItemManager.Lots[lot].EffectiveQuality();
-                                if (q < minQuality) { minQuality = q; minLot = lot; }
+                                var minQuality = float.MaxValue;
+                                var minLot = 0;
+                                var sawLotless = false;
+                                foreach (var (role, _, lot, _) in consumed)
+                                {
+                                    if (role != roleInput.Name) continue;
+                                    if (lot <= 0) { sawLotless = true; continue; }
+                                    var q = gradedHold.ItemManager.Lots[lot].EffectiveQuality();
+                                    if (q < minQuality) { minQuality = q; minLot = lot; }
+                                }
+                                var roleQuality = minLot > 0
+                                    ? (sawLotless ? Math.Min(minQuality, lotlessBaseline) : minQuality)
+                                    : lotlessBaseline;
+                                startedRoleFills.Add(new RoleFill
+                                {
+                                    Role = roleInput.Name,
+                                    Quality = roleQuality,
+                                    InputLot = minLot
+                                });
                             }
-                            startedRoleFills.Add(new RoleFill
-                            {
-                                Role = roleInput.Name,
-                                Quality = minLot > 0 ? minQuality : facilityQuality,
-                                InputLot = minLot
-                            });
                         }
                         startedAssemblyQuality = assemblyQuality;
                         start = candidate;
@@ -250,7 +272,7 @@ public static class Production
                         if (hold.TryTake(units)) start = candidate;
                     }
                 }
-                if (start == null) return (run, skippedForRoom ? Stall.Room : (!anyRunnable && sawUnrunnable) ? Stall.Unrunnable : Stall.Inputs);
+                if (start == null) return (run, skippedForRoom ? Stall.Room : (!anyRunnable && sawUnrunnable) ? Stall.Unrunnable : Stall.Inputs, seconds);
                 run = new FacilityRun
                 {
                     Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)),
@@ -265,7 +287,7 @@ public static class Production
             var recipe = Live(catalog, run.Recipe);
             var isGradedRun = catalog.Get(recipe.Output) is CraftedItemData;
             if (isGradedRun && (!(hold is IGradedProductionHold) || facilityLot <= 0))
-                return (run, Stall.Unrunnable);
+                return (run, Stall.Unrunnable, seconds);
 
             var progress = run.Progress;
             if (progress < recipe.Cycle)
@@ -283,7 +305,7 @@ public static class Production
                     InputLots = run.InputLots,
                     RoleFills = run.RoleFills,
                     AssemblyQuality = run.AssemblyQuality
-                }, Stall.None);
+                }, Stall.None, seconds);
 
             if (isGradedRun)
             {
@@ -315,15 +337,15 @@ public static class Production
                         InputLots = run.InputLots,
                         RoleFills = run.RoleFills,
                         AssemblyQuality = run.AssemblyQuality
-                    }, Stall.Room);
+                    }, Stall.Room, seconds);
                 }
             }
             else if (!hold.TryPut(recipe.Output.Key, recipe.OutputCount))
             {
-                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room);
+                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room, seconds);
             }
             run = new FacilityRun { Recipe = run.Recipe, Progress = 0, Cycles = cycles };
-            if (seconds <= 0) return (run, Stall.None);
+            if (singleCycle || seconds <= 0) return (run, Stall.None, Math.Max(0.0, seconds));
         }
     }
 

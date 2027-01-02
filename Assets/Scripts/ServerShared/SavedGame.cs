@@ -240,21 +240,37 @@ public static class RunSave
                     return true;
                 }
 
+                bool GridMismatch(Array grid, Shape shape) =>
+                    grid != null && grid.Length > 0 && shape != null &&
+                    (grid.GetLength(0) != shape.Width || grid.GetLength(1) != shape.Height);
+
+                if (GridMismatch(pack.Conductivity, hull.Shape) ||
+                    GridMismatch(pack.Temperature, hull.Shape) ||
+                    GridMismatch(pack.Armor, hull.Shape) ||
+                    GridMismatch(pack.CoreInnerArmor, hull.Shape))
+                    moved.Add(hull.Name);
+
                 if (pack.Equipment != null)
                     foreach (var (position, item) in pack.Equipment)
                         if (!Fits(hull.InteriorCells, hull.Hardpoints, position, item)) moved.Add(hull.Name);
                 if (pack.PartStates != null)
                     foreach (var partPack in pack.PartStates)
                     {
-                        if (partPack == null || partPack.Equipment == null || partPack.Equipment.Length == 0) continue;
+                        if (partPack == null) continue;
                         var part = FindPart(partPack.Id);
                         if (part == null)
                         {
-                            if (partPack.Equipment.Any(e => e.item != null && e.item.Data.Key.IsSet() &&
+                            if (partPack.Equipment != null && partPack.Equipment.Any(e => e.item != null && e.item.Data.Key.IsSet() &&
                                 cache.Get<ItemData>(e.item.Data.Key) is EquippableItemData d && d.HardpointType != HardpointType.Hull))
                                 moved.Add(hull.Name);
                             continue;
                         }
+                        if (GridMismatch(partPack.Conductivity, part.Shape) ||
+                            GridMismatch(partPack.Temperature, part.Shape) ||
+                            GridMismatch(partPack.Armor, part.Shape) ||
+                            GridMismatch(partPack.InnerArmor, part.Shape))
+                            moved.Add(hull.Name);
+                        if (partPack.Equipment == null || partPack.Equipment.Length == 0) continue;
                         var partInterior = (part.Shape ?? new Shape()).Shrink();
                         foreach (var (position, item) in partPack.Equipment)
                             if (!Fits(partInterior, part.Hardpoints, position, item)) moved.Add(hull.Name);

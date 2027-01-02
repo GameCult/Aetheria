@@ -22,14 +22,15 @@ public static class StationServices
     // is one unit). The number TradeMenu shows, checks against the run's credits and charges.
     public static int BuyPrice(ItemManager items, ItemInstance item, int quantity = 1)
     {
+        if (quantity < 1) throw new ArgumentOutOfRangeException(nameof(quantity), "Purchase quantity must be at least 1.");
         switch (item)
         {
             case CompoundCommodity compound:
-                return (int) Math.Min((long) items.GetPrice(compound) * quantity, int.MaxValue);
+                return (int) Math.Min(Math.Max(0L, (long) items.GetPrice(compound) * quantity), int.MaxValue);
             case CraftedItemInstance crafted:
-                return items.GetPrice(crafted);
+                return Math.Max(0, items.GetPrice(crafted));
             case SimpleCommodity commodity:
-                return (int) Math.Min((long) items.GetData(commodity).Price * quantity, int.MaxValue);
+                return (int) Math.Min(Math.Max(0L, (long) items.GetData(commodity).Price * quantity), int.MaxValue);
             default:
                 throw new ArgumentException($"{item?.GetType().Name ?? "null"} has no buy price.", nameof(item));
         }
@@ -43,14 +44,20 @@ public static class StationServices
         switch (item)
         {
             case CompoundCommodity compound:
-                return (int) Math.Floor((long) items.GetPrice(compound) * compound.Quantity * fraction);
+                return ClampNonNegativeInt(Math.Floor((long) items.GetPrice(compound) * compound.Quantity * fraction));
             case CraftedItemInstance crafted:
                 return SellValue(items.GetPrice(crafted), fraction, Condition(items, crafted));
             case SimpleCommodity commodity:
-                return (int) Math.Floor((long) items.GetData(commodity).Price * commodity.Quantity * fraction);
+                return ClampNonNegativeInt(Math.Floor((long) items.GetData(commodity).Price * commodity.Quantity * fraction));
             default:
                 throw new ArgumentException($"{item?.GetType().Name ?? "null"} has no sell price.", nameof(item));
         }
+    }
+
+    private static int ClampNonNegativeInt(double value)
+    {
+        if (double.IsNaN(value) || value <= 0) return 0;
+        return value >= int.MaxValue ? int.MaxValue : (int) value;
     }
 
     // What the station charges to restore the entity's hull armour, hull and every item it carries to design: each
@@ -106,6 +113,7 @@ public static class StationServices
     // and charged here, at the same boundary as TryRepair: a price equal to the credits held is affordable.
     public static BuyResult TryBuy(ItemManager items, ItemInstance item, int quantity, ref int credits, Func<bool> deliver)
     {
+        if (quantity < 1) return BuyResult.NoRoom;
         var price = BuyPrice(items, item, quantity);
         if (price > credits) return BuyResult.ShortOfCredits;
         if (!deliver()) return BuyResult.NoRoom;
@@ -126,8 +134,13 @@ public static class StationServices
 
     // The quantity a Buy Quantity field may hold: what was typed, at most what the credits cover and what the station
     // has, and never below one unit (a price the credits do not cover is then refused as short of credits).
-    public static int BuyableQuantity(ItemManager items, ItemInstance stock, int typed, int credits) =>
-        Math.Max(1, Math.Min(Math.Min(typed, credits / BuyPrice(items, stock)), stock is ICommodityStack stack ? stack.Quantity : 1));
+    public static int BuyableQuantity(ItemManager items, ItemInstance stock, int typed, int credits)
+    {
+        var available = stock is ICommodityStack stack ? stack.Quantity : 1;
+        var unitPrice = BuyPrice(items, stock);
+        var affordable = unitPrice <= 0 ? (credits >= 0 ? available : 0) : credits / unitPrice;
+        return Math.Max(1, Math.Min(Math.Min(typed, affordable), available));
+    }
 
     // The sale of a crafted item: it leaves the bay and the station pays SellPrice, into one of the station's cargo bays;
     // false, with the item in its bay and the credits unchanged, when no bay can take it. A commodity stack sells by
@@ -141,7 +154,7 @@ public static class StationServices
         var price = SellPrice(station.ItemManager, item);
         if (station.ItemManager.GetData(item).Shape.Coordinates.Length > GearCellsLeft(station)) return false;
         if (!station.CargoBays.Any(bay => from.TryTransferItem(bay, item, 1))) return false;
-        credits += price;
+        credits = (int) Math.Min((long) credits + price, int.MaxValue);
         return true;
     }
 
@@ -159,9 +172,9 @@ public static class StationServices
     // seller's hold with the refusal NoRoom; a good the station does not want moves nothing (NotWanted).
     public static SaleResult TrySellPart(EquippedCargoBay from, Entity station, ICommodityStack stack, ref int credits)
     {
-        var paid = 0;
+        long paid = 0;
         var result = TryStorePart(from, station, stack, part => paid += SellPrice(station.ItemManager, part));
-        credits += paid;
+        credits = (int) Math.Min((long) credits + paid, int.MaxValue);
         return result;
     }
 
@@ -306,7 +319,7 @@ public static class StationServices
     // The sell value of a price at a condition, rounded down. The one place the sell rounding lives: RepairShare
     // prices the sell value a repair adds from the same function, so the two cannot round apart.
     private static int SellValue(int price, double fraction, double condition) =>
-        (int) Math.Floor(price * fraction * condition);
+        ClampNonNegativeInt(Math.Floor(price * fraction * condition));
 
     // The share of the repair charge for one piece of gear: its wear at the repair fraction, rounded up, and never
     // less than the sell value the repair adds, so mending before selling never nets credits.
