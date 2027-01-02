@@ -109,13 +109,20 @@ public static class RegionClock
         zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
     // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and priority-tier
-    // power supply (draining bus capacitors when running on battery) and accruing steady-state thermal wear when
-    // operating outside the thermal plateau. Units run in Equipment order, Facility and Habitation in order.
+    // power supply (draining bus capacitors once per station by total active bus deficit across all tiers, matching
+    // PowerBus.Step) and accruing steady-state thermal wear when operating outside the thermal plateau.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
         var powerSnapshot = entity.ComputeLivePowerSnapshot();
-        var maxCapDrained = 0.0;
+        var totalBusDeficit = powerSnapshot.TotalDemandRate - powerSnapshot.TotalGenRate;
+        var capSeconds = 0.0;
+        var capDrainTotal = 0.0;
+        if (totalBusDeficit > 1e-6f && powerSnapshot.TotalCapCharge > 1e-4f)
+        {
+            capSeconds = Math.Min(seconds, powerSnapshot.TotalCapCharge / (double) totalBusDeficit);
+            capDrainTotal = Math.Min(powerSnapshot.TotalCapCharge, totalBusDeficit * seconds);
+        }
 
         foreach (var unit in entity.Equipment)
         {
@@ -130,7 +137,7 @@ public static class RegionClock
             }
             if (!hasInstalledWork) continue;
 
-            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, out var capDrainForWindow);
+            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, capSeconds);
             if (!(poweredSeconds > 0)) continue;
 
             // Use steady-state thermal wear only; never read unit.Wear, which freezes the last on-screen tick's
@@ -140,12 +147,6 @@ public static class RegionClock
             if (wearRate > 0f && unit.Data.Durability > 0f)
                 activeSeconds = Math.Min(poweredSeconds, unit.EquippableItem.Durability / wearRate);
             if (!(activeSeconds > 0)) continue;
-
-            if (capDrainForWindow > 0.0 && poweredSeconds > 0.0)
-            {
-                var usedCap = capDrainForWindow * (activeSeconds / poweredSeconds);
-                if (usedCap > maxCapDrained) maxCapDrained = usedCap;
-            }
 
             foreach (var behavior in unit.Behaviors)
             {
@@ -161,7 +162,7 @@ public static class RegionClock
             }
         }
 
-        if (maxCapDrained > 0.0)
-            Entity.DrainCapacitorsEvenly(powerSnapshot.Capacitors, (float) maxCapDrained);
+        if (capDrainTotal > 0.0)
+            Entity.DrainCapacitorsEvenly(powerSnapshot.Capacitors, (float) capDrainTotal);
     }
 }

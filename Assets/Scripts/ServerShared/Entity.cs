@@ -2758,22 +2758,89 @@ public abstract class Entity
     {
         public readonly float TotalGenRate;
         public readonly float TotalCapCharge;
+        public readonly float TotalDemandRate;
         public readonly float[] TierDemand;
         public readonly List<Capacitor> Capacitors;
 
-        public LivePowerSnapshot(float totalGenRate, float totalCapCharge, float[] tierDemand, List<Capacitor> capacitors)
+        public LivePowerSnapshot(float totalGenRate, float totalCapCharge, float totalDemandRate, float[] tierDemand, List<Capacitor> capacitors)
         {
             TotalGenRate = totalGenRate;
             TotalCapCharge = totalCapCharge;
+            TotalDemandRate = totalDemandRate;
             TierDemand = tierDemand;
             Capacitors = capacitors;
         }
+    }
+
+    private static readonly System.Reflection.FieldInfo SensorCapacitorField =
+        typeof(Sensor).GetField("_capacitor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    private static readonly System.Reflection.FieldInfo InstantWeaponCapacitorField =
+        typeof(InstantWeapon).GetField("_capacitor", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    // Pure live demand rate (J/s) for an active consumer behavior evaluated against live temperature and durability,
+    // avoiding InputCapacitor mutation and cooldown < 1s clamping while converting non-dt-scaled draws to J/s.
+    private static float LiveConsumerRate(EquippedItem item, Behavior behavior, IPowerConsumer consumer)
+    {
+        if (behavior.Data is EnergyDrawData ed)
+        {
+            var val = max(0f, item.EvaluateLiveNominal(ed.EnergyDraw));
+            return ed.PerSecond ? val : val / SimClock.GameStep;
+        }
+        if (behavior is Radiator rad && behavior.Data is RadiatorData radData)
+        {
+            var pumpedHeat = item.EvaluateLiveNominal(radData.PumpedHeat);
+            var wasteHeat = item.EvaluateLiveNominal(radData.WasteHeat);
+            var temp = max(1e-3f, item.Temperature);
+            var tempRatio = max(rad.RadiatorTemperature / temp, 1f);
+            if (wasteHeat > 0f && tempRatio > pumpedHeat / wasteHeat) return 0f;
+            return max(0f, item.EvaluateLiveNominal(radData.EnergyUsage) * tempRatio);
+        }
+        if (behavior is Shield shield && behavior.Data is ShieldData sd)
+        {
+            var cap = max(0f, item.EvaluateLiveNominal(sd.Capacity));
+            if (cap <= 0f || shield.ReserveCharge >= cap - 1e-5f) return 0f;
+            var dur = shield.Broken ? item.EvaluateLiveNominal(sd.RestoreDuration) : item.EvaluateLiveNominal(sd.RefillDuration);
+            return dur > 0f ? cap / dur : cap;
+        }
+        if (behavior is Sensor sensor && behavior.Data is SensorData sensorData)
+        {
+            if (sensorData.PingEnergy == null) return 0f;
+            var energy = max(0f, item.EvaluateLiveNominal(sensorData.PingEnergy));
+            if (energy <= 0f) return 0f;
+            var cap = SensorCapacitorField?.GetValue(sensor) as InputCapacitor;
+            if (cap != null && cap.Charge >= energy - 1e-5f) return 0f;
+            var cd = sensorData.PingCooldown != null ? item.EvaluateLiveNominal(sensorData.PingCooldown) : 0f;
+            return cd > 0f ? energy / cd : energy;
+        }
+        if (behavior is InstantWeapon iw && behavior.Data is InstantWeaponData iwData)
+        {
+            var burstCount = max(1, (int) item.EvaluateLiveNominal(iwData.Count));
+            var perShot = max(0f, item.EvaluateLiveNominal(iwData.Energy)) / burstCount;
+            if (perShot <= 0f) return 0f;
+            var cap = InstantWeaponCapacitorField?.GetValue(iw) as InputCapacitor;
+            var repeating = iw is AutoWeapon && iw.Firing;
+            if (!repeating && cap != null && cap.Charge >= perShot - 1e-5f) return 0f;
+            if (iw is ChargedWeapon && iwData is ChargedWeaponData cwData)
+            {
+                var rateOverride = max(0f, item.EvaluateLiveNominal(cwData.ChargeEnergy));
+                if (rateOverride > 0f) return rateOverride;
+            }
+            var rawCd = item.EvaluateLiveNominal(iwData.Cooldown);
+            var cd = iwData.Automatic ? rawCd : max(InstantWeaponData.ShortestSemiAutoCooldown, rawCd);
+            return cd > 0f ? perShot / cd : perShot;
+        }
+        if (behavior is Thruster)
+            return item.LivePowerRequest(consumer, 1f) / SimClock.GameStep;
+        if (behavior is ConstantWeapon)
+            return item.LivePowerRequest(consumer, 1f);
+        return item.LivePowerRequest(consumer, SimClock.GameStep) / SimClock.GameStep;
     }
 
     internal LivePowerSnapshot ComputeLivePowerSnapshot()
     {
         var totalGenRate = 0f;
         var totalCapCharge = 0f;
+        var totalDemandRate = 0f;
         var tierDemand = new float[PowerTiers.Count];
         var capacitors = new List<Capacitor>();
 
@@ -2800,14 +2867,17 @@ public abstract class Entity
 
                 if (behavior is IPowerConsumer consumer && online && !IsClosedByThermostat(item, behavior))
                 {
-                    var req = item.LivePowerRequest(consumer);
+                    var req = LiveConsumerRate(item, behavior, consumer);
                     if (req > 0f)
+                    {
                         tierDemand[ResolveConsumerTier(item, consumer)] += req;
+                        totalDemandRate += req;
+                    }
                 }
             }
         }
 
-        return new LivePowerSnapshot(totalGenRate, totalCapCharge, tierDemand, capacitors);
+        return new LivePowerSnapshot(totalGenRate, totalCapCharge, totalDemandRate, tierDemand, capacitors);
     }
 
     private uint GetUnitLiveDemandTierMask(EquippedItem unit)
@@ -2817,7 +2887,7 @@ public abstract class Entity
         {
             var behavior = unit.Behaviors[i];
             if (!(behavior is IPowerConsumer consumer) || IsClosedByThermostat(unit, behavior)) continue;
-            if (unit.LivePowerRequest(consumer) > 0f)
+            if (LiveConsumerRate(unit, behavior, consumer) > 0f)
                 mask |= 1u << ResolveConsumerTier(unit, consumer);
         }
         return mask;
@@ -2841,40 +2911,20 @@ public abstract class Entity
         var higherTierDemand = 0f;
         for (var t = 0; t < lowestPriorityTier; t++) higherTierDemand += snapshot.TierDemand[t];
 
-        // Live reactors sustainably cover higher tiers with surplus left for this unit's tier (handles pre-tick-1,
-        // multi-unit priority-tier saturation, and immediate post-blackout recovery).
+        // Live reactors sustainably cover higher tiers with surplus left for this unit's tier (W > W),
+        // or stored bus capacitor energy (J > 0) covers a positive live operating window across all tiers.
         if (snapshot.TotalGenRate > higherTierDemand + 1e-6f) return true;
-
-        // Stored bus capacitor charge covers the current deficit above higher tiers.
-        if (snapshot.TotalCapCharge > 1e-4f && snapshot.TotalGenRate + snapshot.TotalCapCharge > higherTierDemand + 1e-6f)
-            return true;
-
-        // On-screen final-drain tick of a capacitor-supplied bus: PowerBus.Step just drained the last charge to 0
-        // while granting positive PowerSupply matching TierGrantRatio for this tick.
-        if (snapshot.Capacitors.Count > 0 && PowerBus.TotalGrant > 0f && PowerBus.TotalDemand > 0f && unit.PowerSupply > 1e-4f)
-        {
-            var matchedTickGrant = true;
-            for (var t = 0; t < PowerTiers.Count; t++)
-            {
-                if ((tierMask & (1u << t)) == 0) continue;
-                var tierRatio = PowerBus.TierGrantRatio[t];
-                if (float.IsNaN(tierRatio) || tierRatio <= 1e-4f || abs(unit.PowerSupply - tierRatio) > 1e-3f)
-                {
-                    matchedTickGrant = false;
-                    break;
-                }
-            }
-            if (matchedTickGrant) return true;
-        }
+        if (snapshot.TotalCapCharge > 1e-4f) return true;
 
         return false;
     }
 
-    // Off-screen powered duration for `unit` over `seconds` given a host-wide live power snapshot, returning
-    // how many seconds `unit` may operate and the capacitor charge needed over that window (0 when reactor-sustained).
-    internal double ComputeOffScreenPoweredSeconds(EquippedItem unit, double seconds, in LivePowerSnapshot snapshot, out double capDrainNeeded)
+    // Off-screen powered duration for `unit` over `seconds` given a host-wide live power snapshot and station-wide
+    // battery endurance `capSeconds` (computed from total active bus deficit across all tiers, matching PowerBus.Step).
+    // During [0, capSeconds] capacitors bridge the bus deficit for all tiers; after capSeconds only tiers funded by
+    // live reactor generation (`TotalGenRate > higherTierDemand`) continue for the remaining span.
+    internal double ComputeOffScreenPoweredSeconds(EquippedItem unit, double seconds, in LivePowerSnapshot snapshot, double capSeconds)
     {
-        capDrainNeeded = 0.0;
         if (!(seconds > 0.0) || (Hull != null && Hull.IsDestroyed) || !IsItemThermallyOnline(unit))
             return 0.0;
 
@@ -2891,16 +2941,7 @@ public abstract class Entity
         if (snapshot.TotalGenRate > higherTierDemand + 1e-6f)
             return seconds;
 
-        if (snapshot.TotalCapCharge <= 1e-4f)
-            return 0.0;
-
-        var upToTierDemand = higherTierDemand + snapshot.TierDemand[lowestPriorityTier];
-        var deficitRate = max(1e-6f, upToTierDemand - snapshot.TotalGenRate);
-        var poweredSeconds = Math.Min(seconds, snapshot.TotalCapCharge / (double) deficitRate);
-        if (poweredSeconds <= 0.0) return 0.0;
-
-        capDrainNeeded = Math.Min(snapshot.TotalCapCharge, deficitRate * poweredSeconds);
-        return poweredSeconds;
+        return Math.Min(seconds, capSeconds);
     }
 
     internal static void DrainCapacitorsEvenly(List<Capacitor> capacitors, float amount)
@@ -3236,13 +3277,13 @@ public class EquippedItem : IStatContext
     public float EvaluateNominalPower(PerformanceStat stat) =>
         _evaluateNominalLive ? EvaluateLiveNominal(stat) : stat.Evaluate(new PowerRequestContext(this));
 
-    // Evaluates an IPowerConsumer's 1-second request against this item's live temperature and durability without
+    // Evaluates an IPowerConsumer's request over `dt` against this item's live temperature and durability without
     // mutating ThermalPerformance, DurabilityPerformance, or the entity's StatResolver cache.
-    internal float LivePowerRequest(IPowerConsumer consumer)
+    internal float LivePowerRequest(IPowerConsumer consumer, float dt)
     {
         if (consumer == null) return 0f;
         _evaluateNominalLive = true;
-        try { return max(0f, consumer.PowerRequest(1f)); }
+        try { return max(0f, consumer.PowerRequest(dt)); }
         finally { _evaluateNominalLive = false; }
     }
 

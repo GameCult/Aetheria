@@ -141,6 +141,7 @@ public class Facility : Behavior
                 Advance(remaining, offScreen: false, singleCycle: true, out var unspent);
                 var spent = Math.Max(0.0, remaining - unspent);
                 remaining = unspent;
+                if (spent > 1e-9) oreBlocked = false;
                 var after = Item.EquippableItem.Run;
                 var cycleFinished = after == null || after.Progress <= 0;
                 if (Stall != Stall.None)
@@ -151,7 +152,6 @@ public class Facility : Behavior
                 else if (cycleFinished)
                 {
                     _preferOthers = false;
-                    oreBlocked = false;
                 }
                 else if (spent > 1e-9)
                 {
@@ -166,6 +166,8 @@ public class Facility : Behavior
             {
                 var spent = Work(remaining, oreSlices++, out var roomThrottled);
                 remaining = Math.Max(0.0, remaining - spent);
+                // Any mined ore deposited into bays may unblock an Inputs-stalled _others stream in the same tick.
+                if (spent > 1e-9) otherBlocked = false;
                 if (Stall != Stall.None || roomThrottled)
                 {
                     oreBlocked = true;
@@ -174,7 +176,6 @@ public class Facility : Behavior
                 else if (_working == null)
                 {
                     _preferOthers = true;
-                    otherBlocked = false;
                 }
                 else if (spent > 1e-9)
                 {

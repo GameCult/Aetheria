@@ -432,12 +432,12 @@ public class Zone
             ordinal++;
             var entity = EntitySerializer.Unpack(_itemManager, this, entityPack);
             var ship = entity as Ship;
-            Admit(entity, piloted: ship is {IsPlayerShip: false});
-            // Generation placement, not admission: a ship packed at the origin is scattered across the zone, on the
-            // zone's own dice, so nothing drawn from the item stream can move it.
+            // Generation placement, not admission: scatter origin-packed non-player ships BEFORE Admit so any
+            // unassignable docked ships released during Admit appear at the carrier's scattered position.
             if (ship is {IsPlayerShip: false} && lengthsq(ship.Position) < 1)
                 ship.Position = SimulationDice.For(CombatSeed, SimulationDice.ScatterStream, ordinal)
                     .NextFloat3(float3(-pack.Radius * .5f), float3(pack.Radius * .5f));
+            Admit(entity, piloted: ship is {IsPlayerShip: false});
         }
 
         // TODO: Associate planets with stored entities for planetary colonies
@@ -893,6 +893,13 @@ public class Zone
     {
         var pending = host.DrainUnassignedDockedShips();
         if (pending.Length == 0) return;
+        var hostPos = host.Position;
+        if (host is OrbitalEntity orbital && orbital.OrbitData.IsSet() && Orbits.ContainsKey(orbital.OrbitData) && lengthsq(hostPos) < 1e-6f)
+        {
+            var xz = GetOrbitPosition(orbital.OrbitData);
+            hostPos = new float3(xz.x, host.RideHeight(xz), xz.y);
+            orbital.Position = hostPos;
+        }
         var visited = new HashSet<Entity> { host };
         for (var i = 0; i < pending.Length; i++)
         {
@@ -900,7 +907,7 @@ public class Zone
             if (ship == null) continue;
             ship.RemoveParent();
             ship.Zone = this;
-            ship.Position = new float3(host.Position.x, ship.RideHeight(host.Position.xz), host.Position.z);
+            ship.Position = new float3(hostPos.x, ship.RideHeight(hostPos.xz), hostPos.z);
             ship.Velocity = host.Velocity;
             if (ship.Hull != null && ship.Hull.IsDestroyed)
             {
