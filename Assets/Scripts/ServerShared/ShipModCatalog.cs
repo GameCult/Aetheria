@@ -278,8 +278,12 @@ public static class ShipModCatalog
     public static Package ReadPackage(string shipPath)
     {
         var path = Path.GetFullPath(shipPath);
+        var directory = Path.GetDirectoryName(path);
+        var name = Path.GetFileName(directory);
+        RejectIfReparsePoint(directory, name, "package directory");
+        RejectIfReparsePoint(path, name, "package file");
         var (hull, ship, products) = ShipAuthoringStore.Read(path);
-        return Bind(hull, ship, products, Path.GetDirectoryName(path), path);
+        return Bind(hull, ship, products, directory, path);
     }
 
     // The package a catalog hull names: its two records come from the catalog, and only the GLB comes from the mod
@@ -365,7 +369,8 @@ public static class ShipModCatalog
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), "RemovedMods");
 
     // Resolves a package-relative asset path (normalizing '\' to '/') and verifies strict containment inside packageDir.
-    // Refuses rooted paths, drive letters, and '..' traversal escaping the package directory.
+    // Refuses rooted paths, drive letters, '..' segments, trailing-separator self-directories ('./', 'sub/../'), and
+    // symlinks / reparse points from packageDir down through every existing segment to the target file.
     internal static string ResolvePackageRelativePath(string packageDir, string shipId, string relativeAsset)
     {
         if (string.IsNullOrWhiteSpace(packageDir))
@@ -375,16 +380,53 @@ public static class ShipModCatalog
 
         var normalized = relativeAsset.Replace('\\', '/');
         if (normalized.StartsWith("/", StringComparison.Ordinal) ||
+            normalized.EndsWith("/", StringComparison.Ordinal) ||
             Path.IsPathRooted(normalized) ||
             normalized.IndexOf(':') >= 0)
-            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must be a relative path inside its package.");
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must be a relative file path inside its package.");
+
+        var rawSegments = normalized.Split('/');
+        var segments = new List<string>(rawSegments.Length);
+        for (var i = 0; i < rawSegments.Length; i++)
+        {
+            var seg = rawSegments[i];
+            if (string.IsNullOrEmpty(seg) || seg == "..")
+                throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' contains a forbidden path segment.");
+            if (seg == ".") continue;
+            segments.Add(seg);
+        }
+        if (segments.Count == 0)
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must name a file inside its package.");
 
         var fullDir = Path.GetFullPath(packageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var fullAsset = Path.GetFullPath(Path.Combine(fullDir, normalized.Replace('/', Path.DirectorySeparatorChar)));
+        var fullAsset = Path.GetFullPath(Path.Combine(fullDir, string.Join(Path.DirectorySeparatorChar.ToString(), segments)));
         var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (!fullAsset.StartsWith(fullDir + Path.DirectorySeparatorChar, comparison))
+        if (fullAsset.Length <= fullDir.Length + 1 ||
+            !fullAsset.StartsWith(fullDir + Path.DirectorySeparatorChar, comparison))
             throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' escapes package directory '{fullDir}'.");
+
+        // Never inspect ancestors above fullDir; walk from fullDir down through each existing segment.
+        RejectIfReparsePoint(fullDir, shipId, "package directory");
+        var cursor = fullDir;
+        for (var i = 0; i < segments.Count; i++)
+        {
+            cursor = Path.Combine(cursor, segments[i]);
+            RejectIfReparsePoint(cursor, shipId, "asset path");
+        }
         return fullAsset;
+    }
+
+    private static void RejectIfReparsePoint(string path, string shipId, string description)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException($"{shipId}: {description} '{path}' must not be a symlink or reparse point.");
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
     }
 
     // Resolves a mod asset under <modsRoot>/<shipId>/<relativeAsset> with strict package-name and containment checks.

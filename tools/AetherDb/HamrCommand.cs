@@ -801,17 +801,17 @@ public static class HamrCommand
         {
             bots = ValhallaBotLoader.LoadTacticalForRun(new[] { normalized }, loaderErr, out exitCode);
         }
+        catch (Exception ex) when (ex is BadImageFormatException || ex is FileLoadException || ex is System.Reflection.ReflectionTypeLoadException || ex is TypeLoadException)
+        {
+            bots = null;
+            exitCode = 3;
+            WriteAsciiError(stderr, $"Failed to load --opponent '{opponentSpec}': {ex.Message}");
+            return false;
+        }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
         {
             bots = null;
             exitCode = 2;
-            WriteAsciiError(stderr, $"Failed to load --opponent '{opponentSpec}': {ex.Message}");
-            return false;
-        }
-        catch (Exception ex) when (ex is BadImageFormatException || ex is System.Reflection.ReflectionTypeLoadException || ex is TypeLoadException)
-        {
-            bots = null;
-            exitCode = 3;
             WriteAsciiError(stderr, $"Failed to load --opponent '{opponentSpec}': {ex.Message}");
             return false;
         }

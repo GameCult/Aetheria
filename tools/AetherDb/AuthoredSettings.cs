@@ -198,10 +198,9 @@ public sealed class AuthoredSettings
             if (type == typeof(float3))
                 return new float3(Leaf(mapping, "x", path), Leaf(mapping, "y", path), Leaf(mapping, "z", path));
 
-            // A Unity object reference ({fileID, guid}) is an asset nothing here reads
-            if (!IsScalarType(type) && !type.IsArray &&
-                mapping.Children.Keys.OfType<YamlScalarNode>().Any(k => k.Value == "fileID"))
-                return null;
+            // ServerShared settings classes cannot hold Unity object references; a {fileID: ...} mapping is structural corruption.
+            if (mapping.Children.Keys.OfType<YamlScalarNode>().Any(k => k.Value == "fileID"))
+                throw new InvalidDataException($"Invalid {type.Name} at {path}: unexpected Unity object reference (fileID)");
 
             if (type.IsClass && type != typeof(string) && !type.IsArray)
             {
@@ -215,10 +214,6 @@ public sealed class AuthoredSettings
 
         throw new InvalidDataException($"Invalid {type.Name} at {path}: unsupported YAML node {node.NodeType}");
     }
-
-    private static bool IsScalarType(Type type) =>
-        type == typeof(float) || type == typeof(double) || type == typeof(int) ||
-        type == typeof(uint) || type == typeof(bool) || type == typeof(string);
 
     private static float Leaf(YamlMappingNode mapping, string key, string path)
     {

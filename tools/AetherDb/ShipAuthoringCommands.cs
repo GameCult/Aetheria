@@ -226,9 +226,11 @@ public static class ShipAuthoringCommands
     {
         var full = Path.GetFullPath(path);
         var pkgDir = Path.GetDirectoryName(full);
-        var model = string.IsNullOrWhiteSpace(ship.ModelAsset) ? null : Path.Combine(pkgDir, ship.ModelAsset);
-        var judged = model != null && File.Exists(model) ? "records and model" : "records only, no model yet";
         ShipAuthoringStore.ValidateLoaded(hull, ship, products);
+        var model = string.IsNullOrWhiteSpace(ship.ModelAsset)
+            ? null
+            : ShipModCatalog.ResolvePackageRelativePath(pkgDir, ship.Id, ship.ModelAsset);
+        var judged = model != null && File.Exists(model) ? "records and model" : "records only, no model yet";
         if (judged == "records and model") ShipModCatalog.Bind(hull, ship, products, pkgDir, full);
 
         var needsCatalog = products.Length > 0 || hull.HullType == HullType.Station;

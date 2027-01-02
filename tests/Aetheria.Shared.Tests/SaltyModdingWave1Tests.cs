@@ -74,6 +74,8 @@ public sealed class SaltyModdingWave1Tests
     [InlineData("ZoneSettings:\n    SatellitePasses: nope", "ZoneSettings", typeof(ZoneGenerationSettings))]
     [InlineData("DefaultEnvironment:\n    Grid:\n      Enabled: maybe", "DefaultEnvironment", typeof(ZoneEnvironment))]
     [InlineData("GameplaySettings:\n    Tiers: 42", "GameplaySettings", typeof(GameplaySettings))]
+    [InlineData("GameplaySettings:\n    Tiers:\n    - {fileID: 0}", "GameplaySettings", typeof(GameplaySettings))]
+    [InlineData("DefaultEnvironment:\n    Grid:\n      fileID: 0\n      Enabled: 1", "DefaultEnvironment", typeof(ZoneEnvironment))]
     [InlineData("GameplaySettings:\n    Tiers:\n    - Name: Common\n      Quality: 0.3\n      Color: broken", "GameplaySettings", typeof(GameplaySettings))]
     [InlineData("GameplaySettings:\n    Tiers:\n    - Name: Common\n      Quality: 0.3\n      Color:\n        x: broken\n        y: 0\n        z: 0", "GameplaySettings", typeof(GameplaySettings))]
     public void AuthoredSettings_ThrowsLoudlyOnInvalidScalarOrFloat3(string body, string subtree, Type targetType)
@@ -543,9 +545,42 @@ public sealed class SaltyModdingWave1Tests
         Assert.Equal(Path.GetFullPath(nestedGlb), resolvedNested);
 
         Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "../outside.glb"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "../mod.nested/meshes/ship.glb"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "meshes/../meshes/ship.glb"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "./"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "."));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "meshes/"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "meshes//ship.glb"));
         Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "/etc/passwd"));
         Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", @"C:\evil.glb"));
         Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "../evil", "ship.glb"));
+
+        // Symlink / directory junction traversal inside packageDir or as the package directory itself must be rejected.
+        var outsideDir = Directory.CreateDirectory(Path.Combine(tmp.Path, "outside-target")).FullName;
+        File.WriteAllBytes(Path.Combine(outsideDir, "secret.glb"), new byte[] { 1, 2, 3, 4 });
+        var subLink = Path.Combine(modsRoot, "mod.nested", "linked_sub");
+        var pkgLink = Path.Combine(modsRoot, "mod.linked_pkg");
+        bool createdLinks = TryCreateDirectoryLink(subLink, outsideDir) && TryCreateDirectoryLink(pkgLink, outsideDir);
+        try
+        {
+            Assert.True(createdLinks, "Expected test environment to create a directory junction/symlink.");
+            var exSub = Assert.Throws<InvalidOperationException>(() =>
+                ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "linked_sub/secret.glb"));
+            Assert.Contains("reparse point", exSub.Message, StringComparison.OrdinalIgnoreCase);
+
+            var exPkg = Assert.Throws<InvalidOperationException>(() =>
+                ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.linked_pkg", "secret.glb"));
+            Assert.Contains("reparse point", exPkg.Message, StringComparison.OrdinalIgnoreCase);
+
+            var exRead = Assert.Throws<InvalidOperationException>(() =>
+                ShipModCatalog.ReadPackage(Path.Combine(pkgLink, "ship.cc")));
+            Assert.Contains("reparse point", exRead.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(subLink)) Directory.Delete(subLink, recursive: false);
+            if (Directory.Exists(pkgLink)) Directory.Delete(pkgLink, recursive: false);
+        }
     }
 
     [Fact]
@@ -636,7 +671,7 @@ public sealed class HamrProbeBrain : IEinherjarBrain
         RunDotnet(new[] { "build", csproj, "-c", "Release", "--no-restore", "-o", badOutDir, "-p:AssemblyName=HamrBadBot", "-p:DefineConstants=FORBIDDEN_IO" });
         string badDll = Path.Combine(badOutDir, "HamrBadBot.dll");
 
-        // Corrupt non-PE DLL exits cleanly (no unhandled exception) with ASCII error.
+        // Corrupt non-PE DLL exits cleanly with code 3 (load error, not shadowed by IOException exit 2).
         string corruptDll = Path.Combine(tmp.Path, "corrupt.dll");
         File.WriteAllBytes(corruptDll, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 });
         using (var corruptErr = new StringWriter(CultureInfo.InvariantCulture))
@@ -646,6 +681,19 @@ public sealed class HamrProbeBrain : IEinherjarBrain
                 TextWriter.Null, corruptErr, RepoRoot);
             Assert.Equal(3, corruptCode);
             Assert.False(string.IsNullOrWhiteSpace(corruptErr.ToString()));
+        }
+
+        // Unreadable locked DLL (pure IOException on Windows) exits cleanly with code 2 without crashing.
+        if (OperatingSystem.IsWindows())
+        {
+            string lockedDll = Path.Combine(tmp.Path, "locked.dll");
+            using var lockStream = new FileStream(lockedDll, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            using var lockedErr = new StringWriter(CultureInfo.InvariantCulture);
+            int lockedCode = HamrCommand.Run(
+                new[] { "--league", "duelist-1v1", "--opponent", "dll:" + lockedDll, "--seed", "1", "--session-dir", Path.Combine(tmp.Path, "sess-locked") },
+                TextWriter.Null, lockedErr, RepoRoot);
+            Assert.Equal(2, lockedCode);
+            Assert.False(string.IsNullOrWhiteSpace(lockedErr.ToString()));
         }
 
         // TryCreateOpponentFactory exposes IDisposable lifetime and disposes LoadedBotSet / ALC cleanly.
@@ -794,6 +842,29 @@ public sealed class HamrProbeBrain : IEinherjarBrain
         BitConverter.GetBytes((uint)expanded.Length).CopyTo(expanded, 8);
         BitConverter.GetBytes(binLen + extra).CopyTo(expanded, binHeaderOffset);
         return expanded;
+    }
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+            proc.WaitForExit();
+            return proc.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+
+        Directory.CreateSymbolicLink(linkPath, targetPath);
+        return Directory.Exists(linkPath);
     }
 
     private static void RunDotnet(string[] args)

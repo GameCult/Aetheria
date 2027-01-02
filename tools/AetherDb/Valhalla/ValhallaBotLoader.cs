@@ -315,30 +315,38 @@ public static class ValhallaBotLoader
         var factories = new Dictionary<string, Func<TBrain>>(specs.Count, StringComparer.Ordinal);
         var handles = new List<IsolatedSubmissionHandle>();
 
-        for (int i = 0; i < specs.Count; i++)
+        try
         {
-            ResolvedSubmission<TBrain> entry = loader(specs[i], handles, stderr, out int code);
-            if (entry == null)
+            for (int i = 0; i < specs.Count; i++)
             {
-                UnloadHandles(handles);
-                errorExitCode = code;
-                return null;
+                ResolvedSubmission<TBrain> entry = loader(specs[i], handles, stderr, out int code);
+                if (entry == null)
+                {
+                    UnloadHandles(handles);
+                    errorExitCode = code;
+                    return null;
+                }
+
+                if (metadata.ContainsKey(entry.BotId))
+                {
+                    UnloadHandles(handles);
+                    stderr.WriteLine($"Duplicate botId '{entry.BotId}' from --bots '{specs[i]}'.");
+                    errorExitCode = 2;
+                    return null;
+                }
+
+                botIds.Add(entry.BotId);
+                metadata.Add(entry.BotId, entry.Meta);
+                factories.Add(entry.BotId, entry.Factory);
             }
 
-            if (metadata.ContainsKey(entry.BotId))
-            {
-                UnloadHandles(handles);
-                stderr.WriteLine($"Duplicate botId '{entry.BotId}' from --bots '{specs[i]}'.");
-                errorExitCode = 2;
-                return null;
-            }
-
-            botIds.Add(entry.BotId);
-            metadata.Add(entry.BotId, entry.Meta);
-            factories.Add(entry.BotId, entry.Factory);
+            return new LoadedBotSet<TBrain>(botIds, metadata, factories, handles);
         }
-
-        return new LoadedBotSet<TBrain>(botIds, metadata, factories, handles);
+        catch
+        {
+            UnloadHandles(handles);
+            throw;
+        }
     }
 
     private static VerifyBotResolution<TBrain> LoadForVerify<TBrain>(
@@ -694,16 +702,16 @@ public static class ValhallaBotLoader
             exitCode = 3;
             return null;
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-        {
-            stderr.WriteLine($"Failed to read DLL submission '{fullPath}': {ex.Message}");
-            exitCode = 2;
-            return null;
-        }
         catch (Exception ex) when (ex is BadImageFormatException || ex is FileLoadException || ex is TypeLoadException || ex is ReflectionTypeLoadException)
         {
             stderr.WriteLine($"DLL load failed for '{fullPath}': {ex.Message}");
             exitCode = 3;
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            stderr.WriteLine($"Failed to read DLL submission '{fullPath}': {ex.Message}");
+            exitCode = 2;
             return null;
         }
 
