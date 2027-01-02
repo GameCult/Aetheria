@@ -77,6 +77,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public event Action OnRestored;
 
     private ShieldData _data;
+    private float _offlineRestoreElapsed;
 
     // Operator ruling, 2026-09-19: reserve capacity is now an authored number (Capacity), independent of
     // EnergyUsage (which stays the per-damage-point cost multiplier applied in CanTakeHit/TakeHit below). Rate
@@ -152,12 +153,31 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         // instance never reaches PowerBus.Step and so never accrues charge -- see CanTakeHit's own comment.
         if (Item == null) return;
         RefreshReserve();
-        _reserve.AddCharge(_reserve.RequestedFill(dt) * Item.PowerSupply);
-        // Restored to full on the restore duration: back up.
-        if (Broken && _reserve.Charge >= _reserve.Capacity - .01f)
+        if (Item.Active.Value)
         {
-            Broken = false;
-            OnRestored?.Invoke();
+            _offlineRestoreElapsed = 0f;
+            _reserve.AddCharge(_reserve.RequestedFill(dt) * Item.PowerSupply);
+            // Restored to full on the restore duration: back up.
+            if (Broken && _reserve.Charge >= _reserve.Capacity - .01f)
+            {
+                Broken = false;
+                OnRestored?.Invoke();
+            }
+        }
+        else if (Broken)
+        {
+            // PowerBus resets Item.PowerSupply = 0 for inactive items so the reserve never recharges for free.
+            // The broken punish lockout still runs down on its own clock (F4) so thermal/manual shutdown cannot
+            // trap the shield Broken permanently; when it clears, the reserve remains at 0 and must draw real
+            // power once active again.
+            var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
+            _offlineRestoreElapsed += dt > 0f && float.IsFinite(dt) ? dt : 0f;
+            if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration) || _offlineRestoreElapsed >= restoreDuration - 1e-4f)
+            {
+                Broken = false;
+                _offlineRestoreElapsed = 0f;
+                OnRestored?.Invoke();
+            }
         }
     }
 
@@ -190,6 +210,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     {
         if (Item == null || Broken) return;
         Broken = true;
+        _offlineRestoreElapsed = 0f;
         _reserve.AddCharge(-_reserve.Charge); // emptied by the break, not left at its pre-hit charge
         OnBroken?.Invoke();
     }
@@ -197,7 +218,8 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public void TakeHit(DamageType type, float damage)
     {
         if (Item != null) _reserve.TrySpend(damage * EnergyUsage);
-        AddHeat(damage / Efficiency);
+        if (Efficiency > 0f && float.IsFinite(Efficiency))
+            AddHeat(damage / Efficiency);
     }
 
     public virtual float Progress => Item.ThermalPerformance;

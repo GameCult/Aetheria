@@ -59,9 +59,16 @@ public class InstantWeaponData : WeaponData
     // The one formula of an instant weapon's damage per second at a range; the live weapon calls it with its evaluated
     // stats, the design with its rated ones. A burst's round carries its share of the totals: PerRound, the one divisor
     // UpdateStats and the rated read both use.
-    internal static float PerRound(float total, float burstCount) => total / (int) burstCount;
+    internal static int SafeBurstCount(float burstCount) =>
+        float.IsFinite(burstCount) ? max(1, (int) burstCount) : 1;
 
-    internal static float RangeDamagePerSecond(float damage, float cooldown, float rangeFactor) => damage * rangeFactor / cooldown;
+    internal static float PerRound(float total, float burstCount) => total / SafeBurstCount(burstCount);
+
+    internal static float RangeDamagePerSecond(float damage, float cooldown, float rangeFactor)
+    {
+        var safeCooldown = float.IsFinite(cooldown) ? max(InstantWeapon.ShortestCycle, cooldown) : InstantWeapon.ShortestCycle;
+        return damage * rangeFactor / safeCooldown;
+    }
 
     public override float RatedRangeDamagePerSecond(float range) =>
         RangeDamagePerSecond(PerRound(Damage.Max, Count.Max), Cooldown.Max, RatedRangeFactor(range));
@@ -87,7 +94,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     // trigger fires Cooldown apart on average at any step, never floor(Cooldown/dt)+1 steps apart.
     private float _overshoot;
     // The shortest cycle a countdown divides by: a cooldown of zero would otherwise fire without end in one step.
-    private const float ShortestCycle = .0005f;
+    internal const float ShortestCycle = .0005f;
 
     public float BurstCount { get; protected set; }
     public float BurstTime { get; protected set; }
@@ -98,7 +105,7 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         get => !_coolingDown && (_burstStarted || _burstRemaining == 0);
     }
 
-    public override float DamagePerSecond => Damage / Cooldown;
+    public override float DamagePerSecond => Damage / max(ShortestCycle, float.IsFinite(Cooldown) ? Cooldown : ShortestCycle);
     public override float RangeDamagePerSecond(float range)
     {
         return InstantWeaponData.RangeDamagePerSecond(Damage, Cooldown, RangeFactor(range));
@@ -159,24 +166,35 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         // A burst that pays once (SingleAmmoBurst) pays at its first round that is not refused, in Execute, judged
         // with the Range that round flies with: paying here would judge with the Range of the previous tick, and a
         // Range that fell in between would spend the ammo on rounds Fire then refuses.
+        var burstCount = float.IsFinite(BurstCount) ? (int) BurstCount : 0;
+        if (burstCount <= 0)
+        {
+            _burstRemaining = 0;
+            _burstInterval = 0f;
+            return false;
+        }
         _burstPaid = false;
-        _burstRemaining = (int) BurstCount;
-        _burstInterval = BurstTime / _burstRemaining;
+        _burstRemaining = burstCount;
+        _burstInterval = BurstTime > 0f && float.IsFinite(BurstTime) ? BurstTime / _burstRemaining : 0f;
         _burstTimer = 0;
         // The cooldown starts with the burst's first round that is not refused (Execute), not here: a burst whose
         // every round is refused fires nothing and leaves no cooldown behind.
         _burstStarted = false;
-        return _burstRemaining > 0;
+        return true;
     }
 
-    private float ClampSemiAuto(float cooldown) => _data.Automatic ? cooldown : max(InstantWeaponData.ShortestSemiAutoCooldown, cooldown);
+    private float ClampCooldown(float cooldown)
+    {
+        var floor = _data.Automatic ? ShortestCycle : InstantWeaponData.ShortestSemiAutoCooldown;
+        return float.IsFinite(cooldown) ? max(floor, cooldown) : floor;
+    }
 
     protected override void UpdateStats()
     {
         base.UpdateStats();
         BurstCount = Evaluate(_data.Count);
         BurstTime = Evaluate(_data.BurstTime);
-        Cooldown = ClampSemiAuto(Evaluate(_data.Cooldown));
+        Cooldown = ClampCooldown(Evaluate(_data.Cooldown));
 
         Damage = InstantWeaponData.PerRound(Damage, BurstCount);
         Heat = InstantWeaponData.PerRound(Heat, BurstCount);
@@ -198,9 +216,9 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     // cost," and the actual charge added back in Execute is separately scaled by Item.PowerSupply.
     protected void RefreshInputCapacitor()
     {
-        var burstCount = max(1, (int) EvaluateNominalPower(_data.Count));
+        var burstCount = InstantWeaponData.SafeBurstCount(EvaluateNominalPower(_data.Count));
         var perShotEnergy = EvaluateNominalPower(_data.Energy) / burstCount;
-        var cooldown = ClampSemiAuto(EvaluateNominalPower(_data.Cooldown));
+        var cooldown = ClampCooldown(EvaluateNominalPower(_data.Cooldown));
         _capacitor.UpdateStats(perShotEnergy, cooldown, rateOverride: RateOverride);
     }
 
@@ -224,6 +242,8 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     // spent is always exactly Capacity, never the possibly-stale cached Energy. A consumable-hosted instance
     // (Item == null) has no PowerBus entry (Behaviors.cs: "no PowerBus entry ... always succeeds"), so nothing
     // would ever fill this capacitor -- bypass it entirely rather than starving such an instance forever.
+    protected bool CanSpendActivationEnergy() => Item == null || _capacitor.Capacity < .01f || _capacitor.CanSpend(_capacitor.Capacity);
+
     protected bool TrySpendActivationEnergy() => Item == null || _capacitor.TrySpend(_capacitor.Capacity);
 
     // Ends the countdown once it is below zero, keeping what it ran past zero (at most one step) for the next one.
@@ -254,7 +274,14 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         return true;
     }
 
-    private float CountdownSpan => max(ShortestCycle, Magazine > 0 && _ammo == 0 ? _data.ReloadTime : Cooldown);
+    private float CountdownSpan
+    {
+        get
+        {
+            var span = Magazine > 0 && _ammo == 0 ? _data.ReloadTime : Cooldown;
+            return float.IsFinite(span) ? max(ShortestCycle, span) : ShortestCycle;
+        }
+    }
 
     // A countdown that starts outside a round (a charge failing) carries the last one's overshoot like every restart.
     protected void StartCountdown()
@@ -331,12 +358,17 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
             // spent (operator ruling 2026-09-30): it costs no ammo, energy, sound, heat, wear or visibility.
             // The decision is FireControl's; Fire makes the same one.
             var refused = FireControl.Refuses(this, Entity);
-            // Ammo and energy are consumed here, per round, or once per burst at its first unrefused round
-            // (SingleAmmoBurst). UseAmmo returns false when triggering reload; cancel firing if that is the case
-            if (!refused && !_burstPaid && (!TrySpendActivationEnergy() || !UseAmmo(dt)))
+            // Ammo and energy are consumed atomically here, per round, or once per burst at its first unrefused round
+            // (SingleAmmoBurst). Verify energy availability without spending before UseAmmo so an empty magazine or
+            // reload never burns capacitor charge, and an undercharged capacitor never burns magazine ammo.
+            if (!refused && !_burstPaid)
             {
-                _burstRemaining = 0;
-                return false;
+                if (!CanSpendActivationEnergy() || !UseAmmo(dt))
+                {
+                    _burstRemaining = 0;
+                    return false;
+                }
+                TrySpendActivationEnergy();
             }
             if (!refused)
             {

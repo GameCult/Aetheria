@@ -56,13 +56,28 @@ public class ChargedWeaponData : InstantWeaponData
     }
 
     // The one formula of a charged weapon's damage per second at a range (see InstantWeaponData.RangeDamagePerSecond).
+    // Burst scale accounts for the integer round-count increase from ChargeFiringBurstCountMultiplier so DPS matches
+    // the full charged burst output.
+    internal static float ChargedBurstScale(float baseBurstCount, float burstMultiplier)
+    {
+        var baseCount = SafeBurstCount(baseBurstCount);
+        var mul = float.IsFinite(burstMultiplier) ? max(0f, burstMultiplier) : 1f;
+        var chargedCount = SafeBurstCount(baseBurstCount * mul);
+        return (float) chargedCount / baseCount;
+    }
+
     internal static float RangeDamagePerSecond(float damage, float chargeFiringDamageMultiplier, float cooldown, float chargeTime,
-        float rangeFactor) =>
-        damage * chargeFiringDamageMultiplier * rangeFactor / (cooldown + chargeTime);
+        float rangeFactor, float burstScale = 1f)
+    {
+        var safeCooldown = float.IsFinite(cooldown) ? max(0f, cooldown) : 0f;
+        var safeChargeTime = float.IsFinite(chargeTime) ? max(0f, chargeTime) : 0f;
+        var cycle = max(InstantWeapon.ShortestCycle, safeCooldown + safeChargeTime);
+        return damage * chargeFiringDamageMultiplier * burstScale * rangeFactor / cycle;
+    }
 
     public override float RatedRangeDamagePerSecond(float range) =>
         RangeDamagePerSecond(PerRound(Damage.Max, Count.Max), ChargeFiringDamageMultiplier, Cooldown.Max, ChargeTime.Max,
-            RatedRangeFactor(range));
+            RatedRangeFactor(range), ChargedBurstScale(Count.Max, ChargeFiringBurstCountMultiplier));
 }
 
 public class ChargedWeapon : InstantWeapon
@@ -87,11 +102,14 @@ public class ChargedWeapon : InstantWeapon
     // The charge multiplier lives in the formula alone: Damage is lerped by charge for the shot itself (UpdateStats), so the
     // live reads take the uncharged damage, and a nominal weapon reads its design's rated figure at every charge.
     private float _unchargedDamage;
-    public override float DamagePerSecond => _unchargedDamage * _data.ChargeFiringDamageMultiplier / (Cooldown + ChargeTime);
+    private float _unchargedBurstCount = 1f;
+    private float BurstScale => ChargedWeaponData.ChargedBurstScale(_unchargedBurstCount, _data.ChargeFiringBurstCountMultiplier);
+    public override float DamagePerSecond =>
+        ChargedWeaponData.RangeDamagePerSecond(_unchargedDamage, _data.ChargeFiringDamageMultiplier, Cooldown, ChargeTime, 1f, BurstScale);
     public override float RangeDamagePerSecond(float range)
     {
         return ChargedWeaponData.RangeDamagePerSecond(_unchargedDamage, _data.ChargeFiringDamageMultiplier, Cooldown, ChargeTime,
-            RangeFactor(range));
+            RangeFactor(range), BurstScale);
     }
 
     public event Action OnStartCharging;
@@ -132,6 +150,7 @@ public class ChargedWeapon : InstantWeapon
         ChargeEnergy = Evaluate(_data.ChargeEnergy);
         ChargeHeat = Evaluate(_data.ChargeHeat);
         _unchargedDamage = Damage;
+        _unchargedBurstCount = BurstCount;
         var charge = saturate(_charging ? _charge : _burstRemaining > 0 ? _releaseCharge : 0f);
         Damage *= lerp(1, _data.ChargeFiringDamageMultiplier, charge);
         Heat *= lerp(1, _data.ChargeFiringHeatMultiplier, charge);
@@ -141,32 +160,57 @@ public class ChargedWeapon : InstantWeapon
         Velocity *= lerp(1, _data.ChargeFiringVelocityMultiplier, charge);
     }
 
+    private void AbortCharge()
+    {
+        _charging = false;
+        _charged = false;
+        _firing = false;
+        _charge = 0f;
+        _releaseCharge = 0f;
+        OnStopCharging?.Invoke();
+    }
+
     public override bool Execute(float dt)
     {
+        // Refresh stats (Cooldown, ChargeTime, ChargeHeat) and step any released burst/cooldown first so
+        // charging, heat injection, and failure StartCountdown() always read current-tick values.
+        var ran = base.Execute(dt);
         if (_charging)
         {
-            _charge += dt / ChargeTime;
+            if ((Item != null && Item.PowerSupply <= 1e-4f) || !(ChargeTime > 0f) || !float.IsFinite(ChargeTime))
+            {
+                AbortCharge();
+                UpdateStats();
+                return ran;
+            }
+
+            var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
+            var step = safeDt / ChargeTime;
+            _charge += step;
             if (!_charged)
             {
-                AddHeat(ChargeHeat * (dt / ChargeTime));
-                if(_charge > 1)
+                AddHeat(ChargeHeat * step);
+                if (_charge >= 1f)
                 {
                     _charged = true;
                     OnCharged?.Invoke();
                 }
             }
-            if (_data.FailureCharge > 1 && _charge > _data.FailureCharge)
+            if (_data.FailureCharge > 1f && _charge > _data.FailureCharge)
             {
                 _charging = false;
+                _charged = false;
                 _firing = false;
+                _charge = 0f;
+                _releaseCharge = 0f;
                 StartCountdown();
-                _charge = 0;
-                _releaseCharge = 0;
                 OnFailed?.Invoke();
                 CauseDamage(_data.FailureDamage);
             }
+            // Keep charge-scaled BurstCount/stats synchronized with the updated _charge so a Deactivate() ->
+            // Trigger() before the next tick sees the exact charged burst count.
+            UpdateStats();
         }
-        var ran = base.Execute(dt);
         if (!_charging && _burstRemaining == 0) _releaseCharge = 0;
         return ran;
     }
@@ -175,8 +219,10 @@ public class ChargedWeapon : InstantWeapon
     {
         // CanFire holds a weapon before its burst's first round starts the cooldown, and _burstRemaining == 0 holds a
         // released burst whose Cooldown < BurstTime so a new charge cannot clobber _releaseCharge mid-burst.
-        // A refused weapon never starts charging: it would pay charge heat and audio for a shot Trigger drops.
-        if(!_charging && _burstRemaining == 0 && CanFire && (Item == null || Item.Active.Value) && !FireControl.Refuses(this, Entity))
+        // A refused or blacked-out weapon never starts charging: it would pay charge heat and audio for a shot Trigger drops.
+        if (!_charging && _burstRemaining == 0 && CanFire &&
+            (Item == null || (Item.Active.Value && Item.PowerSupply > 1e-4f)) &&
+            !FireControl.Refuses(this, Entity))
         {
             OnStartCharging?.Invoke();
             _charging = true;
@@ -190,7 +236,7 @@ public class ChargedWeapon : InstantWeapon
     {
         if (_charging)
         {
-            if ((Item == null || Item.Active.Value) && (_data.CanFireEarly || _charge > 1))
+            if ((Item == null || Item.Active.Value) && (_data.CanFireEarly || _charge >= 1f))
             {
                 if (Trigger()) _releaseCharge = saturate(_charge);
             }

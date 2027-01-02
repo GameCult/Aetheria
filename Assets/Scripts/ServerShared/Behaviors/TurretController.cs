@@ -27,9 +27,6 @@ public class TurretControllerData : BehaviorData
 public class TurretController : Behavior, IInitializableBehavior
 {
     private TurretControllerData _data;
-    private List<Weapon> _weapons = new List<Weapon>();
-    private float _shotSpeed;
-    private bool _predictShots;
 
     public TurretController(TurretControllerData data, EquippedItem item) : base(data, item)
     {
@@ -43,19 +40,7 @@ public class TurretController : Behavior, IInitializableBehavior
 
     public void Initialize()
     {
-        _weapons.Clear();
-        _predictShots = false;
-        _shotSpeed = 0f;
-        foreach (var weapon in Entity.GetBehaviors<Weapon>())
-        {
-            _weapons.Add(weapon);
-            var vel = weapon.Evaluate(weapon.WeaponData.Velocity);
-            if (vel > .1f)
-            {
-                _predictShots = true;
-                _shotSpeed = vel;
-            }
-        }
+        // Live Entity.Weapons is read directly in Execute so equip/unequip never leaves a stale weapon cache.
     }
 
     public override bool Execute(float dt)
@@ -64,15 +49,20 @@ public class TurretController : Behavior, IInitializableBehavior
         var target = Entity.Target.Value.Entity;
         if (target != null)
         {
-            var diff = target.Position - Entity.Position;
-            var aimDir = diff;
-            if (_predictShots)
+            Weapon leadWeapon = null;
+            foreach (var weapon in Entity.Weapons)
             {
-                var targetVelocity = float3(target.Velocity.x, 0, target.Velocity.y);
-                var predictedPosition = first_order_intercept(
-                    Entity.Position, float3.zero, _shotSpeed,
-                    target.Position, targetVelocity
-                );
+                if (weapon.Item != null && !weapon.Item.Active.Value) continue;
+                if (weapon.Velocity <= .01f && weapon.Evaluate(weapon.WeaponData.Velocity) > .01f)
+                    weapon.Rate();
+                if (weapon.Velocity > .01f)
+                    leadWeapon = weapon;
+            }
+
+            var aimDir = target.Position - Entity.Position;
+            if (leadWeapon != null)
+            {
+                var predictedPosition = FireControl.PredictedIntercept(leadWeapon, Entity, target);
                 predictedPosition.y = target.RideHeight(predictedPosition.xz);
                 aimDir = predictedPosition - Entity.Position;
             }
@@ -80,7 +70,7 @@ public class TurretController : Behavior, IInitializableBehavior
             if (aimLenSq > 1e-6f)
                 Entity.Aim = aimDir / sqrt(aimLenSq);
 
-            foreach (var x in _weapons)
+            foreach (var x in Entity.Weapons)
             {
                 // The same per-weapon decision Combat.cs makes; the range test is part of it (a shot out of range
                 // is not designated and prices at zero).
@@ -94,7 +84,7 @@ public class TurretController : Behavior, IInitializableBehavior
         }
         else
         {
-            foreach (var x in _weapons)
+            foreach (var x in Entity.Weapons)
             {
                 if (x.Firing)
                     x.Deactivate();

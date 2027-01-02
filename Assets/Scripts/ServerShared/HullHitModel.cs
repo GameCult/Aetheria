@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using CultMath;
@@ -317,7 +318,8 @@ public sealed class MeshBvh
             centroids[i] = (tris[i].V0 + tris[i].V1 + tris[i].V2) * (1f / 3f);
 
         var nodes = new List<Node>(Math.Max(1, tris.Length * 2));
-        BuildNode(tris, centroids, 0, tris.Length, nodes);
+        nodes.Add(default);
+        BuildInto(tris, centroids, 0, tris.Length, nodes, 0);
         var root = nodes[0];
         return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max);
     }
@@ -409,8 +411,8 @@ public sealed class MeshBvh
         }
     }
 
-    // Zero-allocation stack BVH raycast. localDir need NOT be normalized: passing the inverse-transformed world unit
-    // ray direction returns t directly in world metric units.
+    // Zero-allocation fast-path stack BVH raycast with ArrayPool spill fallback so no subtree is ever silently dropped.
+    // localDir need NOT be normalized: passing the inverse-transformed world unit ray direction returns t directly in world metric units.
     public bool Raycast(float3 localOrigin, float3 localDir, float tMin, float tMax, out RayHit bestHit)
     {
         bestHit = default;
@@ -421,43 +423,85 @@ public sealed class MeshBvh
             MathF.Abs(localDir.y) > 1e-12f ? 1f / localDir.y : float.PositiveInfinity,
             MathF.Abs(localDir.z) > 1e-12f ? 1f / localDir.z : float.PositiveInfinity);
 
-        Span<int> stack = stackalloc int[64];
+        Span<int> stackBuf = stackalloc int[64];
+        int[] rented = null;
+        Span<int> stack = stackBuf;
         var sp = 0;
+        if (!IntersectAabb(localOrigin, invDir, _nodes[0].Min, _nodes[0].Max, tMin, tMax, out _))
+            return false;
         stack[sp++] = 0;
 
         var hitAny = false;
         var closest = tMax;
 
-        while (sp > 0)
+        try
         {
-            var idx = stack[--sp];
-            ref readonly var node = ref _nodes[idx];
-            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest))
-                continue;
-
-            if (node.Count > 0)
+            while (sp > 0)
             {
-                var end = node.LeftOrFirst + node.Count;
-                for (var i = node.LeftOrFirst; i < end; i++)
+                var idx = stack[--sp];
+                ref readonly var node = ref _nodes[idx];
+                if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest, out _))
+                    continue;
+
+                if (node.Count > 0)
                 {
-                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n))
+                    var end = node.LeftOrFirst + node.Count;
+                    for (var i = node.LeftOrFirst; i < end; i++)
                     {
-                        closest = t;
-                        hitAny = true;
-                        bestHit = new RayHit(t, localOrigin + localDir * t, n, i);
+                        if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n))
+                        {
+                            closest = t;
+                            hitAny = true;
+                            bestHit = new RayHit(t, localOrigin + localDir * t, n, i);
+                        }
+                    }
+                }
+                else
+                {
+                    var left = node.LeftOrFirst;
+                    var right = left + 1;
+                    var hitLeft = IntersectAabb(localOrigin, invDir, _nodes[left].Min, _nodes[left].Max, tMin, closest, out var tLeft);
+                    var hitRight = IntersectAabb(localOrigin, invDir, _nodes[right].Min, _nodes[right].Max, tMin, closest, out var tRight);
+                    if (hitLeft && hitRight)
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
+                            stack.Slice(0, sp).CopyTo(grown);
+                            if (rented != null) ArrayPool<int>.Shared.Return(rented);
+                            rented = grown;
+                            stack = rented;
+                        }
+                        // Push far child first so the near child is popped first and tightens closest earlier.
+                        if (tLeft <= tRight)
+                        {
+                            stack[sp++] = right;
+                            stack[sp++] = left;
+                        }
+                        else
+                        {
+                            stack[sp++] = left;
+                            stack[sp++] = right;
+                        }
+                    }
+                    else if (hitLeft || hitRight)
+                    {
+                        if (sp + 1 > stack.Length)
+                        {
+                            var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
+                            stack.Slice(0, sp).CopyTo(grown);
+                            if (rented != null) ArrayPool<int>.Shared.Return(rented);
+                            rented = grown;
+                            stack = rented;
+                        }
+                        stack[sp++] = hitLeft ? left : right;
                     }
                 }
             }
-            else
-            {
-                var left = node.LeftOrFirst;
-                var right = left + 1;
-                if (sp + 2 <= stack.Length)
-                {
-                    stack[sp++] = right;
-                    stack[sp++] = left;
-                }
-            }
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<int>.Shared.Return(rented);
         }
         return hitAny;
     }
@@ -472,37 +516,51 @@ public sealed class MeshBvh
             MathF.Abs(localDir.y) > 1e-12f ? 1f / localDir.y : float.PositiveInfinity,
             MathF.Abs(localDir.z) > 1e-12f ? 1f / localDir.z : float.PositiveInfinity);
 
-        Span<int> stack = stackalloc int[64];
+        Span<int> stackBuf = stackalloc int[64];
+        int[] rented = null;
+        Span<int> stack = stackBuf;
         var sp = 0;
         stack[sp++] = 0;
 
         var startCount = hits.Count;
-        while (sp > 0)
+        try
         {
-            var idx = stack[--sp];
-            ref readonly var node = ref _nodes[idx];
-            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax))
-                continue;
+            while (sp > 0)
+            {
+                var idx = stack[--sp];
+                ref readonly var node = ref _nodes[idx];
+                if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax, out _))
+                    continue;
 
-            if (node.Count > 0)
-            {
-                var end = node.LeftOrFirst + node.Count;
-                for (var i = node.LeftOrFirst; i < end; i++)
+                if (node.Count > 0)
                 {
-                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n))
-                        hits.Add(new RayHit(t, localOrigin + localDir * t, n, i));
+                    var end = node.LeftOrFirst + node.Count;
+                    for (var i = node.LeftOrFirst; i < end; i++)
+                    {
+                        if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n))
+                            hits.Add(new RayHit(t, localOrigin + localDir * t, n, i));
+                    }
                 }
-            }
-            else
-            {
-                var left = node.LeftOrFirst;
-                var right = left + 1;
-                if (sp + 2 <= stack.Length)
+                else
                 {
+                    var left = node.LeftOrFirst;
+                    var right = left + 1;
+                    if (sp + 2 > stack.Length)
+                    {
+                        var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
+                        stack.Slice(0, sp).CopyTo(grown);
+                        if (rented != null) ArrayPool<int>.Shared.Return(rented);
+                        rented = grown;
+                        stack = rented;
+                    }
                     stack[sp++] = right;
                     stack[sp++] = left;
                 }
             }
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<int>.Shared.Return(rented);
         }
 
         var added = hits.Count - startCount;
@@ -521,60 +579,6 @@ public sealed class MeshBvh
             }
         }
         return added;
-    }
-
-    private static int BuildNode(Triangle[] tris, float3[] centroids, int start, int count, List<Node> nodes)
-    {
-        var nodeIndex = nodes.Count;
-        nodes.Add(default);
-
-        var bMin = float3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-        var bMax = float3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-        var cMin = bMin;
-        var cMax = bMax;
-
-        for (var i = start; i < start + count; i++)
-        {
-            ExpandBounds(ref bMin, ref bMax, tris[i].V0);
-            ExpandBounds(ref bMin, ref bMax, tris[i].V1);
-            ExpandBounds(ref bMin, ref bMax, tris[i].V2);
-            ExpandBounds(ref cMin, ref cMax, centroids[i]);
-        }
-
-        if (count <= LeafMax)
-        {
-            nodes[nodeIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = start, Count = count };
-            return nodeIndex;
-        }
-
-        var extent = cMax - cMin;
-        var axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
-        var splitPos = axis == 0 ? (cMin.x + cMax.x) * 0.5f : axis == 1 ? (cMin.y + cMax.y) * 0.5f : (cMin.z + cMax.z) * 0.5f;
-
-        var mid = start;
-        for (var i = start; i < start + count; i++)
-        {
-            var c = axis == 0 ? centroids[i].x : axis == 1 ? centroids[i].y : centroids[i].z;
-            if (c < splitPos)
-            {
-                (tris[mid], tris[i]) = (tris[i], tris[mid]);
-                (centroids[mid], centroids[i]) = (centroids[i], centroids[mid]);
-                mid++;
-            }
-        }
-
-        if (mid == start || mid == start + count)
-            mid = start + count / 2;
-
-        // Allocate children contiguously at leftIndex and leftIndex + 1.
-        var leftIndex = nodes.Count;
-        nodes.Add(default);
-        nodes.Add(default);
-        BuildInto(tris, centroids, start, mid - start, nodes, leftIndex);
-        BuildInto(tris, centroids, mid, start + count - mid, nodes, leftIndex + 1);
-
-        nodes[nodeIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = leftIndex, Count = 0 };
-        return nodeIndex;
     }
 
     private static void BuildInto(Triangle[] tris, float3[] centroids, int start, int count, List<Node> nodes, int targetIndex)
@@ -598,25 +602,14 @@ public sealed class MeshBvh
             return;
         }
 
+        // Balanced object-median split along the longest centroid axis bounds depth strictly to O(log2 N)
+        // even on exponentially skewed geometry.
         var extent = cMax - cMin;
         var axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
-        var splitPos = axis == 0 ? (cMin.x + cMax.x) * 0.5f : axis == 1 ? (cMin.y + cMax.y) * 0.5f : (cMin.z + cMax.z) * 0.5f;
+        var mid = start + count / 2;
+        PartitionMedian(tris, centroids, start, count, axis, mid);
 
-        var mid = start;
-        for (var i = start; i < start + count; i++)
-        {
-            var c = axis == 0 ? centroids[i].x : axis == 1 ? centroids[i].y : centroids[i].z;
-            if (c < splitPos)
-            {
-                (tris[mid], tris[i]) = (tris[i], tris[mid]);
-                (centroids[mid], centroids[i]) = (centroids[i], centroids[mid]);
-                mid++;
-            }
-        }
-
-        if (mid == start || mid == start + count)
-            mid = start + count / 2;
-
+        // Allocate children contiguously at leftIndex and leftIndex + 1.
         var leftIndex = nodes.Count;
         nodes.Add(default);
         nodes.Add(default);
@@ -626,13 +619,63 @@ public sealed class MeshBvh
         nodes[targetIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = leftIndex, Count = 0 };
     }
 
+    private static float AxisValue(float3 v, int axis) => axis == 0 ? v.x : axis == 1 ? v.y : v.z;
+
+    private static void Swap(Triangle[] tris, float3[] centroids, int a, int b)
+    {
+        (tris[a], tris[b]) = (tris[b], tris[a]);
+        (centroids[a], centroids[b]) = (centroids[b], centroids[a]);
+    }
+
+    private static void PartitionMedian(Triangle[] tris, float3[] centroids, int start, int count, int axis, int target)
+    {
+        var lo = start;
+        var hi = start + count - 1;
+        while (lo < hi)
+        {
+            var m = lo + ((hi - lo) >> 1);
+            var a = AxisValue(centroids[lo], axis);
+            var b = AxisValue(centroids[m], axis);
+            var c = AxisValue(centroids[hi], axis);
+            float pivot;
+            if ((a <= b && b <= c) || (c <= b && b <= a)) pivot = b;
+            else if ((b <= a && a <= c) || (c <= a && a <= b)) pivot = a;
+            else pivot = c;
+
+            int lt = lo, i = lo, gt = hi;
+            while (i <= gt)
+            {
+                var v = AxisValue(centroids[i], axis);
+                if (v < pivot)
+                {
+                    Swap(tris, centroids, lt, i);
+                    lt++;
+                    i++;
+                }
+                else if (v > pivot)
+                {
+                    Swap(tris, centroids, i, gt);
+                    gt--;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+
+            if (target < lt) hi = lt - 1;
+            else if (target > gt) lo = gt + 1;
+            else return;
+        }
+    }
+
     private static void ExpandBounds(ref float3 bMin, ref float3 bMax, float3 p)
     {
         bMin = float3(min(bMin.x, p.x), min(bMin.y, p.y), min(bMin.z, p.z));
         bMax = float3(max(bMax.x, p.x), max(bMax.y, p.y), max(bMax.z, p.z));
     }
 
-    private static bool IntersectAabb(float3 origin, float3 invDir, float3 bMin, float3 bMax, float tMin, float tMax)
+    private static bool IntersectAabb(float3 origin, float3 invDir, float3 bMin, float3 bMax, float tMin, float tMax, out float tEnter)
     {
         var tx0 = (bMin.x - origin.x) * invDir.x;
         var tx1 = (bMax.x - origin.x) * invDir.x;
@@ -641,7 +684,7 @@ public sealed class MeshBvh
         if (tx0 > tx1) (tx0, tx1) = (tx1, tx0);
         tMin = max(tMin, tx0);
         tMax = min(tMax, tx1);
-        if (tMax < tMin) return false;
+        if (tMax < tMin) { tEnter = tMin; return false; }
 
         var ty0 = (bMin.y - origin.y) * invDir.y;
         var ty1 = (bMax.y - origin.y) * invDir.y;
@@ -650,7 +693,7 @@ public sealed class MeshBvh
         if (ty0 > ty1) (ty0, ty1) = (ty1, ty0);
         tMin = max(tMin, ty0);
         tMax = min(tMax, ty1);
-        if (tMax < tMin) return false;
+        if (tMax < tMin) { tEnter = tMin; return false; }
 
         var tz0 = (bMin.z - origin.z) * invDir.z;
         var tz1 = (bMax.z - origin.z) * invDir.z;
@@ -659,6 +702,7 @@ public sealed class MeshBvh
         if (tz0 > tz1) (tz0, tz1) = (tz1, tz0);
         tMin = max(tMin, tz0);
         tMax = min(tMax, tz1);
+        tEnter = tMin;
         return tMax >= tMin;
     }
 

@@ -1128,13 +1128,9 @@ public static class FireControl
                 }
             }
 
-            if (shot.Fuse == null)
-            {
-                var shield = shot.Target.Shield;
-                var shieldActive = shield != null && shield.Item.Active.Value;
-                if (shieldActive && shield.CanTakeHit(shot.DamageType, shot.Damage)) shielded = true;
-                else if (shieldActive) shieldBroken = true;
-            }
+            // Shield availability is decided live in arrival order inside ApplyDirectHit (matching DetonateAt),
+            // never frozen on a non-reserving snapshot at Commit -- so N-shot alpha volleys cannot vanish into
+            // a depleted reserve and mid-flight shield unequips never dereference null.
         }
 
         var proximity = shot.Fuse == WeaponFuse.Proximity;
@@ -1357,19 +1353,33 @@ public static class FireControl
     {
         if (!shot.Outcome.Hit) return;
 
-        // Cut 5, 5.2 (Soul finding 4): the frozen decision, not a re-check -- a shield that recharges during
-        // the flight does not retroactively survive a hit that broke it at commit time.
-        if (shot.Outcome.ShieldBroken) shot.Target.Shield.Break();
-
-        if (shot.Outcome.Shielded)
+        var target = shot.Target;
+        // Single authority for direct-hit shield absorption, evaluated live in arrival order (matching DetonateAt):
+        // handles N-shot salvos arriving inside CommitHorizon without deleting volley damage, and guards null
+        // Shield if the target unequipped it mid-flight.
+        var shield = target.Shield;
+        var shieldActive = shield != null && (shield.Item == null || shield.Item.Active.Value);
+        if (shieldActive)
         {
-            Publish(shot.Target.Capabilities, AbsorbLayer.Shield, ImpactPoint(shot.Target, shot.Outcome),
-                float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
-            shot.Target.Shield.TakeHit(shot.DamageType, shot.Damage);
-            return;
+            if (shield.CanTakeHit(shot.DamageType, shot.Damage))
+            {
+                shot.Outcome.Shielded = true;
+                shot.Outcome.ShieldBroken = false;
+                Publish(target.Capabilities, AbsorbLayer.Shield, ImpactPoint(target, shot.Outcome),
+                    float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
+                shield.TakeHit(shot.DamageType, shot.Damage);
+                return;
+            }
+            shot.Outcome.Shielded = false;
+            shot.Outcome.ShieldBroken = !shield.Broken;
+            shield.Break();
+        }
+        else
+        {
+            shot.Outcome.Shielded = false;
+            shot.Outcome.ShieldBroken = false;
         }
 
-        var target = shot.Target;
         target.IncomingHit.OnNext(shot.Source);
 
         if (shot.Outcome.HasHitPoint3D && shot.Outcome.CommittedHits != null && shot.Outcome.CommittedHits.Length > 0)
@@ -2717,28 +2727,40 @@ public static class FireControl
             rayHits.Clear();
             if (pv.Bvh.RaycastAll(localOrigin, localDir, 0f, rayMaxDist, rayHits) == 0) continue;
 
-            var entryHit = rayHits[0];
-            var exitHit = rayHits[rayHits.Count - 1];
-            segCells.Clear();
-            pv.Frame.WalkSegmentCells(entryHit.LocalPoint, exitHit.LocalPoint, target.Parts[p].Shape, segCells);
-
-            var face = pv.IsTwoSided && dot(localDir, pv.Frame.Normal) > 0f ? PartFace.Inner : PartFace.Outer;
-            var spanT = max(0f, exitHit.T - entryHit.T);
-            for (var i = 0; i < segCells.Count; i++)
+            // Collapse coincident-T double-hits (e.g. grazing a shared quad diagonal) then walk paired entry/exit
+            // lobe segments so non-convex parts never march damage across empty air gaps between disconnected lobes.
+            var uniqueCount = 0;
+            for (var i = 0; i < rayHits.Count; i++)
             {
-                var sc = segCells[i];
-                var tEnter = entryHit.T + sc.TEntry * spanT;
-                var tExit = entryHit.T + sc.TExit * spanT;
-                rawEntries.Add(new CommittedHit3D(p, sc.Cell, tEnter, tExit, null, face));
+                if (uniqueCount == 0 || rayHits[i].T - rayHits[uniqueCount - 1].T > 1e-4f)
+                    rayHits[uniqueCount++] = rayHits[i];
             }
 
-            if (entryHit.T < bestT && segCells.Count > 0)
+            var face = pv.IsTwoSided && dot(localDir, pv.Frame.Normal) > 0f ? PartFace.Inner : PartFace.Outer;
+            for (var h = 0; h < uniqueCount; h += 2)
             {
-                bestT = entryHit.T;
-                firstPartIndex = p;
-                firstCell = segCells[0].Cell;
-                firstLocalPoint = entryHit.LocalPoint;
-                firstShipLocalPoint = GlbFrame.TransformPoint(rayOriginWorld + rayDirWorld * entryHit.T, worldToShip);
+                var entryHit = rayHits[h];
+                var exitHit = h + 1 < uniqueCount ? rayHits[h + 1] : entryHit;
+                segCells.Clear();
+                pv.Frame.WalkSegmentCells(entryHit.LocalPoint, exitHit.LocalPoint, target.Parts[p].Shape, segCells);
+
+                var spanT = max(0f, exitHit.T - entryHit.T);
+                for (var i = 0; i < segCells.Count; i++)
+                {
+                    var sc = segCells[i];
+                    var tEnter = entryHit.T + sc.TEntry * spanT;
+                    var tExit = entryHit.T + sc.TExit * spanT;
+                    rawEntries.Add(new CommittedHit3D(p, sc.Cell, tEnter, tExit, null, face));
+                }
+
+                if (entryHit.T < bestT && segCells.Count > 0)
+                {
+                    bestT = entryHit.T;
+                    firstPartIndex = p;
+                    firstCell = segCells[0].Cell;
+                    firstLocalPoint = entryHit.LocalPoint;
+                    firstShipLocalPoint = GlbFrame.TransformPoint(rayOriginWorld + rayDirWorld * entryHit.T, worldToShip);
+                }
             }
         }
 
@@ -2992,7 +3014,10 @@ public static class FireControl
                 if (AdvanceLane(li)) progress = true;
             if (progress) continue;
 
-            if (pools == null || pools.Count == 0) break;
+            if (pools == null || pools.Count == 0)
+                throw new InvalidOperationException(
+                    "FireControl.ApplyDirectHit3DLanes: every remaining lane is blocked but no item pool is open -- " +
+                    "a lane's own damage would be lost rather than reaching an item or the hull.");
             // Cycle rule: resolve every currently open pool at once, from whatever it already holds -- a
             // snapshot of the keys, since Resolve mutates `pools` as it goes. Matches ApplyPooled.
             foreach (var item in new List<EquippedItem>(pools.Keys)) Resolve(item);

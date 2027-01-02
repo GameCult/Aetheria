@@ -34,7 +34,7 @@ public class ConstantWeaponData : WeaponData
 public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerConsumer
 {
     private ConstantWeaponData _data;
-    private int _ammo = 1;
+    private int _ammo;
     private float _ammoInterval;
     private float _reload;
     private bool _reloading;
@@ -46,7 +46,7 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
     {
         get => _ammo;
     }
-    public override bool HasMagazine => false;
+    public override bool HasMagazine => _data.MagazineSize > 1;
     
     public float Progress
     {
@@ -80,11 +80,13 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
     public ConstantWeapon(ConstantWeaponData data, EquippedItem item) : base(data, item)
     {
         _data = data;
+        _ammo = _data.MagazineSize > 1 ? _data.MagazineSize : 0;
     }
 
     public ConstantWeapon(ConstantWeaponData data, ConsumableItemEffect item) : base(data, item)
     {
         _data = data;
+        _ammo = _data.MagazineSize > 1 ? _data.MagazineSize : 0;
     }
 
     // Cut 3 (docs/stats-and-power-cut.md): the request the bus needs before Execute runs -- what continuing to
@@ -104,21 +106,60 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
     // one-tick lag every PowerRequest reads its stats with.
     private bool MayFire => StanceAllowsFire && ArcAllowsFire && !FireControl.Refuses(this, Entity);
 
-    public float PowerRequest(float dt) => _firing && MayFire ? EvaluateNominalPower(_data.Energy) * dt : 0f;
+    private bool HasAmmoToFire()
+    {
+        if (!_data.AmmoType.IsSet()) return true;
+        if (_reloading) return false;
+        if (!(_data.AmmoInterval > 0f) || !float.IsFinite(_data.AmmoInterval)) return false;
+        if (_ammoInterval > 0f) return true;
+        if (_data.MagazineSize > 1 && _ammo > 0) return true;
+        return Entity.CountItemsInCargo(_data.AmmoType.Key) > 0;
+    }
+
+    public float PowerRequest(float dt) => _firing && !_reloading && MayFire && HasAmmoToFire() ? EvaluateNominalPower(_data.Energy) * dt : 0f;
 
     // Cut 5 (docs/stats-and-power-cut.md §1.3, PowerTiers.cs): Low -- offense, same as InstantWeapon.
     public int DefaultPowerTier => PowerTiers.Low;
 
+    private void StopFiring()
+    {
+        if (!_firing) return;
+        _firing = false;
+        OnStopFiring?.Invoke();
+    }
+
     public override bool Execute(float dt)
     {
         base.Execute(dt);
-        if (_firing && !MayFire)
+        if (_reloading)
+        {
+            var reloadTime = _data.ReloadTime;
+            if (!(reloadTime > 0f) || !float.IsFinite(reloadTime))
+            {
+                _reload = 0f;
+                _reloading = false;
+                _ammo = _data.MagazineSize;
+                OnReloadComplete?.Invoke();
+            }
+            else
+            {
+                _reload -= dt / reloadTime;
+                if (_reload <= 0f)
+                {
+                    _reload = 0f;
+                    _reloading = false;
+                    _ammo = _data.MagazineSize;
+                    OnReloadComplete?.Invoke();
+                }
+            }
+        }
+
+        if (_firing && (!MayFire || _reloading))
         {
             // Safed: shooter has a target and hasn't declared hostility toward it, or the target no longer
             // bears (5.3: a beam obeys its arc exactly as InstantWeapon's trigger does), or a fused round is
-            // refused.
-            _firing = false;
-            OnStopFiring?.Invoke();
+            // refused, or the weapon is reloading.
+            StopFiring();
             return false;
         }
         if (_firing)
@@ -129,49 +170,56 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             // the ruling names) just because the grant fell short of 1. Only true zero supply still stops it.
             if (Item != null && Item.PowerSupply <= 1e-4f)
             {
-                _firing = false;
-                OnStopFiring?.Invoke();
+                StopFiring();
                 return false;
             }
             if (_data.AmmoType.IsSet())
             {
-                if (_reloading)
+                var ammoInterval = _data.AmmoInterval;
+                if (!(ammoInterval > 0f) || !float.IsFinite(ammoInterval))
                 {
-                    _reload -= dt / _data.ReloadTime;
-                    if (_reload < 0)
-                    {
-                        _reloading = false;
-                        OnReloadComplete?.Invoke();
-                    }
+                    _ammoInterval = 0f;
+                    StopFiring();
                     return false;
                 }
-                
-                _ammoInterval -= dt / _data.AmmoInterval;
+
+                _ammoInterval -= dt / ammoInterval;
                 // An interval shorter than the step spends every round it spans.
-                while (_ammoInterval < 0)
+                // Never advance _ammoInterval before payment succeeds, and never skip firing on a paid tick.
+                while (_ammoInterval < 0f)
                 {
-                    _ammoInterval += 1;
-                    if (_data.MagazineSize > 1 && _ammo > 0) _ammo--;
+                    if (_data.MagazineSize > 1 && _ammo > 0)
+                    {
+                        _ammo--;
+                        _ammoInterval += 1f;
+                    }
                     else
                     {
                         var cargo = Entity.FindItemInCargo(_data.AmmoType.Key);
-                        if (cargo != null)
+                        if (cargo != null &&
+                            cargo.ItemsOfType.TryGetValue(_data.AmmoType.Key, out var items) &&
+                            items.Count > 0 &&
+                            items[0] is SimpleCommodity simpleCommodity)
                         {
-                            var item = cargo.ItemsOfType[_data.AmmoType.Key][0];
-                            if (item is SimpleCommodity simpleCommodity)
-                                cargo.Remove(simpleCommodity, 1);
-                            
-                            if(_data.MagazineSize > 1)
+                            cargo.Remove(simpleCommodity, 1);
+                            if (_data.MagazineSize > 1)
                             {
+                                _ammoInterval = 0f;
                                 _reloading = true;
-                                _reload = 1;
+                                _reload = 1f;
                                 OnReloadBegin?.Invoke();
 
-                                _firing = false;
-                                OnStopFiring?.Invoke();
+                                StopFiring();
+                                return false;
                             }
+                            _ammoInterval += 1f;
                         }
-                        return false;
+                        else
+                        {
+                            _ammoInterval = 0f;
+                            StopFiring();
+                            return false;
+                        }
                     }
                 }
             }
@@ -185,16 +233,27 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             // freeze-and-queue path a discrete shot uses (a beam's authored Velocity is 0, so the flight
             // commits and resolves in this same tick, R4's short-flight degradation).
             var interval = Entity.ItemManager.GameplaySettings.BeamResolveInterval;
-            _beamTimer += dt;
-            while (_beamTimer >= interval)
+            if (!(interval > 0f) || !float.IsFinite(interval))
             {
-                _beamTimer -= interval;
-                // FireControl.Fire must run whether or not anything is listening: `OnBeamShot?.Invoke(FireControl.Fire(...))`
-                // looks equivalent but is not -- C#'s null-conditional short-circuits the whole expression,
-                // argument included, when OnBeamShot has no subscriber (true today, R9's "no design uses it
-                // yet"), so the roll would silently never happen. Evaluate it into a local first.
-                var shotId = FireControl.Fire(this, Item, Entity, Damage * interval);
-                OnBeamShot?.Invoke(shotId);
+                if (dt > 0f && float.IsFinite(dt))
+                {
+                    var shotId = FireControl.Fire(this, Item, Entity, Damage * dt);
+                    OnBeamShot?.Invoke(shotId);
+                }
+            }
+            else
+            {
+                _beamTimer += dt;
+                while (_beamTimer >= interval)
+                {
+                    _beamTimer -= interval;
+                    // FireControl.Fire must run whether or not anything is listening: `OnBeamShot?.Invoke(FireControl.Fire(...))`
+                    // looks equivalent but is not -- C#'s null-conditional short-circuits the whole expression,
+                    // argument included, when OnBeamShot has no subscriber (true today, R9's "no design uses it
+                    // yet"), so the roll would silently never happen. Evaluate it into a local first.
+                    var shotId = FireControl.Fire(this, Item, Entity, Damage * interval);
+                    OnBeamShot?.Invoke(shotId);
+                }
             }
         }
         return true;
@@ -202,9 +261,9 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     internal override void Activate()
     {
-        // A refused beam never starts (operator ruling 2026-09-30): OnStartFiring drives the beam's visuals and
+        // A refused or empty beam never starts (operator ruling 2026-09-30): OnStartFiring drives the beam's visuals and
         // audio, so starting it only for Execute to stop it a tick later would flash a beam that fires nothing.
-        if(!_firing && !_reloading && !FireControl.Refuses(this, Entity))
+        if (!_firing && !_reloading && !FireControl.Refuses(this, Entity) && HasAmmoToFire())
         {
             _firing = true;
             OnStartFiring?.Invoke();
@@ -213,10 +272,6 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     internal override void Deactivate()
     {
-        if (_firing)
-        {
-            _firing = false;
-            OnStopFiring?.Invoke();
-        }
+        StopFiring();
     }
 }

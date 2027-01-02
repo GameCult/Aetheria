@@ -648,7 +648,9 @@ public sealed class BlastAndFuseTests : CombatFixture
     [Fact]
     public void AShieldRaisedBetweenCommitAndArrivalAbsorbsTheBlast()
     {
-        const float capacity = 1000f;
+        // Fixture reactor produces 1000 J/s (200 J across the 4 x 0.05s post-enable window below), so a 100 J
+        // capacity honestly fills from 0 once raised without relying on offline free recharge.
+        const float capacity = 100f;
         var share = 50f * 20f / (PI * 15f * 15f);
         var e = Build(TestSettings(), SolidShape(5, 4), velocity: 50, targetRange: 100,
             fuse: WeaponFuse.Contact, blastRadius: 30f, damage: 50f,
