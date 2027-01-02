@@ -76,7 +76,7 @@ public class LockWeapon : InstantWeapon
 
     public override float Progress => saturate(_cooldown > 0 ? _cooldown : _lock);
 
-    public override bool CanFire => base.CanFire && _lock > .99f && Entity.TargetRange > MinRange && Entity.TargetRange < Range;
+    public override bool CanFire => base.CanFire && FireControl.Designated(this, Entity, Entity.Target.Value, out _);
 
     public float Lock
     {
@@ -103,6 +103,9 @@ public class LockWeapon : InstantWeapon
 
     public override bool Execute(float dt)
     {
+        // Refresh MinRange/Range/stats before lock evaluation so Emit and CanFire read current-tick stats.
+        UpdateStats();
+
         // Mining Cut 3 (Q12 A): lock builds on an entity only. A chunk target reads as no target here, so a
         // launcher never locks a rock.
         var target = Entity.Target.Value.Entity;
@@ -130,6 +133,12 @@ public class LockWeapon : InstantWeapon
             DirectionImpact = Evaluate(_data.DirectionImpact);
             Decay = Evaluate(_data.Decay);
 
+            var safeLockSpeed = float.IsFinite(LockSpeed) ? max(0f, LockSpeed) : 0f;
+            var safeSensorImpact = float.IsFinite(SensorImpact) ? max(0f, SensorImpact) : 0f;
+            var safeDirectionImpact = float.IsFinite(DirectionImpact) ? max(0f, DirectionImpact) : 0f;
+            var safeDecay = float.IsFinite(Decay) ? max(0f, Decay) : 0f;
+            var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
+
             var toTarget = target.Position - Entity.Position;
             var toTargetLenSq = lengthsq(toTarget);
             var aimLenSq = lengthsq(Entity.Aim);
@@ -140,10 +149,15 @@ public class LockWeapon : InstantWeapon
                     : acos(clamp(dot(toTarget / sqrt(toTargetLenSq), Entity.Aim / sqrt(aimLenSq)), -1f, 1f)) * 57.2958f;
             if (degrees < LockAngle && Entity.EntityInfoGathered.TryGetValue(target, out var info))
             {
-                var lerp = 1 - unlerp(0, 90, degrees);
-                _lock = saturate(_lock + pow(lerp, DirectionImpact) * dt * LockSpeed * pow(info, SensorImpact));
+                var directionBase = saturate(1f - unlerp(0f, 90f, degrees));
+                var safeInfo = float.IsFinite(info) ? saturate(info) : 0f;
+                var deltaLock = pow(directionBase, safeDirectionImpact) * safeDt * safeLockSpeed * pow(safeInfo, safeSensorImpact);
+                if (float.IsFinite(deltaLock))
+                    _lock = saturate(_lock + deltaLock);
                 target.ReceivePaint(Entity, Item, PaintMode.Track, Lock);
-                Entity.Emit(Item, Range / InterceptFactor);
+                var interceptFactor = InterceptFactor;
+                if (interceptFactor > 0f && float.IsFinite(interceptFactor))
+                    Entity.Emit(Item, Range / interceptFactor);
                 if (!_locking && _lock > 0f)
                 {
                     _locking = true;
@@ -157,7 +171,7 @@ public class LockWeapon : InstantWeapon
             }
             else
             {
-                _lock = saturate(_lock - dt * Decay);
+                _lock = saturate(_lock - safeDt * safeDecay);
                 if (_wasLocked && !IsLocked)
                 {
                     _wasLocked = false;

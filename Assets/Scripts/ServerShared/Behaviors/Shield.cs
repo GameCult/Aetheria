@@ -77,6 +77,9 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public event Action OnRestored;
 
     private ShieldData _data;
+    private float _restoreProgress;
+    private float _offlineRestoreRequested;
+    private float _offlineRestoreSupply;
 
     // Operator ruling, 2026-09-19: reserve capacity is now an authored number (Capacity), independent of
     // EnergyUsage (which stays the per-damage-point cost multiplier applied in CanTakeHit/TakeHit below). Rate
@@ -120,6 +123,26 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         return _reserve.RequestedFill(dt);
     }
 
+    internal float OfflineRestorePowerRequest(float dt)
+    {
+        RefreshReserve();
+        var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
+        if (!Broken || safeDt <= 0f) return 0f;
+        if (Item != null && Item.EquippableItem.IsDestroyed) return 0f;
+        var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
+        if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration)) return 0f;
+        if (!(_reserve.Capacity > 0f) || !float.IsFinite(_reserve.Capacity)) return 0f;
+        var remaining = max(0f, (1f - _restoreProgress) * _reserve.Capacity);
+        var req = min((_reserve.Capacity / restoreDuration) * safeDt, remaining);
+        return float.IsFinite(req) && req > 0f ? req : 0f;
+    }
+
+    internal void SetOfflineRestoreGrant(float requested, float supply)
+    {
+        _offlineRestoreRequested = float.IsFinite(requested) && requested > 0f ? requested : 0f;
+        _offlineRestoreSupply = float.IsFinite(supply) ? saturate(supply) : 0f;
+    }
+
     // Cut 5 (docs/stats-and-power-cut.md §1.3, PowerTiers.cs): High -- hull survival the player is actively
     // trading power for, but not the life-support constant Radiator is, so it sits one tier below.
     public int DefaultPowerTier => PowerTiers.High;
@@ -152,12 +175,66 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         // instance never reaches PowerBus.Step and so never accrues charge -- see CanTakeHit's own comment.
         if (Item == null) return;
         RefreshReserve();
-        _reserve.AddCharge(_reserve.RequestedFill(dt) * Item.PowerSupply);
-        // Restored to full on the restore duration: back up.
-        if (Broken && _reserve.Charge >= _reserve.Capacity - .01f)
+        var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
+        if (Item.Active.Value)
         {
-            Broken = false;
-            OnRestored?.Invoke();
+            var fill = _reserve.RequestedFill(safeDt) * Item.PowerSupply;
+            _reserve.AddCharge(fill);
+            if (Broken)
+            {
+                var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
+                var activeDelta = _reserve.Capacity > 0f
+                    ? fill / _reserve.Capacity
+                    : (restoreDuration > 0f && float.IsFinite(restoreDuration) ? safeDt * Item.PowerSupply / restoreDuration : 1f);
+                if (float.IsFinite(activeDelta) && activeDelta > 0f)
+                    _restoreProgress = saturate(_restoreProgress + activeDelta);
+                var chargeRatio = _reserve.Capacity > 0f ? saturate(_reserve.Charge / _reserve.Capacity) : 1f;
+                if (chargeRatio > _restoreProgress) _restoreProgress = chargeRatio;
+
+                // Restored to full on the restore duration: back up.
+                if (_reserve.Charge >= _reserve.Capacity - .01f || _restoreProgress >= 1f - 1e-4f)
+                {
+                    Broken = false;
+                    _restoreProgress = 0f;
+                    _offlineRestoreRequested = 0f;
+                    _offlineRestoreSupply = 0f;
+                    OnRestored?.Invoke();
+                }
+            }
+        }
+        else if (Broken && safeDt > 0f && !Item.EquippableItem.IsDestroyed)
+        {
+            // PowerBus resets Item.PowerSupply = 0 for inactive items so the reserve never recharges for free,
+            // and budgets non-destroyed offline broken-shield restore directly inside PowerBus.Step/AllocateTiers
+            // at this shield's priority tier. That preserves exact energy conservation across active consumers,
+            // reactors, multi-tier priorities, same-tier proportional splits, and bus capacitors while sharing
+            // _restoreProgress smoothly across active/inactive transitions.
+            var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
+            if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration))
+            {
+                if (_offlineRestoreSupply > 0f)
+                {
+                    Broken = false;
+                    _restoreProgress = 0f;
+                    _offlineRestoreRequested = 0f;
+                    _offlineRestoreSupply = 0f;
+                    OnRestored?.Invoke();
+                }
+                return;
+            }
+            var progressDelta = _reserve.Capacity > 0f
+                ? (_offlineRestoreRequested * _offlineRestoreSupply) / _reserve.Capacity
+                : (safeDt / restoreDuration) * _offlineRestoreSupply;
+            if (float.IsFinite(progressDelta) && progressDelta > 0f)
+                _restoreProgress = saturate(_restoreProgress + progressDelta);
+            if (_restoreProgress >= 1f - 1e-4f)
+            {
+                Broken = false;
+                _restoreProgress = 0f;
+                _offlineRestoreRequested = 0f;
+                _offlineRestoreSupply = 0f;
+                OnRestored?.Invoke();
+            }
         }
     }
 
@@ -190,6 +267,9 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     {
         if (Item == null || Broken) return;
         Broken = true;
+        _restoreProgress = 0f;
+        _offlineRestoreRequested = 0f;
+        _offlineRestoreSupply = 0f;
         _reserve.AddCharge(-_reserve.Charge); // emptied by the break, not left at its pre-hit charge
         OnBroken?.Invoke();
     }
@@ -197,7 +277,8 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public void TakeHit(DamageType type, float damage)
     {
         if (Item != null) _reserve.TrySpend(damage * EnergyUsage);
-        AddHeat(damage / Efficiency);
+        if (Efficiency > 0f && float.IsFinite(Efficiency))
+            AddHeat(damage / Efficiency);
     }
 
     public virtual float Progress => Item.ThermalPerformance;

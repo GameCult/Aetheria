@@ -56,37 +56,53 @@ public class Reactor : Behavior
         _data = data;
     }
 
+    private const float MinEfficiency = 1e-4f;
+
     // Cut 3: the resolved generation PowerBus.Step needs before this behaviour's own Execute runs this tick.
-    public float Generation(float dt) => Evaluate(_data.Charge) * dt;
+    public float Generation(float dt)
+    {
+        if (!(dt > 0f) || !float.IsFinite(dt)) return 0f;
+        var rate = Evaluate(_data.Charge);
+        return float.IsFinite(rate) && rate > 0f ? rate * dt : 0f;
+    }
 
     public override bool Execute(float dt)
     {
         var charge = Generation(dt);
-        var efficiency = Evaluate(_data.Efficiency);
+        var rawEfficiency = Evaluate(_data.Efficiency);
+        var efficiency = float.IsFinite(rawEfficiency) ? max(MinEfficiency, rawEfficiency) : MinEfficiency;
         var heat = charge / efficiency;
 
-        // Cut 3 / F2: PowerBus already decided, for the whole entity, how much demand generation and stored charge
-        // could not cover (positive) or how much generation was left over after demand and after topping up
-        // every capacitor (negative). Split evenly across active reactors (Enabled && Online) -- matching both
-        // PowerBus.Step and Entity.Update's Execute gate, so a disabled reactor that stays Online never absorbs
-        // overload heat or surplus throttle share without executing.
-        var activeReactors = Entity.GetBehaviors<Reactor>().Count(r => r.Item.Active.Value);
-        var share = activeReactors > 0 ? Entity.PowerBus.NetDraw / activeReactors : 0f;
+        // Cut 3 / F2 + proportional share: PowerBus already decided, for the whole entity, how much demand
+        // generation and stored charge could not cover (positive) or how much generation was left over after
+        // demand and after topping up every capacitor (negative). Allocate proportionally by each active
+        // reactor's own generation share (charge / TotalGeneration) so mixed-size reactors share the same load
+        // ratio under deficit and never get share < -charge (cryo-cooling) under surplus.
+        var totalGeneration = Entity.PowerBus.TotalGeneration;
+        var netDraw = Entity.PowerBus.NetDraw;
+        var share = totalGeneration > 0f && charge > 0f && float.IsFinite(netDraw)
+            ? netDraw * (charge / totalGeneration)
+            : 0f;
+        if (share < -charge) share = -charge;
 
-        if (share > .01f)
+        var deadband = max(1e-6f, charge * 1e-5f);
+        if (share > deadband)
         {
             // Deficit: the bus already drained every capacitor it could; this is what is left. Overload power
             // always neutralizes it, at overload efficiency.
-            CurrentLoadRatio = (share + charge) / max(charge, .01f);
-            var overloadEfficiency = Evaluate(_data.OverloadEfficiency);
+            CurrentLoadRatio = (share + charge) / charge;
+            var rawOverloadEfficiency = Evaluate(_data.OverloadEfficiency);
+            var overloadEfficiency = float.IsFinite(rawOverloadEfficiency) ? max(MinEfficiency, rawOverloadEfficiency) : MinEfficiency;
             heat += share / overloadEfficiency;
             Draw = share;
         }
-        else if (share < -.01f)
+        else if (share < -deadband)
         {
             // Surplus the bus could not absorb into any capacitor (all full): throttle to reduce heat generation.
-            CurrentLoadRatio = (share + charge) / max(charge, .01f);
-            heat += share / efficiency * (1 - 1 / Evaluate(_data.ThrottlingFactor));
+            CurrentLoadRatio = (share + charge) / charge;
+            var rawThrottle = Evaluate(_data.ThrottlingFactor);
+            var throttle = float.IsFinite(rawThrottle) ? max(1f, rawThrottle) : 1f;
+            heat += share / efficiency * (1f - 1f / throttle);
             Draw = 0;
         }
         else
@@ -95,7 +111,8 @@ public class Reactor : Behavior
             Draw = 0;
         }
 
-        AddHeat(heat);
+        if (float.IsFinite(heat) && heat > 0f)
+            AddHeat(heat);
         return true;
     }
 }

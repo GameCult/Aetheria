@@ -178,12 +178,16 @@ public sealed class PartSchematicFrame
         var p1 = LocalPointToUV(localExit);
         var d = p1 - p0;
 
+        var isNonDegenerate = lengthsq(d) > 1e-8f;
         var startCount = results.Count;
         var coords = shape.Coordinates;
         for (var i = 0; i < coords.Length; i++)
         {
             var c = coords[i];
-            if (ClipSegmentToUnitCell(p0, d, c, out var t0, out var t1))
+            // For non-degenerate UV segments, require positive interior span so an exit wall touching an adjacent
+            // air-gap cell boundary (t0 == t1) never falsely counts that unentered neighbor cell as hit.
+            if (ClipSegmentToUnitCell(p0, d, c, out var t0, out var t1) &&
+                (!isNonDegenerate || t1 - t0 > 1e-5f))
                 results.Add((c, t0, t1));
         }
 
@@ -269,13 +273,16 @@ public sealed class MeshBvh
         public readonly float3 LocalPoint;
         public readonly float3 LocalNormal;
         public readonly int TriangleIndex;
+        // True when dot(cross(V1 - V0, V2 - V0), rayDir) < 0 (ray hits the triangle's positive-winding side).
+        public readonly bool FrontFace;
 
-        public RayHit(float t, float3 localPoint, float3 localNormal, int triangleIndex)
+        public RayHit(float t, float3 localPoint, float3 localNormal, int triangleIndex, bool frontFace = true)
         {
             T = t;
             LocalPoint = localPoint;
             LocalNormal = localNormal;
             TriangleIndex = triangleIndex;
+            FrontFace = frontFace;
         }
     }
 
@@ -296,19 +303,30 @@ public sealed class MeshBvh
     public float3 BoundsMax { get; }
     public int TriangleCount => _triangles.Length;
     public ReadOnlySpan<Triangle> Triangles => _triangles;
+    // Signed volume computed with the same cross(V1 - V0, V2 - V0) winding used by IntersectTriangle.
+    // IsTopologicallyClosed verifies directed half-edge balance (every u->v matched by v->u) on the
+    // non-canceling triangle shell of a 3D bounding volume, rejecting open plates (including duplicated
+    // same-winding or double-sided zero-thickness open sheets) while accepting closed multi-lobe meshes
+    // that mix outward and mirrored inward lobes even when their signed volumes cancel to 0.
+    public float SignedVolume { get; }
+    public bool IsTopologicallyClosed { get; }
+    public bool HasClosedVolume => IsTopologicallyClosed;
+    public bool OutwardFrontFace => SignedVolume > 0f;
 
-    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax)
+    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax, float signedVolume, bool isTopologicallyClosed)
     {
         _triangles = triangles;
         _nodes = nodes;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
+        SignedVolume = signedVolume;
+        IsTopologicallyClosed = isTopologicallyClosed;
     }
 
     public static MeshBvh FromTriangles(Triangle[] triangles)
     {
         if (triangles == null || triangles.Length == 0)
-            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero);
+            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero, 0f, false);
 
         var tris = new Triangle[triangles.Length];
         Array.Copy(triangles, tris, triangles.Length);
@@ -317,9 +335,149 @@ public sealed class MeshBvh
             centroids[i] = (tris[i].V0 + tris[i].V1 + tris[i].V2) * (1f / 3f);
 
         var nodes = new List<Node>(Math.Max(1, tris.Length * 2));
-        BuildNode(tris, centroids, 0, tris.Length, nodes);
+        nodes.Add(default);
+        BuildInto(tris, centroids, 0, tris.Length, nodes, 0);
         var root = nodes[0];
-        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max);
+
+        var isClosed = CheckTopologicallyClosed(tris, root.Min, root.Max);
+        var signedVolume = 0f;
+        if (isClosed)
+        {
+            var refPt = (root.Min + root.Max) * 0.5f;
+            var vol6 = 0d;
+            for (var i = 0; i < tris.Length; i++)
+            {
+                var v0 = tris[i].V0;
+                double e1x = tris[i].V1.x - v0.x, e1y = tris[i].V1.y - v0.y, e1z = tris[i].V1.z - v0.z;
+                double e2x = tris[i].V2.x - v0.x, e2y = tris[i].V2.y - v0.y, e2z = tris[i].V2.z - v0.z;
+                var nx = e1y * e2z - e1z * e2y;
+                var ny = e1z * e2x - e1x * e2z;
+                var nz = e1x * e2y - e1y * e2x;
+                vol6 += ((double)v0.x - refPt.x) * nx + ((double)v0.y - refPt.y) * ny + ((double)v0.z - refPt.z) * nz;
+            }
+            signedVolume = double.IsFinite(vol6) ? (float)(vol6 / 6.0) : 0f;
+        }
+
+        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max, signedVolume, isClosed);
+    }
+
+    private static bool CheckTopologicallyClosed(Triangle[] tris, float3 bMin, float3 bMax)
+    {
+        if (tris.Length < 4) return false;
+        if (bMax.x - bMin.x <= 1e-6f || bMax.y - bMin.y <= 1e-6f || bMax.z - bMin.z <= 1e-6f)
+            return false;
+
+        var extent = max(max(bMax.x - bMin.x, bMax.y - bMin.y), bMax.z - bMin.z);
+        var invSnap = extent > 1e-6f ? 1e5d / extent : 1e5d;
+
+        (long X, long Y, long Z) Quantize(float3 p) => (
+            (long)Math.Round(((double)p.x - bMin.x) * invSnap),
+            (long)Math.Round(((double)p.y - bMin.y) * invSnap),
+            (long)Math.Round(((double)p.z - bMin.z) * invSnap));
+
+        static int Compare((long X, long Y, long Z) a, (long X, long Y, long Z) b)
+        {
+            var c = a.X.CompareTo(b.X);
+            if (c != 0) return c;
+            c = a.Y.CompareTo(b.Y);
+            return c != 0 ? c : a.Z.CompareTo(b.Z);
+        }
+
+        // Directed half-edge balance: on a closed oriented 2-manifold (even with non-manifold shared
+        // interior walls or disjoint outward + mirrored-inward lobes), every directed edge u->v is
+        // balanced by an opposite v->u (net balance == 0). Also track net oriented triangle multiplicity
+        // so double-sided zero-thickness open sheets (every triangle canceled by its exact opposite) leave
+        // fewer than 4 surviving triangles and are rejected alongside duplicated same-winding open plates.
+        var edges = new Dictionary<((long, long, long), (long, long, long)), int>(tris.Length * 2);
+        var triBalance = new Dictionary<((long, long, long), (long, long, long), (long, long, long)), int>(tris.Length);
+
+        void AddEdge((long, long, long) u, (long, long, long) v)
+        {
+            int dir;
+            ((long, long, long), (long, long, long)) key;
+            if (Compare(u, v) <= 0) { key = (u, v); dir = 1; }
+            else { key = (v, u); dir = -1; }
+            edges.TryGetValue(key, out var balance);
+            edges[key] = balance + dir;
+        }
+
+        void AddTriangle((long, long, long) a, (long, long, long) b, (long, long, long) c)
+        {
+            // Rotate so the smallest vertex is first (cyclic rotation preserves orientation).
+            if (Compare(b, a) < 0 && Compare(b, c) <= 0) (a, b, c) = (b, c, a);
+            else if (Compare(c, a) < 0 && Compare(c, b) < 0) (a, b, c) = (c, a, b);
+
+            int ori;
+            ((long, long, long), (long, long, long), (long, long, long)) key;
+            if (Compare(b, c) <= 0) { key = (a, b, c); ori = 1; }
+            else { key = (a, c, b); ori = -1; }
+            triBalance.TryGetValue(key, out var net);
+            triBalance[key] = net + ori;
+        }
+
+        for (var i = 0; i < tris.Length; i++)
+        {
+            var a = Quantize(tris[i].V0);
+            var b = Quantize(tris[i].V1);
+            var c = Quantize(tris[i].V2);
+            if (a.Equals(b) || b.Equals(c) || c.Equals(a)) continue;
+            AddTriangle(a, b, c);
+            AddEdge(a, b);
+            AddEdge(b, c);
+            AddEdge(c, a);
+        }
+
+        if (edges.Count == 0) return false;
+        var survivingTriangles = 0;
+        foreach (var kv in triBalance)
+            if (kv.Value != 0) survivingTriangles++;
+        if (survivingTriangles < 4) return false;
+
+        foreach (var kv in edges)
+            if (kv.Value != 0) return false;
+        return true;
+    }
+
+    // Exact Van Oosterom-Strackee solid-angle generalized winding number in double precision.
+    // Coplanar triangles subtend 0 solid angle and are skipped before Atan2 so the IEEE-754 signed-zero
+    // branch cut Atan2(±0.0, den < 0) = ±π can never flip shared-wall interiors or exterior faces.
+    // Uses |winding| > 0.55 so closed multi-lobe meshes mixing outward (+1) and mirrored inward (-1)
+    // lobes both classify as solid while hollow cavities (winding = 0) and exterior faces (±0.5) stay outside.
+    public bool ContainsPoint(float3 p)
+    {
+        if (!HasClosedVolume) return false;
+        if (p.x < BoundsMin.x || p.x > BoundsMax.x ||
+            p.y < BoundsMin.y || p.y > BoundsMax.y ||
+            p.z < BoundsMin.z || p.z > BoundsMax.z)
+            return false;
+
+        var px = (double)p.x;
+        var py = (double)p.y;
+        var pz = (double)p.z;
+        var sum = 0d;
+        for (var i = 0; i < _triangles.Length; i++)
+        {
+            ref readonly var tri = ref _triangles[i];
+            var ax = tri.V0.x - px; var ay = tri.V0.y - py; var az = tri.V0.z - pz;
+            var bx = tri.V1.x - px; var by = tri.V1.y - py; var bz = tri.V1.z - pz;
+            var cx = tri.V2.x - px; var cy = tri.V2.y - py; var cz = tri.V2.z - pz;
+
+            var la = Math.Sqrt(ax * ax + ay * ay + az * az);
+            var lb = Math.Sqrt(bx * bx + by * by + bz * bz);
+            var lc = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+            if (la <= 1e-12 || lb <= 1e-12 || lc <= 1e-12) continue;
+
+            var num = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            if (Math.Abs(num) <= 1e-12 * la * lb * lc) continue;
+
+            var den = la * lb * lc
+                + (ax * bx + ay * by + az * bz) * lc
+                + (bx * cx + by * cy + bz * cz) * la
+                + (cx * ax + cy * ay + cz * az) * lb;
+            sum += Math.Atan2(num, den);
+        }
+        var winding = sum / (2.0 * Math.PI);
+        return Math.Abs(winding) > 0.55;
     }
 
     public static MeshBvh FromBox(float3 minCorner, float3 maxCorner)
@@ -352,29 +510,40 @@ public sealed class MeshBvh
 
     public static MeshBvh FromShapeSlab(Shape shape, PartSchematicFrame frame, float halfThickness)
     {
-        var tris = new List<Triangle>(shape.Coordinates.Length * 12);
-        var halfU = frame.AxisU * (frame.CellSize * 0.5f);
-        var halfV = frame.AxisV * (frame.CellSize * 0.5f);
+        var tris = new List<Triangle>(shape.Coordinates.Length * 8);
         var halfN = frame.Normal * halfThickness;
+
+        static bool HasCell(Shape s, int x, int y) =>
+            x >= 0 && y >= 0 && x < s.Width && y < s.Height && s.Cells[x, y];
+
+        float3 Corner(float u, float v, float3 nOff) =>
+            frame.Origin + frame.AxisU * (u * frame.CellSize) + frame.AxisV * (v * frame.CellSize) + nOff;
 
         foreach (var c in shape.Coordinates)
         {
-            var center = frame.CellCenterLocal(c);
-            var p000 = center - halfU - halfV - halfN;
-            var p100 = center + halfU - halfV - halfN;
-            var p010 = center - halfU + halfV - halfN;
-            var p110 = center + halfU + halfV - halfN;
-            var p001 = center - halfU - halfV + halfN;
-            var p101 = center + halfU - halfV + halfN;
-            var p011 = center - halfU + halfV + halfN;
-            var p111 = center + halfU + halfV + halfN;
+            // Compute shared corner coordinates directly from half-integer grid lines so adjacent cells share
+            // bit-for-bit identical vertices even on rotated/skewed 3D schematic frames.
+            var u0 = c.x - 0.5f;
+            var u1 = c.x + 0.5f;
+            var v0 = c.y - 0.5f;
+            var v1 = c.y + 0.5f;
+            var p000 = Corner(u0, v0, -halfN);
+            var p100 = Corner(u1, v0, -halfN);
+            var p010 = Corner(u0, v1, -halfN);
+            var p110 = Corner(u1, v1, -halfN);
+            var p001 = Corner(u0, v0, halfN);
+            var p101 = Corner(u1, v0, halfN);
+            var p011 = Corner(u0, v1, halfN);
+            var p111 = Corner(u1, v1, halfN);
 
+            // Emit only the closed outer boundary of the slab (top/bottom faces plus exposed side walls),
+            // omitting shared interior walls between adjacent occupied cells.
             tris.Add(new Triangle(p000, p010, p110)); tris.Add(new Triangle(p000, p110, p100));
             tris.Add(new Triangle(p001, p111, p011)); tris.Add(new Triangle(p001, p101, p111));
-            tris.Add(new Triangle(p000, p001, p011)); tris.Add(new Triangle(p000, p011, p010));
-            tris.Add(new Triangle(p100, p111, p101)); tris.Add(new Triangle(p100, p110, p111));
-            tris.Add(new Triangle(p000, p100, p101)); tris.Add(new Triangle(p000, p101, p001));
-            tris.Add(new Triangle(p010, p111, p110)); tris.Add(new Triangle(p010, p011, p111));
+            if (!HasCell(shape, c.x - 1, c.y)) { tris.Add(new Triangle(p000, p001, p011)); tris.Add(new Triangle(p000, p011, p010)); }
+            if (!HasCell(shape, c.x + 1, c.y)) { tris.Add(new Triangle(p100, p111, p101)); tris.Add(new Triangle(p100, p110, p111)); }
+            if (!HasCell(shape, c.x, c.y - 1)) { tris.Add(new Triangle(p000, p100, p101)); tris.Add(new Triangle(p000, p101, p001)); }
+            if (!HasCell(shape, c.x, c.y + 1)) { tris.Add(new Triangle(p010, p111, p110)); tris.Add(new Triangle(p010, p011, p111)); }
         }
         return FromTriangles(tris.ToArray());
     }
@@ -409,8 +578,9 @@ public sealed class MeshBvh
         }
     }
 
-    // Zero-allocation stack BVH raycast. localDir need NOT be normalized: passing the inverse-transformed world unit
-    // ray direction returns t directly in world metric units.
+    // Zero-allocation stack BVH raycast. Balanced object-median BuildInto bounds tree depth to <= 30 for any
+    // .NET array (N <= 2^31 - 1), so DFS stack depth never exceeds 31 < 64.
+    // localDir need NOT be normalized: passing the inverse-transformed world unit ray direction returns t directly in world metric units.
     public bool Raycast(float3 localOrigin, float3 localDir, float tMin, float tMax, out RayHit bestHit)
     {
         bestHit = default;
@@ -423,6 +593,8 @@ public sealed class MeshBvh
 
         Span<int> stack = stackalloc int[64];
         var sp = 0;
+        if (!IntersectAabb(localOrigin, invDir, _nodes[0].Min, _nodes[0].Max, tMin, tMax, out _))
+            return false;
         stack[sp++] = 0;
 
         var hitAny = false;
@@ -432,7 +604,7 @@ public sealed class MeshBvh
         {
             var idx = stack[--sp];
             ref readonly var node = ref _nodes[idx];
-            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest))
+            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest, out _))
                 continue;
 
             if (node.Count > 0)
@@ -440,11 +612,11 @@ public sealed class MeshBvh
                 var end = node.LeftOrFirst + node.Count;
                 for (var i = node.LeftOrFirst; i < end; i++)
                 {
-                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n))
+                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n, out var frontFace))
                     {
                         closest = t;
                         hitAny = true;
-                        bestHit = new RayHit(t, localOrigin + localDir * t, n, i);
+                        bestHit = new RayHit(t, localOrigin + localDir * t, n, i, frontFace);
                     }
                 }
             }
@@ -452,10 +624,29 @@ public sealed class MeshBvh
             {
                 var left = node.LeftOrFirst;
                 var right = left + 1;
-                if (sp + 2 <= stack.Length)
+                var hitLeft = IntersectAabb(localOrigin, invDir, _nodes[left].Min, _nodes[left].Max, tMin, closest, out var tLeft);
+                var hitRight = IntersectAabb(localOrigin, invDir, _nodes[right].Min, _nodes[right].Max, tMin, closest, out var tRight);
+                if (hitLeft && hitRight)
                 {
-                    stack[sp++] = right;
-                    stack[sp++] = left;
+                    if (sp + 2 > stack.Length)
+                        throw new InvalidOperationException("MeshBvh.Raycast traversal stack overflow.");
+                    // Push far child first so the near child is popped first and tightens closest earlier.
+                    if (tLeft <= tRight)
+                    {
+                        stack[sp++] = right;
+                        stack[sp++] = left;
+                    }
+                    else
+                    {
+                        stack[sp++] = left;
+                        stack[sp++] = right;
+                    }
+                }
+                else if (hitLeft || hitRight)
+                {
+                    if (sp + 1 > stack.Length)
+                        throw new InvalidOperationException("MeshBvh.Raycast traversal stack overflow.");
+                    stack[sp++] = hitLeft ? left : right;
                 }
             }
         }
@@ -481,7 +672,7 @@ public sealed class MeshBvh
         {
             var idx = stack[--sp];
             ref readonly var node = ref _nodes[idx];
-            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax))
+            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax, out _))
                 continue;
 
             if (node.Count > 0)
@@ -489,19 +680,18 @@ public sealed class MeshBvh
                 var end = node.LeftOrFirst + node.Count;
                 for (var i = node.LeftOrFirst; i < end; i++)
                 {
-                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n))
-                        hits.Add(new RayHit(t, localOrigin + localDir * t, n, i));
+                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n, out var frontFace))
+                        hits.Add(new RayHit(t, localOrigin + localDir * t, n, i, frontFace));
                 }
             }
             else
             {
                 var left = node.LeftOrFirst;
                 var right = left + 1;
-                if (sp + 2 <= stack.Length)
-                {
-                    stack[sp++] = right;
-                    stack[sp++] = left;
-                }
+                if (sp + 2 > stack.Length)
+                    throw new InvalidOperationException("MeshBvh.RaycastAll traversal stack overflow.");
+                stack[sp++] = right;
+                stack[sp++] = left;
             }
         }
 
@@ -521,60 +711,6 @@ public sealed class MeshBvh
             }
         }
         return added;
-    }
-
-    private static int BuildNode(Triangle[] tris, float3[] centroids, int start, int count, List<Node> nodes)
-    {
-        var nodeIndex = nodes.Count;
-        nodes.Add(default);
-
-        var bMin = float3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-        var bMax = float3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-        var cMin = bMin;
-        var cMax = bMax;
-
-        for (var i = start; i < start + count; i++)
-        {
-            ExpandBounds(ref bMin, ref bMax, tris[i].V0);
-            ExpandBounds(ref bMin, ref bMax, tris[i].V1);
-            ExpandBounds(ref bMin, ref bMax, tris[i].V2);
-            ExpandBounds(ref cMin, ref cMax, centroids[i]);
-        }
-
-        if (count <= LeafMax)
-        {
-            nodes[nodeIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = start, Count = count };
-            return nodeIndex;
-        }
-
-        var extent = cMax - cMin;
-        var axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
-        var splitPos = axis == 0 ? (cMin.x + cMax.x) * 0.5f : axis == 1 ? (cMin.y + cMax.y) * 0.5f : (cMin.z + cMax.z) * 0.5f;
-
-        var mid = start;
-        for (var i = start; i < start + count; i++)
-        {
-            var c = axis == 0 ? centroids[i].x : axis == 1 ? centroids[i].y : centroids[i].z;
-            if (c < splitPos)
-            {
-                (tris[mid], tris[i]) = (tris[i], tris[mid]);
-                (centroids[mid], centroids[i]) = (centroids[i], centroids[mid]);
-                mid++;
-            }
-        }
-
-        if (mid == start || mid == start + count)
-            mid = start + count / 2;
-
-        // Allocate children contiguously at leftIndex and leftIndex + 1.
-        var leftIndex = nodes.Count;
-        nodes.Add(default);
-        nodes.Add(default);
-        BuildInto(tris, centroids, start, mid - start, nodes, leftIndex);
-        BuildInto(tris, centroids, mid, start + count - mid, nodes, leftIndex + 1);
-
-        nodes[nodeIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = leftIndex, Count = 0 };
-        return nodeIndex;
     }
 
     private static void BuildInto(Triangle[] tris, float3[] centroids, int start, int count, List<Node> nodes, int targetIndex)
@@ -598,25 +734,14 @@ public sealed class MeshBvh
             return;
         }
 
+        // Balanced object-median split along the longest centroid axis bounds depth strictly to O(log2 N)
+        // even on exponentially skewed geometry.
         var extent = cMax - cMin;
         var axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
-        var splitPos = axis == 0 ? (cMin.x + cMax.x) * 0.5f : axis == 1 ? (cMin.y + cMax.y) * 0.5f : (cMin.z + cMax.z) * 0.5f;
+        var mid = start + count / 2;
+        PartitionMedian(tris, centroids, start, count, axis, mid);
 
-        var mid = start;
-        for (var i = start; i < start + count; i++)
-        {
-            var c = axis == 0 ? centroids[i].x : axis == 1 ? centroids[i].y : centroids[i].z;
-            if (c < splitPos)
-            {
-                (tris[mid], tris[i]) = (tris[i], tris[mid]);
-                (centroids[mid], centroids[i]) = (centroids[i], centroids[mid]);
-                mid++;
-            }
-        }
-
-        if (mid == start || mid == start + count)
-            mid = start + count / 2;
-
+        // Allocate children contiguously at leftIndex and leftIndex + 1.
         var leftIndex = nodes.Count;
         nodes.Add(default);
         nodes.Add(default);
@@ -626,13 +751,63 @@ public sealed class MeshBvh
         nodes[targetIndex] = new Node { Min = bMin, Max = bMax, LeftOrFirst = leftIndex, Count = 0 };
     }
 
+    private static float AxisValue(float3 v, int axis) => axis == 0 ? v.x : axis == 1 ? v.y : v.z;
+
+    private static void Swap(Triangle[] tris, float3[] centroids, int a, int b)
+    {
+        (tris[a], tris[b]) = (tris[b], tris[a]);
+        (centroids[a], centroids[b]) = (centroids[b], centroids[a]);
+    }
+
+    private static void PartitionMedian(Triangle[] tris, float3[] centroids, int start, int count, int axis, int target)
+    {
+        var lo = start;
+        var hi = start + count - 1;
+        while (lo < hi)
+        {
+            var m = lo + ((hi - lo) >> 1);
+            var a = AxisValue(centroids[lo], axis);
+            var b = AxisValue(centroids[m], axis);
+            var c = AxisValue(centroids[hi], axis);
+            float pivot;
+            if ((a <= b && b <= c) || (c <= b && b <= a)) pivot = b;
+            else if ((b <= a && a <= c) || (c <= a && a <= b)) pivot = a;
+            else pivot = c;
+
+            int lt = lo, i = lo, gt = hi;
+            while (i <= gt)
+            {
+                var v = AxisValue(centroids[i], axis);
+                if (v < pivot)
+                {
+                    Swap(tris, centroids, lt, i);
+                    lt++;
+                    i++;
+                }
+                else if (v > pivot)
+                {
+                    Swap(tris, centroids, i, gt);
+                    gt--;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+
+            if (target < lt) hi = lt - 1;
+            else if (target > gt) lo = gt + 1;
+            else return;
+        }
+    }
+
     private static void ExpandBounds(ref float3 bMin, ref float3 bMax, float3 p)
     {
         bMin = float3(min(bMin.x, p.x), min(bMin.y, p.y), min(bMin.z, p.z));
         bMax = float3(max(bMax.x, p.x), max(bMax.y, p.y), max(bMax.z, p.z));
     }
 
-    private static bool IntersectAabb(float3 origin, float3 invDir, float3 bMin, float3 bMax, float tMin, float tMax)
+    private static bool IntersectAabb(float3 origin, float3 invDir, float3 bMin, float3 bMax, float tMin, float tMax, out float tEnter)
     {
         var tx0 = (bMin.x - origin.x) * invDir.x;
         var tx1 = (bMax.x - origin.x) * invDir.x;
@@ -641,7 +816,7 @@ public sealed class MeshBvh
         if (tx0 > tx1) (tx0, tx1) = (tx1, tx0);
         tMin = max(tMin, tx0);
         tMax = min(tMax, tx1);
-        if (tMax < tMin) return false;
+        if (tMax < tMin) { tEnter = tMin; return false; }
 
         var ty0 = (bMin.y - origin.y) * invDir.y;
         var ty1 = (bMax.y - origin.y) * invDir.y;
@@ -650,7 +825,7 @@ public sealed class MeshBvh
         if (ty0 > ty1) (ty0, ty1) = (ty1, ty0);
         tMin = max(tMin, ty0);
         tMax = min(tMax, ty1);
-        if (tMax < tMin) return false;
+        if (tMax < tMin) { tEnter = tMin; return false; }
 
         var tz0 = (bMin.z - origin.z) * invDir.z;
         var tz1 = (bMax.z - origin.z) * invDir.z;
@@ -659,14 +834,16 @@ public sealed class MeshBvh
         if (tz0 > tz1) (tz0, tz1) = (tz1, tz0);
         tMin = max(tMin, tz0);
         tMax = min(tMax, tz1);
+        tEnter = tMin;
         return tMax >= tMin;
     }
 
     // Möller–Trumbore double-sided triangle intersection (hull plates/petals may be hit from either side).
-    private static bool IntersectTriangle(float3 origin, float3 dir, in Triangle tri, float tMin, float tMax, out float t, out float3 normal)
+    private static bool IntersectTriangle(float3 origin, float3 dir, in Triangle tri, float tMin, float tMax, out float t, out float3 normal, out bool frontFace)
     {
         t = 0f;
         normal = float3.zero;
+        frontFace = true;
         var e1 = tri.V1 - tri.V0;
         var e2 = tri.V2 - tri.V0;
         var p = cross(dir, e2);
@@ -687,8 +864,10 @@ public sealed class MeshBvh
 
         var rawNormal = cross(e1, e2);
         var lenSq = dot(rawNormal, rawNormal);
+        var windingDot = dot(rawNormal, dir);
+        frontFace = windingDot < 0f;
         normal = lenSq > 1e-12f ? rawNormal / MathF.Sqrt(lenSq) : float3(0f, 1f, 0f);
-        if (dot(normal, dir) > 0f) normal = -normal;
+        if (windingDot > 0f) normal = -normal;
         return true;
     }
 }

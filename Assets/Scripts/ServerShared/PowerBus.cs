@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using static CultMath.math;
@@ -83,13 +84,21 @@ public class PowerBus
 
     // One equipped item's power request for this tick, captured once so PowerRequest -- which some behaviours
     // (Shield, InstantWeapon, Sensor) implement by refreshing their own cached stats -- is never called twice in
-    // one Step.
+    // one Step. When OfflineShield is non-null, the entry represents an offline broken shield's F4 restore draw,
+    // which is budgeted at its priority tier inside Step/AllocateTiers without writing Item.PowerSupply.
     private readonly struct Draw
     {
         public readonly EquippedItem Item;
         public readonly int Tier;
         public readonly float Request;
-        public Draw(EquippedItem item, int tier, float request) { Item = item; Tier = tier; Request = request; }
+        public readonly Shield OfflineShield;
+        public Draw(EquippedItem item, int tier, float request, Shield offlineShield = null)
+        {
+            Item = item;
+            Tier = tier;
+            Request = request;
+            OfflineShield = offlineShield;
+        }
     }
 
     private static bool ClosedByThermostat(EquippedItem item, Behavior consumer)
@@ -107,9 +116,14 @@ public class PowerBus
         var reactors = new List<Reactor>();
         var capacitors = new List<Capacitor>();
         var draws = new List<Draw>();
+        HashSet<EquippedItem> drawnItems = null;
+        HashSet<EquippedItem> skippedConsumerItems = null;
         foreach (var item in _entity.Equipment)
         foreach (var behavior in item.Behaviors)
         {
+            if (behavior is Shield shieldBehavior)
+                shieldBehavior.SetOfflineRestoreGrant(0f, 0f);
+
             switch (behavior)
             {
                 // F2 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): this must agree with the one predicate
@@ -131,42 +145,101 @@ public class PowerBus
             // starves every live consumer and drains the capacitors for energy nobody spends.
             // And a consumer whose group a thermostat has closed ahead of it does not run this tick either, so it is
             // not billed: a heater above its target draws nothing.
-            if (behavior is IPowerConsumer consumer && item.Active.Value && !ClosedByThermostat(item, behavior))
+            if (behavior is IPowerConsumer consumer)
             {
-                // Cut 5 (docs/stats-and-power-cut.md §1.3): the item's own stored choice wins once it has one;
-                // PowerTiers.Unassigned only survives past EquippedItem's constructor for a consumer added to
-                // the game after this unit was minted, which the constructor never saw -- fall back to the
-                // behaviour's own default rather than stranding it at an invalid tier.
-                var tier = item.EquippableItem.PowerTier;
-                if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
-                tier = clamp(tier, 0, PowerTiers.Count - 1);
-                draws.Add(new Draw(item, tier, max(0f, consumer.PowerRequest(dt))));
+                if (item.Active.Value && !ClosedByThermostat(item, behavior))
+                {
+                    // Cut 5 (docs/stats-and-power-cut.md §1.3): the item's own stored choice wins once it has one;
+                    // PowerTiers.Unassigned only survives past EquippedItem's constructor for a consumer added to
+                    // the game after this unit was minted, which the constructor never saw -- fall back to the
+                    // behaviour's own default rather than stranding it at an invalid tier.
+                    var tier = item.EquippableItem.PowerTier;
+                    if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
+                    tier = clamp(tier, 0, PowerTiers.Count - 1);
+                    var rawReq = consumer.PowerRequest(dt);
+                    var req = float.IsFinite(rawReq) && rawReq > 0f ? rawReq : 0f;
+                    draws.Add(new Draw(item, tier, req));
+                    (drawnItems ??= new HashSet<EquippedItem>()).Add(item);
+                }
+                else
+                {
+                    (skippedConsumerItems ??= new HashSet<EquippedItem>()).Add(item);
+                    // F4 offline broken-shield recovery: account for non-destroyed offline broken shields directly
+                    // inside the bus budget at their priority tier (without granting Item.PowerSupply, so ReserveCharge
+                    // stays 0 while offline). This preserves exact energy conservation across active consumers,
+                    // reactors, multi-tier priorities, same-tier proportional splits, and bus capacitors.
+                    if (!item.Active.Value &&
+                        behavior is Shield brokenShield &&
+                        brokenShield.Broken &&
+                        !item.EquippableItem.IsDestroyed)
+                    {
+                        var tier = item.EquippableItem.PowerTier;
+                        if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
+                        tier = clamp(tier, 0, PowerTiers.Count - 1);
+                        var rawReq = brokenShield.OfflineRestorePowerRequest(dt);
+                        var req = float.IsFinite(rawReq) && rawReq > 0f ? rawReq : 0f;
+                        draws.Add(new Draw(item, tier, req, brokenShield));
+                    }
+                }
             }
         }
 
-        TotalGeneration = reactors.Sum(r => r.Generation(dt));
-        TotalDemand = draws.Sum(d => d.Request);
-
-        var availableCharge = capacitors.Sum(c => c.Charge);
-        var preCapacitorNet = TotalDemand - TotalGeneration;
-
-        float overload = 0f, unabsorbedSurplus = 0f;
-        if (preCapacitorNet > 0f)
+        var totalGen = 0d;
+        for (var i = 0; i < reactors.Count; i++)
         {
-            var chargeDrawn = min(preCapacitorNet, availableCharge);
-            if (chargeDrawn > 0f) DrainEvenly(capacitors, chargeDrawn);
-            overload = preCapacitorNet - chargeDrawn;
-        }
-        else if (preCapacitorNet < 0f)
-        {
-            unabsorbedSurplus = FillEvenly(capacitors, -preCapacitorNet);
+            var gen = reactors[i].Generation(dt);
+            if (float.IsFinite(gen) && gen > 0f) totalGen += gen;
         }
 
-        NetDraw = overload - unabsorbedSurplus; // exactly one of the two is ever nonzero
-        TotalGrant = TotalDemand - overload;
-        GrantRatio = TotalDemand <= 0f ? 1f : saturate(TotalGrant / TotalDemand);
+        var totalCapCharge = 0d;
+        for (var i = 0; i < capacitors.Count; i++)
+        {
+            var c = capacitors[i].Charge;
+            if (float.IsFinite(c) && c > 0f) totalCapCharge += c;
+        }
 
-        AllocateTiers(draws);
+        var totalDem = 0d;
+        for (var i = 0; i < draws.Count; i++)
+            totalDem += draws[i].Request;
+
+        // Perform all conservation arithmetic in double precision end-to-end so high demand/generation
+        // magnitudes never suffer float32 cancellation into phantom charge or false overload.
+        var preCapacitorNet = totalDem - totalGen;
+
+        double overload = 0d, unabsorbedSurplus = 0d, chargeDrawn = 0d;
+        if (preCapacitorNet > 0d)
+        {
+            // Conservation: count only energy actually drained from bus capacitors (no deadband phantom energy).
+            chargeDrawn = DrainEvenly(capacitors, preCapacitorNet);
+            overload = Math.Max(0d, preCapacitorNet - chargeDrawn);
+        }
+        else if (preCapacitorNet < 0d)
+        {
+            var surplus = -preCapacitorNet;
+            var capFilled = FillEvenly(capacitors, surplus);
+            unabsorbedSurplus = Math.Max(0d, surplus - capFilled);
+        }
+
+        var totalGrantDouble = Math.Min(totalDem, totalGen + chargeDrawn);
+        TotalGeneration = totalGen <= float.MaxValue ? (float)totalGen : float.MaxValue;
+        TotalDemand = totalDem <= float.MaxValue ? (float)totalDem : float.MaxValue;
+        NetDraw = (float)Math.Clamp(overload - unabsorbedSurplus, -float.MaxValue, float.MaxValue);
+        TotalGrant = totalGrantDouble <= float.MaxValue ? (float)totalGrantDouble : float.MaxValue;
+        GrantRatio = totalDem <= 0d ? 1f : saturate((float)(totalGrantDouble / totalDem));
+
+        AllocateTiers(draws, totalGrantDouble, totalGen + totalCapCharge);
+
+        // Reset stale PowerSupply on consumers skipped because the item is inactive or closed by thermostat,
+        // so always-updated behaviors (e.g. Shield.Update) cannot read a stale 1f grant for free energy.
+        if (skippedConsumerItems != null)
+        {
+            foreach (var item in skippedConsumerItems)
+            {
+                if (drawnItems != null && drawnItems.Contains(item)) continue;
+                item.PowerSupply = 0f;
+                _entity.Resolver.InvalidateSource(item, StatSource.PowerSupply);
+            }
+        }
     }
 
     // Cut 5 (docs/stats-and-power-cut.md §1.3): walks tiers lowest-number-first, feeding each in full before the
@@ -175,21 +248,24 @@ public class PowerBus
     // because a higher tier's share is committed (remaining -= grant) before a lower tier is even considered.
     // Within a tier every consumer shares that tier's one ratio against its own request, so two unequal requests
     // still divide proportionally -- the same property Cut 3 proved for the whole ship, now proved per tier.
-    private void AllocateTiers(List<Draw> draws)
+    private void AllocateTiers(List<Draw> draws, double totalGrant, double totalAvailableSupply)
     {
-        var tierDemand = new float[PowerTiers.Count];
+        var tierDemand = new double[PowerTiers.Count];
         // F3 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): demand alone cannot tell "no consumer is
         // equipped in this tier" from "a real consumer is equipped here and its own request happens to be 0 (or
         // effectively 0) this tick" -- both sum to the same tierDemand. Only the first is actually empty; the
         // second still has an item reading this tier's ratio back as its own PowerSupply, and that item is owed
         // a real answer (trivially 1: it asked for nothing, so nothing it could be short of), not NoDemand.
         var tierHasConsumer = new bool[PowerTiers.Count];
+        var tierHasResidualSupply = new bool[PowerTiers.Count];
         foreach (var draw in draws) { tierDemand[draw.Tier] += draw.Request; tierHasConsumer[draw.Tier] = true; }
 
-        var remaining = TotalGrant;
+        var remaining = double.IsFinite(totalGrant) && totalGrant > 0d ? totalGrant : 0d;
+        var uncommittedSupply = double.IsFinite(totalAvailableSupply) && totalAvailableSupply > 0d ? totalAvailableSupply : 0d;
         var ratios = TierGrantRatio;
         for (var tier = 0; tier < PowerTiers.Count; tier++)
         {
+            tierHasResidualSupply[tier] = uncommittedSupply > 0d;
             // A tier with genuinely no consumers is not satisfied, it is empty: report NoDemand, not the "fully
             // supplied" signal 1f. Nothing to subtract from `remaining` either way.
             if (!tierHasConsumer[tier]) { ratios[tier] = NoDemand; continue; }
@@ -199,14 +275,24 @@ public class PowerBus
             // down to Soul's own probe at 5e-5) and leaked that tier's unsubtracted share to every lower one. A
             // consumer requesting truly nothing (demand <= 0f exactly) is trivially fully met; anything above
             // that, however tiny, is rationed like any other tier.
-            if (demand <= 0f) { ratios[tier] = 1f; continue; }
-            var grant = min(demand, remaining);
-            ratios[tier] = saturate(grant / demand);
-            remaining -= grant;
+            if (demand <= 0d) { ratios[tier] = 1f; continue; }
+            var grant = Math.Min(demand, remaining);
+            ratios[tier] = saturate((float)(grant / demand));
+            remaining = Math.Max(0d, remaining - grant);
+            uncommittedSupply = Math.Max(0d, uncommittedSupply - grant);
         }
 
         foreach (var draw in draws)
         {
+            if (draw.OfflineShield != null)
+            {
+                var grantRatio = draw.Request > 0f
+                    ? ratios[draw.Tier]
+                    : (tierHasResidualSupply[draw.Tier] ? 1f : 0f);
+                draw.OfflineShield.SetOfflineRestoreGrant(draw.Request, grantRatio);
+                continue;
+            }
+
             draw.Item.PowerSupply = ratios[draw.Tier];
             // Cut 6 (docs/stats-and-power-cut.md): the missing half of the wiring -- a stat with a PowerSupply
             // term must recompute when the grant actually moves. Called unconditionally, once per draw per tick,
@@ -218,48 +304,225 @@ public class PowerBus
         }
     }
 
-    // Mirrors Entity.TryConsumeEnergy's old do/while exactly (draw evenly across every capacitor that still has
-    // charge, repeating as capacitors empty out), just relocated: bus capacitors are drained only by the bus now.
-    private static void DrainEvenly(List<Capacitor> capacitors, float amount)
+    private static float StepDownPositive(float value)
     {
-        int chargedCount;
-        do
-        {
-            chargedCount = capacitors.Count(c => c.Charge > .01f);
-            if (chargedCount == 0) break;
-            var share = amount / chargedCount;
-            foreach (var cap in capacitors)
-            {
-                if (cap.Charge <= .01f) continue;
-                var drawn = min(share, cap.Charge);
-                cap.AddCharge(-drawn);
-                amount -= drawn;
-            }
-        } while (chargedCount > 0 && amount > .01f);
+        var bits = BitConverter.SingleToInt32Bits(value);
+        return bits > 0 ? BitConverter.Int32BitsToSingle(bits - 1) : 0f;
     }
 
-    // Fills every capacitor evenly up to its own capacity and returns whatever would not fit, for Reactor to
-    // throttle away -- the same job Reactor.cs used to do to itself (surplus branch), moved here because bus
-    // capacitors are charged only by the bus (§0b). Resolves Capacity itself rather than reading each
-    // Capacitor's cached property: the bus steps before any behaviour's Execute runs this tick, so that property
-    // still holds last tick's value.
-    private static float FillEvenly(List<Capacitor> capacitors, float amount)
+    // Largest finite float32 <= value (for value >= 0). Never rounds upward past `value`.
+    private static float ToFloatFloor(double value)
     {
-        int nonFullCount;
-        do
+        if (!(value > 0d)) return 0f;
+        if (value >= float.MaxValue) return float.MaxValue;
+        var f = (float)value;
+        return (double)f > value ? StepDownPositive(f) : f;
+    }
+
+    private static bool CanRepresentDrain(float before, double step)
+    {
+        if (!(before > 0f) || !(step > 0d)) return false;
+        var wantF = (float)Math.Min(step, (double)before);
+        if (wantF > before) wantF = before;
+        return wantF > 0f && before - wantF < before;
+    }
+
+    private static bool TryComputeSafeFill(float before, float limit, double capWant, double capBudget, out float wantF)
+    {
+        wantF = 0f;
+        if (!(before < limit) || !(capWant > 0d) || !(capBudget > 0d)) return false;
+        var bounded = Math.Min(capWant, Math.Min(capBudget, (double)limit - before));
+        var candidate = ToFloatFloor(bounded);
+        if (candidate <= 0f) return false;
+        var predicted = min(before + candidate, limit);
+        if ((double)predicted - before > capBudget)
         {
-            nonFullCount = capacitors.Count(c => c.Charge < c.ResolveCapacity() - .01f);
-            if (nonFullCount == 0) break;
-            var share = amount / nonFullCount;
-            foreach (var cap in capacitors)
+            // Float32 addition rounded UP past capBudget (by at most 1 ULP): step down 1 ULP and floor
+            // in double so float32 subtraction cannot round candidate back up to the overflowing step.
+            var safeNext = StepDownPositive(predicted);
+            if (safeNext <= before) return false;
+            candidate = ToFloatFloor((double)safeNext - before);
+            if (candidate <= 0f) return false;
+            predicted = min(before + candidate, limit);
+            if ((double)predicted - before > capBudget) return false;
+        }
+        if (predicted <= before) return false;
+        var exactStep = ToFloatFloor((double)predicted - before);
+        if (exactStep > 0f && min(before + exactStep, limit) == predicted)
+            candidate = exactStep;
+        wantF = candidate;
+        return true;
+    }
+
+    // Draws evenly across every capacitor with charge > 0 in double precision and returns the exact total
+    // energy removed, guaranteeing PowerBus never credits phantom energy, never over-drains mixed capacitor
+    // banks past the requested amount, and never starves tiny demands.
+    private static double DrainEvenly(List<Capacitor> capacitors, double amount)
+    {
+        if (!(amount > 0d) || !double.IsFinite(amount) || capacitors.Count == 0) return 0d;
+        var totalDrawn = 0d;
+        var remaining = amount;
+        var maxPasses = capacitors.Count * 2 + 8;
+        for (var pass = 0; pass < maxPasses && remaining > 0d; pass++)
+        {
+            var chargedCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
+                if (capacitors[i].Charge > 0f) chargedCount++;
+            if (chargedCount == 0) break;
+
+            // Prefer capacitors whose float32 charge can represent `share` directly so smaller caps serve tiny
+            // draws cleanly without burning 1 ULP from large caps. Pass 2 strictly filters to the exact same
+            // Pass-1 predicate and bounds each draw by `remaining - passDrawn` so total removal never explodes.
+            var share = remaining / chargedCount;
+            var representableCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
             {
-                var capacity = cap.ResolveCapacity();
-                if (cap.Charge >= capacity - .01f) continue;
-                var added = min(share, capacity - cap.Charge);
-                cap.AddCharge(added);
-                amount -= added;
+                if (CanRepresentDrain(capacitors[i].Charge, share))
+                    representableCount++;
             }
-        } while (nonFullCount > 0 && amount > .01f);
-        return amount;
+
+            if (representableCount > 0)
+            {
+                var repShare = remaining / representableCount;
+                var passDrawn = 0d;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var capBudget = remaining - passDrawn;
+                    if (capBudget <= 0d) break;
+                    var cap = capacitors[i];
+                    var before = cap.Charge;
+                    if (!CanRepresentDrain(before, share)) continue;
+
+                    var capWant = Math.Min(repShare, Math.Min(capBudget, (double)before));
+                    var wantF = (float)capWant;
+                    if (wantF > before) wantF = before;
+                    if (wantF <= 0f) continue;
+
+                    var nextCharge = before - wantF;
+                    if (nextCharge >= before) continue;
+                    var exactDelta = before - nextCharge;
+                    var drawF = exactDelta > 0f && before - exactDelta == nextCharge ? exactDelta : wantF;
+                    cap.AddCharge(-drawF);
+                    var actual = Math.Min((double)drawF, Math.Max(0d, (double)before - cap.Charge));
+                    if (actual <= 0d) continue;
+                    passDrawn += Math.Min(capBudget, actual);
+                }
+                if (passDrawn <= 0d) break;
+                totalDrawn += passDrawn;
+                remaining = Math.Max(0d, amount - totalDrawn);
+            }
+            else
+            {
+                // Sub-ULP demand against every charged capacitor: step down ONLY the single smallest-charge
+                // capacitor by 1 ULP in a single AddCharge call (no O(N*ULP) burn, no double-billed heat).
+                Capacitor minCap = null;
+                var minCharge = float.PositiveInfinity;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var c = capacitors[i];
+                    if (c.Charge > 0f && c.Charge < minCharge)
+                    {
+                        minCharge = c.Charge;
+                        minCap = c;
+                    }
+                }
+                if (minCap == null) break;
+                var before = minCap.Charge;
+                var ulpStep = before - StepDownPositive(before);
+                if (ulpStep <= 0f) break;
+                minCap.AddCharge(-ulpStep);
+                var actual = Math.Min((double)ulpStep, Math.Max(0d, (double)before - minCap.Charge));
+                if (actual <= 0d) break;
+                var credited = Math.Min(remaining, actual);
+                totalDrawn += credited;
+                remaining = Math.Max(0d, amount - totalDrawn);
+            }
+        }
+        return Math.Min(amount, totalDrawn);
+    }
+
+    // Fills every capacitor evenly up to its own capacity in double precision and returns the exact total
+    // energy deposited (never rounding upward past available surplus so zero phantom charge is ever created).
+    // Resolves Capacity itself rather than reading each Capacitor's cached property: the bus steps before any
+    // behaviour's Execute runs this tick, so that property still holds last tick's value.
+    private static double FillEvenly(List<Capacitor> capacitors, double amount)
+    {
+        if (!(amount > 0d) || !double.IsFinite(amount) || capacitors.Count == 0) return 0d;
+        var totalFilled = 0d;
+        var remaining = amount;
+        var maxPasses = capacitors.Count * 2 + 8;
+        for (var pass = 0; pass < maxPasses && remaining > 0d; pass++)
+        {
+            var nonFullCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
+            {
+                var cap = capacitors[i];
+                var limit = min(cap.Capacity, cap.ResolveCapacity());
+                if (float.IsFinite(limit) && cap.Charge < limit) nonFullCount++;
+            }
+            if (nonFullCount == 0) break;
+
+            var share = remaining / nonFullCount;
+            var eligibleCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
+            {
+                var cap = capacitors[i];
+                var limit = min(cap.Capacity, cap.ResolveCapacity());
+                if (float.IsFinite(limit) && TryComputeSafeFill(cap.Charge, limit, share, remaining, out _))
+                    eligibleCount++;
+            }
+            if (eligibleCount > 0)
+            {
+                var eligShare = remaining / eligibleCount;
+                var passAdded = 0d;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var capBudget = remaining - passAdded;
+                    if (capBudget <= 0d) break;
+                    var cap = capacitors[i];
+                    var limit = min(cap.Capacity, cap.ResolveCapacity());
+                    var before = cap.Charge;
+                    if (!float.IsFinite(limit) || !TryComputeSafeFill(before, limit, share, remaining, out _))
+                        continue;
+                    if (!TryComputeSafeFill(before, limit, eligShare, capBudget, out var wantF))
+                        continue;
+                    cap.AddCharge(wantF);
+                    var actual = Math.Max(0d, (double)cap.Charge - before);
+                    passAdded += actual;
+                }
+                if (passAdded <= 0d) break;
+                totalFilled += passAdded;
+                remaining = Math.Max(0d, amount - totalFilled);
+            }
+            else
+            {
+                // Sub-ULP share against every non-full capacitor: deposit safely into the smallest-charge
+                // non-full capacitor that can absorb remaining without exceeding capBudget.
+                Capacitor minCap = null;
+                var minCharge = float.PositiveInfinity;
+                var minWant = 0f;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var c = capacitors[i];
+                    var limit = min(c.Capacity, c.ResolveCapacity());
+                    if (!float.IsFinite(limit) || !(c.Charge < limit)) continue;
+                    if (c.Charge >= minCharge) continue;
+                    if (TryComputeSafeFill(c.Charge, limit, remaining, remaining, out var wantF))
+                    {
+                        minCharge = c.Charge;
+                        minCap = c;
+                        minWant = wantF;
+                    }
+                }
+                if (minCap == null) break;
+                var before = minCap.Charge;
+                minCap.AddCharge(minWant);
+                var actual = Math.Max(0d, (double)minCap.Charge - before);
+                if (actual <= 0d) break;
+                totalFilled += actual;
+                remaining = Math.Max(0d, amount - totalFilled);
+            }
+        }
+        return totalFilled;
     }
 }

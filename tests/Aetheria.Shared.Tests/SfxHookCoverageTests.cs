@@ -386,6 +386,10 @@ public sealed class SfxHookCoverageTests : IDisposable
             Hardpoint = HardpointType.Reactor,
             Shape = Solid(1, 1),
             Durability = 50,
+            MinimumTemperature = 0,
+            MaximumTemperature = 1000,
+            OptimalTemperature = 280,
+            PlateauWidth = 400,
             Behaviors = new List<BehaviorData> { new ReactorData { Charge = Const(500f), Efficiency = Const(1e6f), OverloadEfficiency = Const(1e6f), ThrottlingFactor = Const(1f) } }
         };
         var shieldData = new GearData
@@ -394,6 +398,10 @@ public sealed class SfxHookCoverageTests : IDisposable
             Hardpoint = HardpointType.Shield,
             Shape = Solid(1, 1),
             Durability = 50,
+            MinimumTemperature = 0,
+            MaximumTemperature = 1000,
+            OptimalTemperature = 280,
+            PlateauWidth = 400,
             Behaviors = new List<BehaviorData>
             {
                 new ShieldData
