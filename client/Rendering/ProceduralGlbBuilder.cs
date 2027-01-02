@@ -2,124 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-using System.Buffers.Binary;
-using System.Globalization;
 using System.Numerics;
-using System.Text;
 using Fensalir.D3D12;
 
 namespace Aetheria.Client.Rendering;
 
-// Emits minimal valid glTF 2.0 binary (.glb) files so procedural fallback meshes (ships without GLB,
-// asteroids, stations, projectiles) load through the single Fensalir GltfMeshLoader owner.
-internal static class ProceduralGlbBuilder
+// Synthesizes in-memory PBR vertex/index geometry for procedural fallback hulls (ships without an
+// authored body GLB), asteroids, mines, planets, and suns. Uploaded directly via Fensalir's
+// GltfMeshLoader.CreateProcedural without round-tripping through temporary .glb files on disk.
+public static class ProceduralGlbBuilder
 {
-    public static void WriteMeshGlb(
-        string path,
-        ReadOnlySpan<PbrVertex> vertices,
-        ReadOnlySpan<uint> indices,
-        Vector4 baseColor,
-        float metallic,
-        float roughness,
-        Vector3 emissive)
-    {
-        if (vertices.Length == 0 || indices.Length == 0)
-            throw new ArgumentException("Mesh must contain at least one vertex and one index.");
-
-        var minPos = new Vector3(float.PositiveInfinity);
-        var maxPos = new Vector3(float.NegativeInfinity);
-        foreach (var v in vertices)
-        {
-            minPos = Vector3.Min(minPos, v.Position);
-            maxPos = Vector3.Max(maxPos, v.Position);
-        }
-
-        var posByteLen = vertices.Length * 12;
-        var nrmByteLen = vertices.Length * 12;
-        var uvByteLen = vertices.Length * 8;
-        var idxByteLen = indices.Length * 4;
-
-        var posOffset = 0;
-        var nrmOffset = posOffset + posByteLen;
-        var uvOffset = nrmOffset + nrmByteLen;
-        var idxOffset = uvOffset + uvByteLen;
-        var binUnpadded = idxOffset + idxByteLen;
-        var binPadded = (binUnpadded + 3) & ~3;
-
-        var bin = new byte[binPadded];
-        for (var i = 0; i < vertices.Length; i++)
-        {
-            var v = vertices[i];
-            var p = posOffset + i * 12;
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(p, 4), v.Position.X);
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(p + 4, 4), v.Position.Y);
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(p + 8, 4), v.Position.Z);
-
-            var n = nrmOffset + i * 12;
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(n, 4), v.Normal.X);
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(n + 4, 4), v.Normal.Y);
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(n + 8, 4), v.Normal.Z);
-
-            var u = uvOffset + i * 8;
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(u, 4), v.Uv.X);
-            BinaryPrimitives.WriteSingleLittleEndian(bin.AsSpan(u + 4, 4), v.Uv.Y);
-        }
-
-        for (var i = 0; i < indices.Length; i++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(bin.AsSpan(idxOffset + i * 4, 4), indices[i]);
-        }
-
-        static string F(float v) => v.ToString("G", CultureInfo.InvariantCulture);
-
-        var json =
-            "{" +
-            "\"asset\":{\"version\":\"2.0\",\"generator\":\"Aetheria.Client\"}," +
-            "\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," +
-            "\"nodes\":[{\"mesh\":0,\"name\":\"Procedural\"}]," +
-            "\"materials\":[{\"name\":\"Mat\",\"pbrMetallicRoughness\":{" +
-            $"\"baseColorFactor\":[{F(baseColor.X)},{F(baseColor.Y)},{F(baseColor.Z)},{F(baseColor.W)}]," +
-            $"\"metallicFactor\":{F(metallic)},\"roughnessFactor\":{F(roughness)}}}," +
-            $"\"emissiveFactor\":[{F(emissive.X)},{F(emissive.Y)},{F(emissive.Z)}]}}]," +
-            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}]," +
-            "\"accessors\":[" +
-            $"{{\"bufferView\":0,\"componentType\":5126,\"count\":{vertices.Length},\"type\":\"VEC3\",\"min\":[{F(minPos.X)},{F(minPos.Y)},{F(minPos.Z)}],\"max\":[{F(maxPos.X)},{F(maxPos.Y)},{F(maxPos.Z)}]}}," +
-            $"{{\"bufferView\":1,\"componentType\":5126,\"count\":{vertices.Length},\"type\":\"VEC3\"}}," +
-            $"{{\"bufferView\":2,\"componentType\":5126,\"count\":{vertices.Length},\"type\":\"VEC2\"}}," +
-            $"{{\"bufferView\":3,\"componentType\":5125,\"count\":{indices.Length},\"type\":\"SCALAR\"}}]," +
-            "\"bufferViews\":[" +
-            $"{{\"buffer\":0,\"byteOffset\":{posOffset},\"byteLength\":{posByteLen},\"target\":34962}}," +
-            $"{{\"buffer\":0,\"byteOffset\":{nrmOffset},\"byteLength\":{nrmByteLen},\"target\":34962}}," +
-            $"{{\"buffer\":0,\"byteOffset\":{uvOffset},\"byteLength\":{uvByteLen},\"target\":34962}}," +
-            $"{{\"buffer\":0,\"byteOffset\":{idxOffset},\"byteLength\":{idxByteLen},\"target\":34963}}]," +
-            $"\"buffers\":[{{\"byteLength\":{binPadded}}}]" +
-            "}";
-
-        var jsonBytesRaw = Encoding.UTF8.GetBytes(json);
-        var jsonPaddedLen = (jsonBytesRaw.Length + 3) & ~3;
-        var totalLen = 12 + 8 + jsonPaddedLen + 8 + binPadded;
-
-        using var fs = File.Create(path);
-        using var bw = new BinaryWriter(fs);
-
-        // GLB Header
-        bw.Write(0x46546C67u); // "glTF"
-        bw.Write(2u);          // version 2
-        bw.Write((uint)totalLen);
-
-        // JSON chunk
-        bw.Write((uint)jsonPaddedLen);
-        bw.Write(0x4E4F534Au); // "JSON"
-        bw.Write(jsonBytesRaw);
-        for (var i = jsonBytesRaw.Length; i < jsonPaddedLen; i++)
-            bw.Write((byte)0x20); // space padding
-
-        // BIN chunk
-        bw.Write((uint)binPadded);
-        bw.Write(0x004E4942u); // "BIN\0"
-        bw.Write(bin);
-    }
-
     public static (PbrVertex[] Vertices, uint[] Indices) CreateBeveledBox(Vector3 size)
     {
         var hx = size.X * 0.5f;
@@ -200,6 +92,17 @@ internal static class ProceduralGlbBuilder
         var verts = new List<PbrVertex>();
         var inds = new List<uint>();
 
+        void AddQuad(Vector3 n, Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+        {
+            var baseIdx = (uint)verts.Count;
+            verts.Add(new PbrVertex { Position = a, Normal = n, Uv = new Vector2(0, 1) });
+            verts.Add(new PbrVertex { Position = b, Normal = n, Uv = new Vector2(1, 1) });
+            verts.Add(new PbrVertex { Position = c, Normal = n, Uv = new Vector2(1, 0) });
+            verts.Add(new PbrVertex { Position = d, Normal = n, Uv = new Vector2(0, 0) });
+            inds.Add(baseIdx + 0); inds.Add(baseIdx + 1); inds.Add(baseIdx + 2);
+            inds.Add(baseIdx + 0); inds.Add(baseIdx + 2); inds.Add(baseIdx + 3);
+        }
+
         void AddBox(Vector3 center, Vector3 size)
         {
             var (bv, bi) = CreateBeveledBox(size);
@@ -210,7 +113,7 @@ internal static class ProceduralGlbBuilder
                 inds.Add(baseIdx + i);
         }
 
-        var cells = new List<(int x, int y)>();
+        var occupied = new HashSet<(int x, int y)>();
         if (hull?.Shape?.Cells != null)
         {
             var w = hull.Shape.Cells.GetLength(0);
@@ -218,11 +121,11 @@ internal static class ProceduralGlbBuilder
             for (var x = 0; x < w; x++)
             for (var y = 0; y < h; y++)
             {
-                if (hull.Shape.Cells[x, y]) cells.Add((x, y));
+                if (hull.Shape.Cells[x, y]) occupied.Add((x, y));
             }
         }
 
-        if (cells.Count == 0)
+        if (occupied.Count == 0)
         {
             AddBox(Vector3.Zero, isStation ? new Vector3(8f, 3f, 8f) : new Vector3(2.2f, 0.9f, 4.0f));
             AddBox(new Vector3(0f, 0.1f, isStation ? 4.4f : 2.5f), new Vector3(0.9f, 0.5f, 1.2f));
@@ -231,7 +134,7 @@ internal static class ProceduralGlbBuilder
 
         var minX = int.MaxValue; var maxX = int.MinValue;
         var minY = int.MaxValue; var maxY = int.MinValue;
-        foreach (var (cx, cy) in cells)
+        foreach (var (cx, cy) in occupied)
         {
             if (cx < minX) minX = cx;
             if (cx > maxX) maxX = cx;
@@ -241,25 +144,53 @@ internal static class ProceduralGlbBuilder
 
         var centerX = (minX + maxX) * 0.5f;
         var centerY = (minY + maxY) * 0.5f;
-        var thickness = isStation ? cellSize * 1.4f : cellSize * 0.72f;
-        var boxSize = new Vector3(cellSize * 0.94f, thickness, cellSize * 0.94f);
+        var halfCell = cellSize * 0.5f;
+        var halfThickness = (isStation ? cellSize * 1.4f : cellSize * 0.72f) * 0.5f;
 
-        // Cap cell count for giant stations so vertex buffers stay lean.
-        var step = cells.Count > 256 ? 2 : 1;
-        for (var i = 0; i < cells.Count; i += step)
+        // Emit a contiguous watertight shell at exact 1.0 * cellSize with interior side faces culled:
+        // zero air gaps between adjacent armor cells, zero step=2 Swiss-cheese decimation, and lean geometry even on large stations.
+        foreach (var (cx, cy) in occupied)
         {
-            var (cx, cy) = cells[i];
             // Mirror X to match RH glTF/Fensalir (+X port, -X starboard).
-            var pos = new Vector3(-(cx - centerX) * cellSize, 0f, (cy - centerY) * cellSize);
-            AddBox(pos, boxSize);
+            var px = -(cx - centerX) * cellSize;
+            var pz = (cy - centerY) * cellSize;
+            var x0 = px - halfCell;
+            var x1 = px + halfCell;
+            var z0 = pz - halfCell;
+            var z1 = pz + halfCell;
+            var y0 = -halfThickness;
+            var y1 = halfThickness;
+
+            // Top (+Y) and bottom (-Y) faces with outward CCW winding (matches CreateBeveledBox).
+            AddQuad(Vector3.UnitY, new(x0, y1, z1), new(x1, y1, z1), new(x1, y1, z0), new(x0, y1, z0));
+            AddQuad(-Vector3.UnitY, new(x0, y0, z0), new(x1, y0, z0), new(x1, y0, z1), new(x0, y0, z1));
+
+            // Neighbor-culled perimeter walls:
+            //   sim +Y == RH +Z, sim -Y == RH -Z
+            //   sim -X == RH +X, sim +X == RH -X
+            if (!occupied.Contains((cx, cy + 1)))
+                AddQuad(Vector3.UnitZ, new(x0, y0, z1), new(x1, y0, z1), new(x1, y1, z1), new(x0, y1, z1));
+            if (!occupied.Contains((cx, cy - 1)))
+                AddQuad(-Vector3.UnitZ, new(x1, y0, z0), new(x0, y0, z0), new(x0, y1, z0), new(x1, y1, z0));
+            if (!occupied.Contains((cx - 1, cy)))
+                AddQuad(Vector3.UnitX, new(x1, y0, z1), new(x1, y0, z0), new(x1, y1, z0), new(x1, y1, z1));
+            if (!occupied.Contains((cx + 1, cy)))
+                AddQuad(-Vector3.UnitX, new(x0, y0, z0), new(x0, y0, z1), new(x0, y1, z1), new(x0, y1, z0));
         }
 
+        // Raised bow prow + dorsal spine bridge on non-station ships so facing & silhouette read clearly above the nebula.
         var halfLength = ((maxY - minY) * 0.5f + 0.5f) * cellSize;
         var halfWidth = ((maxX - minX) * 0.5f + 0.5f) * cellSize;
         if (!isStation)
         {
-            AddBox(new Vector3(0f, 0.05f, halfLength + cellSize * 0.5f),
-                new Vector3(Math.Clamp(halfWidth * 0.4f, 0.5f, 2.2f), thickness * 0.7f, cellSize * 1.3f));
+            var prowW = Math.Clamp(halfWidth * 0.36f, cellSize * 0.5f, cellSize * 2.2f);
+            AddBox(new Vector3(0f, halfThickness * 0.15f, halfLength + cellSize * 0.45f),
+                new Vector3(prowW, halfThickness * 1.3f, cellSize * 1.1f));
+
+            var spineW = Math.Clamp(halfWidth * 0.34f, cellSize * 0.7f, cellSize * 2.4f);
+            var spineL = Math.Clamp(halfLength * 1.15f, cellSize * 1.5f, halfLength * 1.6f);
+            AddBox(new Vector3(0f, halfThickness + cellSize * 0.24f, -halfLength * 0.12f),
+                new Vector3(spineW, cellSize * 0.48f, spineL));
         }
 
         return (verts.ToArray(), inds.ToArray());

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Aetheria.Client.Input;
 using Aetheria.Client.Rendering;
 using Aetheria.Client.Session;
@@ -72,6 +73,9 @@ public static class Program
 
         const float fixedDt = 1f / 30f;
         ulong ticks = 0;
+        var wallClock = Stopwatch.StartNew();
+        var lastSec = wallClock.Elapsed.TotalSeconds;
+        var fpsSmoothed = 0f;
         for (var i = 0; i < frames; i++)
         {
             pilot.FeedCommand();
@@ -86,15 +90,26 @@ public static class Program
                 ticks += (ulong)ran;
             }
 
+            var nowSec = wallClock.Elapsed.TotalSeconds;
+            var frameWallDt = nowSec - lastSec;
+            lastSec = nowSec;
+            if (frameWallDt > 1e-4)
+            {
+                var instFps = (float)(1.0 / frameWallDt);
+                fpsSmoothed = fpsSmoothed <= 0f ? instFps : fpsSmoothed * 0.8f + instFps * 0.2f;
+            }
+
             var isLast = i == frames - 1;
             renderer.RenderFrame(
                 session,
                 session.Clock.Lead,
                 ticks,
-                fps: 60f,
+                fps: fpsSmoothed,
                 paused: false,
                 captureReadback: isLast && !string.IsNullOrWhiteSpace(capturePath),
-                presentSwapchain: false);
+                presentSwapchain: false,
+                dpiScale: 1.0f,
+                wallTimeMs: wallClock.ElapsedMilliseconds);
         }
 
         device.WaitForIdle();
@@ -142,6 +157,10 @@ public static class Program
         var lastSeconds = clock.Elapsed.TotalSeconds;
         var fpsSmoothed = 60f;
         ulong ticks = 0;
+        var pendingW = (int)renderer.Width;
+        var pendingH = (int)renderer.Height;
+        var lastResizeChangeSec = 0.0;
+        const double ResizeDebounceSeconds = 0.12;
 
         while (window.PumpMessages())
         {
@@ -157,26 +176,38 @@ public static class Program
             if (MathF.Abs(pilot.ZoomDelta) > 0.01f)
                 renderer.CameraDistance = Math.Clamp(renderer.CameraDistance - pilot.ZoomDelta * 3.0f, 14f, 160f);
 
-            var lead = 0f;
+            // Preserve session.Clock.Lead while paused so ships/orbits never snap backward on pause or forward on resume.
             if (!pilot.Paused)
             {
                 var ran = session.Clock.Advance(dt, stepDt => session.Zone.Update(stepDt));
                 ticks += (ulong)ran;
-                lead = session.Clock.Lead;
             }
+            var lead = session.Clock.Lead;
 
-            if (window.ClientWidth <= 0 || window.ClientHeight <= 0)
+            // Win32Window clamps ClientWidth/Height to >= 1, so check IsMinimized and actual Win32 iconic/client rect state.
+            if (window.IsMinimized || IsWindowMinimizedOrEmpty(window.Handle))
             {
                 input.BeginFrame();
                 Thread.Sleep(16);
                 continue;
             }
 
-            if ((uint)window.ClientWidth != renderer.Width || (uint)window.ClientHeight != renderer.Height)
+            // Debounce interactive border-drag resize so dragging doesn't tear down & recompile all 6 passes per pixel.
+            var clientW = window.ClientWidth;
+            var clientH = window.ClientHeight;
+            if (clientW != pendingW || clientH != pendingH)
             {
-                renderer.Resize(window.ClientWidth, window.ClientHeight);
+                pendingW = clientW;
+                pendingH = clientH;
+                lastResizeChangeSec = now;
+            }
+            else if (((uint)pendingW != renderer.Width || (uint)pendingH != renderer.Height) &&
+                     (now - lastResizeChangeSec) >= ResizeDebounceSeconds)
+            {
+                renderer.Resize(pendingW, pendingH);
             }
 
+            var dpiScale = QueryWindowDpiScale(window.Handle);
             renderer.RenderFrame(
                 session,
                 lead,
@@ -184,7 +215,9 @@ public static class Program
                 fpsSmoothed,
                 pilot.Paused,
                 captureReadback: false,
-                presentSwapchain: true);
+                presentSwapchain: true,
+                dpiScale: dpiScale,
+                wallTimeMs: clock.ElapsedMilliseconds);
 
             input.BeginFrame();
         }
@@ -192,4 +225,45 @@ public static class Program
         device.WaitForIdle();
         return 0;
     }
+
+    internal static bool IsWindowMinimizedOrEmpty(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        if (IsIconic(hwnd)) return true;
+        return GetClientRect(hwnd, out var rect) && ((rect.Right - rect.Left) <= 0 || (rect.Bottom - rect.Top) <= 0);
+    }
+
+    internal static float QueryWindowDpiScale(nint hwnd)
+    {
+        if (hwnd == 0) return 1.0f;
+        try
+        {
+            var dpi = GetDpiForWindow(hwnd);
+            if (dpi > 0)
+                return Math.Clamp(dpi / 96.0f, 0.5f, 4.0f);
+        }
+        catch
+        {
+            // Fallback to 1.0f on older hosts lacking GetDpiForWindow.
+        }
+        return 1.0f;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(nint hWnd, out Win32Rect lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hWnd);
 }
