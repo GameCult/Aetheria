@@ -182,9 +182,11 @@ public sealed class AetheriaSession : IDisposable
                     throw new InvalidOperationException($"Failed to spawn hull override '{matchedHull.Name}': {detail}");
                 }
 
+                playerShip.IsPlayerShip = false;
+                nextShip.IsPlayerShip = true;
                 entranceZone.Remove(playerShip);
                 playerShip = nextShip;
-                log($"[AetheriaSession] Starter hull overridden to '{playerShip.HullData?.Name}' (from '{staged.Player.HullData?.Name}').");
+                log($"[AetheriaSession] Starter hull overridden to '{playerShip.HullData?.Name}' (from '{staged.Player.HullData?.Name}', IsPlayerShip={playerShip.IsPlayerShip}).");
             }
 
             return new AetheriaSession(

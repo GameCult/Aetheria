@@ -89,6 +89,9 @@ public static class ProceduralGlbBuilder
         bool isStation,
         float cellSize)
     {
+        if (!float.IsFinite(cellSize) || cellSize <= 0f)
+            throw new ArgumentOutOfRangeException(nameof(cellSize), cellSize, "cellSize must be finite and positive.");
+
         var verts = new List<PbrVertex>();
         var inds = new List<uint>();
 
@@ -187,8 +190,10 @@ public static class ProceduralGlbBuilder
             AddBox(new Vector3(0f, halfThickness * 0.15f, halfLength + cellSize * 0.45f),
                 new Vector3(prowW, halfThickness * 1.3f, cellSize * 1.1f));
 
-            var spineW = Math.Clamp(halfWidth * 0.34f, cellSize * 0.7f, cellSize * 2.4f);
-            var spineL = Math.Clamp(halfLength * 1.15f, cellSize * 1.5f, halfLength * 1.6f);
+            var spineW = Math.Clamp(halfWidth * 0.34f, MathF.Min(cellSize * 0.7f, halfWidth), MathF.Max(cellSize * 0.7f, cellSize * 2.4f));
+            var maxSpineL = MathF.Max(cellSize * 0.5f, halfLength * 1.6f);
+            var minSpineL = MathF.Min(cellSize * 1.5f, maxSpineL);
+            var spineL = Math.Clamp(halfLength * 1.15f, minSpineL, maxSpineL);
             AddBox(new Vector3(0f, halfThickness + cellSize * 0.24f, -halfLength * 0.12f),
                 new Vector3(spineW, cellSize * 0.48f, spineL));
         }

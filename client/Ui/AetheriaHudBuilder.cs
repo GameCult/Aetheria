@@ -32,27 +32,38 @@ public static class AetheriaHudBuilder
 
     public static HudLayout ComputeHudLayout(double viewportWidth, double viewportHeight)
     {
-        var w = Math.Max(1.0, viewportWidth);
-        var h = Math.Max(1.0, viewportHeight);
-        var margin = Math.Min(16.0, Math.Max(4.0, Math.Min(w, h) * 0.04));
-        var gap = Math.Min(12.0, Math.Max(4.0, Math.Min(w, h) * 0.025));
+        var w = double.IsFinite(viewportWidth) && viewportWidth > 0.0 ? viewportWidth : 1.0;
+        var h = double.IsFinite(viewportHeight) && viewportHeight > 0.0 ? viewportHeight : 1.0;
+        var margin = Math.Min(16.0, Math.Max(0.0, Math.Min(w, h) * 0.04));
+        var gap = Math.Min(12.0, Math.Max(0.0, Math.Min(w, h) * 0.025));
+
+        // Collapse margin/gap cleanly on ultra-tiny viewports so 3 cards strictly partition [0, w] x [0, h].
+        if (h <= 18.0 || w <= 12.0)
+        {
+            var third = h / 3.0;
+            return new HudLayout(
+                new HudCardRect(0.0, 0.0, w, third),
+                new HudCardRect(0.0, third, w, third),
+                new HudCardRect(0.0, third * 2.0, w, third),
+                Stacked: true);
+        }
+
         var innerW = Math.Max(1.0, w - margin * 2.0);
         var innerH = Math.Max(1.0, h - margin * 2.0);
 
         // Stack bottom cards vertically on narrow viewports so cards never overlap or clip off-screen.
         var stacked = innerW < 920.0;
-        var cardHeight = stacked ? 100.0 : 88.0;
         var minCardCount = stacked ? 3 : 2;
         var maxCardHeight = Math.Max(1.0, (innerH - gap * (minCardCount - 1)) / minCardCount);
-        cardHeight = Math.Min(cardHeight, maxCardHeight);
+        var cardHeight = Math.Min(stacked ? 78.0 : 88.0, maxCardHeight);
 
         var topWidth = Math.Min(620.0, innerW);
         var topRect = new HudCardRect(margin, margin, topWidth, cardHeight);
 
         if (stacked)
         {
-            var targetTop = Math.Max(topRect.Top + topRect.Height + gap, h - margin - cardHeight);
-            var vitalsTop = Math.Max(topRect.Top + topRect.Height + gap, targetTop - gap - cardHeight);
+            var targetTop = h - margin - cardHeight;
+            var vitalsTop = targetTop - gap - cardHeight;
             var vitalsRect = new HudCardRect(margin, vitalsTop, innerW, cardHeight);
             var targetRect = new HudCardRect(margin, targetTop, innerW, cardHeight);
             return new HudLayout(topRect, vitalsRect, targetRect, Stacked: true);
@@ -61,7 +72,7 @@ public static class AetheriaHudBuilder
         var availableBottom = Math.Max(1.0, innerW - gap);
         var vitalsWidth = Math.Min(500.0, availableBottom * 0.48);
         var targetWidth = Math.Min(560.0, availableBottom - vitalsWidth);
-        var bottomTop = Math.Max(topRect.Top + topRect.Height + gap, h - margin - cardHeight);
+        var bottomTop = h - margin - cardHeight;
         var targetLeft = w - margin - targetWidth;
         return new HudLayout(
             topRect,

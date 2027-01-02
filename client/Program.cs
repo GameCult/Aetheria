@@ -170,6 +170,16 @@ public static class Program
             if (dt > 1e-4f)
                 fpsSmoothed = fpsSmoothed * 0.90f + (1f / dt) * 0.10f;
 
+            // Win32Window clamps ClientWidth/Height to >= 1, so check IsMinimized and actual Win32 iconic/client rect state
+            // BEFORE feeding input or advancing the sim clock so minimized windows release controls and pause cleanly.
+            if (window.IsMinimized || IsWindowMinimizedOrEmpty(window.Handle))
+            {
+                pilot.ReleaseControls();
+                input.BeginFrame();
+                Thread.Sleep(16);
+                continue;
+            }
+
             pilot.FeedCommand(input);
             if (pilot.QuitRequested) break;
 
@@ -183,14 +193,6 @@ public static class Program
                 ticks += (ulong)ran;
             }
             var lead = session.Clock.Lead;
-
-            // Win32Window clamps ClientWidth/Height to >= 1, so check IsMinimized and actual Win32 iconic/client rect state.
-            if (window.IsMinimized || IsWindowMinimizedOrEmpty(window.Handle))
-            {
-                input.BeginFrame();
-                Thread.Sleep(16);
-                continue;
-            }
 
             // Debounce interactive border-drag resize so dragging doesn't tear down & recompile all 6 passes per pixel.
             var clientW = window.ClientWidth;

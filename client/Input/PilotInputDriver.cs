@@ -33,8 +33,18 @@ public sealed class PilotInputDriver
     public void Bind(Ship ship)
     {
         if (!ReferenceEquals(_ship, ship))
+        {
+            if (_ship != null && _firing)
+                ReleaseWeapons(_ship, _ship.Command);
             _firing = false;
+        }
         _ship = ship;
+    }
+
+    public void ReleaseControls()
+    {
+        if (_ship == null) return;
+        ReleaseHeldControls(_ship.Command);
     }
 
     public void SetScriptedInput(float2 move, float turn, bool fire)
@@ -68,18 +78,26 @@ public sealed class PilotInputDriver
         }
 
         if (inputState == null)
+        {
+            ReleaseHeldControls(cmd);
             return;
+        }
 
         // Focus gate precedes WheelDelta and all key handling so unfocused scroll/keys never leak into the client.
-        if (_windowHandle != 0 && (!inputState.IsFocused || GetForegroundWindow() != _windowHandle))
+        // Release held controls immediately so thrust/turn/fire never remain latched while unfocused.
+        if (!inputState.IsFocused || (_windowHandle != 0 && GetForegroundWindow() != _windowHandle))
+        {
+            ReleaseHeldControls(cmd);
             return;
+        }
 
         ZoomDelta = inputState.WheelDelta;
 
-        // Drain discrete press edges from buffered PendingEvents so fast taps during frame hitches are never dropped.
-        var toggleTarget = false;
-        var toggleShield = false;
-        var toggleHeatsinks = false;
+        // Drain discrete press edges in arrival order so fast taps during frame hitches are never dropped
+        // or collapsed, and keys pressed while paused do not leak into the unpaused state.
+        var targetTaps = 0;
+        var shieldTaps = 0;
+        var heatsinkTaps = 0;
         var events = inputState.PendingEvents;
         for (var i = 0; i < events.Count; i++)
         {
@@ -102,13 +120,13 @@ public sealed class PilotInputDriver
                     break;
                 case KeyCode.Tab:
                 case KeyCode.T:
-                    toggleTarget = true;
+                    if (!Paused) targetTaps++;
                     break;
                 case KeyCode.G:
-                    toggleShield = true;
+                    if (!Paused) shieldTaps++;
                     break;
                 case KeyCode.H:
-                    toggleHeatsinks = true;
+                    if (!Paused) heatsinkTaps++;
                     break;
             }
         }
@@ -117,9 +135,9 @@ public sealed class PilotInputDriver
         if (Paused)
             return;
 
-        if (toggleTarget) cmd.Verb(TargetVerb.Next);
-        if (toggleShield) cmd.ToggleShield();
-        if (toggleHeatsinks) cmd.ToggleHeatsinks();
+        for (var i = 0; i < targetTaps; i++) cmd.Verb(TargetVerb.Next);
+        for (var i = 0; i < shieldTaps; i++) cmd.ToggleShield();
+        for (var i = 0; i < heatsinkTaps; i++) cmd.ToggleHeatsinks();
 
         var moveX = 0f;
         var moveY = 0f;
@@ -146,6 +164,13 @@ public sealed class PilotInputDriver
         ApplyFire(wantsFire, cmd);
     }
 
+    private void ReleaseHeldControls(PilotCommand cmd)
+    {
+        cmd.Movement = float2.zero;
+        cmd.Turn = TurnCommand.OfRate(0f);
+        ApplyFire(false, cmd);
+    }
+
     private void ApplyFire(bool wantsFire, PilotCommand cmd)
     {
         if (wantsFire == _firing) return;
@@ -155,6 +180,12 @@ public sealed class PilotInputDriver
             if (wantsFire) cmd.Pull(weapon);
             else cmd.Release(weapon);
         }
+    }
+
+    private static void ReleaseWeapons(Ship ship, PilotCommand cmd)
+    {
+        foreach (var weapon in ship.Weapons)
+            cmd.Release(weapon);
     }
 
     [DllImport("user32.dll")]

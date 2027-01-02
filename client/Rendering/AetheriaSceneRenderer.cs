@@ -228,14 +228,15 @@ public sealed class AetheriaSceneRenderer : IDisposable
             _forceHudRefresh = true;
         }
 
-        // Drain deferred GPU disposals and upload any ready background-decoded GLBs BEFORE FrameRing.BeginFrame().
+        // Drain deferred GPU disposals and upload any ready background-decoded GLBs / procedural hulls BEFORE FrameRing.BeginFrame().
         Assets.ServiceUploadsAndRetirements(_frameId + 1, _completedFrameId);
 
         _frameId++;
         var slot = FrameRing.BeginFrame();
         var ringDone = FrameRing.CompletedFrameId;
-        if (ringDone > _completedFrameId && ringDone < _frameId)
-            _completedFrameId = ringDone;
+        var safeCompleted = _frameId > 0 ? Math.Min(ringDone, _frameId - 1) : 0UL;
+        if (safeCompleted > _completedFrameId)
+            _completedFrameId = safeCompleted;
 
         // Gather live scene entities + lights (read-only from DrawAhead / SimCoord; zero sync uploads mid-frame).
         BuildDrawItemsAndLights(
@@ -245,7 +246,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
             out var sunDir,
             out var sunColor,
             out var secondarySunDir,
-            out var secondarySunColor);
+            out var secondarySunColor,
+            out var fillLightIndex);
 
         // Heroic chase camera framing the player ship clearly above the billowing nebula sea with the luminous sky horizon visible.
         var clampedDist = Math.Clamp(CameraDistance, 14f, 160f);
@@ -289,8 +291,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 payload);
         }
 
-        // Simulation-driven clock for nebula flow and stardust drift (freezes cleanly when paused).
-        var drawnTime = session.Zone != null ? (float)DrawAhead.Time(session.Zone, lead) : 0f;
+        // Simulation-driven clock kept in double precision for FlowField's modulo-1 fold (freezes cleanly when paused).
+        var drawnTimeD = session.Zone != null ? DrawAhead.Time(session.Zone, lead) : 0.0;
+        var drawnTime = (float)drawnTimeD;
 
         using var cmd = Device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
             CommandListType.Direct,
@@ -298,7 +301,12 @@ public sealed class AetheriaSceneRenderer : IDisposable
         cmd.Name = $"Aetheria.Frame[{_frameId}]";
 
         // 0. Bake 2D zone maps (SurfaceHeight, Patch, PatchHeight, 10-mip FogTint) + Atmosphere LUTs when dirty.
-        EnvironmentMaps.BakeIfDirty(cmd, slot.Index, session, lead);
+        if (EnvironmentMaps.BakeIfDirty(cmd, slot.Index, session, lead) && fillLightIndex >= 0 && fillLightIndex < _lights.Count)
+        {
+            var fill = _lights[fillLightIndex];
+            fill.Color = Vector3.Lerp(new Vector3(0.75f, 0.88f, 1.0f), EnvironmentMaps.DominantTintColor, 0.35f);
+            _lights[fillLightIndex] = fill;
+        }
         _atmospherePass.SetSunDirection(sunDir);
         _atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
 
@@ -411,8 +419,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
         var noise = env?.Noise;
         var flow = session.Settings?.PlanetSettings?.Flow;
         var frameCameraSrv = _pbrPass.GetFrameCameraSrv(slot.Index);
-        var flowScroll = flow != null ? FlowField.Scroll(flow, drawnTime) : new CultMath.float2(0f, 0f);
-        var flowCycle = flow != null ? FlowField.Cycle(drawnTime, flow.Period) : 0f;
+        var flowScroll = flow != null ? FlowField.Scroll(flow, drawnTimeD) : new CultMath.float2(0f, 0f);
+        var flowCycle = flow != null ? FlowField.Cycle(drawnTimeD, flow.Period) : 0f;
 
         if (_frameId == 1)
         {
@@ -588,10 +596,12 @@ public sealed class AetheriaSceneRenderer : IDisposable
         out Vector3 sunDir,
         out Vector3 sunColor,
         out Vector3? secondarySunDir,
-        out Vector3? secondarySunColor)
+        out Vector3? secondarySunColor,
+        out int fillLightIndex)
     {
         _drawItems.Clear();
         _lights.Clear();
+        fillLightIndex = -1;
 
         var zone = session.Zone;
         var player = session.PlayerShip;
@@ -703,6 +713,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
                 for (var i = 0; i < count; i++)
                 {
                     var pose = zone.ChunkPose(key, i, drawnTime);
+                    if (pose.w <= 0f || !float.IsFinite(pose.w)) continue;
                     var wPos = DrawAhead.ChunkAt(zone, session.Settings.GameplaySettings, pose, lead);
                     var wp = SimCoord.ToVector3(wPos);
                     var distSq = Vector3.DistanceSquared(wp, playerPos);
@@ -792,6 +803,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
 
         if (_lights.Count < LightClusterPass.MaxLights)
         {
+            fillLightIndex = _lights.Count;
             _lights.Add(PunctualLightGpu.CreatePoint(playerPos + new Vector3(4f, 6f, -5f), 42f, Vector3.Lerp(new Vector3(0.75f, 0.88f, 1.0f), EnvironmentMaps.DominantTintColor, 0.35f), 18f));
         }
     }

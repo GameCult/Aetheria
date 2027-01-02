@@ -512,8 +512,8 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             }
         }
 
-        SurfaceHeightMin = terms.Length > 0 ? minH : 0f;
-        SurfaceHeightMax = terms.Length > 0 ? maxH : 0f;
+        SurfaceHeightMin = minH;
+        SurfaceHeightMax = maxH;
 
         surfUpload.Unmap(0);
         patchUpload.Unmap(0);
