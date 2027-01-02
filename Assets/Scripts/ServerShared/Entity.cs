@@ -2953,6 +2953,9 @@ public abstract class Entity
         return Math.Max(0.0, Math.Min(1.0, remaining / demand));
     }
 
+    // Exact float32 threshold matching EnergyDraw.Execute (`Item.PowerSupply > 1e-4f`).
+    internal const double PowerGrantRatioThreshold = 1e-4f;
+
     // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation):
     // requires live host hull, enabled/intact unit, live thermal bounds, and grant ratio > 1e-4f
     // (matching PowerBus.AllocateTiers + EnergyDraw.Execute).
@@ -2969,36 +2972,78 @@ public abstract class Entity
         for (var t = 0; t < PowerTiers.Count; t++)
             if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
 
-        if (TierGrantRatio(snapshot.TotalGenRate, snapshot.TierDemand, lowestPriorityTier) > 1e-4d)
+        if (TierGrantRatio(snapshot.TotalGenRate, snapshot.TierDemand, lowestPriorityTier) > PowerGrantRatioThreshold)
             return true;
 
         var tickDt = (double) SimClock.GameStep;
         if (snapshot.TotalCapCharge > 0.0 &&
-            TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > 1e-4d)
+            TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > PowerGrantRatioThreshold)
             return true;
 
         return false;
     }
 
+    internal static float StepDownFloat(float value)
+    {
+        if (!(value > 0f)) return 0f;
+        var bits = BitConverter.SingleToInt32Bits(value);
+        return BitConverter.Int32BitsToSingle(bits - 1);
+    }
+
+    // Drains `cap.Charge` down to exact IEEE-754 float `target` (>= 0) using only negative AddCharge steps
+    // so heat is never double-counted and `prev - target` never suffers float32 catastrophic cancellation.
+    internal static void DrainCapToTarget(Capacitor cap, float target)
+    {
+        if (target <= 0f)
+        {
+            if (cap.Charge > 0f) cap.AddCharge(-cap.Charge);
+            return;
+        }
+        for (var iter = 0; iter < 8 && cap.Charge > target; iter++)
+        {
+            var prev = cap.Charge;
+            var d = (float) ((double) prev - (double) target);
+            if (d <= 0f) d = prev - StepDownFloat(prev);
+            if (prev - d < target) d = StepDownFloat(d);
+            if (d <= 0f) break;
+            cap.AddCharge(-d);
+            if (cap.Charge >= prev) break;
+        }
+    }
+
     internal static void DrainCapacitorsEvenly(List<Capacitor> capacitors, float amount)
     {
         if (capacitors == null || capacitors.Count == 0 || !(amount > 0f)) return;
-        var remaining = amount;
-        for (var pass = 0; pass < capacitors.Count + 1 && remaining > 0f; pass++)
+        double remaining = amount;
+        var absorbed = new bool[capacitors.Count];
+        for (var pass = 0; pass < capacitors.Count * 2 + 2 && remaining > 0.0; pass++)
         {
             var chargedCount = 0;
             for (var i = 0; i < capacitors.Count; i++)
-                if (capacitors[i].Charge > 0f) chargedCount++;
+                if (!absorbed[i] && capacitors[i].Charge > 0f) chargedCount++;
             if (chargedCount == 0) break;
             var share = remaining / chargedCount;
+            var passDrained = 0.0;
             for (var i = 0; i < capacitors.Count; i++)
             {
+                if (absorbed[i]) continue;
                 var cap = capacitors[i];
                 if (cap.Charge <= 0f) continue;
-                var drawn = min(share, cap.Charge);
-                cap.AddCharge(-drawn);
-                remaining -= drawn;
+                var before = cap.Charge;
+                var target = (float) Math.Max(0.0, (double) before - share);
+                DrainCapToTarget(cap, target);
+                var actual = (double) before - (double) cap.Charge;
+                if (actual > 0.0)
+                {
+                    remaining = Math.Max(0.0, remaining - actual);
+                    passDrained += actual;
+                }
+                else
+                {
+                    absorbed[i] = true;
+                }
             }
+            if (passDrained <= 0.0 && chargedCount == 1) break;
         }
     }
 }

@@ -140,28 +140,13 @@ public static class RegionClock
         return BitConverter.Int64BitsToDouble(bits - 1);
     }
 
-    private static float StepUpFloat(float value)
-    {
-        if (float.IsNaN(value) || float.IsPositiveInfinity(value)) return value;
-        if (value == 0f) return float.Epsilon;
-        var bits = BitConverter.SingleToInt32Bits(value);
-        return BitConverter.Int32BitsToSingle(value > 0f ? bits + 1 : bits - 1);
-    }
-
-    private static float StepDownFloat(float value)
-    {
-        if (!(value > 0f)) return 0f;
-        var bits = BitConverter.SingleToInt32Bits(value);
-        return BitConverter.Int32BitsToSingle(bits - 1);
-    }
-
     // Nudges `capRemaining` down by ULPs of `(genTickEnergy + capRemaining)` so floating-point absorption
-    // (when `capRemaining << genTickEnergy`) never leaves TierGrantRatio stuck above 1e-4d on the next step.
+    // (when `capRemaining << genTickEnergy`) never leaves TierGrantRatio stuck above threshold on the next step.
     private static double StepDownBelowCutoff(double capRemaining, double genTickEnergy, double[] busTierDemand, int cutoffTier, double tickDt)
     {
         var cap = Math.Max(0.0, capRemaining);
         for (var nudge = 0; nudge < 8 && cap > 0.0 &&
-             Entity.TierGrantRatio(genTickEnergy + cap, busTierDemand, cutoffTier, tickDt) > 1e-4d; nudge++)
+             Entity.TierGrantRatio(genTickEnergy + cap, busTierDemand, cutoffTier, tickDt) > Entity.PowerGrantRatioThreshold; nudge++)
         {
             var nextTotal = StepDownDouble(genTickEnergy + cap);
             var nextCap = Math.Max(0.0, nextTotal - genTickEnergy);
@@ -170,32 +155,126 @@ public static class RegionClock
         return cap;
     }
 
-    // Ensures IEEE-754 float capacitor charge after draining to a mid-tier cutoff never rounds back above `cutoff`
-    // (which would otherwise leave WorkshopCommands.FindWorkshop / IsUnitOperational stuck true on the cut-off tier).
-    private static void NudgeCapsBelowFloatCutoff(List<Capacitor> capacitors, double genTickEnergy, double[] busTierDemand, int cutoffTier, double tickDt)
+    // Applies `capDrainTotal` in double-precision water-fill target remainders so float32 `(capInitial - capRemaining)`
+    // cancellation never wipes surviving higher-tier reserves, then trims any residual float overshoot above tiers
+    // that are unfunded in the final double state (preferring the smallest covering capacitor to protect tight gaps).
+    private static void ApplyExactCapacitorDrain(List<Capacitor> capacitors, double capInitial, double capRemaining,
+        double genRate, double[] busTierDemand, double tickDt)
     {
-        for (var nudge = 0; nudge < 8; nudge++)
+        if (capacitors == null || capacitors.Count == 0 || !(capInitial > 0.0)) return;
+        if (capRemaining <= 0.0)
         {
-            var liveCap = 0.0;
-            Capacitor largest = null;
             for (var i = 0; i < capacitors.Count; i++)
             {
-                var c = capacitors[i];
-                if (c.Charge > 0f)
+                var cap = capacitors[i];
+                if (cap.Charge > 0f) cap.AddCharge(-cap.Charge);
+            }
+            return;
+        }
+
+        var capDrainTotal = capInitial - capRemaining;
+        var n = capacitors.Count;
+        if (capDrainTotal > 0.0)
+        {
+            var rem = new double[n];
+            for (var i = 0; i < n; i++) rem[i] = Math.Max(0.0, (double) capacitors[i].Charge);
+
+            var toDrain = capDrainTotal;
+            for (var pass = 0; pass < n + 1 && toDrain > 0.0; pass++)
+            {
+                var chargedCount = 0;
+                for (var i = 0; i < n; i++) if (rem[i] > 0.0) chargedCount++;
+                if (chargedCount == 0) break;
+                var share = toDrain / chargedCount;
+                for (var i = 0; i < n; i++)
                 {
-                    liveCap += c.Charge;
-                    if (largest == null || c.Charge > largest.Charge) largest = c;
+                    if (rem[i] <= 0.0) continue;
+                    var drawn = Math.Min(share, rem[i]);
+                    rem[i] -= drawn;
+                    toDrain -= drawn;
                 }
             }
-            if (largest == null || Entity.TierGrantRatio(genTickEnergy + liveCap, busTierDemand, cutoffTier, tickDt) <= 1e-4d)
-                break;
-            var prev = largest.Charge;
-            var next = StepDownFloat(prev);
-            var targetTotal = StepDownDouble(genTickEnergy + liveCap);
-            var neededDrop = Math.Max((double) (prev - next), (genTickEnergy + liveCap) - targetTotal);
-            var after = (float) Math.Max(0.0, prev - neededDrop);
-            if (after >= prev) after = next;
-            largest.AddCharge(after - prev);
+
+            for (var i = 0; i < n; i++)
+                Entity.DrainCapToTarget(capacitors[i], (float) rem[i]);
+        }
+
+        // Check every tier that is unfunded in the final double state; if float rounding pushed liveCap above its
+        // cutoff, trim the exact overshoot from the smallest charged capacitor covering it (finest float ULP).
+        var genTickEnergy = genRate * tickDt;
+        var unfunded = new bool[PowerTiers.Count];
+        var anyUnfunded = false;
+        for (var tier = 0; tier < PowerTiers.Count; tier++)
+        {
+            if (!(busTierDemand[tier] > 0.0)) continue;
+            var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > Entity.PowerGrantRatioThreshold;
+            var battery = Entity.TierGrantRatio(genTickEnergy + capRemaining, busTierDemand, tier, tickDt) > Entity.PowerGrantRatioThreshold;
+            if (!steady && !battery)
+            {
+                unfunded[tier] = true;
+                anyUnfunded = true;
+            }
+        }
+        if (!anyUnfunded) return;
+
+        var maxTrims = n * 2 + 8;
+        for (var trimPass = 0; trimPass < maxTrims; trimPass++)
+        {
+            var liveCap = 0.0;
+            for (var i = 0; i < n; i++)
+                if (capacitors[i].Charge > 0f) liveCap += capacitors[i].Charge;
+            if (!(liveCap > 0.0)) break;
+
+            var violatedTier = -1;
+            var neededOvershoot = 0.0;
+            var higherTick = 0.0;
+            for (var tier = 0; tier < PowerTiers.Count; tier++)
+            {
+                var tierTick = busTierDemand[tier] * tickDt;
+                if (unfunded[tier] &&
+                    Entity.TierGrantRatio(genTickEnergy + liveCap, busTierDemand, tier, tickDt) > Entity.PowerGrantRatioThreshold)
+                {
+                    violatedTier = tier;
+                    var cutoff = Math.Max(0.0, higherTick + Entity.PowerGrantRatioThreshold * tierTick - genTickEnergy);
+                    var overshoot = Math.Max(0.0, liveCap - Math.Min(capRemaining, cutoff));
+                    if (overshoot > neededOvershoot) neededOvershoot = overshoot;
+                }
+                higherTick += tierTick;
+            }
+            if (violatedTier < 0) break;
+
+            // Prefer the smallest charged capacitor whose charge >= neededOvershoot (finest ULP), falling back
+            // to the largest charged capacitor if no single capacitor covers the full overshoot.
+            Capacitor targetCap = null;
+            for (var i = 0; i < n; i++)
+            {
+                var c = capacitors[i];
+                if (c.Charge <= 0f) continue;
+                if ((double) c.Charge >= neededOvershoot && (targetCap == null || c.Charge < targetCap.Charge))
+                    targetCap = c;
+            }
+            if (targetCap == null)
+            {
+                for (var i = 0; i < n; i++)
+                {
+                    var c = capacitors[i];
+                    if (c.Charge > 0f && (targetCap == null || c.Charge > targetCap.Charge))
+                        targetCap = c;
+                }
+            }
+            if (targetCap == null) break;
+
+            var prev = targetCap.Charge;
+            var desiredTarget = (float) Math.Max(0.0, (double) prev - neededOvershoot);
+            if (desiredTarget >= prev)
+            {
+                var nextTotal = StepDownDouble(genTickEnergy + liveCap);
+                var minDrop = Math.Max((double) (prev - Entity.StepDownFloat(prev)), (genTickEnergy + liveCap) - nextTotal);
+                desiredTarget = (float) Math.Max(0.0, (double) prev - minDrop);
+                if (desiredTarget >= prev) desiredTarget = Entity.StepDownFloat(prev);
+            }
+            Entity.DrainCapToTarget(targetCap, desiredTarget);
+            if (targetCap.Charge >= prev) break;
         }
     }
 
@@ -248,7 +327,6 @@ public static class RegionClock
         var batteryFunded = new bool[PowerTiers.Count];
         var tierFunded = new bool[PowerTiers.Count];
         var powered = new bool[plantUnits.Count];
-        var lastCutoffTier = -1;
 
         var t = 0.0;
         var maxSteps = (plantUnits.Count + 1) * (PowerTiers.Count + 2) + 8;
@@ -270,28 +348,28 @@ public static class RegionClock
             var anyBatteryTierFunded = false;
             for (var tier = 0; tier < PowerTiers.Count; tier++)
             {
-                var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > 1e-4d;
-                var battery = hasBattery && Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > 1e-4d;
+                var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > Entity.PowerGrantRatioThreshold;
+                var battery = hasBattery && Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > Entity.PowerGrantRatioThreshold;
                 steadyFunded[tier] = steady;
                 batteryFunded[tier] = battery;
                 tierFunded[tier] = steady || battery;
                 if (!steady && battery) anyBatteryTierFunded = true;
             }
 
-            // Unusable sub-cutoff battery dust when no battery-dependent tier is funded and live bus demand exceeds
-            // reactor generation is immediately consumed to 0 on-screen; clear it to 0 here so exhausted stations
-            // never park dust inside PowerBus.DrainEvenly's <= 0.01f zone or leave FindWorkshop stuck operational.
-            if (hasBattery && !anyBatteryTierFunded && totalAliveBusDemand > genRate)
-            {
-                capRemaining = 0.0;
-                hasBattery = false;
-                lastCutoffTier = -1;
-            }
-
             // Bill every funded bus tier uniformly (including higher-tier draws on partially-funded multi-tier plant units).
             var billedDemand = 0.0;
             for (var tier = 0; tier < PowerTiers.Count; tier++)
                 if (tierFunded[tier]) billedDemand += busTierDemand[tier];
+
+            // Unusable sub-cutoff battery dust when no battery-dependent tier is funded, no funded tier is actively
+            // draining the battery (`billedDemand <= genRate`), and live bus demand exceeds reactor generation is
+            // immediately consumed to 0 on-screen; clear it to 0 here so exhausted stations never park dust in
+            // PowerBus.DrainEvenly's <= 0.01f zone or leave FindWorkshop stuck operational.
+            if (hasBattery && !anyBatteryTierFunded && billedDemand <= genRate && totalAliveBusDemand > genRate)
+            {
+                capRemaining = 0.0;
+                hasBattery = false;
+            }
 
             var anyPowered = false;
             for (var p = 0; p < plantUnits.Count; p++)
@@ -328,7 +406,7 @@ public static class RegionClock
                     var tierTickEnergy = busTierDemand[tier] * tickDt;
                     if (!steadyFunded[tier] && batteryFunded[tier] && tierTickEnergy > 0.0)
                     {
-                        var cutoff = Math.Max(0.0, higherTickEnergy + 1e-4d * tierTickEnergy - genRate * tickDt);
+                        var cutoff = Math.Max(0.0, higherTickEnergy + Entity.PowerGrantRatioThreshold * tierTickEnergy - genRate * tickDt);
                         if (cutoff > 0.0)
                         {
                             var dtCut = Math.Max(0.0, (capRemaining - cutoff) / deficit);
@@ -381,20 +459,11 @@ public static class RegionClock
                 if (draining)
                 {
                     if (capEvent == 1)
-                    {
                         capRemaining = 0.0;
-                        lastCutoffTier = -1;
-                    }
                     else if (capEvent == 2)
-                    {
                         capRemaining = StepDownBelowCutoff(capTarget, genRate * tickDt, busTierDemand, cutoffTier, tickDt);
-                        lastCutoffTier = cutoffTier;
-                    }
                     else
-                    {
                         capRemaining = Math.Max(0.0, capRemaining - deficit * dt);
-                        lastCutoffTier = -1;
-                    }
                 }
                 t += dt;
             }
@@ -415,23 +484,21 @@ public static class RegionClock
                 if (capEvent == 1 && capRemaining > 0.0)
                 {
                     capRemaining = 0.0;
-                    lastCutoffTier = -1;
                     progressed = true;
                 }
                 else if (capEvent == 2 && cutoffTier >= 0)
                 {
                     var before = capRemaining;
                     capRemaining = StepDownBelowCutoff(Math.Min(capRemaining, capTarget), genRate * tickDt, busTierDemand, cutoffTier, tickDt);
-                    lastCutoffTier = cutoffTier;
-                    if (capRemaining < before || Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, cutoffTier, tickDt) <= 1e-4d)
+                    if (capRemaining < before || Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, cutoffTier, tickDt) <= Entity.PowerGrantRatioThreshold)
                         progressed = true;
                 }
                 if (!progressed) break;
             }
         }
 
-        // Final boundary check: if the span ended exactly at a cutoff leaving unusable sub-cutoff dust under
-        // live bus deficit, clear it to 0 here as well.
+        // Refresh final live bus tier demands and clear unusable sub-cutoff dust if the span ended exactly at a
+        // final-tier cutoff (gated on `finalBilledDemand <= genRate` so partial-steady brownout never wipes live caps).
         if (capRemaining > 0.0)
         {
             var finalAliveDemand = 0.0;
@@ -444,17 +511,16 @@ public static class RegionClock
                 finalAliveDemand += sum;
             }
             var anyFinalBatteryTier = false;
+            var finalBilledDemand = 0.0;
             for (var tier = 0; tier < PowerTiers.Count; tier++)
             {
-                var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > 1e-4d;
-                var battery = Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > 1e-4d;
-                if (!steady && battery) { anyFinalBatteryTier = true; break; }
+                var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > Entity.PowerGrantRatioThreshold;
+                var battery = Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > Entity.PowerGrantRatioThreshold;
+                if (!steady && battery) anyFinalBatteryTier = true;
+                if (steady || battery) finalBilledDemand += busTierDemand[tier];
             }
-            if (!anyFinalBatteryTier && finalAliveDemand > genRate)
-            {
+            if (!anyFinalBatteryTier && finalBilledDemand <= genRate && finalAliveDemand > genRate)
                 capRemaining = 0.0;
-                lastCutoffTier = -1;
-            }
         }
 
         for (var p = 0; p < plantUnits.Count; p++)
@@ -478,29 +544,6 @@ public static class RegionClock
             }
         }
 
-        if (capInitial > 0.0)
-        {
-            if (capRemaining <= 0.0)
-            {
-                for (var i = 0; i < powerSnapshot.Capacitors.Count; i++)
-                {
-                    var cap = powerSnapshot.Capacitors[i];
-                    if (cap.Charge > 0f) cap.AddCharge(-cap.Charge);
-                }
-            }
-            else
-            {
-                var capDrainTotal = capInitial - capRemaining;
-                if (capDrainTotal > 0.0)
-                {
-                    var drainFloat = (float) capDrainTotal;
-                    if (lastCutoffTier >= 0 && (double) drainFloat < capDrainTotal)
-                        drainFloat = StepUpFloat(drainFloat);
-                    Entity.DrainCapacitorsEvenly(powerSnapshot.Capacitors, drainFloat);
-                }
-                if (lastCutoffTier >= 0)
-                    NudgeCapsBelowFloatCutoff(powerSnapshot.Capacitors, genRate * tickDt, busTierDemand, lastCutoffTier, tickDt);
-            }
-        }
+        ApplyExactCapacitorDrain(powerSnapshot.Capacitors, capInitial, capRemaining, genRate, busTierDemand, tickDt);
     }
 }
