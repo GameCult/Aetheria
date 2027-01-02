@@ -11,7 +11,7 @@ using CultMath;
 using static CultMath.math;
 using float2 = CultMath.float2;
 
-public class Agent
+public class Agent : IDisposable
 {
     private const float FORWARD_DELTA_THRESHOLD = 20;
     private const float FORWARD_DELTA_EXIT_THRESHOLD = 8;
@@ -97,11 +97,22 @@ public class Agent
         if (consumable != null) Ship.Command.Use(consumable);
     }
 
+    public virtual void Dispose()
+    {
+    }
+
     public void Accelerate(float2 targetVelocity, bool noTurn = false)
     {
+        if (!float.IsFinite(targetVelocity.x) || !float.IsFinite(targetVelocity.y))
+        {
+            _mainDriveBurn = false;
+            Ship.Command.Movement = float2.zero;
+            return;
+        }
+
         var deltaV = targetVelocity - Ship.Velocity;
         var deltaVMag = length(deltaV);
-        if (deltaVMag <= THRUST_DELTA_THRESHOLD)
+        if (!float.IsFinite(deltaVMag) || deltaVMag <= THRUST_DELTA_THRESHOLD)
         {
             _mainDriveBurn = false;
             Ship.Command.Movement = float2.zero;
@@ -116,7 +127,7 @@ public class Agent
         else if (deltaVMag <= FORWARD_DELTA_EXIT_THRESHOLD)
             _mainDriveBurn = false;
 
-        var forward = normalize(Ship.Direction);
+        var forward = lengthsq(Ship.Direction) > 1e-8f ? normalize(Ship.Direction) : float2(0f, 1f);
         // When burning on main drives, align nose with deltaV and gate forward thrust by max(0, dot)^2
         // so the hull never fires forward thrust away from deltaV while turning.
         if (!noTurn && _mainDriveBurn)

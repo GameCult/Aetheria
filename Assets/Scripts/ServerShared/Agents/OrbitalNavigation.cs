@@ -52,7 +52,9 @@ public static class OrbitalNavigation
         var pos = ship.Position.xz;
         var diff = targetPosition - pos;
         var dist = length(diff);
-        var dir = dist > 1e-4f ? diff / dist : normalize(ship.Direction);
+        var dir = dist > 1e-4f
+            ? diff / dist
+            : (lengthsq(ship.Direction) > 1e-8f ? normalize(ship.Direction) : float2(0f, 1f));
 
         var zone = ship.Zone;
         var maxForwardAccel = ship.Envelope.Forward;
@@ -162,7 +164,8 @@ public static class OrbitalNavigation
             var perp = (pos + dir * blockerProj) - blockerCenter;
             var side = lengthsq(perp) > 1e-4f ? normalize(perp) : float2(-dir.y, dir.x);
             var waypoint = blockerCenter + side * (blockerClearance * 1.15f);
-            var detourDir = normalize(waypoint - pos);
+            var detourDelta = waypoint - pos;
+            var detourDir = lengthsq(detourDelta) > 1e-8f ? normalize(detourDelta) : dir;
             return detourDir * topSpeed;
         }
 

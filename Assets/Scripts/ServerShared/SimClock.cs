@@ -28,8 +28,8 @@ public sealed class SimClock
 
     public SimClock(float step, float stepsPerRealSecond)
     {
-        if (!(step > 0)) throw new ArgumentOutOfRangeException(nameof(step));
-        if (!(stepsPerRealSecond > 0)) throw new ArgumentOutOfRangeException(nameof(stepsPerRealSecond));
+        if (!(step > 0) || !float.IsFinite(step)) throw new ArgumentOutOfRangeException(nameof(step));
+        if (!(stepsPerRealSecond > 0) || !float.IsFinite(stepsPerRealSecond)) throw new ArgumentOutOfRangeException(nameof(stepsPerRealSecond));
         Step = step;
         StepsPerRealSecond = stepsPerRealSecond;
         _period = 1.0 / stepsPerRealSecond;

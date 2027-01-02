@@ -7,7 +7,7 @@ using float2 = CultMath.float2;
 using float3 = CultMath.float3;
 using float2x2 = CultMath.float2x2;
 
-public class CombatState : BaseState
+public class CombatState : BaseState, IDisposable
 {
     private const int DPS_SAMPLE_COUNT = 32;
     // Overdrive only to close a target farther than this many optimum ranges, while heading within this many degrees of it.
@@ -18,12 +18,19 @@ public class CombatState : BaseState
     private bool _optimumStale = true;
     private readonly List<(int index, float dps)> _availableGroups = new List<(int index, float dps)>();
     private readonly List<LockWeapon> _availableLockingWeapons = new List<LockWeapon>();
+    private readonly List<IDisposable> _subscriptions = new List<IDisposable>();
+    private readonly Dictionary<EquippedItem, IDisposable> _weaponOnlineSubs = new Dictionary<EquippedItem, IDisposable>();
+    private bool _disposed;
     
     public CombatState(Agent agent) : base(agent)
     {
         foreach (var item in _agent.Ship.Equipment) Watch(item);
-        _agent.Ship.Equipment.ObserveAdd().Subscribe(add => Watch(add.Value));
-        _agent.Ship.Equipment.ObserveRemove().Subscribe(_ => _optimumStale = true);
+        _subscriptions.Add(_agent.Ship.Equipment.ObserveAdd().Subscribe(add => Watch(add.Value)));
+        _subscriptions.Add(_agent.Ship.Equipment.ObserveRemove().Subscribe(remove =>
+        {
+            if (_weaponOnlineSubs.Remove(remove.Value, out var sub)) sub.Dispose();
+            _optimumStale = true;
+        }));
     }
 
     // The optimum is a function of the loadout's evaluated stats, so it is re-derived at the next Update (agents update
@@ -32,7 +39,19 @@ public class CombatState : BaseState
     // ship the zone just spawned would keep an optimum of 0.
     private void Watch(EquippedItem item)
     {
-        if (item.Behaviors.OfType<Weapon>().Any()) item.Online.Subscribe(_ => _optimumStale = true);
+        if (_disposed || item == null || _weaponOnlineSubs.ContainsKey(item)) return;
+        if (item.Behaviors.OfType<Weapon>().Any())
+            _weaponOnlineSubs[item] = item.Online.Subscribe(_ => _optimumStale = true);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        for (var i = 0; i < _subscriptions.Count; i++) _subscriptions[i].Dispose();
+        _subscriptions.Clear();
+        foreach (var sub in _weaponOnlineSubs.Values) sub.Dispose();
+        _weaponOnlineSubs.Clear();
     }
 
     public override void Update(float delta)
@@ -116,17 +135,21 @@ public class CombatState : BaseState
             }
         }
 
-        var targetRight = track.Value.Direction.Rotate(ItemRotation.Clockwise);
+        var shipForward = SafeNormalize(_agent.Ship.Direction);
+        var targetForward = SafeNormalize(track.Value.Direction);
+        var targetRight = targetForward.Rotate(ItemRotation.Clockwise);
         var optimumRangeDelta = abs(_optimumRange - targetDistance);
-        var directionToTarget = normalize(toTarget.xz);
+        var directionToTarget = lengthsq(toTarget.xz) > 1e-8f ? normalize(toTarget.xz) : shipForward;
         var targetPortAlignment = dot(targetRight, directionToTarget);
-        var targetForeAlignment = dot(-track.Value.Direction, directionToTarget);
-        var forwardness = saturate(optimumRangeDelta / _agent.Settings.AgentMaxForwardDistance) * _agent.Settings.AgentForwardLerp;
+        var targetForeAlignment = dot(-targetForward, directionToTarget);
+        var maxForwardDistance = _agent.Settings.AgentMaxForwardDistance;
+        var forwardness = (maxForwardDistance > 1e-6f ? saturate(optimumRangeDelta / maxForwardDistance) : 1f) * _agent.Settings.AgentForwardLerp;
         if (targetForeAlignment > 0) forwardness = lerp(forwardness, 1, pow(targetPortAlignment, 2));
 
-        var movementDirection = normalize(lerp(
+        var rawMove = lerp(
             directionToTarget.Rotate(targetPortAlignment > 0 ? ItemRotation.Clockwise : ItemRotation.CounterClockwise),
-            targetDistance > _optimumRange ? directionToTarget : -directionToTarget, forwardness));
+            targetDistance > _optimumRange ? directionToTarget : -directionToTarget, forwardness);
+        var movementDirection = lengthsq(rawMove) > 1e-8f ? normalize(rawMove) : -directionToTarget;
 
         if (selectedGroup >= 0)
         {
@@ -138,7 +161,12 @@ public class CombatState : BaseState
                 // roll would let an AI aim at one point and get judged for missing a different one.
                 // The target is tracked here (the guard above), so the intercept is never null.
                 var predictedPosition = view.Intercept(_agent.Ship, testWeapon, target.Value);
-                if (predictedPosition != null) toTarget = normalize(predictedPosition.Value - _agent.Ship.Position);
+                if (predictedPosition != null)
+                {
+                    var interceptDelta = predictedPosition.Value - _agent.Ship.Position;
+                    if (lengthsq(interceptDelta) > 1e-8f)
+                        toTarget = normalize(interceptDelta);
+                }
             }
 
             // Each weapon decides for itself (operator ruling 2026-09-30): a group shares a trigger, not a
@@ -156,8 +184,12 @@ public class CombatState : BaseState
             }
         }
         ReleaseUnwanted();
-        _agent.Ship.Command.Aim = toTarget;
-        _agent.Ship.Command.Turn = TurnCommand.Toward(toTarget.xz);
+        var aim = float.IsFinite(toTarget.x) && float.IsFinite(toTarget.y) && float.IsFinite(toTarget.z) && lengthsq(toTarget) > 1e-8f
+            ? toTarget
+            : float3(directionToTarget.x, 0f, directionToTarget.y);
+        var turnHeading = lengthsq(aim.xz) > 1e-8f ? aim.xz : directionToTarget;
+        _agent.Ship.Command.Aim = aim;
+        _agent.Ship.Command.Turn = TurnCommand.Toward(turnHeading);
         _agent.Accelerate(movementDirection * _agent.TopSpeed, true);//selectedGroup >= 0);
     }
 
@@ -182,30 +214,49 @@ public class CombatState : BaseState
     {
         var ship = _agent.Ship;
         if (!_agent.TrackAlarm && targetDistance > OverdriveRangeFactor * _optimumRange &&
-            dot(normalize(ship.Direction), normalize(toTarget.xz)) > cos(radians(OverdriveArcDegrees)))
+            lengthsq(toTarget.xz) > 1e-8f &&
+            dot(SafeNormalize(ship.Direction), normalize(toTarget.xz)) > cos(radians(OverdriveArcDegrees)))
             _agent.Use(b => b is ThrottleLockData);
     }
 
+    private static float2 SafeNormalize(float2 v) =>
+        float.IsFinite(v.x) && float.IsFinite(v.y) && lengthsq(v) > 1e-8f ? normalize(v) : float2(0f, 1f);
+
     private void SampleDps()
     {
+        var hasWeapons = false;
         var minRange = Single.MaxValue;
         var maxRange = Single.MinValue;
         foreach (var weapon in _agent.Ship.Weapons)
         {
+            hasWeapons = true;
             if (weapon.MinRange < minRange)
                 minRange = weapon.MinRange;
             if (weapon.Range > maxRange)
                 maxRange = weapon.Range;
         }
 
+        if (!hasWeapons || !float.IsFinite(minRange) || !float.IsFinite(maxRange) || maxRange <= 0f)
+        {
+            _optimumRange = 0f;
+            return;
+        }
+
+        var span = maxRange - minRange;
+        if (!float.IsFinite(span) || span <= 0f)
+        {
+            _optimumRange = max(0f, maxRange);
+            return;
+        }
+
         // The pilot's own dice, a pure function of the zone seed and its id: the same offset at every resample, and
         // nothing that mints an item can move it.
-        var offset = SimulationDice.For(_agent.Ship.Zone.CombatSeed, SimulationDice.CombatSampleStream, _agent.Id)
-            .NextFloat((maxRange - minRange) / DPS_SAMPLE_COUNT);
+        var offset = SimulationDice.For(_agent.Ship.Zone?.CombatSeed ?? 0u, SimulationDice.CombatSampleStream, _agent.Id)
+            .NextFloat(span / DPS_SAMPLE_COUNT);
         var optimumDPS = 0f;
         for (int i = 0; i < DPS_SAMPLE_COUNT; i++)
         {
-            var range = offset + minRange + (maxRange - minRange) * ((float) i / DPS_SAMPLE_COUNT);
+            var range = offset + minRange + span * ((float) i / DPS_SAMPLE_COUNT);
             float dps = 0;
             foreach (var weapon in _agent.Ship.Weapons)
             {

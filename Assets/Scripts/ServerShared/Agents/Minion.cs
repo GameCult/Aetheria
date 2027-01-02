@@ -5,6 +5,8 @@ using UniRx;
 // neither: patrol and follow follow the Task kind, combat follows the Target.
 public class Minion : Agent
 {
+    private readonly CombatState _combatState;
+
     public Minion(Ship ship, RoleDoctrine doctrine) : base(ship, doctrine)
     {
         var patrolState = new PatrolOrbitsState(this);
@@ -36,11 +38,18 @@ public class Minion : Agent
         haulState.AddTransition(moveToPointState, () => Task is MoveToPointTask, MoveToPoint, true, _rootState, followState);
         moveToPointState.AddTransition(_rootState, () => !(Task is MoveToPointTask));
 
-        var combatState = new CombatState(this);
-        _rootState.AddTransition(combatState,
+        _combatState = new CombatState(this);
+        // Priority transition: engaging a designated hostile target must never be starved by Haul/Patrol substate transitions.
+        _rootState.AddPriorityTransition(_combatState,
             () => View.TargetOf(Ship) != null, null, true, _rootState);
 
-        combatState.AddTransition(_rootState,
+        _combatState.AddTransition(_rootState,
             () => View.TargetOf(Ship) == null, null, true, _rootState);
+    }
+
+    public override void Dispose()
+    {
+        _combatState.Dispose();
+        base.Dispose();
     }
 }

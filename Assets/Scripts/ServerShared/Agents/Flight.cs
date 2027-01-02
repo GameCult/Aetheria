@@ -70,7 +70,11 @@ public class Flight
 
     public void Leave(Agent agent)
     {
-        if (_members.RemoveAll(m => m.Agent == agent) > 0) View.Remove(agent.Ship);
+        if (_members.RemoveAll(m => m.Agent == agent) > 0)
+        {
+            View.Remove(agent.Ship);
+            agent.Dispose();
+        }
     }
 
     public bool SetBaseline(Ship ship, AgentTask baseline)

@@ -15,7 +15,21 @@ public class BaseState
     // The walk's state is the call's own: zones (and so their Minions) are built on more than one thread.
     public void AddTransition(BaseState targetState, Func<bool> condition, Action onTransition = null, bool includeChildren = false, params BaseState[] ignoreStates)
     {
-        Transitions.Add(new StateTransition(targetState, condition, onTransition));
+        AddTransitionCore(targetState, condition, onTransition, includeChildren, prepend: false, ignoreStates);
+    }
+
+    internal void AddPriorityTransition(BaseState targetState, Func<bool> condition, Action onTransition = null, bool includeChildren = false, params BaseState[] ignoreStates)
+    {
+        AddTransitionCore(targetState, condition, onTransition, includeChildren, prepend: true, ignoreStates);
+    }
+
+    private void AddTransitionCore(BaseState targetState, Func<bool> condition, Action onTransition, bool includeChildren, bool prepend, BaseState[] ignoreStates)
+    {
+        var added = new StateTransition(targetState, condition, onTransition);
+        if (prepend)
+            Transitions.Insert(0, added);
+        else
+            Transitions.Add(added);
 
         // Traverse the state graph, adding every state that is reachable from this state without traversing over ignored nodes
         if (includeChildren)
@@ -47,7 +61,7 @@ public class BaseState
             }
             foreach (var state in visitedStates)
             {
-                state.AddTransition(targetState, condition, onTransition);
+                state.AddTransitionCore(targetState, condition, onTransition, includeChildren: false, prepend, ignoreStates: null);
             }
         }
     }

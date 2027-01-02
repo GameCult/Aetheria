@@ -20,7 +20,9 @@ public abstract class MoveToState : BaseState
     {
         var diff = TargetPosition - _agent.Ship.Position.xz;
         Distance = length(diff);
-        var dir = Distance > 1e-4f ? diff / Distance : normalize(_agent.Ship.Direction);
+        var dir = Distance > 1e-4f
+            ? diff / Distance
+            : (lengthsq(_agent.Ship.Direction) > 1e-8f ? normalize(_agent.Ship.Direction) : float2(0f, 1f));
 
         var desiredVelocity = OrbitalNavigation.DesiredVelocity(
             _agent.Ship, TargetPosition, TargetVelocity, _agent.TopSpeed, MatchTargetVelocity);
@@ -36,7 +38,10 @@ public class MoveToOrbitState : MoveToState
     public CultRecordKey Orbit { get; set; }
     public MoveToOrbitState(Agent agent) : base(agent) { }
 
-    protected override float2 TargetPosition => _agent.Ship.Zone.GetOrbitPosition(Orbit);
+    protected override float2 TargetPosition =>
+        _agent.Ship.Zone != null && _agent.Ship.Zone.Orbits.ContainsKey(Orbit)
+            ? _agent.Ship.Zone.GetOrbitPosition(Orbit)
+            : _agent.Ship.Position.xz;
     protected override float2 TargetVelocity =>
         _agent.Ship.Zone != null && _agent.Ship.Zone.Orbits.TryGetValue(Orbit, out var orbit)
             ? orbit.Velocity

@@ -16,7 +16,9 @@ public class FollowState : BaseState
 
         var toAnchor = anchor.Value.Position.xz - _agent.Ship.Position.xz;
         var distance = length(toAnchor);
-        var direction = distance > 0 ? toAnchor / distance : _agent.Ship.Direction;
+        var direction = distance > 1e-4f
+            ? toAnchor / distance
+            : (lengthsq(_agent.Ship.Direction) > 1e-8f ? normalize(_agent.Ship.Direction) : float2(0f, 1f));
         // Positive error: too far, close. Negative: too near, open.
         var error = distance - task.Standoff;
         var pull = direction * (float) sign(error) * saturate(abs(error) / max(task.Standoff, 1f));

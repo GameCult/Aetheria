@@ -65,6 +65,10 @@ public static class ZoneGenerator
 		return cache.Upsert(orbit, candidate);
 	}
 
+	private const int MaxSatelliteExpansions = 1024;
+
+	internal static uint NonZeroSeed(uint s) => s == 0u ? 1u : s;
+
 	private static (ZonePack pack, List<GeneratorPlanet> planets, Dictionary<GeneratorPlanet, OrbitData> orbitMap,
 		Dictionary<GeneratorPlanet, AsteroidBeltData> beltOf, uint seed, Random random) GenerateBodies(
 		CultCache cache,
@@ -77,7 +81,7 @@ public static class ZoneGenerator
 
 		var seed = galaxyZone.Name.StableHash() ^ (uint) pcg3d(galaxyZone.Position).x;
 		var orbitKeySeed = ZoneKeySeed(galaxy.Seed, seed);
-		var random = new Random(seed);
+		var random = new Random(NonZeroSeed(seed));
 
 		var density = saturate(galaxy.Background.CloudDensity(galaxyZone.Position)/2);
 		pack.Radius = zoneSettings.ZoneRadius.Evaluate(density);
@@ -182,8 +186,9 @@ public static class ZoneGenerator
             if (planetData is AsteroidBeltData beltData)
             {
 	            beltOf[planet] = beltData;
+	            var asteroidCount = Math.Max(1, (int) zoneSettings.AsteroidCount.Evaluate(beltData.Mass * orbitMap[planet].Distance));
 	            beltData.Asteroids =
-		            Enumerable.Range(0, (int) zoneSettings.AsteroidCount.Evaluate(beltData.Mass * orbitMap[planet].Distance))
+		            Enumerable.Range(0, asteroidCount)
 			            .Select(_ => new Asteroid
 			            {
 				            Distance = orbitMap[planet].Distance + random.NextFloat()*(random.NextFloat()-.5f)*2*planet.BeltHalfWidth,
@@ -219,7 +224,7 @@ public static class ZoneGenerator
 		            float left = frac(primary + 1 - zoneSettings.GasGiantBandColorSeparation);
 
 		            // Create n time keys from 0 to 1
-		            var bandCount = (int) (zoneSettings.GasGiantBandCount.Evaluate(random.NextFloat()) + .5f);
+		            var bandCount = Math.Max(2, (int) (zoneSettings.GasGiantBandCount.Evaluate(random.NextFloat()) + .5f));
 		            var times = Enumerable.Range(0, bandCount)
 			            .Select(i => (float) i / (bandCount-1));
 
@@ -251,7 +256,7 @@ public static class ZoneGenerator
         // rocks round both L4 and L5. Drawn from a stream of its own, so no other draw in the zone moves; not a GeneratorPlanet,
         // so it takes no slot and no station candidacy sees it. A standing binary leaves a bodyless node (Empty) that keeps its
         // pair's mass and a parent, so the Empty guard is what keeps a swarm off a rail no body is on.
-        var swarmRandom = new Random(seed ^ TrojanStream);
+        var swarmRandom = new Random(NonZeroSeed(seed ^ TrojanStream));
         var swarmHosts = new HashSet<GeneratorPlanet>();
         foreach (var host in planets.Where(p => p.Parent != null && !p.Parent.Empty && !p.Empty && !p.Belt && p.Distance > 0
                      && p.Mass > zoneSettings.PlanetMass && p.Mass <= zoneSettings.SunMass))
@@ -279,7 +284,7 @@ public static class ZoneGenerator
         // that wide on both sides gets one. One belt shape per parent, and none on a swarm host. Drawn from a stream of its own,
         // so no other draw in the zone moves; its rocks sit inside the host's slot, below the next sibling's spacing, so they
         // raise no L_F and no support: the lane moves no well, period or height.
-        var laneRandom = new Random(seed ^ LaneStream);
+        var laneRandom = new Random(NonZeroSeed(seed ^ LaneStream));
         var shaped = new HashSet<GeneratorPlanet>(planets.Where(p => p.Belt).Select(p => p.Parent));
         foreach (var host in planets.Where(p => p.BeltCandidate && !p.Belt))
         {
@@ -320,7 +325,7 @@ public static class ZoneGenerator
 	{
 		var seed = galaxyZone.Name.StableHash() ^ (uint) pcg3d(galaxyZone.Position).x;
 		var orbitKeySeed = ZoneKeySeed(galaxySeed, seed);
-		var random = new Random(seed ^ FallbackBeltStream);
+		var random = new Random(NonZeroSeed(seed ^ FallbackBeltStream));
 
 		SunData sun = null;
 		float bestLight = 0f;
@@ -574,7 +579,7 @@ public static class ZoneGenerator
 	        {
 		        Parent = baseOrbit.Parent,
 		        Distance = baseOrbit.Distance,
-		        Phase = baseOrbit.Phase + sign(random.NextFloat() - .5f) / 6f,
+		        Phase = baseOrbit.Phase + (random.NextFloat() < .5f ? -1f : 1f) / 6f,
 	        };
 	        pack.Orbits.Add(UpsertNewOrbit(cache, lagrangeOrbit, orbitKeySeed, "lagrange", lagrangeCount++));
 	        return lagrangeOrbit;
@@ -818,46 +823,52 @@ public static class ZoneGenerator
 			);
 		}
 
-		var alreadyExpanded = new List<GeneratorPlanet>();
-		var binaries = new List<GeneratorPlanet>();
-		for(int i=0; i<settings.SatellitePasses; i++)
+		var alreadyExpanded = new HashSet<GeneratorPlanet>();
+		var binaries = new HashSet<GeneratorPlanet>();
+		var worklist = new Stack<GeneratorPlanet>();
+		var expansions = 0;
+		for (int i = 0; i < settings.SatellitePasses; i++)
 		{
-			// Get all children that are above the satellite creation mass floor and not rosette members
-			var satelliteCandidates = rosette
-				? root.AllPlanets().Where(p =>
-					p != root &&
-					p.Parent != root &&
-					p.Mass > settings.SatelliteCreationMassFloor &&
-					!alreadyExpanded.Contains(p))
-				: root.AllPlanets().Where(p =>
-					p != root &&
-					p.Mass > settings.SatelliteCreationMassFloor &&
-					!alreadyExpanded.Contains(p));
-
-			foreach (var planet in satelliteCandidates)
+			// Explicit pre-order DFS avoids mutating a live LINQ enumerator while preserving exact seeded traversal order,
+			// and bounds pathological zero-floor / 100%-binary configs against runaway recursion.
+			worklist.Clear();
+			worklist.Push(root);
+			while (worklist.Count > 0)
 			{
-				// There's a chance of generating satellites for each qualified planet
-				if (random.NextFloat() < settings.SatelliteCreationProbability)
+				var planet = worklist.Pop();
+				var eligible = planet != root
+					&& (!rosette || planet.Parent != root)
+					&& planet.Mass > settings.SatelliteCreationMassFloor
+					&& !alreadyExpanded.Contains(planet);
+				if (eligible && expansions < MaxSatelliteExpansions)
 				{
-					// Sometimes the satellite is so massive that it forms a binary system (like Earth!)
-					if (random.NextFloat() < settings.BinaryCreationProbability)
+					// There's a chance of generating satellites for each qualified planet
+					if (random.NextFloat() < settings.SatelliteCreationProbability)
 					{
-						planet.ExpandRosette(ref random, 2);
-						binaries.AddRange(planet.Children);
+						// Sometimes the satellite is so massive that it forms a binary system (like Earth!)
+						if (random.NextFloat() < settings.BinaryCreationProbability)
+						{
+							planet.ExpandRosette(ref random, 2);
+							for (var c = 0; c < planet.Children.Count; c++)
+								binaries.Add(planet.Children[c]);
+						}
+						// Otherwise, terrestrial planets get a couple satellites while gas giants get many
+						else
+						{
+							planet.ExpandSolar(
+								ref random,
+								count: planet.Mass < settings.GasGiantMass ? random.NextInt(1, 3) : random.NextInt(2, 6),
+								massMulMin: .75f,
+								massMulMax: 1.5f,
+								jupiterJump: 1,
+								massFraction: .15f); // Planetary satellites are not nearly as massive as planets themselves
+						}
+						alreadyExpanded.Add(planet);
+						expansions++;
 					}
-					// Otherwise, terrestrial planets get a couple satellites while gas giants get many
-					else
-					{
-						planet.ExpandSolar(
-							ref random,
-							count: planet.Mass < settings.GasGiantMass ? random.NextInt(1, 3) : random.NextInt(2, 6),
-							massMulMin: .75f,
-							massMulMax: 1.5f,
-							jupiterJump: 1,
-							massFraction: .15f); // Planetary satellites are not nearly as massive as planets themselves
-					}
-					alreadyExpanded.Add(planet);
 				}
+				for (var c = planet.Children.Count - 1; c >= 0; c--)
+					worklist.Push(planet.Children[c]);
 			}
 		}
 
@@ -894,7 +905,7 @@ public static class ZoneGenerator
 	// along the orbit and a half-width of the rail across it, thickest at the point.
 	public static Asteroid[] TrojanRocks(ZoneGenerationSettings settings, ref Random random, float distance, float phase)
 	{
-		var rocks = new Asteroid[2 * (int) settings.TrojanCount.Evaluate(distance)];
+		var rocks = new Asteroid[2 * Math.Max(1, (int) settings.TrojanCount.Evaluate(distance))];
 		for (var i = 0; i < rocks.Length; i++)
 			rocks[i] = new Asteroid
 			{
@@ -923,8 +934,9 @@ public static class ZoneGenerator
 	{
 		float Sq(float x) => x * x;
 		var innerArea = Sq(distance - lane) - Sq(inner);
-		var share = innerArea / (innerArea + Sq(outer) - Sq(distance + lane));
-		var rocks = new Asteroid[(int) settings.AsteroidCount.Evaluate(mass * distance)];
+		var totalArea = innerArea + Sq(outer) - Sq(distance + lane);
+		var share = totalArea > 0f ? innerArea / totalArea : 0.5f;
+		var rocks = new Asteroid[Math.Max(1, (int) settings.AsteroidCount.Evaluate(mass * distance))];
 		for (var i = 0; i < rocks.Length; i++)
 		{
 			var innerBand = random.NextFloat() < share;

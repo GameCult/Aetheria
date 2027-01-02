@@ -706,10 +706,10 @@ public sealed class AprSurvivalHostTests
         Assert.True(host.World.IsStationLive(host.HomePlace));
         Assert.True(host.World.Ledger.VerifyConservation());
 
-        // Dead Zenith keeps frozen ledger stock
+        // Dead Zenith retires its ledger stock to 0 via Destruction sink so dropped loot cannot duplicate inventory
         foreach (KeyValuePair<CommodityKey, long> kvp in zenithFrozenStock)
         {
-            Assert.Equal(kvp.Value, host.World.Ledger.GetStock(zenithPlace, kvp.Key));
+            Assert.Equal(0L, host.World.Ledger.GetStock(zenithPlace, kvp.Key));
         }
 
         // Queued PriceBandOrder executed at tick 2

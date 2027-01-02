@@ -147,6 +147,9 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     private readonly Queue<ulong> _pendingScanCompleted = new Queue<ulong>();
     private readonly Queue<ScanCompletionReadout> _pendingScanReadouts = new Queue<ScanCompletionReadout>();
     private readonly HashSet<ulong> _mismatchedHandles = new HashSet<ulong>();
+    private readonly List<PilotView.ContactId> _staleContacts = new List<PilotView.ContactId>();
+    private readonly List<object> _staleObjects = new List<object>();
+    private readonly List<ulong> _removedHandles = new List<ulong>();
 
     private EinheriContact[] _contactBuffer = Array.Empty<EinheriContact>();
     private FloatingBodyId? _activeLootId;
@@ -195,7 +198,22 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         _grabSub = _ship.Capabilities.Grab.Subscribe(OnGrabEvent);
     }
 
-    public void Dispose() => _grabSub?.Dispose();
+    public void Dispose()
+    {
+        _grabSub?.Dispose();
+        _contactHandles.Clear();
+        _objectHandles.Clear();
+        _contacts.Clear();
+        _emittedHostileOrbitals.Clear();
+        _emittedContacts.Clear();
+        _mismatchedHandles.Clear();
+        _pendingScanCompleted.Clear();
+        _pendingScanReadouts.Clear();
+        _staleContacts.Clear();
+        _staleObjects.Clear();
+        _removedHandles.Clear();
+        ClearScanTarget();
+    }
 
     private void OnGrabEvent(GrabEvent ev)
     {
@@ -663,6 +681,8 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             }
         }
 
+        PruneDeadHandles(zone);
+
         var zonePressure = BuildZonePressure();
         ReadOnlySpan<EinheriContact> span;
         if (_contacts.Count == 0)
@@ -683,13 +703,37 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
     public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
     {
         var obs = Observe();
-        if (_livingZone &&
-            intent.Kind == TacticalIntentKind.InteractObjective &&
-            intent.TargetHandle != 0 &&
-            _targets.TryGetValue(intent.TargetHandle, out var entry) &&
-            entry.Kind == TargetKind.Station)
+        if (intent.Kind == TacticalIntentKind.InteractObjective)
         {
-            if (intent.Affordance.IsValid && intent.Affordance != AetheriaSmartObjects.DockStation.ToHandle())
+            if (intent.TargetHandle == 0 || !_targets.TryGetValue(intent.TargetHandle, out var entry))
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+
+            if (entry.Kind != TargetKind.Station && entry.Kind != TargetKind.Facility)
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+
+            if (!_livingZone)
+            {
+                var snap = SnapshotOfEntry(entry);
+                var worldEffects = snap.HasArchetype ? AetheriaSmartObjects.Ontology.GetWorldEffects(snap) : SmartObjectWorldEffects.None;
+
+                if (intent.Affordance.IsValid)
+                {
+                    var reason = EinheriFailureReason.InvalidTarget;
+                    if (!snap.HasArchetype || !AetheriaSmartObjects.Ontology.CanExecute(snap, intent.Affordance, Capabilities, default, out reason))
+                    {
+                        if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Obstructed);
+                        return EinheriAffordanceEstimate.Unavailable(reason);
+                    }
+                }
+                else if ((worldEffects & SmartObjectWorldEffects.BlocksNavigation) != 0)
+                {
+                    return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Obstructed);
+                }
+            }
+
+            if (entry.Kind != TargetKind.Station ||
+                (intent.Affordance.IsValid && intent.Affordance != AetheriaSmartObjects.DockStation.ToHandle()))
                 return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
 
             var station = entry.Station;
@@ -1193,7 +1237,7 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
             : null;
         if (order != null && HaulRun.CanCall(_ship, station, order))
         {
-            ReleaseAllWeapons();
+            StopAllActuators();
             _ship.Command.Call(station.OrbitData);
             return EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, intent.TargetHandle);
         }
@@ -1732,6 +1776,74 @@ public sealed class AetheriaEinheriAdapter : IEinheri, IDisposable
         CommandOrbitalVelocity(holdXz, track.Value.Velocity, speedScale, matchTargetVelocity: true, faceTarget: track.Value.Position.xz);
 
         return new EinheriExecutionFeedback(intent.Kind, EinheriIntentStatus.InProgress, handle);
+    }
+
+    private void PruneDeadHandles(Zone zone)
+    {
+        _removedHandles.Clear();
+
+        if (_contactHandles.Count > _emittedContacts.Count)
+        {
+            _staleContacts.Clear();
+            foreach (var kv in _contactHandles)
+            {
+                var contact = kv.Key;
+                if (_emittedContacts.Contains(contact)) continue;
+                if (_scanTarget.HasValue && _scanTarget.Value == contact) continue;
+                if (zone != null && _view.Matches(contact, e => zone.Entities.Contains(e))) continue;
+                _staleContacts.Add(contact);
+            }
+
+            for (var i = 0; i < _staleContacts.Count; i++)
+            {
+                var stale = _staleContacts[i];
+                if (_contactHandles.Remove(stale, out var handle))
+                    _removedHandles.Add(handle);
+            }
+            _staleContacts.Clear();
+        }
+
+        if (_objectHandles.Count > 0)
+        {
+            _staleObjects.Clear();
+            foreach (var kv in _objectHandles)
+            {
+                var handle = kv.Value;
+                if (_targets.ContainsKey(handle)) continue;
+                var obj = kv.Key;
+                if (zone != null)
+                {
+                    if (obj is Entity entity && zone.Entities.Contains(entity)) continue;
+                    if (obj is EquippedItem eq && eq.Entity != null && zone.Entities.Contains(eq.Entity) && eq.Entity.Equipment.Contains(eq)) continue;
+                    if (obj is FloatingItem floating && zone.FloatingItems.Contains(floating)) continue;
+                    if (obj is Mine mine && zone.Mines.Contains(mine)) continue;
+                }
+                _staleObjects.Add(obj);
+            }
+
+            for (var i = 0; i < _staleObjects.Count; i++)
+            {
+                var stale = _staleObjects[i];
+                if (_objectHandles.Remove(stale, out var handle))
+                    _removedHandles.Add(handle);
+            }
+            _staleObjects.Clear();
+        }
+
+        if (_mismatchedHandles.Count > 0 && _removedHandles.Count > 0)
+        {
+            for (var i = 0; i < _removedHandles.Count; i++)
+            {
+                var handle = _removedHandles[i];
+                if (!_targets.ContainsKey(handle) &&
+                    !_contactHandles.ContainsValue(handle) &&
+                    !_objectHandles.ContainsValue(handle))
+                {
+                    _mismatchedHandles.Remove(handle);
+                }
+            }
+        }
+        _removedHandles.Clear();
     }
 
     private ulong GetOrAddContactHandle(PilotView.ContactId contact)

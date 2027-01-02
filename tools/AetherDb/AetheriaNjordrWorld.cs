@@ -7,6 +7,7 @@ using CultMath;
 using GameCult.Caching;
 using GameCult.Njordr;
 using GameCult.Valhalla;
+using UniRx;
 
 public sealed class AetheriaGateConfig
 {
@@ -147,7 +148,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
     private readonly SortedDictionary<PlaceKey, CellKey> _placeCells = new SortedDictionary<PlaceKey, CellKey>();
     private readonly SortedDictionary<PlaceKey, OrbitalEntity> _stationEntities = new SortedDictionary<PlaceKey, OrbitalEntity>();
+    private readonly Dictionary<OrbitalEntity, PlaceKey> _entityToPlace = new Dictionary<OrbitalEntity, PlaceKey>();
     private readonly Dictionary<PlaceKey, Zone> _stationZones = new Dictionary<PlaceKey, Zone>();
+    private readonly List<IDisposable> _stationRemovalSubs = new List<IDisposable>();
     private readonly SortedDictionary<PlaceKey, ActorKey> _stationOwners = new SortedDictionary<PlaceKey, ActorKey>();
     private readonly SortedDictionary<CellKey, List<PlaceKey>> _placesByCell = new SortedDictionary<CellKey, List<PlaceKey>>();
     private readonly List<CellKey> _allCells = new List<CellKey>();
@@ -308,6 +311,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         var result = new List<TrackedObligation>();
         foreach (TrackedObligation ob in _openObligations.Values)
         {
+            if (!IsStationLive(ob.IssuingPlace)) continue;
             if (_stationOwners.TryGetValue(ob.IssuingPlace, out ActorKey owner) && owner == ownerActor)
                 result.Add(ob);
         }
@@ -626,6 +630,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
                     _placeCells[placeKey] = cellKey;
                     _stationEntities[placeKey] = station;
+                    _entityToPlace[station] = placeKey;
                     _stationZones[placeKey] = contents;
                     _stationOwners[placeKey] = ownerActor;
                     cellPlaces.Add(placeKey);
@@ -700,9 +705,28 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
             _warmZones.ZoneWarmed += OnWarmZoneLifecycleSync;
             _warmZones.BeforeZoneCooled += OnWarmZoneLifecycleSync;
+
+            var watchedZones = new HashSet<Zone>();
+            foreach (Zone stationZone in _stationZones.Values)
+            {
+                if (stationZone == null || !watchedZones.Add(stationZone)) continue;
+                _stationRemovalSubs.Add(stationZone.Entities.ObserveRemove().Subscribe(remove =>
+                {
+                    if (_disposed) return;
+                    if (remove.Value is OrbitalEntity removedStation &&
+                        _entityToPlace.TryGetValue(removedStation, out PlaceKey removedPlace) &&
+                        !IsStationLive(removedPlace))
+                    {
+                        RetireDeadStations(new[] { removedPlace });
+                    }
+                }));
+            }
         }
         catch
         {
+            for (int i = 0; i < _stationRemovalSubs.Count; i++)
+                _stationRemovalSubs[i].Dispose();
+            _stationRemovalSubs.Clear();
             if (_warmZones != null)
             {
                 _warmZones.ZoneWarmed -= OnWarmZoneLifecycleSync;
@@ -935,9 +959,10 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _tickRecordOrdinals.Clear();
         _lastTickRejections.Clear();
 
-        // Sync any live warm-zone bay changes BEFORE Phase 1 so Phase 1 orders see current stock
-        // and never bundle unrelated bay mutations into Phase 1 gear-build commits.
+        // Sync any live warm-zone bay changes and retire any dead stations BEFORE Phase 1 so Phase 1 orders
+        // see current stock and never bundle unrelated bay mutations into Phase 1 gear-build commits.
         SyncWarmZoneStock();
+        RetireDeadStations(_stationEntities.Keys);
 
         var tickSettledVolume = new Dictionary<PlaceCommodityKey, long>();
         var factsOut = new List<StrategicRecord>();
@@ -998,13 +1023,14 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         CommitNetSimulationDeltas(tick, beforeStock, afterStock);
         AccountAllProducedCommodityUnits();
         bool gateMoved = ApplyOptionalGateFlow(tick);
+        int retiredAfter = RetireDeadStations(_stationEntities.Keys);
         RefreshAllLiveCargoRevisions();
 
         if (!_ledger.VerifyConservation())
         {
             throw new InvalidOperationException($"Ledger conservation failed at tick {tick}.");
         }
-        VerifyBayLedgerParity(gateMoved ? null : afterStock);
+        VerifyBayLedgerParity(gateMoved || retiredAfter > 0 ? null : afterStock);
         AccumulateWelfareRatios();
 
         // Phase 3: Emit MarketReport and Shortage records
@@ -1026,6 +1052,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             return Array.Empty<CommitmentKey>();
         }
+
+        DefaultDeadStationObligations();
 
         var fulfilled = new List<CommitmentKey>();
         foreach (KeyValuePair<CommitmentKey, TrackedObligation> kvp in _openObligations)
@@ -1153,7 +1181,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 PlaceKey? cap = _sideCapitals[other];
                 if (!cap.HasValue) continue;
                 rivalCaps++;
-                if (_stationOwners[cap.Value] == sideActor)
+                if (IsStationLive(cap.Value) && _stationOwners[cap.Value] == sideActor)
                 {
                     ownedRivalCaps++;
                 }
@@ -1231,8 +1259,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         foreach (KeyValuePair<PlaceKey, ActorKey> kvp in _stationOwners)
         {
             if (kvp.Value != sideActor) continue;
-            stationsOwned++;
             PlaceKey place = kvp.Key;
+            if (!IsStationLive(place)) continue;
+            stationsOwned++;
             if (_configuredMarketsByPlace.TryGetValue(place, out SortedSet<CommodityKey> mkts))
             {
                 foreach (CommodityKey c in mkts)
@@ -1258,7 +1287,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         double stockValue = (double)stockValueBig;
         double treasury = (double)treasuryBig;
-        double capitalHeld = _sideCapitals[sideId].HasValue && _stationOwners[_sideCapitals[sideId]!.Value] == sideActor ? 1.0 : 0.0;
+        double capitalHeld = _sideCapitals[sideId].HasValue &&
+            IsStationLive(_sideCapitals[sideId]!.Value) &&
+            _stationOwners[_sideCapitals[sideId]!.Value] == sideActor ? 1.0 : 0.0;
         double dominationWin = _dominatorSide == sideId ? 1.0 : 0.0;
 
         double economicPowerScore =
@@ -1293,6 +1324,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        for (int i = 0; i < _stationRemovalSubs.Count; i++)
+            _stationRemovalSubs[i].Dispose();
+        _stationRemovalSubs.Clear();
         if (_warmZones != null)
         {
             _warmZones.ZoneWarmed -= OnWarmZoneLifecycleSync;
@@ -2505,6 +2539,8 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             return 0;
         }
 
+        int retiredDeltas = RetireDeadStations(places);
+
         var changedPlaces = new List<(PlaceKey Place, OrbitalEntity Station)>();
         for (int i = 0; i < places.Count; i++)
         {
@@ -2517,7 +2553,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             }
         }
 
-        int committedDeltas = 0;
+        int committedDeltas = retiredDeltas;
         if (changedPlaces.Count > 0)
         {
             var before = new SortedDictionary<PlaceCommodityKey, long>();
@@ -2573,7 +2609,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 }
             }
 
-            committedDeltas = CommitStockDeltas(
+            committedDeltas += CommitStockDeltas(
                 $"rz-{_tickCount}-{_reactiveSyncSeq}",
                 before,
                 after,
@@ -2593,6 +2629,106 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         AccountProducedCommodityUnits(places);
 
         return committedDeltas;
+    }
+
+    private int RetireDeadStations(IEnumerable<PlaceKey> places)
+    {
+        var ops = new List<LedgerOp>();
+        var changedKeys = new List<PlaceCommodityKey>();
+        HashSet<PlaceKey> retiredSet = null;
+
+        foreach (PlaceKey place in places)
+        {
+            if (IsStationLive(place)) continue;
+            retiredSet ??= new HashSet<PlaceKey>();
+            if (!retiredSet.Add(place)) continue;
+
+            _stalledGiftImmune.Remove(place);
+            for (int c = 0; c < _commodities.Count; c++)
+            {
+                CommodityKey commodity = _commodities[c].Key;
+                long stock = _ledger.GetStock(place, commodity);
+                if (stock > 0L)
+                {
+                    ops.Add(new ConsumeStockOp(place, commodity, stock, StockSinkKind.Destruction, "station-destroyed"));
+                    changedKeys.Add(new PlaceCommodityKey(place, commodity));
+                }
+            }
+        }
+
+        if (ops.Count > 0)
+        {
+            string commitId = $"destroy-{_tickCount}-{++_reactiveSyncSeq}";
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit(commitId, ops));
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"Commit '{commitId}' dead-station stock retirement failed ({res.FailureReason}): {res.Detail}");
+            }
+
+            for (int i = 0; i < changedKeys.Count; i++)
+            {
+                PublishChangedQuotes(changedKeys[i].Place, changedKeys[i].Commodity);
+            }
+        }
+
+        if (retiredSet != null && _openObligations.Count > 0)
+        {
+            DefaultDeadStationObligations(retiredSet);
+        }
+
+        return changedKeys.Count;
+    }
+
+    private void DefaultDeadStationObligations(ISet<PlaceKey> deadPlaces = null)
+    {
+        if (_openObligations.Count == 0) return;
+
+        var toDefault = new List<CommitmentKey>();
+        foreach (KeyValuePair<CommitmentKey, TrackedObligation> kvp in _openObligations)
+        {
+            bool isDead = deadPlaces != null
+                ? deadPlaces.Contains(kvp.Value.IssuingPlace)
+                : !IsStationLive(kvp.Value.IssuingPlace);
+            if (isDead)
+            {
+                toDefault.Add(kvp.Key);
+            }
+        }
+
+        if (toDefault.Count == 0) return;
+
+        var refundOps = new List<LedgerOp>();
+        for (int i = 0; i < toDefault.Count; i++)
+        {
+            CommitmentKey ck = toDefault[i];
+            if (_ledger.TryGetEscrow(ck, out EscrowHold escrow) && escrow != null)
+            {
+                refundOps.Add(new SettleEscrowOp(ck, null, 0L, "station-destroyed"));
+            }
+        }
+
+        if (refundOps.Count > 0)
+        {
+            string commitId = $"destroy-escrow-{_tickCount}-{++_reactiveSyncSeq}";
+            LedgerCommitResult res = _ledger.TryCommit(new LedgerCommit(commitId, refundOps));
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"Commit '{commitId}' dead-station escrow refund failed ({res.FailureReason}): {res.Detail}");
+            }
+        }
+
+        for (int i = 0; i < toDefault.Count; i++)
+        {
+            CommitmentKey ck = toDefault[i];
+            _openObligations.Remove(ck);
+            if (_gate != null &&
+                _gate.TryGetCommitment(ck, out CommitmentRecord rec) &&
+                rec != null &&
+                rec.Status == CommitmentStatus.Active)
+            {
+                _gate.DischargeCommitment(ck, CommitmentStatus.Defaulted);
+            }
+        }
     }
 
     private void AccountAllProducedCommodityUnits()
@@ -3232,7 +3368,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         foreach (KeyValuePair<PlaceKey, SortedSet<CommodityKey>> kvp in _configuredMarketsByPlace)
         {
             PlaceKey place = kvp.Key;
-            if (!IsStationLive(place)) continue;
             foreach (CommodityKey commodity in kvp.Value)
             {
                 var pc = new PlaceCommodityKey(place, commodity);
@@ -3248,7 +3383,6 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
 
         foreach (PlaceKey place in _stationEntities.Keys)
         {
-            if (!IsStationLive(place)) continue;
             for (int c = 0; c < _commodities.Count; c++)
             {
                 CommodityKey commodity = _commodities[c].Key;
@@ -3276,6 +3410,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
             for (int p = 0; p < places.Count; p++)
             {
                 PlaceKey place = places[p];
+                if (!IsStationLive(place)) continue;
                 ActorKey owner = _stationOwners[place];
                 if (excludeStalledImmune &&
                     _stalledGiftImmune.TryGetValue(place, out StalledGiftImmunity immunity) &&

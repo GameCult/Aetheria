@@ -18,7 +18,10 @@ public class HaulState : BaseState
             var order = Order();
             return order != null && move.Distance < _agent.Settings.DockingDistance && HaulRun.CanCall(_agent.Ship, move.Orbit, order);
         }
-        bool Leaving() => leave.Distance < _agent.Settings.WormholeExitRadius && !_agent.Ship.WormholeAnimationInProgress;
+        bool Leaving() =>
+            !_agent.Ship.WormholeAnimationInProgress
+            && leave.Distance < _agent.Settings.WormholeExitRadius
+            && Way() is { Hop: { Contents: not null } };
 
         Transitions.Add(new StateTransition(move, () => Way() is { Hop: null }, () => move.Orbit = Way().Value.Orbit));
         Transitions.Add(new StateTransition(leave, () => Way() is { Hop: not null }, () => leave.Point = _agent.Ship.Zone.WormholeTo(Way().Value.Hop)));
@@ -26,6 +29,10 @@ public class HaulState : BaseState
         move.Transitions.Add(new StateTransition(this, () => !(Way() is { Hop: null } way && way.Orbit.Equals(move.Orbit)), null));
         move.Transitions.Add(new StateTransition(this, Callable, () => _agent.Ship.Command.Call(move.Orbit)));
         leave.Transitions.Add(new StateTransition(this, () => !(Way() is { Hop: not null } way && _agent.Ship.Zone.WormholeTo(way.Hop).Equals(leave.Point)), null));
-        leave.Transitions.Add(new StateTransition(this, Leaving, () => _agent.Ship.Command.Jump(Way().Value.Hop)));
+        leave.Transitions.Add(new StateTransition(this, Leaving, () =>
+        {
+            if (Way() is { Hop: { Contents: not null } hop })
+                _agent.Ship.Command.Jump(hop);
+        }));
     }
 }
