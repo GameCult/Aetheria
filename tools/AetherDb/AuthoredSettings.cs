@@ -173,17 +173,19 @@ public sealed class AuthoredSettings
             }
             if (type == typeof(bool))
             {
-                if (scalar.Value == "1" || string.Equals(scalar.Value, "true", StringComparison.OrdinalIgnoreCase)) return true;
-                if (scalar.Value == "0" || string.Equals(scalar.Value, "false", StringComparison.OrdinalIgnoreCase)) return false;
+                var trimmed = scalar.Value?.Trim();
+                if (trimmed == "1" || string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (trimmed == "0" || string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase)) return false;
                 throw new InvalidDataException($"Invalid bool at {path}: '{scalar.Value}'");
             }
             if (type == typeof(string)) return scalar.Value;
-            RecordUnplaced($"{path} (scalar into {type.Name})");
-            return null;
+            throw new InvalidDataException($"Invalid {type.Name} at {path}: unexpected scalar '{scalar.Value}'");
         }
 
-        if (node is YamlSequenceNode sequence && type.IsArray)
+        if (node is YamlSequenceNode sequence)
         {
+            if (!type.IsArray)
+                throw new InvalidDataException($"Invalid {type.Name} at {path}: unexpected sequence");
             var elementType = type.GetElementType();
             var array = Array.CreateInstance(elementType, sequence.Children.Count);
             for (var index = 0; index < sequence.Children.Count; index++)
@@ -197,19 +199,26 @@ public sealed class AuthoredSettings
                 return new float3(Leaf(mapping, "x", path), Leaf(mapping, "y", path), Leaf(mapping, "z", path));
 
             // A Unity object reference ({fileID, guid}) is an asset nothing here reads
-            if (mapping.Children.Keys.OfType<YamlScalarNode>().Any(k => k.Value == "fileID")) return null;
+            if (!IsScalarType(type) && !type.IsArray &&
+                mapping.Children.Keys.OfType<YamlScalarNode>().Any(k => k.Value == "fileID"))
+                return null;
 
-            if (type.IsClass)
+            if (type.IsClass && type != typeof(string) && !type.IsArray)
             {
                 var value = Activator.CreateInstance(type);
                 Populate(value, mapping, path);
                 return value;
             }
+
+            throw new InvalidDataException($"Invalid {type.Name} at {path}: unexpected mapping");
         }
 
-        RecordUnplaced($"{path} (unsupported {node.NodeType} into {type.Name})");
-        return null;
+        throw new InvalidDataException($"Invalid {type.Name} at {path}: unsupported YAML node {node.NodeType}");
     }
+
+    private static bool IsScalarType(Type type) =>
+        type == typeof(float) || type == typeof(double) || type == typeof(int) ||
+        type == typeof(uint) || type == typeof(bool) || type == typeof(string);
 
     private static float Leaf(YamlMappingNode mapping, string key, string path)
     {

@@ -60,7 +60,7 @@ public static class SettingsImportCommand
             return 0;
         }
 
-        using var db = AetherDb.OpenShipped(catalogWritable: true);
+        using var db = AetherDb.OpenShipped(catalogWritable: true, root: repoRoot);
         db.Cache.Upsert(record, AetheriaSettingsData.SingletonKey);
         db.Cache.FlushAsync().GetAwaiter().GetResult();
         Console.WriteLine($"\nUpserted {AetheriaSettingsData.SingletonKey.Value} into GameData/Aetheria.cc.");

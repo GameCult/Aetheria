@@ -296,17 +296,24 @@ public static class ShipModCatalog
     // The one game-side choice of catalog: the shipped file when no package is installed or none survives composition,
     // otherwise the derived file, composed afresh from the shipped one and the surviving packages. Recomposed every
     // call, so the derived file is never stale and never an authority. Excluded packages come back named, for the menu.
-    public static (string Catalog, Exclusion[] Excluded) ResolveCatalog(string shippedCatalog, string derivedCatalog, string modsRoot,
-        CultDocumentRegistry registry = null)
+    public static (string Catalog, string[] Included, Exclusion[] Excluded) ResolveCatalogWithIncluded(
+        string shippedCatalog, string derivedCatalog, string modsRoot, CultDocumentRegistry registry = null)
     {
         if (!Directory.Exists(modsRoot) ||
             !Directory.GetDirectories(modsRoot).Any(directory => File.Exists(Path.Combine(directory, "ship.cc"))))
-            return (shippedCatalog, Array.Empty<Exclusion>());
+            return (shippedCatalog, Array.Empty<string>(), Array.Empty<Exclusion>());
         Composition composition;
         // A failure of the composition itself (an unwritable derived path, say) is still a mod problem, never a reason not to boot.
         try { composition = Compose(shippedCatalog, derivedCatalog, modsRoot, registry); }
-        catch (Exception error) { return (shippedCatalog, new[] { new Exclusion { Package = "(all mods)", Reason = error.Message } }); }
-        return (composition.Included.Length == 0 ? shippedCatalog : derivedCatalog, composition.Excluded);
+        catch (Exception error) { return (shippedCatalog, Array.Empty<string>(), new[] { new Exclusion { Package = "(all mods)", Reason = error.Message } }); }
+        return (composition.Included.Length == 0 ? shippedCatalog : derivedCatalog, composition.Included, composition.Excluded);
+    }
+
+    public static (string Catalog, Exclusion[] Excluded) ResolveCatalog(string shippedCatalog, string derivedCatalog, string modsRoot,
+        CultDocumentRegistry registry = null)
+    {
+        var (catalog, _, excluded) = ResolveCatalogWithIncluded(shippedCatalog, derivedCatalog, modsRoot, registry);
+        return (catalog, excluded);
     }
 
     // The one uninstall: presence under Mods is the only enablement (MR1), so a package leaves by moving, never by deletion,
@@ -357,12 +364,48 @@ public static class ShipModCatalog
     private static string RemovedRoot(string modsRoot) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), "RemovedMods");
 
+    // Resolves a package-relative asset path (normalizing '\' to '/') and verifies strict containment inside packageDir.
+    // Refuses rooted paths, drive letters, and '..' traversal escaping the package directory.
+    internal static string ResolvePackageRelativePath(string packageDir, string shipId, string relativeAsset)
+    {
+        if (string.IsNullOrWhiteSpace(packageDir))
+            throw new ArgumentException("Package directory cannot be null or whitespace.", nameof(packageDir));
+        if (string.IsNullOrWhiteSpace(relativeAsset))
+            throw new InvalidOperationException($"{shipId}: model asset path cannot be empty.");
+
+        var normalized = relativeAsset.Replace('\\', '/');
+        if (normalized.StartsWith("/", StringComparison.Ordinal) ||
+            Path.IsPathRooted(normalized) ||
+            normalized.IndexOf(':') >= 0)
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must be a relative path inside its package.");
+
+        var fullDir = Path.GetFullPath(packageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var fullAsset = Path.GetFullPath(Path.Combine(fullDir, normalized.Replace('/', Path.DirectorySeparatorChar)));
+        var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullAsset.StartsWith(fullDir + Path.DirectorySeparatorChar, comparison))
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' escapes package directory '{fullDir}'.");
+        return fullAsset;
+    }
+
+    // Resolves a mod asset under <modsRoot>/<shipId>/<relativeAsset> with strict package-name and containment checks.
+    public static string ResolveModAssetPath(string modsRoot, string shipId, string relativeAsset)
+    {
+        if (string.IsNullOrWhiteSpace(modsRoot))
+            throw new ArgumentException("Mods root cannot be null or whitespace.", nameof(modsRoot));
+        if (!IsPackageName(shipId))
+            throw new InvalidOperationException($"Invalid mod ship ID '{shipId}'.");
+
+        var fullModsRoot = Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var modDir = ChildOf(fullModsRoot, shipId)
+            ?? throw new InvalidOperationException($"Mod '{shipId}' does not resolve directly under '{fullModsRoot}'.");
+        return ResolvePackageRelativePath(modDir, shipId, relativeAsset);
+    }
+
     internal static Package Bind(HullData hull, ShipAuthoring ship, FactionProductData[] products, string directory, string path)
     {
         if (!string.Equals(Path.GetFileName(directory), ship.Id, StringComparison.Ordinal))
             throw new InvalidOperationException($"{path}: ship ID must match its package directory name.");
-        var modelPath = Path.GetFullPath(Path.Combine(directory, ship.ModelAsset));
-        // Containment is ShipAuthoringStore.Validate's job: it refuses rooted and `..` model paths before this line.
+        var modelPath = ResolvePackageRelativePath(directory, ship.Id, ship.ModelAsset);
         if (!File.Exists(modelPath) || !string.Equals(Path.GetExtension(modelPath), ".glb", StringComparison.Ordinal))
             throw new InvalidOperationException($"{ship.Id}: model asset must name an existing GLB inside its package.");
         var modelNodes = ReadNodeIds(modelPath);
@@ -1126,7 +1169,12 @@ public static class ShipModCatalog
                 {
                     if (childrenArray[c].Type != JTokenType.Integer)
                         throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
-                    parents[(int)childrenArray[c]] = parent;
+                    var child = (int)childrenArray[c];
+                    if (child < 0 || child >= nodes.Count)
+                        throw Unreadable($"node {parent} children[{c}] index {child} is out of range");
+                    if (parents.TryGetValue(child, out var existingParent))
+                        throw Unreadable($"node {child} has multiple parents ({existingParent} and {parent})");
+                    parents[child] = parent;
                 }
             }
             var world = Matrix4x4.Identity;
@@ -1311,10 +1359,15 @@ public static class ShipModCatalog
         // Parent is already the nearest ancestor that carries an id, so the walk up is the chain of those.
         string JointAbove(string nodeId)
         {
-            // glTF forbids cycles; the bound keeps a malformed model from hanging the binder.
+            var visited = new HashSet<int>();
             var parent = nodes[nodeId].Parent;
-            for (var steps = 0; parent >= 0 && steps <= nodes.Count; steps++, parent = nodes[idAt[parent]].Parent)
+            while (parent >= 0)
+            {
+                if (!visited.Add(parent))
+                    throw new InvalidOperationException($"{ship.Id}: node hierarchy contains a parent cycle involving node {parent}.");
                 if (joints.Contains(idAt[parent])) return idAt[parent];
+                parent = nodes[idAt[parent]].Parent;
+            }
             return null;
         }
 
@@ -1401,8 +1454,28 @@ public static class ShipModCatalog
                 if (token.Type != JTokenType.Integer)
                     throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] must be an integer.");
                 var child = (int)token;
-                if (child >= 0 && child < nodes.Length) parents[child] = parent;
+                if (child < 0 || child >= nodes.Length)
+                    throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] index {child} is out of range.");
+                if (parents[child] != -1)
+                    throw new InvalidOperationException($"{path}: GLB node {child} has multiple parents ({parents[child]} and {parent}).");
+                parents[child] = parent;
             }
+        }
+        // glTF 2.0 requires the node hierarchy to be a strict forest: reject any parent cycle across all nodes
+        // (including unnamed helper chains above joints, shields, tractors, and meshless mounts) before binding.
+        var visitState = new byte[nodes.Length];
+        for (var start = 0; start < nodes.Length; start++)
+        {
+            if (visitState[start] == 2) continue;
+            for (var at = start; at >= 0; at = parents[at])
+            {
+                if (visitState[at] == 2) break;
+                if (visitState[at] == 1)
+                    throw new InvalidOperationException($"{path}: GLB node hierarchy contains a parent cycle involving node {at}.");
+                visitState[at] = 1;
+            }
+            for (var at = start; at >= 0 && visitState[at] == 1; at = parents[at])
+                visitState[at] = 2;
         }
         uint index = 0;
         foreach (var node in nodes)

@@ -445,7 +445,7 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
                 sectorGenerationSettings = authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
                 sectorBackgroundSettings = authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
                 castBackgroundSettings = authored.Read<SectorBackgroundSettings>("CastBackgroundSettings");
-                startingHull ??= ReadStartingHullName(_cache, root);
+                startingHull ??= authored.ReadString("StartingHullName");
             }
             else
             {
@@ -729,8 +729,12 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         {
             using var cache = AetheriaStores.Open(catalogPath);
             var fromStore = cache.Get<AetheriaSettingsData>(AetheriaSettingsData.SingletonKey);
-            if (fromStore != null && !string.IsNullOrWhiteSpace(fromStore.StartingHullName))
+            if (fromStore != null)
+            {
+                if (string.IsNullOrWhiteSpace(fromStore.StartingHullName))
+                    throw new InvalidOperationException("AetheriaSettingsData.StartingHullName is empty.");
                 return fromStore.StartingHullName.Trim();
+            }
         }
         return AuthoredSettings.Load(root).ReadString("StartingHullName");
     }

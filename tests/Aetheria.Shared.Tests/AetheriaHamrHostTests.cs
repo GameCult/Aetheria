@@ -432,29 +432,33 @@ policy ""hamr_test_kiter"":
         foreach (string spec in new[] { "goap", "utility", "bt", "behaviortree", "minion", "dsl:" + dslPath })
         {
             using var err = new StringWriter(CultureInfo.InvariantCulture);
-            Assert.True(HamrCommand.TryCreateOpponentFactory(spec, err, out Func<IEinherjarBrain> factory, out int exitCode), spec);
-            Assert.Equal(0, exitCode);
-            Assert.Equal(string.Empty, err.ToString());
-
-            var league = new DuelistLeague();
-            using var host = CreateHost(_assets, league, seed: 19, controlledSide: 0, opponentFactory: factory);
-            using var subDir = new TempSessionDir($"aeth-opp-{spec.Replace(':', '_')}-");
-            HamrSession session = CreateHeadlessSession(host, subDir.Path);
-
-            using JsonDocument s1 = RunSessionCommand(host, session, 1, @"{""mode"":""intent"",""intent"":{""kind"":""hold""},""duration_s"":0.1}");
-            Assert.True(host.TacticalHost.TickCount > 0);
-
-            if (spec == "minion")
+            Assert.True(HamrCommand.TryCreateOpponentFactory(spec, err, out Func<IEinherjarBrain> factory, out IDisposable lifetime, out int exitCode), spec);
+            using (lifetime)
             {
-                Ship opponentShip = host.TacticalHost.Zone.Entities.OfType<Ship>().First(s => !ReferenceEquals(s, host.PrimaryShip));
-                Assert.Contains(host.TacticalHost.Zone.Agents, a => ReferenceEquals(a.Ship, opponentShip));
+                Assert.Equal(0, exitCode);
+                Assert.Equal(string.Empty, err.ToString());
+
+                var league = new DuelistLeague();
+                using var host = CreateHost(_assets, league, seed: 19, controlledSide: 0, opponentFactory: factory);
+                using var subDir = new TempSessionDir($"aeth-opp-{spec.Replace(':', '_')}-");
+                HamrSession session = CreateHeadlessSession(host, subDir.Path);
+
+                using JsonDocument s1 = RunSessionCommand(host, session, 1, @"{""mode"":""intent"",""intent"":{""kind"":""hold""},""duration_s"":0.1}");
+                Assert.True(host.TacticalHost.TickCount > 0);
+
+                if (spec == "minion")
+                {
+                    Ship opponentShip = host.TacticalHost.Zone.Entities.OfType<Ship>().First(s => !ReferenceEquals(s, host.PrimaryShip));
+                    Assert.Contains(host.TacticalHost.Zone.Agents, a => ReferenceEquals(a.Ship, opponentShip));
+                }
             }
         }
 
         // derelict-scramble with dsl:<path> must instantiate a fresh EinherjarPolicyBrain per opponent side.
         using (var err = new StringWriter(CultureInfo.InvariantCulture))
         {
-            Assert.True(HamrCommand.TryCreateOpponentFactory("dsl:" + dslPath, err, out Func<IEinherjarBrain> dslFactory, out int code));
+            Assert.True(HamrCommand.TryCreateOpponentFactory("dsl:" + dslPath, err, out Func<IEinherjarBrain> dslFactory, out IDisposable dslLifetime, out int code));
+            using var _ = dslLifetime;
             Assert.Equal(0, code);
             var brLeague = new BattleRoyaleLeague(new BattleRoyaleOptions { SideCount = 4 });
             var oppBrains = new IEinherjarBrain[] { null, dslFactory(), dslFactory(), dslFactory() };

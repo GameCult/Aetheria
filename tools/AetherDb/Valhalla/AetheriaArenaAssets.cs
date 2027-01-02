@@ -47,7 +47,8 @@ public sealed class AetheriaArenaAssets : IDisposable
 
         try
         {
-            ComposedCatalogPath = AetherDb.ComposeBooted(RepoRoot, _scratchDir);
+            ComposedCatalogPath = AetherDb.ComposeBooted(RepoRoot, _scratchDir, out var includedModIds, out _);
+            var includedIdSet = new HashSet<string>(includedModIds ?? Array.Empty<string>(), StringComparer.Ordinal);
 
             ShipAuthoring[] includedShips;
             using (var cache = AetheriaStores.Open(ComposedCatalogPath, catalogWritable: false, kindlessStation: _ => { }))
@@ -62,12 +63,19 @@ public sealed class AetheriaArenaAssets : IDisposable
                 CastBackgroundSettings = Settings.CastBackgroundSettings;
 
                 includedShips = cache.GetAll<ShipAuthoring>()
-                    .Where(ship => !string.IsNullOrWhiteSpace(ship.Id))
+                    .Where(ship =>
+                        !string.IsNullOrWhiteSpace(ship.Id) &&
+                        ShipModCatalog.IsModKey(cache.RefOf(ship).Key) &&
+                        includedIdSet.Contains(ship.Id))
                     .OrderBy(ship => ship.Id, StringComparer.Ordinal)
                     .ToArray();
             }
 
-            CatalogRev = ComputeCanonicalCatalogDigest(RepoRoot, catalogPath, ModsRoot, includedShips, Settings);
+            if (includedShips.Length != includedIdSet.Count)
+                throw new InvalidOperationException(
+                    $"Composed catalog ShipAuthoring mismatch: expected {includedIdSet.Count} included mod records, found {includedShips.Length}.");
+
+            CatalogRev = ComputeCanonicalCatalogDigest(catalogPath, ModsRoot, includedShips, Settings);
         }
         catch
         {
@@ -114,7 +122,6 @@ public sealed class AetheriaArenaAssets : IDisposable
     }
 
     private static string ComputeCanonicalCatalogDigest(
-        string repoRoot,
         string catalogPath,
         string modsRoot,
         ShipAuthoring[] includedShips,
@@ -128,32 +135,36 @@ public sealed class AetheriaArenaAssets : IDisposable
         var settingsOptions = CultDocumentMessagePackSerialization.OptionsFor(typeof(AetheriaSettingsData).Assembly);
         inputs.Add(("Settings/AetheriaSettingsData", MessagePackSerializer.Serialize(settings, settingsOptions)));
 
-        if (Directory.Exists(modsRoot) && includedShips != null)
+        if (includedShips != null && includedShips.Length > 0)
         {
+            if (!Directory.Exists(modsRoot))
+                throw new DirectoryNotFoundException($"Missing Mods root at '{modsRoot}' for {includedShips.Length} included mod package(s).");
+
+            var fullModsRoot = Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             var seenRelPaths = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < includedShips.Length; i++)
             {
                 var ship = includedShips[i];
-                string modDir = Path.Combine(modsRoot, ship.Id);
+                string shipCc = ShipModCatalog.ResolveModAssetPath(fullModsRoot, ship.Id, "ship.cc");
+                if (!File.Exists(shipCc))
+                    throw new FileNotFoundException($"Included mod '{ship.Id}' is missing ship.cc at '{shipCc}'.", shipCc);
 
-                string shipCc = Path.Combine(modDir, "ship.cc");
-                if (File.Exists(shipCc))
-                {
-                    string relCc = Path.GetRelativePath(repoRoot, shipCc).Replace('\\', '/');
-                    if (seenRelPaths.Add(relCc))
-                        inputs.Add((relCc, File.ReadAllBytes(shipCc)));
-                }
+                string relCc = $"GameData/Mods/{ship.Id}/ship.cc";
+                if (seenRelPaths.Add(relCc))
+                    inputs.Add((relCc, File.ReadAllBytes(shipCc)));
 
-                if (!string.IsNullOrWhiteSpace(ship.ModelAsset))
-                {
-                    string modelPath = Path.GetFullPath(Path.Combine(modDir, ship.ModelAsset));
-                    if (File.Exists(modelPath))
-                    {
-                        string relModel = Path.GetRelativePath(repoRoot, modelPath).Replace('\\', '/');
-                        if (seenRelPaths.Add(relModel))
-                            inputs.Add((relModel, File.ReadAllBytes(modelPath)));
-                    }
-                }
+                if (string.IsNullOrWhiteSpace(ship.ModelAsset))
+                    throw new InvalidOperationException($"Included mod '{ship.Id}' has empty ModelAsset.");
+
+                string modelPath = ShipModCatalog.ResolveModAssetPath(fullModsRoot, ship.Id, ship.ModelAsset);
+                if (!File.Exists(modelPath))
+                    throw new FileNotFoundException($"Included mod '{ship.Id}' is missing model asset at '{modelPath}'.", modelPath);
+
+                string modDir = Path.Combine(fullModsRoot, ship.Id);
+                string relInsideMod = Path.GetRelativePath(modDir, modelPath).Replace('\\', '/');
+                string relModel = $"GameData/Mods/{ship.Id}/{relInsideMod}";
+                if (seenRelPaths.Add(relModel))
+                    inputs.Add((relModel, File.ReadAllBytes(modelPath)));
             }
         }
 

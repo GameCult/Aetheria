@@ -694,6 +694,18 @@ public static class ValhallaBotLoader
             exitCode = 3;
             return null;
         }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            stderr.WriteLine($"Failed to read DLL submission '{fullPath}': {ex.Message}");
+            exitCode = 2;
+            return null;
+        }
+        catch (Exception ex) when (ex is BadImageFormatException || ex is FileLoadException || ex is TypeLoadException || ex is ReflectionTypeLoadException)
+        {
+            stderr.WriteLine($"DLL load failed for '{fullPath}': {ex.Message}");
+            exitCode = 3;
+            return null;
+        }
 
         try
         {

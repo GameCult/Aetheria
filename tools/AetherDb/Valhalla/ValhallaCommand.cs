@@ -137,7 +137,9 @@ public static class ValhallaCommand
                 case "--bots":
                 {
                     int start = i + 1;
-                    while (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    while (i + 1 < args.Length &&
+                           !args[i + 1].StartsWith("--", StringComparison.Ordinal) &&
+                           !string.Equals(args[i + 1], "-h", StringComparison.Ordinal))
                     {
                         i++;
                         botSpecs.Add(args[i]);
@@ -353,7 +355,9 @@ public static class ValhallaCommand
                 case "--bots":
                 {
                     int start = i + 1;
-                    while (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    while (i + 1 < args.Length &&
+                           !args[i + 1].StartsWith("--", StringComparison.Ordinal) &&
+                           !string.Equals(args[i + 1], "-h", StringComparison.Ordinal))
                     {
                         i++;
                         botSpecs.Add(args[i]);

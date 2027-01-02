@@ -69,8 +69,12 @@ public sealed class SaltyModdingWave1Tests
     [Theory]
     [InlineData("ZoneSettings:\n    SunMass: not_a_float", "ZoneSettings", typeof(ZoneGenerationSettings))]
     [InlineData("ZoneSettings:\n    SunMass: NaN", "ZoneSettings", typeof(ZoneGenerationSettings))]
+    [InlineData("ZoneSettings:\n    SunMass:\n    - 1\n    - 2", "ZoneSettings", typeof(ZoneGenerationSettings))]
+    [InlineData("ZoneSettings:\n    SunMass:\n      a: 1", "ZoneSettings", typeof(ZoneGenerationSettings))]
     [InlineData("ZoneSettings:\n    SatellitePasses: nope", "ZoneSettings", typeof(ZoneGenerationSettings))]
     [InlineData("DefaultEnvironment:\n    Grid:\n      Enabled: maybe", "DefaultEnvironment", typeof(ZoneEnvironment))]
+    [InlineData("GameplaySettings:\n    Tiers: 42", "GameplaySettings", typeof(GameplaySettings))]
+    [InlineData("GameplaySettings:\n    Tiers:\n    - Name: Common\n      Quality: 0.3\n      Color: broken", "GameplaySettings", typeof(GameplaySettings))]
     [InlineData("GameplaySettings:\n    Tiers:\n    - Name: Common\n      Quality: 0.3\n      Color:\n        x: broken\n        y: 0\n        z: 0", "GameplaySettings", typeof(GameplaySettings))]
     public void AuthoredSettings_ThrowsLoudlyOnInvalidScalarOrFloat3(string body, string subtree, Type targetType)
     {
@@ -85,6 +89,45 @@ public sealed class SaltyModdingWave1Tests
         var readMethod = typeof(AuthoredSettings).GetMethod(nameof(AuthoredSettings.Read))!.MakeGenericMethod(targetType);
         var ex = Assert.Throws<System.Reflection.TargetInvocationException>(() => readMethod.Invoke(authored, new object[] { subtree }));
         Assert.IsType<InvalidDataException>(ex.InnerException);
+    }
+
+    [Fact]
+    public void AuthoredSettings_TrimsBools_AndLoadSettingsFallbackRejectsUnplacedFields()
+    {
+        using var tmp = new TempDirectory("aeth-settings-trim-");
+        var resDir = Path.Combine(tmp.Path, "Assets", "Resources");
+        Directory.CreateDirectory(resDir);
+        File.WriteAllText(
+            Path.Combine(resDir, "Settings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n" +
+            "  DefaultEnvironment:\n    Grid:\n      Enabled: \" true \"\n");
+
+        var env = AuthoredSettings.Load(tmp.Path).Read<ZoneEnvironment>("DefaultEnvironment");
+        Assert.True(env.Grid.Enabled);
+
+        File.WriteAllText(
+            Path.Combine(resDir, "Settings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n" +
+            "  DefaultEnvironment:\n    Grid:\n      Enabled: \" 0 \"\n");
+        var envOff = AuthoredSettings.Load(tmp.Path).Read<ZoneEnvironment>("DefaultEnvironment");
+        Assert.False(envOff.Grid.Enabled);
+
+        // Fallback Settings.asset with unknown field in a read subtree must fail loudly via AetherDb.LoadSettings.
+        CopyStandaloneGameData(RepoRoot, tmp.Path);
+        var catPath = Path.Combine(tmp.Path, "GameData", "Aetheria.cc");
+        using (var strip = AetheriaStores.Open(catPath, catalogWritable: true))
+        {
+            strip.Remove(AetheriaSettingsData.SingletonKey);
+            strip.FlushAsync().GetAwaiter().GetResult();
+        }
+
+        var settingsText = File.ReadAllText(Path.Combine(RepoRoot, "Assets", "Resources", "Settings.asset"))
+            .Replace("  ZoneSettings:\n", "  ZoneSettings:\n    BogusCorruptField: 123\n");
+        File.WriteAllText(Path.Combine(resDir, "Settings.asset"), settingsText);
+
+        using var probe = AetheriaStores.Open(catPath);
+        var ex = Assert.Throws<InvalidDataException>(() => AetherDb.LoadSettings(probe, tmp.Path));
+        Assert.Contains("BogusCorruptField", ex.Message);
     }
 
     // =========================================================================
@@ -416,7 +459,9 @@ public sealed class SaltyModdingWave1Tests
         using var world2 = new AetheriaNjordrWorld(
             RepoRoot, composed, Path.Combine(tmp.Path, "run2.cc"), Fixture(2), 2UL);
 
-        // ItemManager RNG is seeded from galaxySeed (not hardcoded 1u) and carries ModsRoot.
+        // ItemManager RNG is seeded from galaxySeed (non-vacuous InitialSeed check, not hardcoded 1u) and carries ModsRoot.
+        Assert.Equal(1u, world1.Items.InitialSeed);
+        Assert.Equal(2u, world2.Items.InitialSeed);
         Assert.NotEqual(world1.Items.Random.state, world2.Items.Random.state);
         Assert.Equal(Path.Combine(RepoRoot, "GameData", "Mods"), world1.Items.ModsRoot);
 
@@ -437,6 +482,83 @@ public sealed class SaltyModdingWave1Tests
         var emptyModsDir = Directory.CreateDirectory(Path.Combine(tmp.Path, "empty-mods")).FullName;
         var badItems = new ItemManager(1u, world1.Cache, new ProvenanceLedger(), world1.Items.GameplaySettings, _ => { }, emptyModsDir);
         Assert.Throws<FileNotFoundException>(() => badItems.GetHitModel(modHull));
+
+        // ModelAsset path traversal ('..') fails containment check in ItemManager.GetHitModel.
+        var escapeModsDir = Directory.CreateDirectory(Path.Combine(tmp.Path, "escape-mods")).FullName;
+        Directory.CreateDirectory(Path.Combine(escapeModsDir, "mod.escape"));
+        var outsideGlb = Path.Combine(escapeModsDir, "outside.glb");
+        File.Copy(Path.Combine(RepoRoot, "GameData", "Mods", "aetheria.nakovalnya", "ship.glb"), outsideGlb);
+        var memCache = new CultCache(TestCatalog.Registry());
+        var escapeVisual = new ShipAuthoring { Id = "mod.escape", ModelAsset = "../outside.glb" };
+        var escapeVisualRef = memCache.Upsert(escapeVisual, ShipModCatalog.AuthoringKey("mod.escape"));
+        var escapeHull = new HullData { Name = "EscapeHull", Visual = escapeVisualRef };
+        var escapeItems = new ItemManager(1u, memCache, new ProvenanceLedger(), world1.Items.GameplaySettings, _ => { }, escapeModsDir);
+        Assert.Throws<InvalidOperationException>(() => escapeItems.GetHitModel(escapeHull));
+
+        // ReadStartingHullName(string) matches ReadStartingHullName(CultCache, string) by throwing on empty stored StartingHullName.
+        var blankRoot = Path.Combine(tmp.Path, "blank-starting-hull");
+        CopyStandaloneGameData(RepoRoot, blankRoot);
+        using (var edit = AetheriaStores.Open(Path.Combine(blankRoot, "GameData", "Aetheria.cc"), catalogWritable: true))
+        {
+            var s = AetheriaSettingsData.Load(edit);
+            s.StartingHullName = "   ";
+            edit.Upsert(s, AetheriaSettingsData.SingletonKey);
+            edit.FlushAsync().GetAwaiter().GetResult();
+        }
+        Assert.Throws<InvalidOperationException>(() => AetheriaNjordrWorld.ReadStartingHullName(blankRoot));
+    }
+
+    [Fact]
+    public void CatalogRev_QuarantinedShippedIdCollisionNotHashed_AndAssetPathContainmentEnforced()
+    {
+        using var tmp = new TempDirectory("aeth-rev-quarantine-");
+        CopyStandaloneGameData(RepoRoot, tmp.Path);
+
+        // Upsert a shipped ShipAuthoring into Aetheria.cc whose Id collides with a mod directory under GameData/Mods/.
+        var catPath = Path.Combine(tmp.Path, "GameData", "Aetheria.cc");
+        using (var cat = AetheriaStores.Open(catPath, catalogWritable: true))
+        {
+            cat.Upsert(new ShipAuthoring { Id = "shipped.collide", ModelAsset = "skiff.glb" }, new CultRecordKey("shipped:collide"));
+            cat.FlushAsync().GetAwaiter().GetResult();
+        }
+
+        var modsRoot = Path.Combine(tmp.Path, "GameData", "Mods");
+        var collidingDir = ShipFixture.WritePackage(modsRoot, "shipped.collide", hullName: "CollideHull");
+        var collidingGlb = Path.Combine(collidingDir, "skiff.glb");
+
+        string revBefore;
+        using (var assets = AetheriaArenaAssets.Load(tmp.Path))
+            revBefore = assets.CatalogRev;
+
+        // Mutating the quarantined colliding mod's GLB must NOT change CatalogRev.
+        File.WriteAllBytes(collidingGlb, AppendValidGlbBinPadding(File.ReadAllBytes(collidingGlb)));
+        using (var assets = AetheriaArenaAssets.Load(tmp.Path))
+            Assert.Equal(revBefore, assets.CatalogRev);
+
+        // ResolveModAssetPath normalizes '\' to '/' and refuses traversal/rooted paths.
+        var nestedDir = Directory.CreateDirectory(Path.Combine(modsRoot, "mod.nested", "meshes")).FullName;
+        var nestedGlb = Path.Combine(nestedDir, "ship.glb");
+        File.WriteAllBytes(nestedGlb, new byte[] { 1, 2, 3, 4 });
+        var resolvedNested = ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", @"meshes\ship.glb");
+        Assert.Equal(Path.GetFullPath(nestedGlb), resolvedNested);
+
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "../outside.glb"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", "/etc/passwd"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "mod.nested", @"C:\evil.glb"));
+        Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ResolveModAssetPath(modsRoot, "../evil", "ship.glb"));
+    }
+
+    [Fact]
+    public void ValhallaCommand_BotsFlagStopsAtShortHelp()
+    {
+        foreach (var cmd in new[] { "tactical", "strategic" })
+        {
+            using var outW = new StringWriter(CultureInfo.InvariantCulture);
+            using var errW = new StringWriter(CultureInfo.InvariantCulture);
+            int code = ValhallaCommand.Run(new[] { cmd, "--bots", "builtin:passive", "-h" }, outW, errW, RepoRoot);
+            Assert.Equal(0, code);
+            Assert.Contains("usage:", outW.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     // =========================================================================
@@ -514,6 +636,29 @@ public sealed class HamrProbeBrain : IEinherjarBrain
         RunDotnet(new[] { "build", csproj, "-c", "Release", "--no-restore", "-o", badOutDir, "-p:AssemblyName=HamrBadBot", "-p:DefineConstants=FORBIDDEN_IO" });
         string badDll = Path.Combine(badOutDir, "HamrBadBot.dll");
 
+        // Corrupt non-PE DLL exits cleanly (no unhandled exception) with ASCII error.
+        string corruptDll = Path.Combine(tmp.Path, "corrupt.dll");
+        File.WriteAllBytes(corruptDll, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 });
+        using (var corruptErr = new StringWriter(CultureInfo.InvariantCulture))
+        {
+            int corruptCode = HamrCommand.Run(
+                new[] { "--league", "duelist-1v1", "--opponent", "dll:" + corruptDll, "--seed", "1", "--session-dir", Path.Combine(tmp.Path, "sess-corrupt") },
+                TextWriter.Null, corruptErr, RepoRoot);
+            Assert.Equal(3, corruptCode);
+            Assert.False(string.IsNullOrWhiteSpace(corruptErr.ToString()));
+        }
+
+        // TryCreateOpponentFactory exposes IDisposable lifetime and disposes LoadedBotSet / ALC cleanly.
+        using (var factErr = new StringWriter(CultureInfo.InvariantCulture))
+        {
+            Assert.True(HamrCommand.TryCreateOpponentFactory("dll:" + goodDll, factErr, out var factory, out var lifetime, out var factCode));
+            Assert.Equal(0, factCode);
+            Assert.NotNull(lifetime);
+            Assert.NotNull(factory());
+            lifetime.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => factory());
+        }
+
         // Forbidden DLL exits 3 via ValhallaSubmissionAuditor.
         using (var badErr = new StringWriter(CultureInfo.InvariantCulture))
         {
@@ -565,10 +710,11 @@ public sealed class HamrProbeBrain : IEinherjarBrain
     public void GlbGeometry_ThrowsExplicitlyOnParentCycle()
     {
         using var tmp = new TempDirectory("aeth-glb-cycle-");
-        var dir = ShipFixture.WritePackage(tmp.Path, "mod.cycle", hullName: "CycleHull");
+        var modsDir = Directory.CreateDirectory(Path.Combine(tmp.Path, "Mods")).FullName;
+        var dir = ShipFixture.WritePackage(modsDir, "mod.cycle", hullName: "CycleHull");
         var glbPath = Path.Combine(dir, "skiff.glb");
 
-        // Build a GLB where node 0 and node 1 form a parent cycle (0 -> 1 -> 0), with collider mesh on node 1.
+        // 1. Direct parent cycle (0 -> 1 -> 0) on mesh anchor.
         var baseJson = ShipFixture.GlbJson(ShipFixture.Nodes);
         var jObj = Newtonsoft.Json.Linq.JObject.Parse(baseJson);
         var nodes = (Newtonsoft.Json.Linq.JArray)jObj["nodes"]!;
@@ -579,6 +725,40 @@ public sealed class HamrProbeBrain : IEinherjarBrain
         var ex = Assert.Throws<InvalidOperationException>(() =>
             ShipModCatalog.ReadPackage(Path.Combine(dir, "ship.cc")));
         Assert.Contains("parent cycle", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Unnamed helper cycle above a meshless joint node (helperA -> helperB -> helperA, helperA -> j1)
+        // must fail at ReadNodeIds / ReadPackage / Compose (not leak to runtime BuildHitModel).
+        var helperObj = Newtonsoft.Json.Linq.JObject.Parse(baseJson);
+        var helperNodes = (Newtonsoft.Json.Linq.JArray)helperObj["nodes"]!;
+        int h1 = helperNodes.Count;
+        int h2 = helperNodes.Count + 1;
+        int j1 = helperNodes.Count + 2;
+        helperNodes.Add(new Newtonsoft.Json.Linq.JObject { ["children"] = new Newtonsoft.Json.Linq.JArray(h2, j1) });
+        helperNodes.Add(new Newtonsoft.Json.Linq.JObject { ["children"] = new Newtonsoft.Json.Linq.JArray(h1) });
+        helperNodes.Add(new Newtonsoft.Json.Linq.JObject { ["extras"] = new Newtonsoft.Json.Linq.JObject { ["aetheria.id"] = "j1" } });
+        File.WriteAllBytes(glbPath, ShipFixture.Glb(helperObj.ToString(Newtonsoft.Json.Formatting.None), ShipFixture.MeshBytes()));
+
+        var exHelper = Assert.Throws<InvalidOperationException>(() =>
+            ShipModCatalog.ReadPackage(Path.Combine(dir, "ship.cc")));
+        Assert.Contains("parent cycle", exHelper.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Compose quarantines the helper-cycle package cleanly instead of crashing at runtime.
+        var shipped = Path.Combine(RepoRoot, "GameData", "Aetheria.cc");
+        var composed = ShipModCatalog.Compose(shipped, Path.Combine(tmp.Path, "derived.cc"), modsDir);
+        Assert.Empty(composed.Included);
+        Assert.Contains(composed.Excluded, e => e.Package == "mod.cycle" && e.Reason.Contains("parent cycle", StringComparison.OrdinalIgnoreCase));
+
+        // 3. Multi-parent masking (0 -> 1, 1 -> 0, and 2 -> 1) must be rejected instead of overwriting parents[1].
+        var multiObj = Newtonsoft.Json.Linq.JObject.Parse(baseJson);
+        var multiNodes = (Newtonsoft.Json.Linq.JArray)multiObj["nodes"]!;
+        ((Newtonsoft.Json.Linq.JObject)multiNodes[0]!)["children"] = new Newtonsoft.Json.Linq.JArray(1);
+        ((Newtonsoft.Json.Linq.JObject)multiNodes[1]!)["children"] = new Newtonsoft.Json.Linq.JArray(0);
+        ((Newtonsoft.Json.Linq.JObject)multiNodes[2]!)["children"] = new Newtonsoft.Json.Linq.JArray(1);
+        File.WriteAllBytes(glbPath, ShipFixture.Glb(multiObj.ToString(Newtonsoft.Json.Formatting.None), ShipFixture.MeshBytes()));
+
+        var exMulti = Assert.Throws<InvalidOperationException>(() =>
+            ShipModCatalog.ReadPackage(Path.Combine(dir, "ship.cc")));
+        Assert.Contains("multiple parents", exMulti.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     // =========================================================================
@@ -747,5 +927,45 @@ public sealed class ShipAuthoringValidateCollisionTests : IDisposable
         var (c6, o6, e6) = Validate(clean);
         Assert.True(c6 == 0, e6);
         Assert.Contains("records and model", o6);
+    }
+
+    [Fact]
+    public void SettingsImportCommand_ApplyWritesToExplicitRootNotCwd()
+    {
+        var repoRoot = TestCatalog.FindRepoRoot();
+        using var cwdDir = new TempDirectory("aeth-settings-cwd-");
+        using var targetDir = new TempDirectory("aeth-settings-target-");
+
+        foreach (var d in new[] { cwdDir.Path, targetDir.Path })
+        {
+            Directory.CreateDirectory(Path.Combine(d, "GameData"));
+            Directory.CreateDirectory(Path.Combine(d, "Assets", "Resources"));
+            File.Copy(Path.Combine(repoRoot, "GameData", "Aetheria.cc"), Path.Combine(d, "GameData", "Aetheria.cc"));
+            File.Copy(Path.Combine(repoRoot, "Assets", "Resources", "Settings.asset"), Path.Combine(d, "Assets", "Resources", "Settings.asset"));
+        }
+
+        // Customize StartingHullName ONLY in targetDir's Settings.asset.
+        var targetSettingsPath = Path.Combine(targetDir.Path, "Assets", "Resources", "Settings.asset");
+        var modifiedYaml = File.ReadAllText(targetSettingsPath).Replace("StartingHullName: Longinus", "StartingHullName: TargetImportHull");
+        File.WriteAllText(targetSettingsPath, modifiedYaml);
+
+        var cwdCatalogPath = Path.Combine(cwdDir.Path, "GameData", "Aetheria.cc");
+        var cwdBytesBefore = File.ReadAllBytes(cwdCatalogPath);
+
+        Environment.CurrentDirectory = cwdDir.Path;
+        try
+        {
+            int code = SettingsImportCommand.Run(apply: true, root: targetDir.Path);
+            Assert.Equal(0, code);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = _previous;
+        }
+
+        // targetDir's catalog received the update; cwdDir's catalog remained byte-identical.
+        Assert.Equal(cwdBytesBefore, File.ReadAllBytes(cwdCatalogPath));
+        using var targetCache = AetheriaStores.Open(Path.Combine(targetDir.Path, "GameData", "Aetheria.cc"));
+        Assert.Equal("TargetImportHull", AetheriaSettingsData.Load(targetCache).StartingHullName);
     }
 }

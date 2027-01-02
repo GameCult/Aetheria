@@ -421,6 +421,7 @@ public class LoadoutGenerator
                 .Where(bay => bay.GetType() == type)
                 .OrderByDescending(bay => bay.InteriorShape.Coordinates.Length)
                 .ThenBy(bay => bay.Name, StringComparer.Ordinal)
+                .ThenBy(bay => ItemManager.ItemData.RefOf(bay).Key.Value, StringComparer.Ordinal)
                 .ToArray();
             var need = StationWants.Need(entity, role, sortieRig);
             while (need > 0)

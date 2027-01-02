@@ -797,7 +797,25 @@ public static class HamrCommand
     {
         string normalized = NormalizeOpponentSpec(opponentSpec);
         using var loaderErr = new StringWriter(CultureInfo.InvariantCulture);
-        bots = ValhallaBotLoader.LoadTacticalForRun(new[] { normalized }, loaderErr, out exitCode);
+        try
+        {
+            bots = ValhallaBotLoader.LoadTacticalForRun(new[] { normalized }, loaderErr, out exitCode);
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+        {
+            bots = null;
+            exitCode = 2;
+            WriteAsciiError(stderr, $"Failed to load --opponent '{opponentSpec}': {ex.Message}");
+            return false;
+        }
+        catch (Exception ex) when (ex is BadImageFormatException || ex is System.Reflection.ReflectionTypeLoadException || ex is TypeLoadException)
+        {
+            bots = null;
+            exitCode = 3;
+            WriteAsciiError(stderr, $"Failed to load --opponent '{opponentSpec}': {ex.Message}");
+            return false;
+        }
+
         string errText = loaderErr.ToString().Trim();
         if (bots == null)
         {
@@ -813,16 +831,19 @@ public static class HamrCommand
         string opponentSpec,
         TextWriter stderr,
         out Func<IEinherjarBrain> factory,
+        out IDisposable lifetime,
         out int exitCode)
     {
         if (!TryLoadOpponent(opponentSpec, stderr, out LoadedBotSet<IEinherjarBrain> bots, out exitCode))
         {
             factory = null;
+            lifetime = null;
             return false;
         }
 
         string botId = bots.BotIds[0];
         factory = () => bots.GetBrain(botId);
+        lifetime = bots;
         return true;
     }
 

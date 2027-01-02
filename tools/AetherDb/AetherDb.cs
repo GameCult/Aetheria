@@ -48,14 +48,23 @@ public sealed class AetherDb : IDisposable
     // Returns the path of the composed catalog to open read-only; the shipped file is never written. Broken packages are
     // quarantined (matching ResolveCatalog) and reported as warnings so one WIP mod never disables the CLI or bots.
     public static string ComposeBooted(string root, string scratch, Action<string> warn = null) =>
-        ComposeBooted(root, scratch, out _, warn);
+        ComposeBooted(root, scratch, out _, out _, warn);
 
-    public static string ComposeBooted(string root, string scratch, out ShipModCatalog.Exclusion[] excluded, Action<string> warn = null)
+    public static string ComposeBooted(string root, string scratch, out ShipModCatalog.Exclusion[] excluded, Action<string> warn = null) =>
+        ComposeBooted(root, scratch, out _, out excluded, warn);
+
+    public static string ComposeBooted(
+        string root,
+        string scratch,
+        out string[] included,
+        out ShipModCatalog.Exclusion[] excluded,
+        Action<string> warn = null)
     {
         var copy = Path.Combine(scratch, "Aetheria.cc");
         File.Copy(Path.Combine(root, "GameData", "Aetheria.cc"), copy);
         new FileInfo(copy).IsReadOnly = false;
-        var (composed, exclusions) = ShipModCatalog.ResolveCatalog(copy, Path.Combine(scratch, "derived.cc"), Path.Combine(root, "GameData", "Mods"));
+        var (composed, includedIds, exclusions) = ShipModCatalog.ResolveCatalogWithIncluded(copy, Path.Combine(scratch, "derived.cc"), Path.Combine(root, "GameData", "Mods"));
+        included = includedIds;
         excluded = exclusions;
         if (exclusions.Length > 0)
         {
@@ -89,7 +98,10 @@ public sealed class AetherDb : IDisposable
                 $"Catalog has no {AetheriaSettingsData.SingletonKey.Value} record (AetheriaSettingsData) and fallback settings asset is missing at '{settingsAssetPath}'.");
 
         usedAssetFallback = true;
-        return SettingsImportCommand.ReadFromAuthoredAsset(root, out _);
+        var fallback = SettingsImportCommand.ReadFromAuthoredAsset(root, out var unplaced);
+        if (unplaced.Length > 0)
+            throw new InvalidDataException($"Fallback Settings.asset at '{settingsAssetPath}' contains unplaced or invalid fields: {string.Join(", ", unplaced)}");
+        return fallback;
     }
 
     public static AetheriaSettingsData LoadSettings(CultCache cache, string root) =>
