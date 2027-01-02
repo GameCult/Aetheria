@@ -29,6 +29,11 @@ using static CultMath.math;
 public class PowerBus
 {
     private readonly Entity _entity;
+    private readonly double[] _lastTierDemand = new double[PowerTiers.Count];
+    private readonly List<Capacitor> _lastCapacitors = new List<Capacitor>();
+    private double _lastTotalGen;
+    private double _lastCapFilled;
+    private double _offlineGenClaimed;
 
     public PowerBus(Entity entity) => _entity = entity;
 
@@ -163,32 +168,45 @@ public class PowerBus
             var gen = reactors[i].Generation(dt);
             if (float.IsFinite(gen) && gen > 0f) totalGen += gen;
         }
-        TotalGeneration = totalGen <= float.MaxValue ? (float)totalGen : float.MaxValue;
 
         var totalDem = 0d;
         for (var i = 0; i < draws.Count; i++)
             totalDem += draws[i].Request;
-        TotalDemand = totalDem <= float.MaxValue ? (float)totalDem : float.MaxValue;
 
-        var preCapacitorNet = TotalDemand - TotalGeneration;
+        // Perform all conservation arithmetic in double precision so extreme demand magnitudes cannot suffer
+        // float32 cancellation into phantom energy or black out higher-priority tiers.
+        var preCapacitorNet = totalDem - totalGen;
 
-        float overload = 0f, unabsorbedSurplus = 0f;
-        if (preCapacitorNet > 0f)
+        double overload = 0d, unabsorbedSurplus = 0d, chargeDrawn = 0d, capFilled = 0d;
+        if (preCapacitorNet > 0d)
         {
             // Conservation: count only energy actually drained from bus capacitors (no deadband phantom energy).
-            var chargeDrawn = DrainEvenly(capacitors, preCapacitorNet);
-            overload = max(0f, preCapacitorNet - chargeDrawn);
+            var drainNeed = preCapacitorNet <= float.MaxValue ? (float)preCapacitorNet : float.MaxValue;
+            chargeDrawn = DrainEvenly(capacitors, drainNeed);
+            overload = Math.Max(0d, preCapacitorNet - chargeDrawn);
         }
-        else if (preCapacitorNet < 0f)
+        else if (preCapacitorNet < 0d)
         {
-            unabsorbedSurplus = FillEvenly(capacitors, -preCapacitorNet);
+            var surplus = -preCapacitorNet;
+            var fillWant = surplus <= float.MaxValue ? (float)surplus : float.MaxValue;
+            unabsorbedSurplus = FillEvenly(capacitors, fillWant);
+            capFilled = Math.Max(0d, fillWant - unabsorbedSurplus);
         }
 
-        NetDraw = overload - unabsorbedSurplus; // exactly one of the two is ever nonzero
-        TotalGrant = max(0f, TotalDemand - overload);
-        GrantRatio = TotalDemand <= 0f ? 1f : saturate(TotalGrant / TotalDemand);
+        var totalGrantDouble = Math.Min(totalDem, totalGen + chargeDrawn);
+        TotalGeneration = totalGen <= float.MaxValue ? (float)totalGen : float.MaxValue;
+        TotalDemand = totalDem <= float.MaxValue ? (float)totalDem : float.MaxValue;
+        NetDraw = (float)Math.Clamp(overload - unabsorbedSurplus, -float.MaxValue, float.MaxValue);
+        TotalGrant = totalGrantDouble <= float.MaxValue ? (float)totalGrantDouble : float.MaxValue;
+        GrantRatio = totalDem <= 0d ? 1f : saturate((float)(totalGrantDouble / totalDem));
 
-        AllocateTiers(draws);
+        _lastTotalGen = totalGen;
+        _lastCapFilled = capFilled;
+        _offlineGenClaimed = 0d;
+        _lastCapacitors.Clear();
+        _lastCapacitors.AddRange(capacitors);
+
+        AllocateTiers(draws, totalGrantDouble);
 
         // Reset stale PowerSupply on consumers skipped because the item is inactive or closed by thermostat,
         // so always-updated behaviors (e.g. Shield.Update) cannot read a stale 1f grant for free energy.
@@ -209,25 +227,25 @@ public class PowerBus
     // because a higher tier's share is committed (remaining -= grant) before a lower tier is even considered.
     // Within a tier every consumer shares that tier's one ratio against its own request, so two unequal requests
     // still divide proportionally -- the same property Cut 3 proved for the whole ship, now proved per tier.
-    private void AllocateTiers(List<Draw> draws)
+    private void AllocateTiers(List<Draw> draws, double totalGrant)
     {
-        var tierDemand = new double[PowerTiers.Count];
+        Array.Clear(_lastTierDemand, 0, _lastTierDemand.Length);
         // F3 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): demand alone cannot tell "no consumer is
         // equipped in this tier" from "a real consumer is equipped here and its own request happens to be 0 (or
         // effectively 0) this tick" -- both sum to the same tierDemand. Only the first is actually empty; the
         // second still has an item reading this tier's ratio back as its own PowerSupply, and that item is owed
         // a real answer (trivially 1: it asked for nothing, so nothing it could be short of), not NoDemand.
         var tierHasConsumer = new bool[PowerTiers.Count];
-        foreach (var draw in draws) { tierDemand[draw.Tier] += draw.Request; tierHasConsumer[draw.Tier] = true; }
+        foreach (var draw in draws) { _lastTierDemand[draw.Tier] += draw.Request; tierHasConsumer[draw.Tier] = true; }
 
-        double remaining = float.IsFinite(TotalGrant) && TotalGrant > 0f ? TotalGrant : 0d;
+        var remaining = double.IsFinite(totalGrant) && totalGrant > 0d ? totalGrant : 0d;
         var ratios = TierGrantRatio;
         for (var tier = 0; tier < PowerTiers.Count; tier++)
         {
             // A tier with genuinely no consumers is not satisfied, it is empty: report NoDemand, not the "fully
             // supplied" signal 1f. Nothing to subtract from `remaining` either way.
             if (!tierHasConsumer[tier]) { ratios[tier] = NoDemand; continue; }
-            var demand = tierDemand[tier];
+            var demand = _lastTierDemand[tier];
             // This used to short-circuit ANY demand at or below 1e-4 the same way as a genuinely empty tier,
             // which both reported a grant nobody made (an item reading ratio 1 while the ship generates nothing,
             // down to Soul's own probe at 5e-5) and leaked that tier's unsubtracted share to every lower one. A
@@ -252,6 +270,38 @@ public class PowerBus
         }
     }
 
+    // Single-owner accounting for an offline broken Shield's F4 restore lockout at `tier`:
+    // - Uses only unbanked generation available at or above `tier` (excluding generation banked into bus capacitors
+    //   so the same Joules are never double-counted, and ignoring lower-priority tiers so Tier-Low weapons never
+    //   deadlock a Tier-High shield's thermal recovery),
+    // - Covers any remaining need by draining real stored energy from bus capacitors (supporting capacitor-powered
+    //   ships without free restoration or double-counting).
+    internal float ConsumeOfflineRestoreSupply(int tier, float demand)
+    {
+        if (!float.IsFinite(demand) || demand < 0f) return 0f;
+        var clampedTier = clamp(tier, 0, PowerTiers.Count - 1);
+        var higherOrEqualDemand = 0d;
+        for (var t = 0; t <= clampedTier; t++)
+            higherOrEqualDemand += _lastTierDemand[t];
+
+        var unbankedGen = Math.Max(0d, _lastTotalGen - _lastCapFilled - higherOrEqualDemand - _offlineGenClaimed);
+        if (demand <= 0f)
+        {
+            if (unbankedGen > 0d) return 1f;
+            for (var i = 0; i < _lastCapacitors.Count; i++)
+                if (_lastCapacitors[i].Charge > 0f) return 1f;
+            return 0f;
+        }
+
+        var fromGen = Math.Min(demand, unbankedGen);
+        _offlineGenClaimed += fromGen;
+        var rem = demand - fromGen;
+        var fromCap = 0d;
+        if (rem > 0d && _lastCapacitors.Count > 0)
+            fromCap = DrainEvenly(_lastCapacitors, (float)rem);
+        return (float)Math.Min(demand, fromGen + fromCap);
+    }
+
     private static float StepDownPositive(float value)
     {
         var bits = BitConverter.SingleToInt32Bits(value);
@@ -273,33 +323,62 @@ public class PowerBus
                 if (capacitors[i].Charge > 0f) chargedCount++;
             if (chargedCount == 0) break;
 
+            // Prefer capacitors whose float32 charge can represent `share` directly so smaller caps serve tiny
+            // draws cleanly without burning 1 ULP from large caps or double-calling AddCharge.
             var share = remaining / chargedCount;
-            var passDrawn = 0f;
+            var representableCount = 0;
             for (var i = 0; i < capacitors.Count; i++)
             {
-                var cap = capacitors[i];
-                if (cap.Charge <= 0f) continue;
-                var before = cap.Charge;
-                var want = min(share, before);
-                if (want <= 0f) continue;
-                cap.AddCharge(-want);
-                var actual = max(0f, before - cap.Charge);
-                if (actual <= 0f)
+                var before = capacitors[i].Charge;
+                if (before > 0f && before - min(share, before) < before)
+                    representableCount++;
+            }
+
+            if (representableCount > 0)
+            {
+                var repShare = remaining / representableCount;
+                var passDrawn = 0f;
+                for (var i = 0; i < capacitors.Count; i++)
                 {
-                    // Sub-ULP demand against a large float32 charge: step down conservatively by 1 ULP so real
-                    // stored energy strictly decreases while still satisfying tiny demands without starvation.
-                    var ulpStep = before - StepDownPositive(before);
-                    if (ulpStep > 0f)
+                    var cap = capacitors[i];
+                    var before = cap.Charge;
+                    if (before <= 0f) continue;
+                    var want = min(repShare, before);
+                    if (want <= 0f || before - want >= before) continue;
+                    cap.AddCharge(-want);
+                    var actual = max(0f, before - cap.Charge);
+                    passDrawn += min(want, actual);
+                }
+                if (passDrawn <= 0f) break;
+                totalDrawn += passDrawn;
+                remaining -= passDrawn;
+            }
+            else
+            {
+                // Sub-ULP demand against every charged capacitor: step down ONLY the single smallest-charge
+                // capacitor by 1 ULP in a single AddCharge call (no O(N*ULP) burn, no double-billed heat).
+                Capacitor minCap = null;
+                var minCharge = float.PositiveInfinity;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var c = capacitors[i];
+                    if (c.Charge > 0f && c.Charge < minCharge)
                     {
-                        cap.AddCharge(-ulpStep);
-                        actual = max(0f, before - cap.Charge);
+                        minCharge = c.Charge;
+                        minCap = c;
                     }
                 }
-                passDrawn += min(want, actual);
+                if (minCap == null) break;
+                var before = minCap.Charge;
+                var ulpStep = before - StepDownPositive(before);
+                if (ulpStep <= 0f) break;
+                minCap.AddCharge(-ulpStep);
+                var actual = max(0f, before - minCap.Charge);
+                if (actual <= 0f) break;
+                var credited = min(remaining, actual);
+                totalDrawn += credited;
+                remaining -= credited;
             }
-            if (passDrawn <= 0f) break;
-            totalDrawn += passDrawn;
-            remaining -= passDrawn;
         }
         return min(amount, totalDrawn);
     }

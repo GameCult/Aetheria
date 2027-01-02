@@ -1069,10 +1069,12 @@ public sealed class SaltyCombatWave1Tests : CombatFixture
         Assert.True(MathF.Abs(sharedWallBvh.SignedVolume) > 1e-3f, "fixture: closed slab must have non-zero signed volume");
         Assert.Equal(-MathF.Sign(sharedWallBvh.SignedVolume), MathF.Sign(mirroredBvh.SignedVolume));
 
+        e.Target.Position = float3.zero;
+        e.Target.Direction = float2(0f, 1f);
         foreach (var bvh in new[] { slabBvh, sharedWallBvh, mirroredBvh })
         {
             SetTargetHitModel(e.Target, bvh, frame, fullShape);
-            var hits = InvokeTraceShot3D(e.Target, e.Target.Position + float3(-5f, 0f, 0f), float3(1f, 0f, 0f), 20f);
+            var hits = InvokeTraceShot3D(e.Target, float3(-5f, 0f, 0f), float3(1f, 0f, 0f), 20f);
             var cells = hits.Select(h => h.Cell).ToList();
 
             Assert.Contains(new int2(0, 0), cells);
@@ -1081,26 +1083,35 @@ public sealed class SaltyCombatWave1Tests : CombatFixture
             Assert.Contains(new int2(4, 0), cells);
             Assert.DoesNotContain(new int2(2, 0), cells);
 
-            // Ray grazing the exact top silhouette edge (y = +0.5) of lobe 1 before entering lobe 2 at y = +0.25
-            // must not invert parity across the air gap (cell (2,0)).
-            var grazeOrigin = e.Target.Position + float3(-5f, 0.5f, 0f);
+            // Non-vacuous top-back corner silhouette graze: aim directly through Lobe 1's top-back edge
+            // (-0.5, +0.5, 0) from 5 m out so Lobe 1's edge is grazed at T ~ 5 before entering Lobe 2 at T ~ 6.
             var grazeDir = normalize(float3(6f, -0.25f, 0f));
-            var grazeHits = InvokeTraceShot3D(e.Target, grazeOrigin, grazeDir, 20f);
+            var edgeLocal = float3(-0.5f, 0.5f, 0f);
+            var grazeLocalOrigin = edgeLocal - grazeDir * 5f;
+            var rawGraze = new List<MeshBvh.RayHit>();
+            Assert.True(bvh.RaycastAll(grazeLocalOrigin, grazeDir, 0f, 20f, rawGraze) >= 3,
+                "fixture: silhouette graze must hit Lobe 1 edge plus Lobe 2 entry/exit");
+            Assert.InRange(rawGraze[0].T, 4.99f, 5.01f);
+            var grazeHits = InvokeTraceShot3D(e.Target, grazeLocalOrigin, grazeDir, 20f);
             var grazeCells = grazeHits.Select(h => h.Cell).ToList();
+            Assert.All(grazeHits, h => Assert.True(h.Entry > 4.5f, $"Phantom T=0 hit emitted on silhouette graze: {h.Entry}"));
+            Assert.DoesNotContain(new int2(0, 0), grazeCells);
             Assert.DoesNotContain(new int2(2, 0), grazeCells);
+            Assert.Contains(new int2(3, 0), grazeCells);
+            Assert.Contains(new int2(4, 0), grazeCells);
         }
     }
 
     [Fact]
     public void Soul_2_ConstantWeaponGuardsNonFiniteDtAndPaysPartialDepletionStepAndCleanEmptyMagReload()
     {
-        // 1. Non-finite / non-positive dt guard in Execute.
+        // 1. Non-finite / negative dt guard in Execute; dt == 0f refreshes stats without short-circuiting BehaviorGroup.
         var rGuard = BuildRig(beam: true, damage: 100f, range: 200f, magazine: 3, crates: 2, reload: 1f, beamResolveInterval: 0.1f);
         var beamGuard = (ConstantWeapon)rGuard.Gun.Weapon;
         beamGuard.Activate();
         Assert.False(beamGuard.Execute(float.NaN));
         Assert.False(beamGuard.Execute(float.PositiveInfinity));
-        Assert.False(beamGuard.Execute(0f));
+        Assert.True(beamGuard.Execute(0f));
         Assert.False(beamGuard.Execute(-0.5f));
         Assert.Equal(0f, beamGuard.PowerRequest(float.NaN));
         Assert.Equal(0f, beamGuard.PowerRequest(-1f));
@@ -1536,5 +1547,480 @@ public sealed class SaltyCombatWave1Tests : CombatFixture
         Assert.False(resolved[id2].Shielded);
         Assert.True(resolved[id2].ShieldBroken);
         Assert.NotSame(committed[id2], resolved[id2]);
+    }
+
+    // ---- Soul r2 Counterexample Regressions (Findings #1–#8) ----
+
+    [Fact]
+    public void SoulR2_1_PureExitBoxGrazeAndOpenBentPetalsNeverEmitPhantomOriginOrBridgeCavity()
+    {
+        // 1a. Plain FromBox((-1,-1,-1),(1,1,1)) pure-exit horizontal graze from 20 m out must NEVER emit T = 0.
+        var eBox = Build(TestSettings(cellSize: 1f), SolidShape(3, 3), damage: 10f, velocity: 0f);
+        eBox.Target.Position = float3.zero;
+        eBox.Target.Direction = float2(0f, 1f);
+        var boxFrame = PartSchematicFrame.DefaultCore(eBox.HullData.Shape, 1f);
+        var boxBvh = MeshBvh.FromBox(float3(-1f, -1f, -1f), float3(1f, 1f, 1f));
+        Assert.True(boxBvh.IsTopologicallyClosed);
+        Assert.True(boxBvh.HasClosedVolume);
+        SetTargetHitModel(eBox.Target, boxBvh, boxFrame, eBox.HullData.Shape);
+
+        // Aim through exact (-1, 0, -1) edge from 20 m out: verify non-vacuously that RaycastAll returns hit(s) at
+        // T ~ 20 and TraceShot3D never emits a phantom T = 0 segment.
+        var localDir = normalize(float3(0.05f, 0f, -1f));
+        var localOrigin = float3(-1f, 0f, -1f) - localDir * 20f;
+        var rawBoxHits = new List<MeshBvh.RayHit>();
+        Assert.True(boxBvh.RaycastAll(localOrigin, localDir, 0f, 40f, rawBoxHits) > 0, "fixture: box edge graze must produce raw hits");
+        var boxHits = InvokeTraceShot3D(eBox.Target, localOrigin, localDir, 40f);
+        Assert.NotEmpty(boxHits);
+        Assert.All(boxHits, h =>
+        {
+            Assert.True(h.Entry > 19f, $"Box edge graze emitted phantom T=0 entry ({h.Entry})");
+            Assert.True(h.Exit > 19f, $"Box edge graze emitted invalid exit ({h.Exit})");
+        });
+
+        // Verify a ray genuinely originating INSIDE the closed box DOES emit T = 0 -> exit, proving ContainsPoint works both ways.
+        var insideHits = InvokeTraceShot3D(eBox.Target, float3.zero, float3(1f, 0f, 0f), 10f);
+        Assert.NotEmpty(insideHits);
+        Assert.Equal(0f, insideHits[0].Entry, 4);
+
+        // Stepped closed hull outer corner graze: must never emit phantom T = 0 entry.
+        var steppedShape = new Shape(3, 2);
+        steppedShape[new int2(0, 0)] = true; steppedShape[new int2(1, 0)] = true; steppedShape[new int2(2, 0)] = true;
+        steppedShape[new int2(1, 1)] = true; steppedShape[new int2(2, 1)] = true;
+        var steppedFrame = PartSchematicFrame.DefaultCore(steppedShape, 1f);
+        var steppedBvh = MeshBvh.FromShapeSlab(steppedShape, steppedFrame, 0.5f);
+        Assert.True(steppedBvh.HasClosedVolume);
+        SetTargetHitModel(eBox.Target, steppedBvh, steppedFrame, steppedShape);
+        var corner11 = steppedFrame.Origin + float3(0.5f, 0f, 1.5f);
+        var pureExitDir = normalize(float3(0.05f, 0f, 1f));
+        var steppedOrigin = corner11 - pureExitDir * 20f;
+        rawBoxHits.Clear();
+        Assert.True(steppedBvh.RaycastAll(steppedOrigin, pureExitDir, 0f, 40f, rawBoxHits) > 0,
+            "fixture: stepped hull outer corner graze must produce raw hits");
+        var steppedHits = InvokeTraceShot3D(eBox.Target, steppedOrigin, pureExitDir, 40f);
+        Assert.NotEmpty(steppedHits);
+        Assert.All(steppedHits, h => Assert.True(h.Entry > 15f, $"Stepped corner graze emitted phantom T=0 entry ({h.Entry})"));
+
+        // 1b. Open bent 2-quad armor petal & open C-bent plate must report IsTopologicallyClosed == false and
+        // HasClosedVolume == false (never emit T = 0 or bridge empty interior cavity over cell (2,0)).
+        var bentPetal = MeshBvh.FromTriangles(new[]
+        {
+            new MeshBvh.Triangle(float3(-1f, -0.5f, 0f), float3(0f, -0.5f, 0.5f), float3(0f, 0.5f, 0.5f)),
+            new MeshBvh.Triangle(float3(-1f, -0.5f, 0f), float3(0f, 0.5f, 0.5f), float3(-1f, 0.5f, 0f)),
+            new MeshBvh.Triangle(float3(0f, -0.5f, 0.5f), float3(1f, -0.5f, 0f), float3(1f, 0.5f, 0f)),
+            new MeshBvh.Triangle(float3(0f, -0.5f, 0.5f), float3(1f, 0.5f, 0f), float3(0f, 0.5f, 0.5f)),
+        });
+        Assert.False(bentPetal.IsTopologicallyClosed, "Open 2-quad bent petal must not be classified as topologically closed");
+        Assert.False(bentPetal.HasClosedVolume, "Open 2-quad bent petal must not be classified as a closed volume");
+        SetTargetHitModel(eBox.Target, bentPetal, boxFrame, eBox.HullData.Shape);
+        var petalHits = InvokeTraceShot3D(eBox.Target, float3(0f, 0f, -10f), float3(0f, 0f, 1f), 20f);
+        Assert.NotEmpty(petalHits);
+        Assert.All(petalHits, h => Assert.True(h.Entry > 9f, $"Concave side of open bent petal emitted phantom T=0 ({h.Entry})"));
+        var eOpen = Build(TestSettings(cellSize: 1f), SolidShape(5, 1), damage: 10f, velocity: 0f);
+        var openFrame = PartSchematicFrame.DefaultCore(eOpen.HullData.Shape, 1f);
+
+        // Open C-bent plate: left wall at x = -2, back wall at z = +0.5, right wall at x = +2 (open cavity over (2,0)).
+        var cPlate = MeshBvh.FromTriangles(new[]
+        {
+            // Left wall at x = -2
+            new MeshBvh.Triangle(float3(-2f, -0.5f, -0.5f), float3(-2f, -0.5f, 0.5f), float3(-2f, 0.5f, 0.5f)),
+            new MeshBvh.Triangle(float3(-2f, -0.5f, -0.5f), float3(-2f, 0.5f, 0.5f), float3(-2f, 0.5f, -0.5f)),
+            // Back wall at z = +0.5
+            new MeshBvh.Triangle(float3(-2f, -0.5f, 0.5f), float3(2f, -0.5f, 0.5f), float3(2f, 0.5f, 0.5f)),
+            new MeshBvh.Triangle(float3(-2f, -0.5f, 0.5f), float3(2f, 0.5f, 0.5f), float3(-2f, 0.5f, 0.5f)),
+            // Right wall at x = +2
+            new MeshBvh.Triangle(float3(2f, -0.5f, 0.5f), float3(2f, -0.5f, -0.5f), float3(2f, 0.5f, -0.5f)),
+            new MeshBvh.Triangle(float3(2f, -0.5f, 0.5f), float3(2f, 0.5f, -0.5f), float3(2f, 0.5f, 0.5f)),
+        });
+        Assert.False(cPlate.IsTopologicallyClosed, "Open C-bent plate must not be classified as topologically closed");
+        Assert.False(cPlate.HasClosedVolume, "Open C-bent plate must not be classified as a closed volume");
+
+        SetTargetHitModel(eOpen.Target, cPlate, openFrame, eOpen.HullData.Shape);
+        var cHits = InvokeTraceShot3D(eOpen.Target, eOpen.Target.Position + float3(-5f, 0f, 0f), float3(1f, 0f, 0f), 20f);
+        Assert.NotEmpty(cHits);
+        Assert.All(cHits, h => Assert.True(h.Entry > 2f, $"Open plate emitted phantom T=0 entry ({h.Entry})"));
+        var cCells = cHits.Select(h => h.Cell).ToList();
+        Assert.Contains(new int2(0, 0), cCells);
+        Assert.Contains(new int2(4, 0), cCells);
+        Assert.DoesNotContain(new int2(2, 0), cCells);
+    }
+
+    [Fact]
+    public void SoulR2_2_ConcaveUShapeFromShapeSlabAndStaggeredLobeGrazesNeverSkipCellsOrBridgeGaps()
+    {
+        // 2a. 5x2 concave U-shape: solid bar (0,0)..(4,0) plus towers (0,1) and (4,1).
+        var uShape = new Shape(5, 2);
+        for (var x = 0; x < 5; x++) uShape[new int2(x, 0)] = true;
+        uShape[new int2(0, 1)] = true;
+        uShape[new int2(4, 1)] = true;
+
+        var eU = Build(TestSettings(cellSize: 1f), uShape, damage: 10f, velocity: 0f);
+        eU.Target.Direction = float2(0f, 1f);
+        var uFrame = PartSchematicFrame.DefaultCore(uShape, 1f);
+        var uBvh = MeshBvh.FromShapeSlab(uShape, uFrame, 0.5f);
+        Assert.True(uBvh.IsTopologicallyClosed);
+        Assert.True(uBvh.HasClosedVolume);
+        SetTargetHitModel(eU.Target, uBvh, uFrame, uShape);
+
+        // Exact +X ray strictly inside row y = 0 at z = z_seam - 5e-7 (catches tower (0,1)'s +U wall via overhang).
+        var zSeam = uFrame.Origin.z + 0.5f * uFrame.CellSize;
+        var uOrigin = eU.Target.Position + float3(-10f, 0f, zSeam - 5e-7f);
+        var uHits = InvokeTraceShot3D(eU.Target, uOrigin, float3(1f, 0f, 0f), 30f);
+        var uCells = uHits.Select(h => h.Cell).ToList();
+        for (var x = 0; x < 5; x++)
+            Assert.Contains(new int2(x, 0), uCells);
+        Assert.All(uHits, h => Assert.True(h.Entry > 5f, $"Unexpected near-origin hit at T={h.Entry}"));
+
+        // 2b. Staggered 2-lobe FromShapeSlab: (0,0),(1,0) and (3,0),(4,0),(3,1),(4,1) over full 5x2 Shape so
+        // bridging across empty gap (2,0)/(2,1) would register those cells.
+        var full5x2 = SolidShape(5, 2);
+        var stagShape = new Shape(5, 2);
+        stagShape[new int2(0, 0)] = true; stagShape[new int2(1, 0)] = true;
+        stagShape[new int2(3, 0)] = true; stagShape[new int2(4, 0)] = true;
+        stagShape[new int2(3, 1)] = true; stagShape[new int2(4, 1)] = true;
+
+        var eStag = Build(TestSettings(cellSize: 1f), full5x2, damage: 10f, velocity: 0f);
+        eStag.Target.Position = float3.zero;
+        eStag.Target.Direction = float2(0f, 1f);
+        var stagFrame = PartSchematicFrame.DefaultCore(full5x2, 1f);
+        var stagBvh = MeshBvh.FromShapeSlab(stagShape, stagFrame, 0.5f);
+        Assert.True(stagBvh.IsTopologicallyClosed);
+        SetTargetHitModel(eStag.Target, stagBvh, stagFrame, full5x2);
+
+        // Non-vacuous staggered graze: aim along du=+3, dv=+1 across exact (-U/+V) corners of Lobe 1 (u=-0.5, v=0.5)
+        // at T=5.0 and Lobe 2 (u=2.5, v=1.5) at T=8.1623 across empty space over (2,1).
+        var p1 = stagFrame.Origin + float3(-0.5f, 0f, 0.5f);
+        var p2 = stagFrame.Origin + float3(2.5f, 0f, 1.5f);
+        var stagDir = normalize(p2 - p1);
+        var stagLocalOrigin = p1 - stagDir * 5f;
+        var rawStagHits = new List<MeshBvh.RayHit>();
+        Assert.True(stagBvh.RaycastAll(stagLocalOrigin, stagDir, 0f, 30f, rawStagHits) >= 2,
+            "fixture: staggered corner graze must hit both lobe corners");
+        var stagHits = InvokeTraceShot3D(eStag.Target, stagLocalOrigin, stagDir, 30f);
+        var stagCells = stagHits.Select(h => h.Cell).ToList();
+        Assert.DoesNotContain(new int2(2, 0), stagCells);
+        Assert.DoesNotContain(new int2(2, 1), stagCells);
+        Assert.All(stagHits, h => Assert.True(h.Entry > 4.5f, $"Staggered graze emitted phantom T=0 entry ({h.Entry})"));
+    }
+
+    [Fact]
+    public void SoulR2_3_ShieldOfflineRestoreSucceedsUnderTierLowWeaponsAndCapacitorShipsWithoutDoubleCounting()
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+        cache.Upsert(ToolGear("Reactor100", new ReactorData
+        {
+            Charge = Constant(100f), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+        }));
+        cache.Upsert(ToolGear("Reactor20", new ReactorData
+        {
+            Charge = Constant(20f), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+        }));
+        cache.Upsert(ToolGear("LowWeaponDrain120", new EnergyDrawData { EnergyDraw = Constant(120f), PerSecond = true }));
+        cache.Upsert(ToolGear("BigCap", new CapacitorData { Capacity = Constant(1000f), Efficiency = Constant(1f) }));
+        cache.Upsert(ToolGear("Shield100", new ShieldData
+        {
+            Efficiency = Constant(1f), EnergyUsage = Constant(1f), Capacity = Constant(100f),
+            RefillDuration = Constant(2f), RestoreDuration = Constant(5f)
+        }));
+        cache.Upsert(ToolGear("Shield10", new ShieldData
+        {
+            Efficiency = Constant(1f), EnergyUsage = Constant(1f), Capacity = Constant(10f),
+            RefillDuration = Constant(2f), RestoreDuration = Constant(5f)
+        }));
+        cache.FlushAsync().Wait();
+
+        var settings = TestSettings();
+        settings.HeatRadiationMultiplier = 0f;
+
+        // 3a. Tier-Low weapons (120 W) exceeding 100 W reactor must NOT deadlock Tier-High Shield (20 W restore) F4 recovery.
+        var itemsA = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zoneA = new Zone(itemsA, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "TierLowNoDeadlock", Owner = null }, null);
+        var shipA = new Ship(itemsA, zoneA, Mint(cache, itemsA, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(shipA.TryEquip(Mint(cache, itemsA, cache.GetByName<GearData>("Reactor100"))));
+        Assert.True(shipA.TryEquip(Mint(cache, itemsA, cache.GetByName<GearData>("Shield100"))));
+        var lowUnit = Mint(cache, itemsA, cache.GetByName<GearData>("LowWeaponDrain120"));
+        lowUnit.PowerTier = PowerTiers.Low;
+        Assert.True(shipA.TryEquip(lowUnit));
+        zoneA.Admit(shipA, piloted: false);
+
+        var sA = shipA.GetBehavior<Shield>();
+        sA.Break();
+        sA.Item.Enabled.Value = false;
+        for (var i = 0; i < 50; i++) shipA.Update(0.1f); // 5.0s == RestoreDuration
+        Assert.False(sA.Broken, "Tier-High shield offline F4 recovery must not deadlock behind Tier-Low weapons");
+        Assert.Equal(0f, sA.ReserveCharge);
+
+        // 3b. Capacitor-powered ship (0 W reactor, 1000 J bus cap) recovers offline broken shield by paying real 10 J.
+        var itemsB = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zoneB = new Zone(itemsB, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "CapShipRestore", Owner = null }, null);
+        var shipB = new Ship(itemsB, zoneB, Mint(cache, itemsB, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(shipB.TryEquip(Mint(cache, itemsB, cache.GetByName<GearData>("BigCap"))));
+        Assert.True(shipB.TryEquip(Mint(cache, itemsB, cache.GetByName<GearData>("Shield10"))));
+        zoneB.Admit(shipB, piloted: false);
+        shipB.Update(0f);
+        var capB = shipB.GetBehavior<Capacitor>();
+        capB.AddCharge(1000f);
+
+        var sB = shipB.GetBehavior<Shield>();
+        sB.Break();
+        sB.Item.Enabled.Value = false;
+        for (var i = 0; i < 50; i++) shipB.Update(0.1f); // 5.0s
+        Assert.False(sB.Broken, "Capacitor-powered ship must not permanently deadlock offline broken shield");
+        Assert.Equal(0f, sB.ReserveCharge);
+        Assert.Equal(990f, capB.Charge, 1);
+
+        // 3c. Reactor (20 W) + empty bus capacitor (0/1000 J) must NOT double-count generation into both cap and shield.
+        var itemsC = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zoneC = new Zone(itemsC, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "NoDoubleCount", Owner = null }, null);
+        var shipC = new Ship(itemsC, zoneC, Mint(cache, itemsC, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(shipC.TryEquip(Mint(cache, itemsC, cache.GetByName<GearData>("Reactor20"))));
+        Assert.True(shipC.TryEquip(Mint(cache, itemsC, cache.GetByName<GearData>("BigCap"))));
+        Assert.True(shipC.TryEquip(Mint(cache, itemsC, cache.GetByName<GearData>("Shield10"))));
+        zoneC.Admit(shipC, piloted: false);
+        shipC.Update(0f);
+        var capC = shipC.GetBehavior<Capacitor>();
+
+        var sC = shipC.GetBehavior<Shield>();
+        sC.Break();
+        sC.Item.Enabled.Value = false;
+        for (var i = 0; i < 50; i++) shipC.Update(0.1f); // 5.0s: 100 J generated, 10 J spent on shield restore -> 90 J banked
+        Assert.False(sC.Broken);
+        Assert.Equal(0f, sC.ReserveCharge);
+        Assert.Equal(90f, capC.Charge, 1);
+    }
+
+    [Theory]
+    [InlineData(2e7f, 0.99f, 0.99f, 1f)]
+    [InlineData(2e7f, 1.0001f, 1.0001f, 1f)]
+    [InlineData(1e8f, 5.0f, 5.0f, 1f)]
+    public void SoulR2_4_PowerBusDoublePrecisionPreventsFloat32CancellationPhantomEnergyAndCriticalBlackout(
+        float totalDemand, float generation, float expectedGrant, float expectedCriticalSupply)
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+        cache.Upsert(ToolGear("Reactor", new ReactorData
+        {
+            Charge = Constant(generation), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+        }));
+        cache.Upsert(ToolGear("CritDrain", new EnergyDrawData { EnergyDraw = Constant(0.5f), PerSecond = true }));
+        cache.Upsert(ToolGear("HugeLowDrain", new EnergyDrawData { EnergyDraw = Constant(totalDemand - 0.5f), PerSecond = true }));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "CancelTest", Owner = null }, null);
+        var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Reactor"))));
+        var critUnit = Mint(cache, items, cache.GetByName<GearData>("CritDrain"));
+        critUnit.PowerTier = PowerTiers.Critical;
+        var lowUnit = Mint(cache, items, cache.GetByName<GearData>("HugeLowDrain"));
+        lowUnit.PowerTier = PowerTiers.Low;
+        Assert.True(ship.TryEquip(critUnit));
+        Assert.True(ship.TryEquip(lowUnit));
+        zone.Admit(ship, piloted: false);
+
+        ship.Update(1f);
+
+        var critItem = ship.Equipment.Single(e => e.Data.Name == "CritDrain");
+        Assert.Equal(expectedGrant, ship.PowerBus.TotalGrant, 3);
+        Assert.Equal(expectedCriticalSupply, critItem.PowerSupply, 4);
+    }
+
+    [Fact]
+    public void SoulR2_5_ConstantWeaponInactiveActivateNeverConsumesCargoOrEmitsStuckStart()
+    {
+        // Empty-mag disabled beam with cargo crates must NOT consume cargo or start reload on Activate().
+        var r = BuildRig(beam: true, damage: 100f, range: 200f, energy: 40f, magazine: 3, crates: 0, reload: 1f, beamResolveInterval: 0.1f);
+        var beam = (ConstantWeapon)r.Gun.Weapon;
+        ((ConstantWeaponData)beam.WeaponData).AmmoInterval = 0.1f;
+
+        beam.Activate();
+        r.Zone.Update(0.3f); // drain all 3 rounds
+        Assert.Equal(0, beam.Ammo);
+        Assert.False(beam.Firing);
+
+        var ammoDesign = r.Items.ItemData.GetByName<SimpleCommodityData>("Missiles");
+        Assert.True(r.Shooter.CargoBays[0].TryStore(new SimpleCommodity
+        {
+            Data = r.Items.ItemData.RefOf<ItemData>(ammoDesign),
+            Quantity = 2
+        }));
+
+        var starts = 0;
+        var reloads = 0;
+        beam.OnStartFiring += () => starts++;
+        beam.OnReloadBegin += () => reloads++;
+
+        beam.Item.Enabled.Value = false;
+        Assert.False(beam.Item.Active.Value);
+        beam.Activate();
+
+        Assert.Equal(2, beam.Reserve);
+        Assert.Equal(0, starts);
+        Assert.Equal(0, reloads);
+        Assert.False(beam.Firing);
+
+        // Full-ammo disabled, destroyed, and thermally-shut-down beams must also refuse Activate() without
+        // consuming cargo or emitting stuck OnStartFiring.
+        var rFull = BuildRig(beam: true, damage: 100f, range: 200f, magazine: 3, crates: 1, beamResolveInterval: 0.1f);
+        var beamFull = (ConstantWeapon)rFull.Gun.Weapon;
+        rFull.Shooter.Update(0f); // run initial UpdatePerformance so DurabilityOnline/ThermalOnline are live
+        var fullStarts = 0;
+        beamFull.OnStartFiring += () => fullStarts++;
+        beamFull.Item.Enabled.Value = false;
+        beamFull.Activate();
+        Assert.False(beamFull.Firing);
+        Assert.Equal(0, fullStarts);
+
+        // Thermally shut down (cooked above MaximumTemperature, Enabled still true):
+        beamFull.Item.Enabled.Value = true;
+        var part = rFull.Shooter.Parts[beamFull.Item.PartIndex];
+        foreach (var c in part.Shape.Coordinates)
+        {
+            part.Temperature[c.x, c.y] = beamFull.Item.Data.MaximumTemperature + 500f;
+            part.NewTemperature[c.x, c.y] = beamFull.Item.Data.MaximumTemperature + 500f;
+        }
+        rFull.Shooter.Update(0f);
+        Assert.False(beamFull.Item.ThermalOnline.Value);
+        Assert.True(beamFull.Item.DurabilityOnline.Value);
+        beamFull.Activate();
+        Assert.False(beamFull.Firing);
+        Assert.Equal(0, fullStarts);
+
+        // Destroyed (Durability == 0):
+        foreach (var c in part.Shape.Coordinates)
+        {
+            part.Temperature[c.x, c.y] = beamFull.Item.Data.OptimalTemperature;
+            part.NewTemperature[c.x, c.y] = beamFull.Item.Data.OptimalTemperature;
+        }
+        beamFull.Item.EquippableItem.Durability = 0f;
+        rFull.Shooter.Update(0f);
+        Assert.True(beamFull.Item.EquippableItem.IsDestroyed);
+        beamFull.Activate();
+        Assert.False(beamFull.Firing);
+        Assert.Equal(0, fullStarts);
+    }
+
+    [Fact]
+    public void SoulR2_6_RadiatorSubOneKelvinAboveFloorNeverNetHeatsAndPowerRequestGuardsOverflow()
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+        cache.Upsert(ToolGear("SubKelvinRad", new RadiatorData
+        {
+            Emissivity = Constant(0f),
+            PumpedHeat = Constant(100f),
+            WasteHeat = Constant(50f),
+            EnergyUsage = Constant(10f),
+            ThermalMass = Constant(1000f),
+            TemperatureFloor = 250f
+        }));
+        cache.Upsert(ToolGear("OverflowPumpRad", new RadiatorData
+        {
+            Emissivity = Constant(0f),
+            PumpedHeat = Constant(1e37f),
+            WasteHeat = Constant(0f),
+            EnergyUsage = Constant(10f),
+            ThermalMass = Constant(1000f),
+            TemperatureFloor = 0f
+        }));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "SubKelvin", Owner = null }, null);
+        var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("SubKelvinRad"))));
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("OverflowPumpRad"))));
+        zone.Admit(ship, piloted: false);
+
+        // 0 < itemTemp - floorTemp = 0.2 K < 1 K: effective pump is 20 W < wasteRate 50 W -> must refuse both request & execute.
+        var subRad = ship.Equipment.Single(e => e.Data.Name == "SubKelvinRad").GetBehavior<Radiator>();
+        var part = ship.Parts[subRad.Item.PartIndex];
+        var c0 = subRad.Item.InsetShape.Coordinates[0];
+        part.Temperature[c0.x, c0.y] = 250.2f;
+        part.ThermalMass[c0.x, c0.y] = 10f;
+        typeof(Radiator).GetProperty(nameof(Radiator.RadiatorTemperature))!
+            .GetSetMethod(nonPublic: true)!.Invoke(subRad, new object[] { 250.2f });
+
+        Assert.Equal(0f, subRad.PowerRequest(10f));
+        subRad.Execute(10f);
+        Assert.Equal(250.2f, part.Temperature[c0.x, c0.y], 3);
+
+        // Overflowing pumpedHeat * dT must return 0 from PowerRequest (matching Execute).
+        var overRad = ship.Equipment.Single(e => e.Data.Name == "OverflowPumpRad").GetBehavior<Radiator>();
+        var c1 = overRad.Item.InsetShape.Coordinates[0];
+        part.Temperature[c1.x, c1.y] = 1000f;
+        Assert.Equal(0f, overRad.PowerRequest(1f));
+    }
+
+    [Fact]
+    public void SoulR2_7_PowerBusDrainEvenlyStepsAtMostOneCapOnSubUlpAndUsesSmallerCapWithoutUlpWaste()
+    {
+        // 1. 10 x 1e6 J caps serving 0.1 W at 30 Hz (0.003333 J): must step ONLY 1 capacitor by 1 ULP (not all 10).
+        using (var cache = OpenTempCatalog())
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new HullData { Name = "Big", HullType = HullType.Ship, Shape = SolidShape(7, 7), Durability = 100, Mass = 1000 });
+            cache.Upsert(ToolGear("MegaCap", new CapacitorData { Capacity = Constant(1e6f), Efficiency = Constant(0.5f) }));
+            cache.Upsert(ToolGear("SmallDrain", new EnergyDrawData { EnergyDraw = Constant(0.1f), PerSecond = true }));
+            cache.FlushAsync().Wait();
+
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "SubUlp10", Owner = null }, null);
+            var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Big")), new EntitySettings());
+            for (var i = 0; i < 10; i++)
+                Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("MegaCap"))));
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("SmallDrain"))));
+            zone.Admit(ship, piloted: false);
+
+            ship.Update(0f);
+            var caps = ship.GetBehaviors<Capacitor>().ToArray();
+            foreach (var c in caps) c.AddCharge(1e6f);
+
+            ship.Update(1f / 30f);
+
+            var drainItem = ship.Equipment.Single(e => e.Data.Name == "SmallDrain");
+            Assert.Equal(1f, drainItem.PowerSupply, 4);
+            Assert.Equal(1, caps.Count(c => c.Charge < 1e6f));
+            Assert.Equal(9, caps.Count(c => c.Charge == 1e6f));
+            var totalDropped = caps.Sum(c => 1e6f - c.Charge);
+            Assert.Equal(0.0625f, totalDropped, 5); // exactly 1 ULP on 1 cap, not 0.625f across 10 caps
+        }
+
+        // 2. Mixed caps (1 x 10 J + 9 x 1e6 J) serving 0.003333 J: small cap serves exact draw; large caps untouched.
+        using (var cache = OpenTempCatalog())
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new HullData { Name = "Big", HullType = HullType.Ship, Shape = SolidShape(7, 7), Durability = 100, Mass = 1000 });
+            cache.Upsert(ToolGear("MegaCap", new CapacitorData { Capacity = Constant(1e6f), Efficiency = Constant(1f) }));
+            cache.Upsert(ToolGear("MiniCap", new CapacitorData { Capacity = Constant(10f), Efficiency = Constant(1f) }));
+            cache.Upsert(ToolGear("SmallDrain", new EnergyDrawData { EnergyDraw = Constant(0.1f), PerSecond = true }));
+            cache.FlushAsync().Wait();
+
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "SubUlpMix", Owner = null }, null);
+            var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Big")), new EntitySettings());
+            for (var i = 0; i < 9; i++)
+                Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("MegaCap"))));
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("MiniCap"))));
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("SmallDrain"))));
+            zone.Admit(ship, piloted: false);
+
+            ship.Update(0f);
+            var megaCaps = ship.Equipment.Where(e => e.Data.Name == "MegaCap").Select(e => e.GetBehavior<Capacitor>()).ToArray();
+            var miniCap = ship.Equipment.Single(e => e.Data.Name == "MiniCap").GetBehavior<Capacitor>();
+            foreach (var c in megaCaps) c.AddCharge(1e6f);
+            miniCap.AddCharge(10f);
+
+            const float dt = 1f / 30f;
+            ship.Update(dt);
+
+            Assert.Equal(1f, ship.Equipment.Single(e => e.Data.Name == "SmallDrain").PowerSupply, 4);
+            Assert.All(megaCaps, c => Assert.Equal(1e6f, c.Charge));
+            Assert.Equal(10f - 0.1f * dt, miniCap.Charge, 5);
+        }
     }
 }

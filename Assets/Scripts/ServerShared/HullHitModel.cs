@@ -303,26 +303,28 @@ public sealed class MeshBvh
     public float3 BoundsMax { get; }
     public int TriangleCount => _triangles.Length;
     public ReadOnlySpan<Triangle> Triangles => _triangles;
-    // Signed volume computed with the same cross(V1 - V0, V2 - V0) winding used by IntersectTriangle:
-    // |SignedVolume| > 1e-6 marks a closed solid volume; its sign identifies whether FrontFace is entry (> 0) or exit (< 0),
-    // automatically handling both right-handed meshes and X-mirrored GLB meshes consistently.
+    // Signed volume computed with the same cross(V1 - V0, V2 - V0) winding used by IntersectTriangle.
+    // HasClosedVolume requires BOTH topological edge closure (every undirected edge shared by >= 2 triangles)
+    // AND non-zero volume so open curved/bent plates are never misclassified as solid volumes.
     public float SignedVolume { get; }
-    public bool HasClosedVolume => MathF.Abs(SignedVolume) > 1e-6f;
+    public bool IsTopologicallyClosed { get; }
+    public bool HasClosedVolume => IsTopologicallyClosed && MathF.Abs(SignedVolume) > 1e-6f;
     public bool OutwardFrontFace => SignedVolume > 0f;
 
-    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax, float signedVolume)
+    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax, float signedVolume, bool isTopologicallyClosed)
     {
         _triangles = triangles;
         _nodes = nodes;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
         SignedVolume = signedVolume;
+        IsTopologicallyClosed = isTopologicallyClosed;
     }
 
     public static MeshBvh FromTriangles(Triangle[] triangles)
     {
         if (triangles == null || triangles.Length == 0)
-            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero, 0f);
+            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero, 0f, false);
 
         var tris = new Triangle[triangles.Length];
         Array.Copy(triangles, tris, triangles.Length);
@@ -335,20 +337,110 @@ public sealed class MeshBvh
         BuildInto(tris, centroids, 0, tris.Length, nodes, 0);
         var root = nodes[0];
 
-        var refPt = (root.Min + root.Max) * 0.5f;
-        var vol6 = 0d;
+        var isClosed = CheckTopologicallyClosed(tris, root.Min, root.Max);
+        var signedVolume = 0f;
+        if (isClosed)
+        {
+            var refPt = (root.Min + root.Max) * 0.5f;
+            var vol6 = 0d;
+            for (var i = 0; i < tris.Length; i++)
+            {
+                var v0 = tris[i].V0;
+                double e1x = tris[i].V1.x - v0.x, e1y = tris[i].V1.y - v0.y, e1z = tris[i].V1.z - v0.z;
+                double e2x = tris[i].V2.x - v0.x, e2y = tris[i].V2.y - v0.y, e2z = tris[i].V2.z - v0.z;
+                var nx = e1y * e2z - e1z * e2y;
+                var ny = e1z * e2x - e1x * e2z;
+                var nz = e1x * e2y - e1y * e2x;
+                vol6 += ((double)v0.x - refPt.x) * nx + ((double)v0.y - refPt.y) * ny + ((double)v0.z - refPt.z) * nz;
+            }
+            signedVolume = double.IsFinite(vol6) ? (float)(vol6 / 6.0) : 0f;
+        }
+
+        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max, signedVolume, isClosed);
+    }
+
+    private static bool CheckTopologicallyClosed(Triangle[] tris, float3 bMin, float3 bMax)
+    {
+        if (tris.Length < 4) return false;
+        var extent = max(max(bMax.x - bMin.x, bMax.y - bMin.y), bMax.z - bMin.z);
+        var invSnap = extent > 1e-6f ? 1e5d / extent : 1e5d;
+
+        (long X, long Y, long Z) Quantize(float3 p) => (
+            (long)Math.Round(((double)p.x - bMin.x) * invSnap),
+            (long)Math.Round(((double)p.y - bMin.y) * invSnap),
+            (long)Math.Round(((double)p.z - bMin.z) * invSnap));
+
+        static int Compare((long X, long Y, long Z) a, (long X, long Y, long Z) b)
+        {
+            var c = a.X.CompareTo(b.X);
+            if (c != 0) return c;
+            c = a.Y.CompareTo(b.Y);
+            return c != 0 ? c : a.Z.CompareTo(b.Z);
+        }
+
+        var edges = new Dictionary<((long, long, long), (long, long, long)), int>(tris.Length * 2);
+        void AddEdge((long, long, long) u, (long, long, long) v)
+        {
+            var key = Compare(u, v) <= 0 ? (u, v) : (v, u);
+            edges.TryGetValue(key, out var count);
+            edges[key] = count + 1;
+        }
+
+        var nonDegenerate = 0;
         for (var i = 0; i < tris.Length; i++)
         {
-            var v0 = tris[i].V0;
-            var e1 = tris[i].V1 - v0;
-            var e2 = tris[i].V2 - v0;
-            var n = cross(e1, e2);
-            var d = v0 - refPt;
-            vol6 += (double)d.x * n.x + (double)d.y * n.y + (double)d.z * n.z;
+            var a = Quantize(tris[i].V0);
+            var b = Quantize(tris[i].V1);
+            var c = Quantize(tris[i].V2);
+            if (a.Equals(b) || b.Equals(c) || c.Equals(a)) continue;
+            nonDegenerate++;
+            AddEdge(a, b);
+            AddEdge(b, c);
+            AddEdge(c, a);
         }
-        var signedVolume = double.IsFinite(vol6) ? (float)(vol6 / 6.0) : 0f;
 
-        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max, signedVolume);
+        if (nonDegenerate < 4 || edges.Count == 0) return false;
+        foreach (var kv in edges)
+            if (kv.Value < 2) return false;
+        return true;
+    }
+
+    // Exact Van Oosterom-Strackee solid-angle generalized winding number in double precision.
+    // Immune to ray-edge/vertex grazing and shared interior walls (coincident opposite walls cancel identically).
+    public bool ContainsPoint(float3 p)
+    {
+        if (!HasClosedVolume) return false;
+        if (p.x < BoundsMin.x || p.x > BoundsMax.x ||
+            p.y < BoundsMin.y || p.y > BoundsMax.y ||
+            p.z < BoundsMin.z || p.z > BoundsMax.z)
+            return false;
+
+        var px = (double)p.x;
+        var py = (double)p.y;
+        var pz = (double)p.z;
+        var sum = 0d;
+        for (var i = 0; i < _triangles.Length; i++)
+        {
+            ref readonly var tri = ref _triangles[i];
+            var ax = tri.V0.x - px; var ay = tri.V0.y - py; var az = tri.V0.z - pz;
+            var bx = tri.V1.x - px; var by = tri.V1.y - py; var bz = tri.V1.z - pz;
+            var cx = tri.V2.x - px; var cy = tri.V2.y - py; var cz = tri.V2.z - pz;
+
+            var la = Math.Sqrt(ax * ax + ay * ay + az * az);
+            var lb = Math.Sqrt(bx * bx + by * by + bz * bz);
+            var lc = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+            if (la <= 1e-12 || lb <= 1e-12 || lc <= 1e-12) continue;
+
+            var num = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            var den = la * lb * lc
+                + (ax * bx + ay * by + az * bz) * lc
+                + (bx * cx + by * cy + bz * cz) * la
+                + (cx * ax + cy * ay + cz * az) * lb;
+            sum += Math.Atan2(num, den);
+        }
+        var winding = sum / (2.0 * Math.PI);
+        var signedWinding = OutwardFrontFace ? winding : -winding;
+        return signedWinding > 0.55;
     }
 
     public static MeshBvh FromBox(float3 minCorner, float3 maxCorner)
@@ -382,24 +474,30 @@ public sealed class MeshBvh
     public static MeshBvh FromShapeSlab(Shape shape, PartSchematicFrame frame, float halfThickness)
     {
         var tris = new List<Triangle>(shape.Coordinates.Length * 8);
-        var halfU = frame.AxisU * (frame.CellSize * 0.5f);
-        var halfV = frame.AxisV * (frame.CellSize * 0.5f);
         var halfN = frame.Normal * halfThickness;
 
         static bool HasCell(Shape s, int x, int y) =>
             x >= 0 && y >= 0 && x < s.Width && y < s.Height && s.Cells[x, y];
 
+        float3 Corner(float u, float v, float3 nOff) =>
+            frame.Origin + frame.AxisU * (u * frame.CellSize) + frame.AxisV * (v * frame.CellSize) + nOff;
+
         foreach (var c in shape.Coordinates)
         {
-            var center = frame.CellCenterLocal(c);
-            var p000 = center - halfU - halfV - halfN;
-            var p100 = center + halfU - halfV - halfN;
-            var p010 = center - halfU + halfV - halfN;
-            var p110 = center + halfU + halfV - halfN;
-            var p001 = center - halfU - halfV + halfN;
-            var p101 = center + halfU - halfV + halfN;
-            var p011 = center - halfU + halfV + halfN;
-            var p111 = center + halfU + halfV + halfN;
+            // Compute shared corner coordinates directly from half-integer grid lines so adjacent cells share
+            // bit-for-bit identical vertices even on rotated/skewed 3D schematic frames.
+            var u0 = c.x - 0.5f;
+            var u1 = c.x + 0.5f;
+            var v0 = c.y - 0.5f;
+            var v1 = c.y + 0.5f;
+            var p000 = Corner(u0, v0, -halfN);
+            var p100 = Corner(u1, v0, -halfN);
+            var p010 = Corner(u0, v1, -halfN);
+            var p110 = Corner(u1, v1, -halfN);
+            var p001 = Corner(u0, v0, halfN);
+            var p101 = Corner(u1, v0, halfN);
+            var p011 = Corner(u0, v1, halfN);
+            var p111 = Corner(u1, v1, halfN);
 
             // Emit only the closed outer boundary of the slab (top/bottom faces plus exposed side walls),
             // omitting shared interior walls between adjacent occupied cells.

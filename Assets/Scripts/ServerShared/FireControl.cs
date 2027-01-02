@@ -2704,7 +2704,8 @@ public static class FireControl
 
         var rawEntries = new List<CommittedHit3D>(16);
         var rayHits = new List<MeshBvh.RayHit>(16);
-        var clusters = new List<(MeshBvh.RayHit Hit, bool HasEntry, bool HasExit)>(16);
+        var uniqueHits = new List<MeshBvh.RayHit>(16);
+        var covered = new List<bool>(16);
         var segments = new List<(MeshBvh.RayHit Entry, MeshBvh.RayHit Exit)>(8);
         var segCells = new List<(int2 Cell, float TEntry, float TExit)>(16);
 
@@ -2727,106 +2728,86 @@ public static class FireControl
             rayHits.Clear();
             if (pv.Bvh.RaycastAll(localOrigin, localDir, 0f, rayMaxDist, rayHits) == 0) continue;
 
-            // Classify solid intervals using face winding rather than blind parity:
-            // - Shared interior walls between adjacent cells produce coincident entry + exit at the same T and keep
-            //   the ray seamlessly inside solid geometry without skipping odd interior cells or truncating fuse depth.
-            // - Exterior silhouette grazes (entry + exit while outside, or an unmatched single-triangle graze) emit a
-            //   point hit without flipping parity across air gaps between non-convex lobes.
-            // - Open zero-volume plates emit each unique-T surface hit directly.
-            clusters.Clear();
+            // Collapse coincident-T hits (within 1e-4f) into sorted unique stations along the ray.
+            uniqueHits.Clear();
+            for (var i = 0; i < rayHits.Count; i++)
+            {
+                if (uniqueHits.Count == 0 || rayHits[i].T - uniqueHits[uniqueHits.Count - 1].T > 1e-4f)
+                    uniqueHits.Add(rayHits[i]);
+            }
+
+            // Classify each consecutive [T_u, T_{u+1}] interval directly via exact solid-angle ContainsPoint(midpoint)
+            // on topologically closed volumes, merging contiguous solid intervals and emitting isolated grazes at their
+            // own T. Open surfaces (bent plates / unclosed meshes) emit each unique surface hit directly.
             segments.Clear();
             if (pv.Bvh.HasClosedVolume)
             {
-                var outwardFront = pv.Bvh.OutwardFrontFace;
-                var idx = 0;
-                while (idx < rayHits.Count)
+                covered.Clear();
+                for (var u = 0; u < uniqueHits.Count; u++) covered.Add(false);
+
+                var activeSeg = false;
+                MeshBvh.RayHit segStart = default;
+
+                // Only emit a leading T = 0 segment if localOrigin itself lies strictly inside the closed volume
+                // (never from an outside silhouette graze).
+                if (uniqueHits[0].T > 1e-4f && pv.Bvh.ContainsPoint(localOrigin))
                 {
-                    var first = rayHits[idx];
-                    var hasEntry = false;
-                    var hasExit = false;
-                    while (idx < rayHits.Count && rayHits[idx].T - first.T <= 1e-4f)
+                    var mid0 = localOrigin + localDir * (0.5f * uniqueHits[0].T);
+                    if (pv.Bvh.ContainsPoint(mid0))
                     {
-                        var isEntry = rayHits[idx].FrontFace == outwardFront;
-                        if (isEntry) hasEntry = true;
-                        else hasExit = true;
-                        idx++;
+                        segStart = new MeshBvh.RayHit(0f, localOrigin, -uniqueHits[0].LocalNormal, uniqueHits[0].TriangleIndex);
+                        activeSeg = true;
+                        covered[0] = true;
                     }
-                    clusters.Add((first, hasEntry, hasExit));
                 }
 
-                var depth = 0;
-                MeshBvh.RayHit segStart = default;
-                for (var c = 0; c < clusters.Count; c++)
+                for (var u = 0; u < uniqueHits.Count - 1; u++)
                 {
-                    var cl = clusters[c];
-                    if (cl.HasEntry && cl.HasExit)
+                    var midT = 0.5f * (uniqueHits[u].T + uniqueHits[u + 1].T);
+                    var midPt = localOrigin + localDir * midT;
+                    if (pv.Bvh.ContainsPoint(midPt))
                     {
-                        // Inside: shared interior wall (exit cell m + enter cell m+1) -> remain seamlessly inside.
-                        // Outside: silhouette edge/vertex graze -> point hit, remain outside (never cross air gaps).
-                        if (depth == 0)
-                            segments.Add((cl.Hit, cl.Hit));
+                        if (!activeSeg)
+                        {
+                            segStart = uniqueHits[u];
+                            activeSeg = true;
+                        }
+                        covered[u] = true;
+                        covered[u + 1] = true;
                     }
-                    else if (cl.HasEntry)
+                    else if (activeSeg)
                     {
-                        if (depth == 0)
-                        {
-                            depth = 1;
-                            segStart = cl.Hit;
-                        }
-                        else
-                        {
-                            // Second entry while already inside: either overlapping submeshes (more pure exits ahead
-                            // than pure entries) or a prior single-triangle silhouette graze that missed its exit.
-                            var remEntries = 0;
-                            var remExits = 0;
-                            for (var k = c; k < clusters.Count; k++)
-                            {
-                                if (clusters[k].HasEntry && !clusters[k].HasExit) remEntries++;
-                                else if (!clusters[k].HasEntry && clusters[k].HasExit) remExits++;
-                            }
-                            if (remExits > remEntries)
-                            {
-                                depth++;
-                            }
-                            else
-                            {
-                                segments.Add((segStart, segStart));
-                                segStart = cl.Hit;
-                                depth = 1;
-                            }
-                        }
-                    }
-                    else if (cl.HasExit)
-                    {
-                        if (depth > 0)
-                        {
-                            depth--;
-                            if (depth == 0)
-                                segments.Add((segStart, cl.Hit));
-                        }
-                        else if (c == 0 && cl.Hit.T > 1e-4f)
-                        {
-                            // Ray originated inside the solid volume.
-                            segments.Add((new MeshBvh.RayHit(0f, localOrigin, -cl.Hit.LocalNormal, cl.Hit.TriangleIndex), cl.Hit));
-                        }
-                        else
-                        {
-                            segments.Add((cl.Hit, cl.Hit));
-                        }
+                        segments.Add((segStart, uniqueHits[u]));
+                        activeSeg = false;
                     }
                 }
-                if (depth > 0 && clusters.Count > 0)
-                    segments.Add((segStart, clusters[clusters.Count - 1].Hit));
+
+                if (activeSeg)
+                    segments.Add((segStart, uniqueHits[uniqueHits.Count - 1]));
+
+                // If rayMaxDist terminated inside the closed volume past the final hit, close at rayMaxDist.
+                var lastHit = uniqueHits[uniqueHits.Count - 1];
+                if (rayMaxDist - lastHit.T > 1e-4f)
+                {
+                    var endMidPt = localOrigin + localDir * (0.5f * (lastHit.T + rayMaxDist));
+                    if (pv.Bvh.ContainsPoint(endMidPt))
+                    {
+                        var endPt = localOrigin + localDir * rayMaxDist;
+                        segments.Add((lastHit, new MeshBvh.RayHit(rayMaxDist, endPt, lastHit.LocalNormal, lastHit.TriangleIndex)));
+                        covered[uniqueHits.Count - 1] = true;
+                    }
+                }
+
+                for (var u = 0; u < uniqueHits.Count; u++)
+                {
+                    if (!covered[u])
+                        segments.Add((uniqueHits[u], uniqueHits[u]));
+                }
             }
             else
             {
-                var idx = 0;
-                while (idx < rayHits.Count)
-                {
-                    var first = rayHits[idx];
-                    while (idx < rayHits.Count && rayHits[idx].T - first.T <= 1e-4f) idx++;
-                    segments.Add((first, first));
-                }
+                for (var u = 0; u < uniqueHits.Count; u++)
+                    segments.Add((uniqueHits[u], uniqueHits[u]));
             }
 
             var face = pv.IsTwoSided && dot(localDir, pv.Frame.Normal) > 0f ? PartFace.Inner : PartFace.Outer;
@@ -3574,8 +3555,8 @@ public sealed class ShotOutcome
     public float2 BurstPoint;
     public bool HasBurstPoint;
     public bool Shielded;
-    // Reflects live arrival-order shield resolution in ShotResolved (while ShotCommitted carries the commit-time
-    // forecast without being retroactively mutated when arrival diverges).
+    // Resolved live in arrival order by ApplyDirectHit for ShotResolved; Commit leaves both false on
+    // ShotCommitted so multi-shot volleys inside CommitHorizon never freeze stale shield snapshots.
     public bool ShieldBroken;
     public int2 Cell;
     // Cut 12.2 (R4): the committed geometry, frozen alongside the rest of the outcome -- the schematic-frame

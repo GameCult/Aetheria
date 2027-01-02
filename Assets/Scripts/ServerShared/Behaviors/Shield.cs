@@ -181,14 +181,17 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         else if (Broken && safeDt > 0f)
         {
             // PowerBus resets Item.PowerSupply = 0 for inactive items so the reserve never recharges for free.
-            // The broken punish lockout advances only at the rate spare ship generation could have powered it,
-            // never faster than staying enabled under blackout/brownout, and shares _restoreProgress so thermal
-            // flickering never wipes accumulated progress.
+            // Delegate offline restore supply accounting to PowerBus at this shield's priority tier so:
+            // - lower-priority consumers (Tier-Low weapons) never deadlock F4 thermal recovery,
+            // - capacitor-powered ships recover without deadlock by spending real capacitor energy,
+            // - generation banked into bus capacitors is never double-counted, and
+            // - progress shares _restoreProgress across active/inactive transitions without flicker resets.
+            var tier = Item.EquippableItem.PowerTier;
+            if (tier == PowerTiers.Unassigned) tier = DefaultPowerTier;
             var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
-            var surplusGen = max(0f, Entity.PowerBus.TotalGeneration - Entity.PowerBus.TotalDemand);
             if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration))
             {
-                if (surplusGen > 0f)
+                if (Entity.PowerBus.ConsumeOfflineRestoreSupply(tier, 0f) > 0f)
                 {
                     Broken = false;
                     _restoreProgress = 0f;
@@ -197,7 +200,8 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
                 return;
             }
             var restoreNeed = _reserve.Capacity > 0f ? (_reserve.Capacity / restoreDuration) * safeDt : 0f;
-            var powerFactor = restoreNeed > 0f ? saturate(surplusGen / restoreNeed) : (surplusGen > 0f ? 1f : 0f);
+            var supplied = Entity.PowerBus.ConsumeOfflineRestoreSupply(tier, restoreNeed);
+            var powerFactor = restoreNeed > 0f ? saturate(supplied / restoreNeed) : (supplied > 0f ? 1f : 0f);
             _restoreProgress = saturate(_restoreProgress + (safeDt / restoreDuration) * powerFactor);
             if (_restoreProgress >= 1f - 1e-4f)
             {

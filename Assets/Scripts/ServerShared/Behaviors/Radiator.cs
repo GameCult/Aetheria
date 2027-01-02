@@ -100,10 +100,11 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         var radTemp = float.IsFinite(RadiatorTemperature) ? max(0f, RadiatorTemperature) : 0f;
         var tempRatio = max(radTemp / itemTemperature, 1f);
         if (!float.IsFinite(tempRatio)) return 0f;
-        var wasteRate = tempRatio * wasteHeat;
-        if (!float.IsFinite(wasteRate) || wasteRate > pumpedHeat) return 0f;
         var floorTemp = max(0f, _data.TemperatureFloor);
-        if (pumpedHeat * max(itemTemperature - floorTemp, 0f) < 0.01f) return 0f;
+        var effectivePumpedHeat = pumpedHeat * max(itemTemperature - floorTemp, 0f);
+        if (!float.IsFinite(effectivePumpedHeat) || effectivePumpedHeat < 0.01f) return 0f;
+        var wasteRate = tempRatio * wasteHeat;
+        if (!float.IsFinite(wasteRate) || wasteRate > pumpedHeat || wasteRate > effectivePumpedHeat) return 0f;
         if (!(MaxCellPumpedEnergy(floorTemp) > 0f)) return 0f;
         var energyUsage = EvaluateNominalPower(_data.EnergyUsage);
         if (!(energyUsage > 0f) || !float.IsFinite(energyUsage)) return 0f;
@@ -130,10 +131,6 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         var tempRatio = max(radTemp / itemTemperature, 1f);
         if (!float.IsFinite(tempRatio)) return true;
 
-        // Temperature ratio would cause more waste heat than pump capacity, stop executing
-        var wasteRate = tempRatio * WasteHeat;
-        if (!float.IsFinite(wasteRate) || wasteRate > PumpedHeat) return true;
-
         var thermalMass = Evaluate(_data.ThermalMass);
         if (!(thermalMass > 0f) || !float.IsFinite(thermalMass)) return true;
 
@@ -148,8 +145,13 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         var floorTemp = max(0f, _data.TemperatureFloor);
         var pumpedHeat = PumpedHeat * max(itemTemperature - floorTemp, 0f);
         
-        // Radiator temperature is below temperature floor, stop executing
+        // Radiator temperature is below temperature floor (or non-finite), stop executing.
         if (!(pumpedHeat >= 0.01f) || !float.IsFinite(pumpedHeat)) return true;
+
+        // Temperature ratio would cause more waste heat than nominal or effective pump capacity, stop executing
+        // (including when 0 < itemTemperature - floorTemp < 1 K so floor clamping can never net-heat the hull).
+        var wasteRate = tempRatio * WasteHeat;
+        if (!float.IsFinite(wasteRate) || wasteRate > PumpedHeat || wasteRate > pumpedHeat) return true;
 
         var unclampedPumpedEnergy = pumpedHeat * dt;
         if (!(unclampedPumpedEnergy > 0f) || !float.IsFinite(unclampedPumpedEnergy)) return true;

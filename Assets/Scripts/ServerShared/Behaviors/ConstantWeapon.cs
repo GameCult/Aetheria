@@ -156,8 +156,9 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     public override bool Execute(float dt)
     {
-        if (!float.IsFinite(dt) || dt <= 0f) return false;
         base.Execute(dt);
+        if (!float.IsFinite(dt) || dt < 0f) return false;
+        if (dt == 0f) return true;
         if (_reloading)
         {
             var reloadTime = _data.ReloadTime;
@@ -326,10 +327,19 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
         return true;
     }
 
+    // An item that is disabled, destroyed, or thermally shut down (once UpdatePerformance has run and set
+    // DurabilityOnline) must never start firing or spend cargo on Activate(). Before the first Entity.Update runs,
+    // EquippedItem leaves both DurabilityOnline and ThermalOnline at their false defaults on healthy newly-equipped gear.
+    private bool ItemPermitsActivation =>
+        Item == null ||
+        (Item.Enabled.Value &&
+         !Item.EquippableItem.IsDestroyed &&
+         (Item.Active.Value || !Item.DurabilityOnline.Value));
+
     internal override void Activate()
     {
-        // A refused or empty beam never starts (operator ruling 2026-09-30): OnStartFiring drives the beam's visuals and
-        // audio, so starting it only for Execute to stop it a tick later would flash a beam that fires nothing.
+        // An inactive (disabled, thermally shut down, or destroyed), refused, or empty beam never starts or spends cargo.
+        if (!ItemPermitsActivation) return;
         if (_firing || _reloading || FireControl.Refuses(this, Entity)) return;
         if (HasAmmoToFire())
         {
