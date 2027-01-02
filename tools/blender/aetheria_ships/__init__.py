@@ -812,7 +812,7 @@ def _anchors(collection):
             parent = obj.parent.get("aetheria.id") if obj.parent else None
             if not parent:
                 raise ValueError("A schematic-box must be parented to its hull collider or hull-part object")
-        joint = _nearest_joint_id(obj) if role in _ACTUATING_ROLES else None
+        joint = _nearest_joint_id(obj) if (role in _ACTUATING_ROLES or role == "radiator-mesh") else None
         rows.append([anchor_id, str(role), anchor_id, parent, int(obj.get("aetheria.order", 0)), joint])
     return rows
 
@@ -830,7 +830,10 @@ def _joints(collection):
         lo = obj.get("aetheria.joint_min")
         hi = obj.get("aetheria.joint_max")
         if axes is None or lo is None or hi is None:
-            continue
+            raise ValueError(
+                f"Joint object '{obj.name}' ({joint_id}) is missing aetheria.joint_axes, "
+                "aetheria.joint_min, or aetheria.joint_max custom properties"
+            )
         rows.append({
             "id": joint_id,
             "parent": _nearest_joint_id(obj),
@@ -1831,6 +1834,8 @@ def _build_hull_source(context, collection):
                          anchor.position[2] - parent_anchor.position[2])
                 obj = mark(_make_empty(collection, anchor.id, anchor.role, placed[anchor.parent], local,
                                        yaw=yaw - math.radians(parent_anchor.yaw)))
+            if anchor.scale is not None:
+                obj.scale = tuple(anchor.scale)
         elif anchor.role == "weapon-muzzle":
             mount = anchors[anchor.parent]
             turn = -math.radians(mount.yaw)
@@ -1988,19 +1993,17 @@ class AETHERIA_OT_package_ship(bpy.types.Operator):
             if root is not None:
                 _frame_ship(context, collection, root, path, _parse_footprint(opened["layout"]["grid"])[0])
             anchors = _anchors(collection)
+            joints = _joints(collection)
             _preflight_anchors(collection)
             _export_glb(context, collection, str(Path(path).with_name(MODEL_ASSET)))
-            anchor_rows = []
-            for a in anchors:
-                row = {"id": a[0], "role": a[1], "node": a[2], "parent": a[3], "order": a[4]}
-                if a[5] is not None:
-                    row["joint"] = a[5]
-                anchor_rows.append(row)
+            anchor_rows = [
+                {"id": a[0], "role": a[1], "node": a[2], "parent": a[3], "order": a[4],
+                 "joint": a[5] if a[5] is not None else ""}
+                for a in anchors
+            ]
             request = {"ship": opened["ship"], "versions": opened["versions"],
-                       "visual": {"model": MODEL_ASSET, "anchors": anchor_rows}}
-            joints = _joints(collection)
-            if joints:
-                request["joints"] = joints
+                       "visual": {"model": MODEL_ASSET, "anchors": anchor_rows},
+                       "joints": joints}
             lines = _schematic_lines(context, collection)
             if lines is not None:
                 request["lines"] = _line_rows(lines)
@@ -2095,11 +2098,10 @@ class AETHERIA_PT_ship(bpy.types.Panel):
                 header.operator("aetheria.remove_ship_hardpoint", text="", icon="X").index = index
             box.prop(hp, "kind")
             position = box.row(align=True)
-            position.enabled = hp.mount_id not in mounts
             position.prop(hp, "x")
             position.prop(hp, "y")
             if hp.mount_id in mounts:
-                box.label(text="Mount object: Position follows it", icon="EMPTY_ARROWS")
+                box.label(text="Mount object bound in 3D (edit grid cell above)", icon="EMPTY_ARROWS")
             box.prop(hp, "footprint")
             box.prop(hp, "rotation")
             box.prop(hp, "armor")

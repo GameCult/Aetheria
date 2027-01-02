@@ -27,7 +27,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 MANIFEST_KEYS = ("id", "name", "like", "length", "extent", "hull", "maker", "description", "offered", "price", "stats", "rows")
-MANIFEST_OPTIONAL = ("kind", "core_two_sided", "core_box", "parts", "joints")
+MANIFEST_OPTIONAL = ("kind", "core_two_sided", "core_box", "core_basis", "parts", "joints")
 STATS_KEYS = ("mass", "durability", "armor", "drag")
 STATS_OPTIONAL = ("top_speed",)
 ROW_KEYS = ("id", "kind", "cell", "footprint", "rotation", "armor", "arc")
@@ -156,6 +156,8 @@ def load_manifest(path):
         raise Refused("core_two_sided must be true or false")
     if "core_box" in manifest:
         _validate_box("core_box", manifest["core_box"])
+    if "core_basis" in manifest:
+        _validate_basis("core_basis", manifest["core_basis"])
     if isinstance(manifest["length"], bool) or not isinstance(manifest["length"], int) or manifest["length"] < 1:
         raise Refused("length must be a whole number of cells of at least 1")
     extent = manifest["extent"]
@@ -172,12 +174,11 @@ def load_manifest(path):
         _number(f"stats {key}", value, 0)
     if not (path.parent / manifest["hull"]).is_file():
         raise Refused(f"hull {manifest['hull']!r} is not a file beside the manifest")
-    joint_ids = None
+    joint_ids = set()
     if "joints" in manifest:
         joints = manifest["joints"]
         if not isinstance(joints, list):
             raise Refused("joints must be a list")
-        joint_ids = set()
         for index, joint in enumerate(joints):
             _keys(f"joint {index}", joint, JOINT_KEYS, JOINT_OPTIONAL)
             jid = _text(f"joint {index} id", joint["id"])
@@ -301,6 +302,12 @@ def rows_of(manifest, rows=None):
             for row in source]
 
 
+def aetherdb_path(game, platform=None):
+    """Cross-platform path to ModTools/AetherDb(.exe) inside the game folder."""
+    plat = sys.platform if platform is None else platform
+    return Path(game) / "ModTools" / ("AetherDb.exe" if plat == "win32" else "AetherDb")
+
+
 def package(manifest, manifest_dir, game, openscad):
     """The Blender half, run inside swap(). Builds GameData/Mods/<id>; raises Refused with a message on any failure."""
     import addon_utils
@@ -310,7 +317,7 @@ def package(manifest, manifest_dir, game, openscad):
     ship_id, name = manifest["id"], manifest["name"]
     package_dir = game / "GameData" / "Mods" / ship_id
     ship_cc_path = package_dir / "ship.cc"
-    aetherdb = game / "ModTools" / "AetherDb.exe"
+    aetherdb = aetherdb_path(game)
     print(f"STEP Blender {bpy.app.version_string}", flush=True)
 
     def require(condition, message):
@@ -421,7 +428,7 @@ def package(manifest, manifest_dir, game, openscad):
     for hp in state.hardpoints:
         print(f"ROW {hp.mount_id or '-'} kind {hp.kind} at ({hp.x},{hp.y}) {hp.footprint} rot {hp.rotation} armor {hp.armor:g} arc {hp.firing_arc:g}", flush=True)
 
-    has_t6 = (any(k in manifest for k in ("core_two_sided", "core_box", "parts", "joints"))
+    has_t6 = (any(k in manifest for k in ("core_two_sided", "core_box", "core_basis", "parts", "joints"))
               or any("face" in r or "joint" in r for r in manifest["rows"]))
     if has_t6:
         ship_root = aetheria_ships._ship_root(collection)
@@ -470,16 +477,17 @@ def package(manifest, manifest_dir, game, openscad):
 
         if "core_box" in manifest:
             collider = next((o for o in collection.all_objects if o.get("aetheria.role") == "hull-collider"), None)
-            if collider is not None:
-                attach_box(collider, "schematic:core", manifest["core_box"])
+            require(collider is not None, "Manifest specifies core_box but no hull-collider object was built")
+            attach_box(collider, "schematic:core", manifest["core_box"])
 
         for part in manifest.get("parts", []):
             pw, ph, pocc = grid_occupied(part["grid"])
             place(rows_of(manifest, part["rows"]), pw, ph, pocc)
             pobj = next((o for o in collection.all_objects if o.get("aetheria.id") == part["id"]), None)
-            if pobj is not None and part.get("joint") in joint_objs:
+            require(pobj is not None, f"Part {part['id']!r} has no hull-part object in the built collection")
+            if part.get("joint") in joint_objs:
                 attach_to_joint(pobj, joint_objs[part["joint"]])
-            if pobj is not None and "box" in part:
+            if "box" in part:
                 attach_box(pobj, f"schematic:{part['id']}", part["box"])
             for row in part["rows"]:
                 if row.get("joint") in joint_objs:
@@ -491,6 +499,8 @@ def package(manifest, manifest_dir, game, openscad):
         t6_req = {"ship": opened["ship"], "versions": opened["versions"]}
         if "core_two_sided" in manifest:
             t6_req["coreTwoSided"] = manifest["core_two_sided"]
+        if "core_basis" in manifest:
+            t6_req["coreBasis"] = manifest["core_basis"]
         if any("face" in r for r in manifest["rows"]):
             face_by_id = {r["id"]: r["face"] for r in manifest["rows"] if "face" in r}
             for row in opened["layout"]["hardpoints"]:

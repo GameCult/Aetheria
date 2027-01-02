@@ -19,11 +19,37 @@ def opened(path):
     return json.loads(run.stdout)
 
 
+def _strip_element(row):
+    return {k: v for k, v in row.items() if k != "element"}
+
+
+def _part_view(part):
+    return {
+        "id": part["id"],
+        "grid": part["grid"],
+        "armor": part["armor"],
+        "isTwoSided": part["isTwoSided"],
+        "slew": part["slew"],
+        "basis": part.get("basis"),
+        "hardpoints": [_strip_element(row) for row in part["hardpoints"]],
+    }
+
+
+def view_from_open(o):
+    return {
+        "grid": o["layout"]["grid"],
+        "rows": [_strip_element(row) for row in o["layout"]["hardpoints"]],
+        "hull": o["hull"],
+        "products": o["products"],
+        "coreTwoSided": bool(o.get("coreTwoSided", False)),
+        "coreBasis": o.get("coreBasis"),
+        "parts": [_part_view(part) for part in (o.get("parts") or [])],
+        "joints": o.get("joints") or [],
+    }
+
+
 def view(path):
-    o = opened(path)
-    return {"grid": o["layout"]["grid"],
-            "rows": [{k: v for k, v in row.items() if k != "element"} for row in o["layout"]["hardpoints"]],
-            "hull": o["hull"], "products": o["products"]}
+    return view_from_open(opened(path))
 
 
 if __name__ == "__main__":

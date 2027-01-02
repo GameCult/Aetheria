@@ -64,7 +64,11 @@ public static class ShipModCatalog
         if (!Directory.Exists(root)) throw new DirectoryNotFoundException($"Mod root is missing: {root}");
         if (string.Equals(source, output, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The derived catalog cannot replace the shipped catalog.");
-        if (output.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        var rootTrimmed = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var outputTrimmed = output.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootPrefix = rootTrimmed + Path.DirectorySeparatorChar;
+        if (string.Equals(outputTrimmed, rootTrimmed, StringComparison.OrdinalIgnoreCase) ||
+            output.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The derived catalog cannot replace a mod source or asset.");
 
         var reasons = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
@@ -108,7 +112,7 @@ public static class ShipModCatalog
                         reason => Exclude(directory, reason),
                         () =>
                         {
-                            if (StationKinds.HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
+                            if (HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
                             if (MarketFault(cache, ship, package.Products) is { } marketFault) Exclude(directory, marketFault);
                         });
                 }
@@ -255,21 +259,49 @@ public static class ShipModCatalog
         return faults;
     }
 
+    // Shared hull-kind & Facility-hardpoint verdict for Compose, `ship-authoring validate`, and `ship-authoring push`.
+    // Extends StationKinds.HullKindFault to articulated HullPartData hardpoints as well, and allows catalog == null
+    // when checking non-station hulls outside a game root.
+    public static string HullKindFault(CultCache catalog, HullData hull)
+    {
+        if (hull == null) return null;
+        if (catalog != null || hull.HullType != HullType.Station)
+        {
+            if (StationKinds.HullKindFault(catalog, hull) is { } fault) return fault;
+        }
+        if (hull.HullType != HullType.Station &&
+            hull.Parts != null &&
+            hull.Parts.Any(part => part?.Hardpoints != null && part.Hardpoints.Any(hp => hp?.Type == HardpointType.Facility)))
+        {
+            return $"Hull '{hull.Name}' is a {hull.HullType} and has a Facility row on a hull part; only a station hull takes facilities.";
+        }
+        return null;
+    }
+
     // Why a package's products cannot join the catalog, or null; the one judgement Compose and `ship-authoring validate` share.
-    // `items` is the shipped catalog. A product's bin may name only a product line the shipped catalog holds or one of the
-    // package's own products (and that line must not be a bin itself): the catalog read refuses any other bin, and a line in
-    // another package is no promise, since packages compose independently. With every bin resolved, a hull offered through any of its
-    // products is drawn on the map and the schematic by its lines (ShipModVisual.BuildLineMesh builds nothing from none), so an
-    // offered hull without any is refused; an unoffered stand-in is left alone. Offered is LoadoutGenerator.IsOffered, the one
-    // reader of NotOffered (ruling off-market-is-unoffered-product), resolving a line among the package's own products too.
+    // `items` is the shipped catalog. A product's bin may name only a product line the shipped catalog holds (owned by the same
+    // manufacturer, to prevent cross-faction market sabotage) or one of the package's own products (and that line must not be a
+    // bin itself), with a finite non-negative Floor: the catalog read refuses non-finite floors and dangling/chained bins at
+    // boot. With every bin resolved, a hull offered through any of its products is drawn on the map and the schematic by its
+    // lines (ShipModVisual.BuildLineMesh builds nothing from none), so an offered hull without any is refused; an unoffered
+    // stand-in is left alone. Offered is LoadoutGenerator.IsOffered, the one reader of NotOffered (ruling
+    // off-market-is-unoffered-product), resolving a line among the package's own products too.
     public static string MarketFault(CultCache items, ShipAuthoring ship, FactionProductData[] products)
     {
         var own = new Dictionary<CultRecordKey, FactionProductData>();
         foreach (var product in products) own[ProductKey(ship.Id, product.Manufacturer.Key)] = product;
         FactionProductData LineOf(CultRecordRef<FactionProductData> line) => items.Get(line) ?? (own.TryGetValue(line.Key, out var found) ? found : null);
         foreach (var product in products.Where(product => product.Bin != null))
-            if (LineOf(product.Bin.Line) is not { } line || line.Bin != null)
+        {
+            if (!float.IsFinite(product.Bin.Floor) || product.Bin.Floor < 0f)
+                return $"{ship.Id}: product '{product.Name}' bin Floor must be finite and not negative.";
+            var shippedLine = items.Get(product.Bin.Line);
+            var line = shippedLine ?? (own.TryGetValue(product.Bin.Line.Key, out var ownLine) ? ownLine : null);
+            if (line == null || line.Bin != null)
                 return $"{ship.Id}: product '{product.Name}' bins a line that is neither an unbinned shipped product nor an unbinned product of this package.";
+            if (shippedLine != null && !product.Manufacturer.Key.Equals(shippedLine.Manufacturer.Key))
+                return $"{ship.Id}: product '{product.Name}' cannot bin a shipped line owned by a different manufacturer.";
+        }
         if (ship.SchematicLines != null && ship.SchematicLines.Any(line => line?.Points != null && line.Points.Length > 0)) return null;
         return products.Any(product => LoadoutGenerator.IsOffered(product, LineOf))
             ? $"{ship.Id}: the hull is offered on the market but has no schematic lines." : null;
@@ -416,7 +448,7 @@ public static class ShipModCatalog
         return fullAsset;
     }
 
-    private static void RejectIfReparsePoint(string path, string shipId, string description)
+    internal static void RejectIfReparsePoint(string path, string shipId, string description)
     {
         if (string.IsNullOrEmpty(path)) return;
         try
@@ -447,6 +479,12 @@ public static class ShipModCatalog
     {
         if (!string.Equals(Path.GetFileName(directory), ship.Id, StringComparison.Ordinal))
             throw new InvalidOperationException($"{path}: ship ID must match its package directory name.");
+        if (products != null)
+        {
+            foreach (var product in products)
+                if (product?.Bin != null && (!float.IsFinite(product.Bin.Floor) || product.Bin.Floor < 0f))
+                    throw new InvalidOperationException($"{ship.Id}: product '{product.Name}' bin Floor must be finite and not negative.");
+        }
         var modelPath = ResolvePackageRelativePath(directory, ship.Id, ship.ModelAsset);
         if (!File.Exists(modelPath) || !string.Equals(Path.GetExtension(modelPath), ".glb", StringComparison.Ordinal))
             throw new InvalidOperationException($"{ship.Id}: model asset must name an existing GLB inside its package.");
@@ -466,23 +504,31 @@ public static class ShipModCatalog
         foreach (var anchor in ship.Anchors)
             if (anchor.Role == "shield" && !modelNodes[anchor.ModelNodeId].PositiveScale)
                 throw new InvalidOperationException($"{ship.Id}: shield anchor {anchor.Id} needs three positive scale radii on model node {anchor.ModelNodeId}, with no matrix.");
+        var nodeIndices = modelNodes.ToDictionary(node => node.Key, node => node.Value.Index, StringComparer.Ordinal);
         var model = GlbGeometry.Read(modelPath);
+        // BindRig first validates that declared joints exist as GLB nodes, match nearest-joint parentage, and align
+        // their rest orientation with Ship Root space.
+        BindRig(hull, ship, modelNodes, model);
+        model.ValidateMainSceneReachability(ship.Id, ship, nodeIndices);
         foreach (var anchor in ship.Anchors)
         {
             var nodeIndex = (int)modelNodes[anchor.ModelNodeId].Index;
+            var requirePositiveDet = anchor.Role == "hull-collider" || anchor.Role == "hull-part" ||
+                                     anchor.Role == "shield" || anchor.Role == "schematic-box";
             var isMeshRole = anchor.Role == "thruster-emitter" || anchor.Role == "radiator-mesh" ||
                              anchor.Role == "map-icon" || anchor.Role == "hull-collider" || anchor.Role == "hull-part";
             if (isMeshRole || (anchor.Role == "weapon-mount" && (modelNodes[anchor.ModelNodeId].HasMesh || model.HasDeclaredMesh(nodeIndex))))
-                model.ValidateMeshNode(nodeIndex, ship.Id, anchor.Id);
+                model.ValidateMeshNode(nodeIndex, ship.Id, anchor.Id, requirePositiveDet);
+            else
+                model.ValidateWorldTransform(nodeIndex, ship.Id, anchor.Id, requirePositiveDet);
         }
-        BindExhaust(hull, ship, modelNodes, model);
-        BindRig(ship, modelNodes);
-        var schematicBoxes = BindParts(hull, ship, modelNodes, model);
+        var (schematicBoxes, partFrames) = BindParts(hull, ship, modelNodes, model);
+        BindExhaust(hull, ship, modelNodes, model, partFrames);
         CultRecordRefs.Validate(hull);
         return new Package
         {
             Hull = hull, Visual = ship, Products = products, ModelPath = modelPath,
-            NodeIndices = modelNodes.ToDictionary(node => node.Key, node => node.Value.Index, StringComparer.Ordinal),
+            NodeIndices = nodeIndices,
             SchematicBoxNodeIndices = schematicBoxes
         };
     }
@@ -490,24 +536,58 @@ public static class ShipModCatalog
     // A thruster emitter's mesh is the surface its exhaust is born from, along each triangle's normal, so the mesh has to face
     // the way the exhaust goes. Every thruster is a directional thruster today: its Rotation faces its exhaust, the push
     // is the opposite way, and an emitter triangle whose normal has a non-negative dot with the push would fire exhaust
-    // along it (a closed box fires both ways). A thruster of another class, a ring thruster whose exhaust leaves radially,
-    // is not this rule's to judge: it would come with its own class on the hardpoint and its own rule beside this one.
-    private static void BindExhaust(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
+    // along it (a closed box fires both ways). For a thruster mounted on an articulated HullPartData, its rest exhaust
+    // direction is evaluated through the part's resolved PartSchematicFrame and rest transform (matching Entity.Orient).
+    private static void BindExhaust(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes,
+        GlbGeometry model, Dictionary<string, PartSchematicFrame> partFrames)
     {
         var emitters = ship.Anchors.Where(anchor => anchor.Role == "thruster-emitter").ToArray();
         if (emitters.Length == 0) return;
+        var partByHardpoint = new Dictionary<string, (HullPartData Part, HardpointData Hardpoint)>(StringComparer.Ordinal);
+        foreach (var part in hull.Parts ?? new List<HullPartData>())
+            foreach (var hp in part?.Hardpoints ?? new List<HardpointData>())
+                if (hp != null && hp.Type == HardpointType.Thruster && !string.IsNullOrEmpty(hp.Transform))
+                    partByHardpoint[hp.Transform] = (part, hp);
+        var coreByHardpoint = new Dictionary<string, HardpointData>(StringComparer.Ordinal);
+        foreach (var hp in hull.Hardpoints ?? new List<HardpointData>())
+            if (hp != null && hp.Type == HardpointType.Thruster && !string.IsNullOrEmpty(hp.Transform))
+                coreByHardpoint[hp.Transform] = hp;
+
         foreach (var anchor in emitters)
         {
-            var hardpoint = (hull.Hardpoints ?? new List<HardpointData>())
-                .Concat((hull.Parts ?? new List<HullPartData>()).SelectMany(p => p.Hardpoints ?? new List<HardpointData>()))
-                .FirstOrDefault(candidate => candidate.Type == HardpointType.Thruster && candidate.Transform == anchor.Id);
-            // An emitter anchor with no thruster hardpoint is already a package fault: ShipAuthoringStore.Validate (run by Read and
-            // PackageOf before Bind) refuses a mount-role anchor that is not the mount of a hardpoint of its type.
-            if (hardpoint == null) continue;
-            var facing = hardpoint.Rotation.Direction();
-            // The model's frame is glTF's, nose toward +Z and port toward +X (the Blender kit's nose at -Y and port at +X,
-            // through the exporter's Y-up conversion): a hardpoint facing (x, y) in the grid faces (-x, 0, y) in the model.
-            var push = -new Vector3(-facing.x, 0f, facing.y);
+            HardpointData hardpoint;
+            Vector3 push;
+            if (partByHardpoint.TryGetValue(anchor.Id, out var owned))
+            {
+                hardpoint = owned.Hardpoint;
+                var facing = hardpoint.Rotation.Direction();
+                if (partFrames != null && partFrames.TryGetValue(owned.Part.Id, out var frame))
+                {
+                    var partAnchor = ship.Anchors.First(a => a.Role == "hull-part" && a.Id == owned.Part.Id);
+                    var partToShipSim = GlbFrame.ToSimMatrix(model.WorldTransformGlb((int)nodes[partAnchor.ModelNodeId].Index));
+                    var localVecSim = frame.AxisU * facing.x + frame.AxisV * facing.y;
+                    var shipVecSim = GlbFrame.TransformVector(localVecSim, partToShipSim);
+                    var exhaustGlb = new Vector3(-shipVecSim.x, shipVecSim.y, shipVecSim.z);
+                    push = exhaustGlb.LengthSquared() > 1e-12f
+                        ? -Vector3.Normalize(exhaustGlb)
+                        : -new Vector3(-facing.x, 0f, facing.y);
+                }
+                else
+                {
+                    push = -new Vector3(-facing.x, 0f, facing.y);
+                }
+            }
+            else if (coreByHardpoint.TryGetValue(anchor.Id, out hardpoint))
+            {
+                var facing = hardpoint.Rotation.Direction();
+                // The model's frame is glTF's, nose toward +Z and port toward +X (the Blender kit's nose at -Y and port at +X,
+                // through the exporter's Y-up conversion): a hardpoint facing (x, y) in the grid faces (-x, 0, y) in the model.
+                push = -new Vector3(-facing.x, 0f, facing.y);
+            }
+            else
+            {
+                continue;
+            }
             var wrong = model.Normals((int)nodes[anchor.ModelNodeId].Index).Count(normal => Vector3.Dot(normal, push) >= 0f);
             if (wrong > 0)
                 throw new InvalidOperationException($"{ship.Id}: thruster emitter {anchor.Id} has {wrong} face or vertex normal(s) that do not face its exhaust " +
@@ -563,7 +643,8 @@ public static class ShipModCatalog
     // Verifies HullData.CoreBasis / Core schematic-box (when authored) and every HullPartData mesh project with non-zero
     // area onto both AxisU and AxisV of their resolved PartSchematicFrame (failing Bind loudly on edge-on, misparented,
     // skewed, or degenerate projections), and refuses any orphaned/misparented schematic-box or hull-part GLB tags.
-    private static uint[] BindParts(HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
+    private static (uint[] SchematicBoxes, Dictionary<string, PartSchematicFrame> PartFrames) BindParts(
+        HullData hull, ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
     {
         var parts = hull.Parts;
         var hasParts = parts != null && parts.Count > 0;
@@ -572,6 +653,7 @@ public static class ShipModCatalog
         var nodeIndices = nodes.ToDictionary(kv => kv.Key, kv => kv.Value.Index, StringComparer.Ordinal);
         var partIds = new HashSet<string>((parts ?? new List<HullPartData>()).Select(p => p.Id), StringComparer.Ordinal);
         var hullColliderId = coreAnchor?.Id ?? "core";
+        var partFrames = new Dictionary<string, PartSchematicFrame>(StringComparer.Ordinal);
 
         var validParentTargets = new Dictionary<int, string>();
         if (coreAnchor != null)
@@ -619,6 +701,7 @@ public static class ShipModCatalog
                 var nodeIndex = (int)nodes[anchor.ModelNodeId].Index;
                 var frame = ResolvePartFrame(model, ship, nodeIndices, nodeIndex, part.Id, hullColliderId, partIds,
                     part.Shape, part.SchematicBasis, 1f, allowDefaultCore: false);
+                partFrames[part.Id] = frame;
                 var triangles = model.LocalTrianglesSim(nodeIndex);
                 var bvh = MeshBvh.FromTriangles(triangles);
                 bvh.ComputeBasisExtent(frame, out var spanU, out var spanV);
@@ -627,7 +710,25 @@ public static class ShipModCatalog
             }
         }
 
-        return schematicBoxNodes.OrderBy(index => index).ToArray();
+        return (schematicBoxNodes.OrderBy(index => index).ToArray(), partFrames);
+    }
+
+    private static readonly float YawAxisCos = MathF.Cos(5f * MathF.PI / 180f);
+
+    private static int RequireNodeIndex(IReadOnlyDictionary<string, uint> nodeIndices, string nodeId, string shipId, string modelPath, string roleDescription)
+    {
+        if (nodeIndices == null || string.IsNullOrEmpty(nodeId) || !nodeIndices.TryGetValue(nodeId, out var rawIdx))
+            throw new InvalidOperationException($"{shipId}: GLB model '{modelPath}' is missing required {roleDescription} node (aetheria.id='{nodeId}').");
+        return (int)rawIdx;
+    }
+
+    private static bool JointHasYawDof(ShipJoint joint)
+    {
+        var dofs = joint?.Min?.Length ?? 0;
+        if (dofs == 0 || joint.Axes == null || joint.Axes.Length < 3 * dofs) return false;
+        for (var d = 0; d < dofs; d++)
+            if (MathF.Abs(joint.Axes[3 * d + 1]) >= YawAxisCos) return true;
+        return false;
     }
 
     // Builds the immutable cached HullHitModel (static per-part local BVHs, visible mount sub-BVHs, and root-first
@@ -663,11 +764,13 @@ public static class ShipModCatalog
             var j = orderedJoints[i];
             jointIndexById[j.Id] = i;
             var parentIndex = !string.IsNullOrEmpty(j.Parent) && jointIndexById.TryGetValue(j.Parent, out var pIdx) ? pIdx : -1;
-            var jWorld = model.WorldTransformGlb((int)nodeIndices[j.Id]);
+            var jNodeIdx = RequireNodeIndex(nodeIndices, j.Id, ship.Id, modelPath, $"joint '{j.Id}'");
+            var jWorld = model.ValidateWorldTransform(jNodeIdx, ship.Id, $"joint {j.Id}", requirePositiveDeterminant: true);
             Matrix4x4 restLocal;
             if (parentIndex >= 0)
             {
-                var pWorld = model.WorldTransformGlb((int)nodeIndices[orderedJoints[parentIndex].Id]);
+                var pNodeIdx = RequireNodeIndex(nodeIndices, orderedJoints[parentIndex].Id, ship.Id, modelPath, $"parent joint '{orderedJoints[parentIndex].Id}'");
+                var pWorld = model.WorldTransformGlb(pNodeIdx);
                 restLocal = Matrix4x4.Invert(pWorld, out var pInv) ? jWorld * pInv : jWorld;
             }
             else
@@ -682,13 +785,14 @@ public static class ShipModCatalog
         var partIds = new HashSet<string>(partList.Select(p => p.Id), StringComparer.Ordinal);
 
         // Core (PartIndex 0) from hull-collider anchor.
-        var coreAnchor = ship.Anchors.Single(a => a.Role == "hull-collider");
-        var coreNode = (int)nodeIndices[coreAnchor.ModelNodeId];
+        var coreAnchor = (ship.Anchors ?? new List<ShipAnchor>()).FirstOrDefault(a => a.Role == "hull-collider")
+            ?? throw new InvalidOperationException($"{ship.Id}: visual record has no hull-collider anchor.");
+        var coreNode = RequireNodeIndex(nodeIndices, coreAnchor.ModelNodeId, ship.Id, modelPath, $"hull-collider anchor '{coreAnchor.Id}'");
         partNodeIdx[0] = coreNode;
+        var coreWorldGlb = model.ValidateWorldTransform(coreNode, ship.Id, coreAnchor.Id, requirePositiveDeterminant: true);
         var coreTris = model.LocalTrianglesSim(coreNode);
         var coreFrame = ResolvePartFrame(model, ship, nodeIndices, coreNode, "core", coreAnchor.Id, partIds,
             hull.Shape, hull.CoreBasis, defaultCellSize, allowDefaultCore: true);
-        var coreWorldGlb = model.WorldTransformGlb(coreNode);
         partVolumes[0] = new HullHitModel.PartVolume(
             0, "core", MeshBvh.FromTriangles(coreTris), coreFrame, hull.Shape,
             null, -1, Matrix4x4.Identity, GlbFrame.ToSimMatrix(coreWorldGlb), hull.CoreTwoSided);
@@ -701,18 +805,20 @@ public static class ShipModCatalog
         {
             var part = partList[i];
             var pIndex = i + 1;
-            var anchor = ship.Anchors.Single(a => a.Role == "hull-part" && a.Id == part.Id);
-            var node = (int)nodeIndices[anchor.ModelNodeId];
+            var anchor = ship.Anchors.FirstOrDefault(a => a.Role == "hull-part" && a.Id == part.Id)
+                ?? throw new InvalidOperationException($"{ship.Id}: hull part '{part.Id}' has no hull-part anchor.");
+            var node = RequireNodeIndex(nodeIndices, anchor.ModelNodeId, ship.Id, modelPath, $"hull-part anchor '{anchor.Id}'");
             partNodeIdx[pIndex] = node;
+            var nodeWorldGlb = model.ValidateWorldTransform(node, ship.Id, anchor.Id, requirePositiveDeterminant: true);
             var tris = model.LocalTrianglesSim(node);
             var frame = ResolvePartFrame(model, ship, nodeIndices, node, part.Id, coreAnchor.Id, partIds,
                 part.Shape, part.SchematicBasis, defaultCellSize, allowDefaultCore: false);
-            var nodeWorldGlb = model.WorldTransformGlb(node);
             var jIdx = !string.IsNullOrEmpty(anchor.Joint) && jointIndexById.TryGetValue(anchor.Joint, out var ji) ? ji : -1;
             Matrix4x4 restToJointGlb;
             if (jIdx >= 0)
             {
-                var jWorld = model.WorldTransformGlb((int)nodeIndices[anchor.Joint]);
+                var jNodeIdx = RequireNodeIndex(nodeIndices, anchor.Joint, ship.Id, modelPath, $"joint '{anchor.Joint}' for hull-part '{part.Id}'");
+                var jWorld = model.WorldTransformGlb(jNodeIdx);
                 restToJointGlb = Matrix4x4.Invert(jWorld, out var jInv) ? nodeWorldGlb * jInv : nodeWorldGlb;
             }
             else
@@ -734,11 +840,11 @@ public static class ShipModCatalog
             if (anchor.Role != "radiator-mesh" && anchor.Role != "weapon-mount" && anchor.Role != "thruster-emitter")
                 continue;
             if (!hardpointOwnerPart.TryGetValue(anchor.Id, out var owner)) continue;
-            var mNode = (int)nodeIndices[anchor.ModelNodeId];
+            var mNode = RequireNodeIndex(nodeIndices, anchor.ModelNodeId, ship.Id, modelPath, $"{anchor.Role} anchor '{anchor.Id}'");
+            var mWorldGlb = model.ValidateWorldTransform(mNode, ship.Id, anchor.Id, requirePositiveDeterminant: false);
             var mTris = model.LocalTrianglesSim(mNode);
             if (mTris.Length == 0) continue;
 
-            var mWorldGlb = model.WorldTransformGlb(mNode);
             var pWorldGlb = model.WorldTransformGlb(partNodeIdx[owner.PartIndex]);
             var relGlb = Matrix4x4.Invert(pWorldGlb, out var pInv) ? mWorldGlb * pInv : mWorldGlb;
             var hpCells = owner.Hardpoint.Shape.Coordinates
@@ -749,8 +855,10 @@ public static class ShipModCatalog
                 MeshBvh.FromTriangles(mTris), GlbFrame.ToSimMatrix(relGlb), owner.Hardpoint.Face));
         }
 
-        // Collect directly assigned weapon-mount joints (excluding any HullPartData root joint) for Entity.UpdateJointTargets.
-        // One-joint-one-driver: never walk up and overwrite shared ancestor joints across sibling mounts.
+        // Collect yaw-driving weapon joints (excluding any HullPartData root joint and any shared ancestor joint) for
+        // Entity.UpdateJointTargets. For a 2-axis turret (e.g. turret.yaw -> turret.pitch -> weapon-mount) where the
+        // leaf joint carries no yaw DOF, resolve the exclusive ancestor yaw joint in its chain so azimuth slew works
+        // without clobbering sibling mounts or parent hull-part joints.
         var weaponJointList = new List<HullHitModel.WeaponJointNode>();
         if (orderedJoints.Count > 0)
         {
@@ -759,15 +867,70 @@ public static class ShipModCatalog
                 StringComparer.Ordinal);
             var weaponGroups = ship.Anchors
                 .Where(a => a.Role == "weapon-mount" && !string.IsNullOrEmpty(a.Joint) && hardpointOwnerPart.ContainsKey(a.Id))
-                .GroupBy(a => a.Joint, StringComparer.Ordinal);
+                .GroupBy(a => a.Joint, StringComparer.Ordinal)
+                .ToArray();
+            var thrusterGroups = ship.Anchors
+                .Where(a => a.Role == "thruster-emitter" && !string.IsNullOrEmpty(a.Joint) && hardpointOwnerPart.ContainsKey(a.Id))
+                .GroupBy(a => a.Joint, StringComparer.Ordinal)
+                .ToArray();
+
+            var jointChainUsers = new Dictionary<string, int>(StringComparer.Ordinal);
+            void MarkChain(string leafJointId, string stopAtJointId)
+            {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (var cur = leafJointId; !string.IsNullOrEmpty(cur) && cur != stopAtJointId && seen.Add(cur);)
+                {
+                    if (!jointIndexById.TryGetValue(cur, out var idx)) break;
+                    if (stopAtJointId != null && partOwnedJoints.Contains(cur)) break;
+                    jointChainUsers[cur] = jointChainUsers.TryGetValue(cur, out var count) ? count + 1 : 1;
+                    cur = orderedJoints[idx].Parent;
+                }
+            }
+            foreach (var pv in partVolumes.Where(v => !string.IsNullOrEmpty(v.JointId)))
+                MarkChain(pv.JointId, null);
+            foreach (var wg in weaponGroups)
+            {
+                if (partOwnedJoints.Contains(wg.Key)) continue;
+                var owner = hardpointOwnerPart[wg.First().Id];
+                var stopAt = owner.PartIndex > 0 ? partVolumes[owner.PartIndex].JointId : null;
+                MarkChain(wg.Key, stopAt);
+            }
+            foreach (var tg in thrusterGroups)
+            {
+                if (partOwnedJoints.Contains(tg.Key)) continue;
+                var owner = hardpointOwnerPart[tg.First().Id];
+                var stopAt = owner.PartIndex > 0 ? partVolumes[owner.PartIndex].JointId : null;
+                MarkChain(tg.Key, stopAt);
+            }
+
             foreach (var group in weaponGroups)
             {
                 if (partOwnedJoints.Contains(group.Key)) continue;
                 var leadAnchor = group.First();
                 var owner = hardpointOwnerPart[leadAnchor.Id];
+                var stopAt = owner.PartIndex > 0 ? partVolumes[owner.PartIndex].JointId : null;
+                var targetJointId = group.Key;
+                if (jointIndexById.TryGetValue(group.Key, out var leafIdx) && !JointHasYawDof(orderedJoints[leafIdx]))
+                {
+                    // Leaf joint has no yaw DOF (e.g. elevation/pitch joint of a 2-axis turret): walk up exclusive
+                    // ancestors below the owning hull part's root joint to find the azimuth/yaw joint.
+                    var seen = new HashSet<string>(StringComparer.Ordinal) { group.Key };
+                    for (var cur = orderedJoints[leafIdx].Parent; !string.IsNullOrEmpty(cur) && cur != stopAt && seen.Add(cur);)
+                    {
+                        if (partOwnedJoints.Contains(cur)) break;
+                        if (!jointIndexById.TryGetValue(cur, out var curIdx)) break;
+                        if (jointChainUsers.TryGetValue(cur, out var users) && users > 1) break;
+                        if (JointHasYawDof(orderedJoints[curIdx]))
+                        {
+                            targetJointId = cur;
+                            break;
+                        }
+                        cur = orderedJoints[curIdx].Parent;
+                    }
+                }
                 var transforms = group.Select(a => hardpointOwnerPart[a.Id].Hardpoint.Transform).Distinct(StringComparer.Ordinal).ToArray();
                 weaponJointList.Add(new HullHitModel.WeaponJointNode(
-                    group.Key, owner.PartIndex, owner.Hardpoint.Transform, transforms,
+                    targetJointId, owner.PartIndex, owner.Hardpoint.Transform, transforms,
                     owner.Hardpoint.Rotation, owner.Hardpoint.FiringArc));
             }
         }
@@ -860,9 +1023,102 @@ public static class ShipModCatalog
             return primitives;
         }
 
-        public void ValidateMeshNode(int node, string shipId, string label)
+        public void ValidateMainSceneReachability(string shipId, ShipAuthoring ship, IReadOnlyDictionary<string, uint> nodeIndices)
         {
-            _ = World(node);
+            var nodes = _json["nodes"] as JArray;
+            var nodeCount = nodes?.Count ?? 0;
+            var scenesTok = _json["scenes"];
+            if (scenesTok is not JArray scenes || scenes.Count == 0)
+                throw new InvalidOperationException($"{shipId}: GLB has no scenes; a default main scene is required for instantiation.");
+            var sceneTok = _json["scene"];
+            if (sceneTok == null || sceneTok.Type != JTokenType.Integer)
+                throw new InvalidOperationException($"{shipId}: GLB has no default main scene index ('scene'); a default main scene is required for instantiation.");
+            var sceneIdx = (int)sceneTok;
+            if (sceneIdx < 0 || sceneIdx >= scenes.Count || scenes[sceneIdx] is not JObject mainScene)
+                throw new InvalidOperationException($"{shipId}: GLB main scene index {sceneIdx} is out of range (scenes count {scenes.Count}).");
+            var rootNodesTok = mainScene["nodes"];
+            if (rootNodesTok is not JArray rootNodes || rootNodes.Count == 0)
+                throw new InvalidOperationException($"{shipId}: GLB main scene {sceneIdx} has no root nodes.");
+
+            var reachable = new HashSet<int>();
+            var stack = new Stack<int>();
+            for (var i = 0; i < rootNodes.Count; i++)
+            {
+                if (rootNodes[i].Type != JTokenType.Integer)
+                    throw new InvalidOperationException($"{shipId}: GLB main scene {sceneIdx} nodes[{i}] must be an integer.");
+                var idx = (int)rootNodes[i];
+                if (idx < 0 || idx >= nodeCount)
+                    throw new InvalidOperationException($"{shipId}: GLB main scene {sceneIdx} nodes[{i}] index {idx} is out of range.");
+                if (reachable.Add(idx)) stack.Push(idx);
+            }
+
+            while (stack.Count > 0)
+            {
+                var cur = stack.Pop();
+                if (nodes[cur] is not JObject curObj) continue;
+                var childrenTok = curObj["children"];
+                if (childrenTok == null || childrenTok.Type == JTokenType.Null) continue;
+                if (childrenTok is not JArray childrenArr)
+                    throw new InvalidOperationException($"{shipId}: GLB node {cur} children must be a JSON array.");
+                for (var c = 0; c < childrenArr.Count; c++)
+                {
+                    if (childrenArr[c].Type != JTokenType.Integer)
+                        throw new InvalidOperationException($"{shipId}: GLB node {cur} children[{c}] must be an integer.");
+                    var childIdx = (int)childrenArr[c];
+                    if (childIdx < 0 || childIdx >= nodeCount)
+                        throw new InvalidOperationException($"{shipId}: GLB node {cur} children[{c}] index {childIdx} is out of range.");
+                    if (reachable.Add(childIdx)) stack.Push(childIdx);
+                }
+            }
+
+            foreach (var anchor in ship.Anchors)
+            {
+                var idx = (int)nodeIndices[anchor.ModelNodeId];
+                if (!reachable.Contains(idx))
+                    throw new InvalidOperationException($"{shipId}: anchor {anchor.Id} (model node {anchor.ModelNodeId}) is not reachable from GLB main scene {sceneIdx}.");
+            }
+            foreach (var joint in ship.Joints ?? new List<ShipJoint>())
+            {
+                if (!nodeIndices.TryGetValue(joint.Id, out var rawIdx)) continue;
+                var idx = (int)rawIdx;
+                if (!reachable.Contains(idx))
+                    throw new InvalidOperationException($"{shipId}: joint {joint.Id} is not reachable from GLB main scene {sceneIdx}.");
+            }
+        }
+
+        private static bool IsFiniteMatrix(in Matrix4x4 m) =>
+            float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14) &&
+            float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24) &&
+            float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34) &&
+            float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
+
+        public Matrix4x4 ValidateWorldTransform(int node, string shipId, string label, bool requirePositiveDeterminant)
+        {
+            var world = World(node);
+            if (!IsFiniteMatrix(world))
+                throw new InvalidOperationException($"{shipId}: node transform for {label} is not finite.");
+            var r0 = new Vector3(world.M11, world.M12, world.M13);
+            var r1 = new Vector3(world.M21, world.M22, world.M23);
+            var r2 = new Vector3(world.M31, world.M32, world.M33);
+            var l0 = r0.Length();
+            var l1 = r1.Length();
+            var l2 = r2.Length();
+            if (!float.IsFinite(l0) || !float.IsFinite(l1) || !float.IsFinite(l2) ||
+                l0 < 1e-3f || l1 < 1e-3f || l2 < 1e-3f)
+                throw new InvalidOperationException($"{shipId}: node transform for {label} has degenerate scale.");
+            var det = world.GetDeterminant();
+            if (!float.IsFinite(det) || MathF.Abs(det) < 1e-9f)
+                throw new InvalidOperationException($"{shipId}: node transform for {label} is singular (det={det:G4}).");
+            if (requirePositiveDeterminant && det <= 0f)
+                throw new InvalidOperationException($"{shipId}: node transform for {label} has negative-scale or mirrored determinant (det={det:G4}).");
+            if (!Matrix4x4.Invert(world, out var inv) || !IsFiniteMatrix(inv))
+                throw new InvalidOperationException($"{shipId}: node transform for {label} cannot be inverted.");
+            return world;
+        }
+
+        public void ValidateMeshNode(int node, string shipId, string label, bool requirePositiveDeterminant = false)
+        {
+            var world = ValidateWorldTransform(node, shipId, label, requirePositiveDeterminant);
             var primitives = PrimitivesOf(node, out var meshIndex);
             if (primitives == null)
                 throw new InvalidOperationException($"{shipId}: mesh for {label} is missing.");
@@ -901,10 +1157,25 @@ public static class ShipModCatalog
                     if (indices[i] < 0 || indices[i] >= positions.Length)
                         throw Unreadable($"mesh {meshIndex} has out-of-range vertex index {indices[i]} (vertex count {positions.Length})");
                 }
+                var worldPositions = new Vector3[positions.Length];
+                for (var i = 0; i < positions.Length; i++)
+                {
+                    var wp = Vector3.Transform(positions[i], world);
+                    if (!float.IsFinite(wp.X) || !float.IsFinite(wp.Y) || !float.IsFinite(wp.Z))
+                        throw new InvalidOperationException($"{shipId}: mesh for {label} produces non-finite world vertex positions.");
+                    worldPositions[i] = wp;
+                }
                 for (var i = 0; i + 2 < indices.Length; i += 3)
                 {
-                    var face = Vector3.Cross(positions[indices[i + 1]] - positions[indices[i]], positions[indices[i + 2]] - positions[indices[i]]);
-                    if (face.LengthSquared() > 1e-12f) nonDegenerate++;
+                    var i0 = indices[i];
+                    var i1 = indices[i + 1];
+                    var i2 = indices[i + 2];
+                    var localFace = Vector3.Cross(positions[i1] - positions[i0], positions[i2] - positions[i0]);
+                    var worldFace = Vector3.Cross(worldPositions[i1] - worldPositions[i0], worldPositions[i2] - worldPositions[i0]);
+                    var localSq = localFace.LengthSquared();
+                    var worldSq = worldFace.LengthSquared();
+                    if (float.IsFinite(localSq) && localSq > 1e-12f && float.IsFinite(worldSq) && worldSq > 1e-12f)
+                        nonDegenerate++;
                 }
             }
             if (nonDegenerate == 0)
@@ -1235,17 +1506,50 @@ public static class ShipModCatalog
 
         private static Matrix4x4 Local(JObject node)
         {
-            if (node["matrix"] is JArray m)
+            if (node == null) throw new InvalidOperationException("GLB node is null.");
+            if (node["matrix"] != null && node["matrix"].Type != JTokenType.Null)
             {
-                var v = m.Select(token => (float)token).ToArray();
+                if (node["matrix"] is not JArray m || m.Count != 16)
+                    throw new InvalidOperationException("GLB node matrix must be a 16-element numeric array.");
+                var v = new float[16];
+                for (var i = 0; i < 16; i++)
+                {
+                    if (m[i].Type != JTokenType.Integer && m[i].Type != JTokenType.Float)
+                        throw new InvalidOperationException($"GLB node matrix[{i}] must be a number.");
+                    v[i] = (float)m[i];
+                    if (!float.IsFinite(v[i]))
+                        throw new InvalidOperationException($"GLB node matrix[{i}] must be finite.");
+                }
+                if (MathF.Abs(v[3]) > 1e-4f || MathF.Abs(v[7]) > 1e-4f || MathF.Abs(v[11]) > 1e-4f || MathF.Abs(v[15] - 1f) > 1e-4f)
+                    throw new InvalidOperationException("GLB node matrix must be an affine transform (fourth column [0, 0, 0, 1]).");
                 return new Matrix4x4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
             }
-            float[] Of(string key, float[] fallback) => node[key] is JArray a ? a.Select(token => (float)token).ToArray() : fallback;
-            var scale = Of("scale", new[] { 1f, 1f, 1f });
-            var rotation = Of("rotation", new[] { 0f, 0f, 0f, 1f });
-            var translation = Of("translation", new[] { 0f, 0f, 0f });
+            float[] ReadVec(string key, int expectedLen, float[] fallback)
+            {
+                var tok = node[key];
+                if (tok == null || tok.Type == JTokenType.Null) return fallback;
+                if (tok is not JArray a || a.Count != expectedLen)
+                    throw new InvalidOperationException($"GLB node {key} must be a {expectedLen}-element numeric array.");
+                var res = new float[expectedLen];
+                for (var i = 0; i < expectedLen; i++)
+                {
+                    if (a[i].Type != JTokenType.Integer && a[i].Type != JTokenType.Float)
+                        throw new InvalidOperationException($"GLB node {key}[{i}] must be a number.");
+                    res[i] = (float)a[i];
+                    if (!float.IsFinite(res[i]))
+                        throw new InvalidOperationException($"GLB node {key}[{i}] must be finite.");
+                }
+                return res;
+            }
+            var scale = ReadVec("scale", 3, new[] { 1f, 1f, 1f });
+            var rotation = ReadVec("rotation", 4, new[] { 0f, 0f, 0f, 1f });
+            var translation = ReadVec("translation", 3, new[] { 0f, 0f, 0f });
+            var qLenSq = rotation[0] * rotation[0] + rotation[1] * rotation[1] + rotation[2] * rotation[2] + rotation[3] * rotation[3];
+            if (!float.IsFinite(qLenSq) || qLenSq <= 1e-6f || MathF.Abs(MathF.Sqrt(qLenSq) - 1f) > 1e-2f)
+                throw new InvalidOperationException("GLB node rotation must be a finite unit quaternion.");
+            var q = Quaternion.Normalize(new Quaternion(rotation[0], rotation[1], rotation[2], rotation[3]));
             return Matrix4x4.CreateScale(scale[0], scale[1], scale[2]) *
-                   Matrix4x4.CreateFromQuaternion(new Quaternion(rotation[0], rotation[1], rotation[2], rotation[3])) *
+                   Matrix4x4.CreateFromQuaternion(q) *
                    Matrix4x4.CreateTranslation(translation[0], translation[1], translation[2]);
         }
 
@@ -1391,13 +1695,27 @@ public static class ShipModCatalog
         private InvalidOperationException Unreadable(string reason) => new InvalidOperationException($"{_path}: emitter geometry is unreadable: {reason}.");
     }
 
-    // The rig the record states must be the rig the model has: every joint is a node, each joint's Parent and each mount's
-    // Joint is the nearest joint above its node, ancestors without an id being walked through by ReadNodeIds, and a radiator
-    // mesh sits under no joint.
-    private static void BindRig(ShipAuthoring ship, Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes)
+    // The rig the record states must be the rig the model has: every joint is a node whose rest orientation keeps its
+    // local DOF axes aligned with its authored Ship Root axes, each joint's Parent and each mount's Joint is the nearest
+    // joint above its node (ancestors without an id walked through by ReadNodeIds), a Core radiator sits under no joint,
+    // and every visible mount belonging to an articulated HullPartData sits under that part's root joint.
+    private static void BindRig(HullData hull, ShipAuthoring ship,
+        Dictionary<string, (uint Index, bool HasMesh, int Parent, bool PositiveScale)> nodes, GlbGeometry model)
     {
         var joints = new HashSet<string>((ship.Joints ?? new List<ShipJoint>()).Select(joint => joint.Id), StringComparer.Ordinal);
         var idAt = nodes.ToDictionary(node => (int)node.Value.Index, node => node.Key);
+        var partRootByHardpoint = new Dictionary<string, (string PartId, string RootJoint)>(StringComparer.Ordinal);
+        var partRootByPart = ship.Anchors
+            .Where(a => a.Role == "hull-part" && !string.IsNullOrEmpty(a.Joint))
+            .ToDictionary(a => a.Id, a => a.Joint, StringComparer.Ordinal);
+        foreach (var part in hull.Parts ?? new List<HullPartData>())
+        {
+            if (part == null || !partRootByPart.TryGetValue(part.Id, out var rootJoint)) continue;
+            foreach (var hp in part.Hardpoints ?? new List<HardpointData>())
+                if (hp != null && !string.IsNullOrEmpty(hp.Transform))
+                    partRootByHardpoint[hp.Transform] = (part.Id, rootJoint);
+        }
+
         // Parent is already the nearest ancestor that carries an id, so the walk up is the chain of those.
         string JointAbove(string nodeId)
         {
@@ -1419,20 +1737,67 @@ public static class ShipModCatalog
                 throw new InvalidOperationException($"{ship.Id}: model has no node with aetheria.id={joint.Id} for a joint.");
             if (!string.Equals(JointAbove(joint.Id) ?? "", joint.Parent ?? "", StringComparison.Ordinal))
                 throw new InvalidOperationException($"{ship.Id}: joint {joint.Id} must name the nearest joint above its model node as its Parent.");
+            var jointNodeIdx = (int)nodes[joint.Id].Index;
+            var world = model.ValidateWorldTransform(jointNodeIdx, ship.Id, $"joint {joint.Id}", requirePositiveDeterminant: true);
+            var r0 = new Vector3(world.M11, world.M12, world.M13);
+            var r1 = new Vector3(world.M21, world.M22, world.M23);
+            var r2 = new Vector3(world.M31, world.M32, world.M33);
+            var u0 = r0 / r0.Length();
+            var u1 = r1 / r1.Length();
+            var u2 = r2 / r2.Length();
+            if (MathF.Abs(Vector3.Dot(u0, u1)) > 1e-3f ||
+                MathF.Abs(Vector3.Dot(u0, u2)) > 1e-3f ||
+                MathF.Abs(Vector3.Dot(u1, u2)) > 1e-3f)
+                throw new InvalidOperationException($"{ship.Id}: joint {joint.Id} has a sheared or non-orthogonal rest transform.");
+            var dofs = joint.Min?.Length ?? 0;
+            for (var d = 0; d < dofs; d++)
+            {
+                var axis = Vector3.Normalize(new Vector3(joint.Axes[3 * d], joint.Axes[3 * d + 1], joint.Axes[3 * d + 2]));
+                var appliedWorldAxis = Vector3.Normalize(axis.X * u0 + axis.Y * u1 + axis.Z * u2);
+                var dotVal = Vector3.Dot(appliedWorldAxis, axis);
+                if (dotVal < YawAxisCos)
+                    throw new InvalidOperationException(
+                        $"{ship.Id}: joint {joint.Id} rest transform rotates DOF {d} axis away from Ship Root space (dot={dotVal:F3}); " +
+                        "zero or apply the joint node's rest rotation so its local axis aligns with its authored Ship Root axis.");
+            }
         }
         foreach (var anchor in ship.Anchors.Where(anchor => RigChains.Actuates(anchor.Role) || anchor.Role == "radiator-mesh"))
         {
             var above = JointAbove(anchor.ModelNodeId);
+            if (partRootByHardpoint.TryGetValue(anchor.Id, out var owned))
+            {
+                if (string.IsNullOrEmpty(above))
+                    throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} belongs to hull part {owned.PartId} and must sit under its root joint {owned.RootJoint} in the model.");
+                var chain = RigChains.Chain(ship, above);
+                if (anchor.Role == "radiator-mesh"
+                    ? !string.Equals(above, owned.RootJoint, StringComparison.Ordinal)
+                    : Array.IndexOf(chain, owned.RootJoint) < 0)
+                    throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} belongs to hull part {owned.PartId} and must sit under its root joint {owned.RootJoint} in the model.");
+            }
             if (string.Equals(above ?? "", anchor.Joint ?? "", StringComparison.Ordinal)) continue;
             throw new InvalidOperationException(anchor.Role == "radiator-mesh"
-                ? $"{ship.Id}: {anchor.Role} anchor {anchor.Id} sits under a joint in the model."
+                ? (partRootByHardpoint.ContainsKey(anchor.Id)
+                    ? $"{ship.Id}: radiator-mesh anchor {anchor.Id} must name the nearest joint above its model node as its Joint."
+                    : $"{ship.Id}: {anchor.Role} anchor {anchor.Id} sits under a joint in the model.")
                 : $"{ship.Id}: {(anchor.Role == "weapon-mount" ? "weapon mount" : anchor.Role == "hull-part" ? "hull part" : "thruster emitter")} {anchor.Id} must name the nearest joint above its model node as its Joint.");
         }
     }
 
-    // No matrix, and every scale component (default 1) above zero: what Assemble's shield radii need.
-    private static bool PositiveScale(JObject node) =>
-        node["matrix"] == null && (node["scale"] == null || node["scale"].Select(component => (double)component).All(component => component > 0));
+    // No matrix, and every scale component (default 1) finite and strictly above zero: what Assemble's shield radii need.
+    private static bool PositiveScale(JObject node)
+    {
+        if (node["matrix"] != null && node["matrix"].Type != JTokenType.Null) return false;
+        var scaleTok = node["scale"];
+        if (scaleTok == null || scaleTok.Type == JTokenType.Null) return true;
+        if (scaleTok is not JArray arr || arr.Count != 3) return false;
+        for (var i = 0; i < 3; i++)
+        {
+            if (arr[i].Type != JTokenType.Integer && arr[i].Type != JTokenType.Float) return false;
+            var component = (double)arr[i];
+            if (!double.IsFinite(component) || !(component > 1e-4)) return false;
+        }
+        return true;
+    }
 
     // A mesh the importer builds as a plain mesh node: no skin (glTFast makes a skinned node a SkinnedMeshRenderer, which
     // Assemble's MeshRenderer/MeshFilter reads cannot see), a mesh index inside meshes, at least one primitive, and every

@@ -33,8 +33,13 @@ packager still matches the committed first-party package.
 | `stats` | `mass`, `durability`, `armor`, `drag`, each at least 0, and optionally `top_speed` (a hull without it keeps `like`'s) |
 | `rows` | a non-empty list of hardpoint rows, below |
 | `kind` | optional: a station kind id (such as `depot`), written by AetherDb `ship-authoring kind` after stats; required when `like` is a Station, because `validate` refuses a station package that names no kind the shipped catalog holds |
+| `core_two_sided` | optional boolean: enables two-sided (`Outer`/`Inner`) armor and mounts on Core |
+| `core_box` | optional object `{ "scale": [x, y, z], "position"?: [x, y, z], "rotation"?: [rx, ry, rz] }`: attaches a `schematic:core` wireframe projection box child under the `hull-collider` |
+| `core_basis` | optional object `{ "origin": [x,y,z], "axisU": [x,y,z], "axisV": [x,y,z], "normal": [x,y,z], "cellSize": n }`: explicit canonical `PartSchematicBasis` for Core |
+| `joints` | optional list of rig joints `{ "id", "parent"?: id, "position"?: [x,y,z], "axes": [3*dofs], "min": [dofs], "max": [dofs] }` |
+| `parts` | optional list of articulated `HullPartData` entries `{ "id", "grid", "armor", "is_two_sided", "slew", "joint"?: id, "box"?: box, "basis"?: basis, "rows": [...] }` |
 
-A row has all of `id`, `kind`, `cell`, `footprint`, `rotation`, `armor`, `arc`:
+A row has all of `id`, `kind`, `cell`, `footprint`, `rotation`, `armor`, `arc`, and optionally `face` (`"Outer"` or `"Inner"`) and `joint` (a joint id declared in `joints`):
 
 - `id` is the mount id the model's anchor binds to (`aetheria.id`); unique in the manifest.
 - `kind` is one of `ship_cc.HARDPOINT_TYPE_NAMES` (Hull, Tool, Thermal, Thruster, WarpDrive, Reactor, Radiator, Shield, Sensors,
@@ -56,7 +61,7 @@ The committed example is `tests/fixtures/hulls/zh-ammo-tender/package.json`; its
   `Directory.Build.props` names and passes `ErrorOnDuplicatePublishOutputFiles=false` (the NETSDK1152 workaround).
 - `manifests/arsenal-depot/` is the committed manifest of the Arsenal Depot (its `hull.scad` is a copy of the package's; a test holds both equal to the shipped package, `Fa.1` included): a station's manifest is written by hand, and `gen_manifest.py` refuses a station with a message.
 - `gen_manifest.py <ship.cc> <hull.scad> <out.json> --like ... --extent X Y Z --maker ...` turns an existing package into a manifest. `gen_manifest.py` and `compare.py` read through AetherDb's `ship-authoring open` and need `GAME_FOLDER`.
-- `compare.py <committed ship.cc> <derived ship.cc>` prints `COMPARE_EQUAL` when shape, rows, stats, price and product match.
+- `compare.py <committed ship.cc> <derived ship.cc>` prints `COMPARE_EQUAL` when shape, rows (including `face`), stats, price, products, and T6 fields (`coreTwoSided`, `coreBasis`, `parts`, `joints`) match.
 - `job.ps1` runs the regression on a workstation with Blender and OpenSCAD: the fixture manifest; the committed
   `aetheria.nakovalnya` regenerated from its own manifest and compared; a refused second run and a failed `--replace`, each
   required to leave the package byte-identical; then compose. Launch it detached; its header gives the log and status files.

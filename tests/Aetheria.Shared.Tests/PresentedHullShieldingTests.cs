@@ -2027,8 +2027,8 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         glb.AddNode("thruster-port", "thruster-port", quad);
         var hinge = glb.AddNode("hinge.plate", "hinge.plate", -1, -1, float3(4f, 0f, 0f));
         glb.AddNode("plate-mesh", "plate-mesh", plateBox, hinge, float3.zero);
-        // Radiator sits at world X=4 - 0.4 = 3.6 (not under joint per BindRig radiator rule).
-        glb.AddNode("rad-inner", "rad-inner", radBox, -1, float3(4f, 0f, 0f));
+        // Radiator mounted on the articulated plate sits under hinge.plate at local (0, 0, 0) (world X=4 - 0.4 = 3.6).
+        glb.AddNode("rad-inner", "rad-inner", radBox, hinge, float3.zero);
 
         File.WriteAllBytes(Path.Combine(pkgDir, "hpface.glb"), glb.Build());
 
@@ -2087,7 +2087,7 @@ public sealed class PresentedHullShieldingTests : CombatFixture
                 new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
                 new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
                 new ShipAnchor { Id = "plate", Role = "hull-part", ModelNodeId = "plate-mesh", Joint = "hinge.plate" },
-                new ShipAnchor { Id = "rad.inner", Role = "radiator-mesh", ModelNodeId = "rad-inner" }
+                new ShipAnchor { Id = "rad.inner", Role = "radiator-mesh", ModelNodeId = "rad-inner", Joint = "hinge.plate" }
             },
             Joints = new List<ShipJoint>
             {
@@ -2421,7 +2421,7 @@ public sealed class PresentedHullShieldingTests : CombatFixture
         glb.AddNode("thruster-port", "thruster-port", quad);
         var hinge = glb.AddNode("hinge.plate", "hinge.plate", -1, -1, float3.zero);
         glb.AddNode("plate-mesh", "plate-mesh", plateBox, hinge, float3.zero);
-        glb.AddNode("rad-inner", "rad-inner", radBox, -1, float3.zero);
+        glb.AddNode("rad-inner", "rad-inner", radBox, hinge, float3.zero);
 
         File.WriteAllBytes(Path.Combine(pkgDir, "dedupface.glb"), glb.Build());
 
@@ -2479,7 +2479,7 @@ public sealed class PresentedHullShieldingTests : CombatFixture
                 new ShipAnchor { Id = "tractor", Role = "tractor", ModelNodeId = "tractor" },
                 new ShipAnchor { Id = "thruster.port", Role = "thruster-emitter", ModelNodeId = "thruster-port" },
                 new ShipAnchor { Id = "plate", Role = "hull-part", ModelNodeId = "plate-mesh", Joint = "hinge.plate" },
-                new ShipAnchor { Id = "rad.inner", Role = "radiator-mesh", ModelNodeId = "rad-inner" }
+                new ShipAnchor { Id = "rad.inner", Role = "radiator-mesh", ModelNodeId = "rad-inner", Joint = "hinge.plate" }
             },
             Joints = new List<ShipJoint>
             {

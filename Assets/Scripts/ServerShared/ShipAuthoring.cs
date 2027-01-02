@@ -242,14 +242,19 @@ public static class ShipAuthoringStore
         ValidateProducts(hull, visual, products);
     }
 
-    // What a package may sell: every product named, no name twice, and a price above 0, because generation skips price 0.
+    // What a package may sell: every product named, no name twice, finite non-negative bin floors, and a price above 0, because generation skips price 0.
     private static void ValidateProducts(HullData hull, ShipAuthoring visual, FactionProductData[] products)
     {
-        if (products.Length == 0) return;
+        if (products == null || products.Length == 0) return;
         if (products.Any(product => string.IsNullOrWhiteSpace(product.Name)))
             throw new InvalidOperationException($"{visual.Id}: every product needs a name.");
         if (products.Select(product => product.Name).Distinct(StringComparer.Ordinal).Count() != products.Length)
             throw new InvalidOperationException($"{visual.Id}: product names must be unique within the package.");
+        foreach (var product in products)
+        {
+            if (product.Bin != null && (!float.IsFinite(product.Bin.Floor) || product.Bin.Floor < 0f))
+                throw new InvalidOperationException($"{visual.Id}: product '{product.Name}' bin Floor must be finite and not negative.");
+        }
         if (hull.Price <= 0)
             throw new InvalidOperationException($"{visual.Id}: a hull with products needs a price above 0 (generation skips price 0).");
     }
@@ -545,20 +550,66 @@ public static class ShipAuthoringStore
             }
         }
 
+        var partRootByPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        var partByRootJoint = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var partAnchor in anchors.Where(anchor => anchor.Role == "hull-part" && !string.IsNullOrEmpty(anchor.Joint)))
+        {
+            if (!byId.ContainsKey(partAnchor.Joint))
+                throw new InvalidOperationException($"{ship.Id}: {partAnchor.Role} anchor {partAnchor.Id} names an unknown joint.");
+            if (partByRootJoint.TryGetValue(partAnchor.Joint, out var existingPart))
+                throw new InvalidOperationException($"{ship.Id}: joint {partAnchor.Joint} carries more than one actuator ({existingPart} and {partAnchor.Id}); a joint has one actuator.");
+            partByRootJoint[partAnchor.Joint] = partAnchor.Id;
+            partRootByPart[partAnchor.Id] = partAnchor.Joint;
+        }
+
+        // The root joint of the hull part a hardpoint belongs to, or null for a Core hardpoint.
+        string RootJointOf(HardpointData hardpoint) =>
+            hardpoint != null && hardpointPart.TryGetValue(hardpoint.Transform, out var partId) && partRootByPart.TryGetValue(partId, out var rootJoint)
+                ? rootJoint : null;
+
         foreach (var anchor in anchors.Where(anchor => !string.IsNullOrEmpty(anchor.Joint)))
         {
             if (anchor.Role == "radiator-mesh")
+            {
+                var ownRoot = mounts.TryGetValue(anchor.Id, out var radHp) ? RootJointOf(radHp) : null;
+                if (ownRoot != null && string.Equals(anchor.Joint, ownRoot, StringComparison.Ordinal))
+                    continue;
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} may not ride a joint.");
+            }
             if (!RigChains.Actuates(anchor.Role))
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} may not name a joint; only a weapon mount, a thruster emitter or a hull part rides one.");
             if (!byId.ContainsKey(anchor.Joint))
                 throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} names an unknown joint.");
+            if (anchor.Role != "hull-part" && partByRootJoint.TryGetValue(anchor.Joint, out var partOwner))
+            {
+                var ownRoot = mounts.TryGetValue(anchor.Id, out var hp) ? RootJointOf(hp) : null;
+                if (!string.Equals(ownRoot, anchor.Joint, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"{ship.Id}: joint {anchor.Joint} carries more than one actuator ({partOwner} and {anchor.Id}); a joint has one actuator.");
+            }
+        }
+
+        // Visible mounts belonging to an articulated HullPartData must ride that part's root joint (fixed weapon,
+        // fixed thruster, or radiator) or a descendant joint below it (turreted weapon or gimballed thruster), so
+        // visual transforms and sim MountVolumes stay locked together when the part articulates.
+        foreach (var anchor in anchors.Where(a => a.Role == "weapon-mount" || a.Role == "thruster-emitter" || a.Role == "radiator-mesh"))
+        {
+            if (!mounts.TryGetValue(anchor.Id, out var hp)) continue;
+            var ownRoot = RootJointOf(hp);
+            if (ownRoot == null) continue;
+            if (string.IsNullOrEmpty(anchor.Joint))
+                throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} belongs to hull part {hardpointPart[anchor.Id]} and must ride its root joint {ownRoot} (or a child joint below it).");
+            var chain = RigChains.Chain(ship, anchor.Joint);
+            if (anchor.Role == "radiator-mesh"
+                ? !string.Equals(anchor.Joint, ownRoot, StringComparison.Ordinal)
+                : Array.IndexOf(chain, ownRoot) < 0)
+                throw new InvalidOperationException($"{ship.Id}: {anchor.Role} anchor {anchor.Id} belongs to hull part {hardpointPart[anchor.Id]} and must ride its root joint {ownRoot} (or a child joint below it).");
         }
 
         // A joint has one driver (ruling one-joint-one-driver): a member's own mount, or the hull part whose root it is.
         // RigChains.Drives is the only place that says what drives a joint: a joint carrying two actuators, or whose reach
         // passes through a joint another actuator drives, is refused here, whatever the two actuators are. The one
         // exception is a member whose chain passes through its own hull part's root joint, which the part drives.
+        // Fixed mounts and radiators riding their own hull part's root joint are passive riders, not second drivers.
         var all = RigChains.Drives(ship).ToArray();
         string ActuatorOf(ShipAnchor anchor) => anchor.Role == "hull-part" ? RigChains.Actuator(anchor) : RigChains.Actuator(mounts[anchor.Id]);
         foreach (var onJoint in all.GroupBy(drive => drive.Joint, StringComparer.Ordinal))
@@ -569,9 +620,6 @@ public static class ShipAuthoringStore
                 throw new InvalidOperationException($"{ship.Id}: joint {onJoint.Key} carries more than one actuator ({lead.Id} and {other.Id}); a joint has one actuator.");
         }
         var driven = RigChains.Driven(ship);
-        // The root joint of the hull part a hardpoint belongs to, or null for a Core hardpoint.
-        string RootJointOf(HardpointData hardpoint) => hardpointPart.TryGetValue(hardpoint.Transform, out var partId)
-            ? all.FirstOrDefault(drive => drive.Anchor.Role == "hull-part" && drive.Anchor.Id == partId).Joint : null;
         foreach (var (joint, anchor) in all)
         {
             var own = anchor.Role == "hull-part" ? null : RootJointOf(mounts[anchor.Id]);
@@ -579,6 +627,23 @@ public static class ShipAuthoringStore
             if (through != null)
                 throw new InvalidOperationException($"{ship.Id}: joint {joint} reaches through joint {through}, which another actuator drives; a joint has one actuator.");
         }
+
+        // An undriven ancestor joint shared across multiple independent driven chains cannot supply exclusive yaw reach
+        // to any one actuator (nor can runtime slew drive it without clobbering siblings).
+        var jointUsers = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var group in all.GroupBy(drive => drive.Joint, StringComparer.Ordinal))
+        {
+            var leadAnchor = group.First().Anchor;
+            var own = leadAnchor.Role == "hull-part" ? null : RootJointOf(mounts[leadAnchor.Id]);
+            var chain = RigChains.Chain(ship, group.Key);
+            var start = own == null ? 0 : Array.IndexOf(chain, own) + 1;
+            for (var idx = start; idx < chain.Length; idx++)
+                jointUsers[chain[idx]] = jointUsers.TryGetValue(chain[idx], out var c) ? c + 1 : 1;
+        }
+        var sharedUndriven = new HashSet<string>(
+            jointUsers.Where(kv => kv.Value > 1 && !driven.Contains(kv.Key)).Select(kv => kv.Key),
+            StringComparer.Ordinal);
+
         var drives = all.Where(drive => drive.Anchor.Role != "hull-part").Select(drive => (drive.Joint, Hardpoint: mounts[drive.Anchor.Id])).ToArray();
 
         var ridden = drives.Where(drive => IsWeapon(drive.Hardpoint.Type)).ToArray();
@@ -592,7 +657,7 @@ public static class ShipAuthoringStore
                 if (hardpoint.Rotation != lead.Rotation || hardpoint.FiringArc != lead.FiringArc)
                     throw new InvalidOperationException($"{ship.Id}: weapon hardpoints {lead.Transform} and {hardpoint.Transform} ride joint {group.Key} and must share Rotation and FiringArc.");
             // A member's motion composes on top of its assembly's pose, so its reach is its own joints', never the root's.
-            var reach = YawReach(ship, group.Key, RootJointOf(lead));
+            var reach = YawReach(ship, group.Key, RootJointOf(lead), sharedUndriven);
             if (reach < lead.FiringArc)
                 throw new InvalidOperationException($"{ship.Id}: joint {group.Key} chain reaches {reach} degrees of yaw, short of the {lead.FiringArc} degree firing arc of {lead.Transform}.");
         }
@@ -611,7 +676,7 @@ public static class ShipAuthoringStore
             foreach (var member in members)
                 if (!tilted.Any(drive => drive.Hardpoint == member && drive.Joint == onJoint.Key))
                     throw new InvalidOperationException($"{ship.Id}: thruster hardpoint {member.Transform} is in the row of {lead.Transform} on joint {onJoint.Key} and must ride it too; a row rides one joint whole.");
-            var reach = YawReach(ship, onJoint.Key, RootJointOf(lead));
+            var reach = YawReach(ship, onJoint.Key, RootJointOf(lead), sharedUndriven);
             if (reach < lead.FiringArc)
                 throw new InvalidOperationException($"{ship.Id}: joint {onJoint.Key} chain reaches {reach} degrees of yaw, short of the {lead.FiringArc} degree gimbal arc of {lead.Transform}.");
         }
@@ -619,23 +684,33 @@ public static class ShipAuthoringStore
 
     // The yaw a driven joint's chain can sweep: the summed range of every degree of freedom whose axis is yaw, capped at a turn.
     // With above set, the chain stops below that joint (an assembly's root): its yaw is the assembly's, not the member's.
-    private static float YawReach(ShipAuthoring ship, string jointId, string above)
+    private static float YawReach(ShipAuthoring ship, string jointId, string above, HashSet<string> sharedUndriven = null)
     {
-        var (low, high) = YawRange(ship, jointId, above);
+        var (low, high) = YawRange(ship, jointId, above, sharedUndriven);
         return MathF.Min(high - low, 360f);
     }
 
     // The lowest and highest yaw the chain below `above` (or the whole chain when null) can reach, from the authored pose.
-    private static (float Low, float High) YawRange(ShipAuthoring ship, string jointId, string above)
+    private static (float Low, float High) YawRange(ShipAuthoring ship, string jointId, string above, HashSet<string> sharedUndriven = null)
     {
         var joints = ship.Joints.ToDictionary(joint => joint.Id, StringComparer.Ordinal);
         var chain = RigChains.Chain(ship, jointId);
         var (low, high) = (0f, 0f);
-        foreach (var joint in chain.Skip(above == null ? 0 : Array.IndexOf(chain, above) + 1).Select(id => joints[id]))
+        var start = above == null ? 0 : Array.IndexOf(chain, above) + 1;
+        for (var i = start; i < chain.Length; i++)
+        {
+            if (sharedUndriven != null && sharedUndriven.Contains(chain[i]))
+            {
+                low = 0f;
+                high = 0f;
+                continue;
+            }
+            var joint = joints[chain[i]];
             for (var dof = 0; dof < joint.Min.Length; dof++)
                 if (MathF.Abs(joint.Axes[3 * dof + 1]) >= YawAxisCos)
                     // An axis pointing down turns the other way, so its limits mirror.
                     (low, high) = joint.Axes[3 * dof + 1] > 0f ? (low + joint.Min[dof], high + joint.Max[dof]) : (low - joint.Max[dof], high - joint.Min[dof]);
+        }
         return (low, high);
     }
 }
@@ -648,9 +723,18 @@ public static class RigChains
 {
     public static bool Actuates(string role) => role == "weapon-mount" || role == "thruster-emitter" || role == "hull-part";
 
-    // Every actuator anchor that names a joint, with the joint it drives.
-    public static IEnumerable<(string Joint, ShipAnchor Anchor)> Drives(ShipAuthoring ship) =>
-        ship.Anchors.Where(anchor => Actuates(anchor.Role) && !string.IsNullOrEmpty(anchor.Joint)).Select(anchor => (anchor.Joint, anchor));
+    // Every actuator anchor that drives a joint, with the joint it drives. Mounts riding a hull part's own root joint
+    // are passive riders (the hull part drives that joint), so they are excluded here.
+    public static IEnumerable<(string Joint, ShipAnchor Anchor)> Drives(ShipAuthoring ship)
+    {
+        var partJoints = new HashSet<string>(
+            ship.Anchors.Where(anchor => anchor.Role == "hull-part" && !string.IsNullOrEmpty(anchor.Joint)).Select(anchor => anchor.Joint),
+            StringComparer.Ordinal);
+        return ship.Anchors
+            .Where(anchor => Actuates(anchor.Role) && !string.IsNullOrEmpty(anchor.Joint) &&
+                             (anchor.Role == "hull-part" || !partJoints.Contains(anchor.Joint)))
+            .Select(anchor => (anchor.Joint, anchor));
+    }
 
     public static HashSet<string> Driven(ShipAuthoring ship) =>
         new HashSet<string>(Drives(ship).Select(drive => drive.Joint), StringComparer.Ordinal);

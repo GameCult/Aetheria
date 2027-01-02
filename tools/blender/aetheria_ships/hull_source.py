@@ -125,6 +125,7 @@ class Anchor:
     position: tuple
     yaw: float
     parent: str
+    scale: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
@@ -295,9 +296,14 @@ def read_languages(text):
 def read_anchors(text):
     anchors = []
     for raw in parse_echoes(text, "anchor"):
-        if not isinstance(raw, list) or len(raw) != 5 or not _number(raw[3]):
+        if not isinstance(raw, list) or len(raw) not in (5, 6) or not _number(raw[3]):
             raise HullSourceError("An anchor has the wrong shape")
-        anchors.append(Anchor(_text(raw[0]), _text(raw[1]), _vector(raw[2], 3), float(raw[3]), _text(raw[4])))
+        scale = None
+        if len(raw) == 6:
+            scale = _vector(raw[5], 3)
+            if not all(math.isfinite(c) and c > 0 for c in scale):
+                raise HullSourceError("An anchor scale must be three positive finite numbers")
+        anchors.append(Anchor(_text(raw[0]), _text(raw[1]), _vector(raw[2], 3), float(raw[3]), _text(raw[4]), scale))
     return anchors
 
 

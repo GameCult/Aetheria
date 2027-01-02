@@ -26,6 +26,8 @@ public static class ShipModShips
     }
 
     private static readonly Dictionary<CultRecordKey, GameObject> Prototypes = new Dictionary<CultRecordKey, GameObject>();
+    private static readonly List<ShipModVisual.Instance> LoadedVisuals = new List<ShipModVisual.Instance>();
+    private static GameObject _prototypeRoot;
     private static CultCache _catalog;
 
     // Set by Preload; complete when every hull has its prototype, and faulted when any could not be built (ImportFault)
@@ -41,6 +43,15 @@ public static class ShipModShips
 
     private static async Task PreloadAsync(CultCache catalog, string modsRoot)
     {
+        foreach (var loaded in LoadedVisuals) loaded.Destroy();
+        LoadedVisuals.Clear();
+        if (_prototypeRoot != null)
+        {
+            if (Application.isPlaying) Object.Destroy(_prototypeRoot);
+            else Object.DestroyImmediate(_prototypeRoot);
+            _prototypeRoot = null;
+        }
+        Prototypes.Clear();
         _catalog = catalog;
         var hulls = catalog.GetAll<HullData>().Where(hull => hull.Visual.IsSet()).ToArray();
         if (hulls.Length == 0) return;
@@ -49,6 +60,7 @@ public static class ShipModShips
             throw new InvalidOperationException($"The ship mod template prefab ({ShipModTemplate.Key}) is not loadable.");
         var root = new GameObject("Mod Ship Prototypes");
         root.SetActive(false);
+        _prototypeRoot = root;
         // DontDestroyOnLoad is play-mode only; the edit-mode play smoke builds the same prototypes
         // without it, and nothing there loads scenes.
         if (Application.isPlaying) Object.DontDestroyOnLoad(root);
@@ -62,6 +74,7 @@ public static class ShipModShips
                 visual = await ShipModVisual.LoadAsync(package, root.transform);
                 visual.Root.SetActive(false);
                 Assemble(visual, package.Hull, package.Visual, template);
+                LoadedVisuals.Add(visual);
                 Prototypes[catalog.RefOf(hull).Key] = visual.Root;
             }
             catch (Exception error)

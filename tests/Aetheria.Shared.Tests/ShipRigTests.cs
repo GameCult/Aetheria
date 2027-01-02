@@ -209,7 +209,8 @@ public sealed class ShipRigTests : IDisposable
 
     private static string GlbJson(Node[] nodes)
     {
-        var text = new StringBuilder(@"{""asset"":{""version"":""2.0""}," + ShipFixture.Geometry + @",""nodes"":[");
+        var roots = Enumerable.Range(0, nodes.Length).Where(index => nodes[index].Parent == null).ToArray();
+        var text = new StringBuilder(@"{""asset"":{""version"":""2.0""},""scene"":0,""scenes"":[{""nodes"":[" + string.Join(",", roots) + @"]}]," + ShipFixture.Geometry + @",""nodes"":[");
         for (var index = 0; index < nodes.Length; index++)
         {
             var node = nodes[index];

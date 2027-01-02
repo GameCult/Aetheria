@@ -51,12 +51,17 @@ public static class ShipAuthoringCommands
             }
             if (args[0] == "validate" && args.Length == 2)
             {
+                var fullPath = Path.GetFullPath(args[1]);
+                var pkgDir = Path.GetDirectoryName(fullPath);
+                var pkgName = Path.GetFileName(pkgDir);
+                ShipModCatalog.RejectIfReparsePoint(pkgDir, pkgName, "package directory");
+                ShipModCatalog.RejectIfReparsePoint(fullPath, pkgName, "package file");
                 var (hull, ship, products) = ShipAuthoringStore.Load(args[1]);
                 var judged = Judge(args[1], hull, ship, products);
                 var partCount = hull.Parts?.Count ?? 0;
                 var jointCount = ship.Joints?.Count ?? 0;
                 var boxCount = ship.Anchors?.Count(a => a.Role == "schematic-box") ?? 0;
-                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints.Count} hardpoints, {ship.Anchors.Count} anchors, {partCount} parts, {jointCount} joints, {boxCount} schematic-boxes, {ship.SchematicLines.Count} lines ({judged})");
+                Console.WriteLine($"{ship.Id}: {hull.Name}, {hull.Hardpoints?.Count ?? 0} hardpoints, {ship.Anchors?.Count ?? 0} anchors, {partCount} parts, {jointCount} joints, {boxCount} schematic-boxes, {ship.SchematicLines?.Count ?? 0} lines ({judged})");
                 return 0;
             }
             if (args[0] == "create" && (args.Length == 4 || args.Length == 6 && args[4] == "--like"))
@@ -116,7 +121,7 @@ public static class ShipAuthoringCommands
                                    products2.OrderBy(p => p.Manufacturer.Key.Value, StringComparer.Ordinal),
                                    (a, b) => Pack(a).AsSpan().SequenceEqual(Pack(b))).All(equal => equal);
                     if (!same) throw new InvalidOperationException($"{ship.Id}: the regenerated file does not read back as the records that went in; {args[1]} is untouched.");
-                    Console.WriteLine($"{ship.Id}: {new FileInfo(args[1]).Length} bytes -> {new FileInfo(fresh).Length} bytes, {hull.Hardpoints.Count} hardpoints, {ship.Anchors.Count} anchors, {products.Length} products read back identical.");
+                    Console.WriteLine($"{ship.Id}: {new FileInfo(args[1]).Length} bytes -> {new FileInfo(fresh).Length} bytes, {hull.Hardpoints?.Count ?? 0} hardpoints, {ship.Anchors?.Count ?? 0} anchors, {products.Length} products read back identical.");
                     if (args.Length == 3) File.Move(fresh, args[1], overwrite: true);
                     else Console.WriteLine("Dry run; add apply to replace the file.");
                 }
@@ -226,7 +231,12 @@ public static class ShipAuthoringCommands
     {
         var full = Path.GetFullPath(path);
         var pkgDir = Path.GetDirectoryName(full);
+        var pkgName = Path.GetFileName(pkgDir);
+        ShipModCatalog.RejectIfReparsePoint(pkgDir, pkgName, "package directory");
+        ShipModCatalog.RejectIfReparsePoint(full, pkgName, "package file");
         ShipAuthoringStore.ValidateLoaded(hull, ship, products);
+        if (hull.HullType != HullType.Station && ShipModCatalog.HullKindFault(null, hull) is { } nonStationFault)
+            throw new InvalidOperationException($"{ship.Id}: {nonStationFault}");
         var model = string.IsNullOrWhiteSpace(ship.ModelAsset)
             ? null
             : ShipModCatalog.ResolvePackageRelativePath(pkgDir, ship.Id, ship.ModelAsset);
@@ -249,8 +259,9 @@ public static class ShipAuthoringCommands
                 throw new InvalidOperationException($"{ship.Id}: {string.Join("; ", collisions)}");
             // Compose's verdict on a package's bins and its offered hull's schematic; the author sees it here, before compose.
             if (ShipModCatalog.MarketFault(catalog, ship, products) is { } fault) throw new InvalidOperationException(fault);
-            // A station package names a kind the shipped catalog holds (the rule Compose applies), so Package refuses it before compose does.
-            if (hull.HullType == HullType.Station && StationKinds.HullKindFault(catalog, hull) is { } kindFault)
+            // Every hull type faces the exact same kind and Facility rules Compose applies, so validate and Package never accept
+            // a Ship carrying a Kind or a Facility hardpoint that Compose would silently exclude.
+            if (ShipModCatalog.HullKindFault(catalog, hull) is { } kindFault)
                 throw new InvalidOperationException($"{ship.Id}: {kindFault}");
         }
         return judged;

@@ -30,9 +30,25 @@ public static class ShipAuthoringPush
         [JsonProperty("hull")] public HullSection Hull;
         [JsonProperty("products")] public List<ProductRow> Products;
         [JsonProperty("coreTwoSided", NullValueHandling = NullValueHandling.Ignore)] public bool? CoreTwoSided;
-        [JsonProperty("coreBasis", NullValueHandling = NullValueHandling.Ignore)] public BasisRow CoreBasis;
+        internal bool HasCoreBasis;
+        private BasisRow _coreBasis;
+        [JsonProperty("coreBasis")]
+        public BasisRow CoreBasis
+        {
+            get => _coreBasis;
+            set { _coreBasis = value; HasCoreBasis = true; }
+        }
+        public bool ShouldSerializeCoreBasis() => _coreBasis != null;
         [JsonProperty("parts", NullValueHandling = NullValueHandling.Ignore)] public List<PartRow> Parts;
-        [JsonProperty("joints", NullValueHandling = NullValueHandling.Ignore)] public List<JointRow> Joints;
+        internal bool HasJoints;
+        private List<JointRow> _joints;
+        [JsonProperty("joints")]
+        public List<JointRow> Joints
+        {
+            get => _joints;
+            set { _joints = value; HasJoints = true; }
+        }
+        public bool ShouldSerializeJoints() => _joints != null;
     }
 
     [JsonObject(MemberSerialization.OptIn)]
@@ -125,7 +141,15 @@ public static class ShipAuthoringPush
         [JsonProperty("node", Required = Required.DisallowNull)] public string Node;
         [JsonProperty("parent", Required = Required.AllowNull)] public string Parent;
         [JsonProperty("order", Required = Required.Always)] public int Order;
-        [JsonProperty("joint", NullValueHandling = NullValueHandling.Ignore)] public string Joint;
+        internal bool HasJoint;
+        private string _joint;
+        [JsonProperty("joint")]
+        public string Joint
+        {
+            get => _joint;
+            set { _joint = value; HasJoint = true; }
+        }
+        public bool ShouldSerializeJoint() => _joint != null;
     }
 
     [JsonObject(MemberSerialization.OptIn)]
@@ -169,7 +193,7 @@ public static class ShipAuthoringPush
     internal static Request Opened(CultCache cache, string path)
     {
         var (hull, ship, products) = ShipAuthoringStore.Load(cache, path);
-        return new Request
+        var request = new Request
         {
             Ship = ship.Id,
             HullType = hull.HullType.ToString(),
@@ -182,10 +206,14 @@ public static class ShipAuthoringPush
             Visual = new VisualSection
             {
                 Model = ship.ModelAsset,
-                Anchors = (ship.Anchors ?? new List<ShipAnchor>()).Select(anchor => new AnchorRow
+                Anchors = (ship.Anchors ?? new List<ShipAnchor>()).Select(anchor =>
                 {
-                    Id = anchor.Id, Role = anchor.Role, Node = anchor.ModelNodeId, Parent = anchor.ParentId, Order = anchor.Order,
-                    Joint = string.IsNullOrEmpty(anchor.Joint) ? null : anchor.Joint
+                    var row = new AnchorRow
+                    {
+                        Id = anchor.Id, Role = anchor.Role, Node = anchor.ModelNodeId, Parent = anchor.ParentId, Order = anchor.Order
+                    };
+                    if (!string.IsNullOrEmpty(anchor.Joint)) row.Joint = anchor.Joint;
+                    return row;
                 }).ToList()
             },
             Lines = (ship.SchematicLines ?? new List<ShipPolyline>()).Select(line => new LineRow
@@ -203,7 +231,6 @@ public static class ShipAuthoringPush
                 Maker = product.Manufacturer.Key.Value, Name = product.Name, Description = product.Description, Offered = !product.NotOffered
             }).ToList(),
             CoreTwoSided = hull.CoreTwoSided ? true : (bool?)null,
-            CoreBasis = ToBasisRow(hull.CoreBasis),
             Parts = hull.Parts != null && hull.Parts.Count > 0 ? hull.Parts.Select(part => new PartRow
             {
                 Id = part.Id,
@@ -213,12 +240,15 @@ public static class ShipAuthoringPush
                 Slew = part.Slew,
                 Basis = ToBasisRow(part.SchematicBasis),
                 Hardpoints = (part.Hardpoints ?? new List<HardpointData>()).Select(ToHardpointRow).ToList()
-            }).ToList() : null,
-            Joints = ship.Joints != null && ship.Joints.Count > 0 ? ship.Joints.Select(joint => new JointRow
-            {
-                Id = joint.Id, Parent = joint.Parent, Axes = joint.Axes, Min = joint.Min, Max = joint.Max
             }).ToList() : null
         };
+        if (hull.CoreBasis != null) request.CoreBasis = ToBasisRow(hull.CoreBasis);
+        if (ship.Joints != null && ship.Joints.Count > 0)
+            request.Joints = ship.Joints.Select(joint => new JointRow
+            {
+                Id = joint.Id, Parent = joint.Parent, Axes = joint.Axes, Min = joint.Min, Max = joint.Max
+            }).ToList();
+        return request;
     }
 
     private static HardpointRow ToHardpointRow(HardpointData hardpoint) => new HardpointRow
@@ -312,9 +342,9 @@ public static class ShipAuthoringPush
                     lines.Add($"{hullKey.Value} coreTwoSided: {(newHull.CoreTwoSided ? "true" : "false")} -> {(request.CoreTwoSided.Value ? "true" : "false")}");
                 newHull.CoreTwoSided = request.CoreTwoSided.Value;
             }
-            if (request.CoreBasis != null) DeriveCoreBasis(request.CoreBasis, hull, newHull, hullKey.Value, lines);
+            if (request.HasCoreBasis) DeriveCoreBasis(request.CoreBasis, hull, newHull, hullKey.Value, lines);
             if (request.Parts != null) DeriveParts(request.Parts, hull, newHull, hullKey.Value, lines);
-            if (request.Joints != null) DeriveJoints(request.Joints, ship, newShip, shipKey.Value, lines);
+            if (request.HasJoints) DeriveJoints(request.Joints, ship, newShip, shipKey.Value, lines);
             var productWrites = request.Products != null ? DeriveProducts(request.Products, products, newHull, ship.Id, lines) : new List<Write>();
 
             var writes = new List<Write>();
@@ -386,8 +416,8 @@ public static class ShipAuthoringPush
     private static string Verdict(string path, HullData hull, ShipAuthoring ship, FactionProductData[] products)
     {
         try { return "accepted: " + ShipAuthoringCommands.Judge(path, hull, ship, products); }
-        // The judgment's own refusals, and a model whose JSON chunk does not parse; anything else is a fault and surfaces.
-        catch (Exception error) when (error is InvalidOperationException or JsonException) { return "refused: " + error.Message; }
+        // The judgment's own refusals, a missing game root outside a workspace, and a model whose JSON chunk does not parse; anything else is a fault and surfaces.
+        catch (Exception error) when (error is InvalidOperationException or JsonException or DirectoryNotFoundException) { return "refused: " + error.Message; }
     }
 
     private static int Refused(TextWriter output, string message)
@@ -439,7 +469,7 @@ public static class ShipAuthoringPush
         if (derived.Kind.IsSet() || held.Kind.IsSet())
             // Shipped file alone, on purpose: a station kind is the shipped catalog's, the rule Compose applies to a package.
             using (var db = AetherDb.OpenShipped())
-                if (StationKinds.HullKindFault(db.Cache, derived) is { } fault) throw new InvalidOperationException($"{shipId}: {fault}");
+                if (ShipModCatalog.HullKindFault(db.Cache, derived) is { } fault) throw new InvalidOperationException($"{shipId}: {fault}");
         FlatDiff(lines, key, HullFields(held), HullFields(derived));
     }
 
@@ -620,7 +650,7 @@ public static class ShipAuthoringPush
             target.ModelNodeId = row.Node;
             target.ParentId = row.Parent;
             target.Order = row.Order;
-            if (row.Joint != null) target.Joint = string.IsNullOrEmpty(row.Joint) ? null : row.Joint;
+            if (row.HasJoint) target.Joint = string.IsNullOrEmpty(row.Joint) ? null : row.Joint;
             rows.Add(target);
             if (found == null) lines.Add($"{key} anchor[{row.Id}] added");
             else Diff(lines, key, "anchor", row.Id, AnchorFields(found), AnchorFields(target));
@@ -735,7 +765,7 @@ public static class ShipAuthoringPush
         var stored = (held.Joints ?? new List<ShipJoint>()).ToDictionary(joint => joint.Id, StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var rows = new List<ShipJoint>();
-        foreach (var row in request)
+        foreach (var row in request ?? new List<JointRow>())
         {
             if (string.IsNullOrWhiteSpace(row.Id)) throw new InvalidOperationException("joints: every joint needs an id.");
             if (!seen.Add(row.Id)) throw new InvalidOperationException($"joints: joint id {row.Id} is used twice.");
