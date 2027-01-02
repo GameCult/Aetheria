@@ -84,7 +84,7 @@ public static class EconomyCommand
         if (args.Length > 0 && args[0] == "balance")
         {
             using var db = AetherDb.OpenBooted();
-            var settings = AuthoredSettings.Load(db.Root).Read<GameplaySettings>("GameplaySettings");
+            var settings = AetherDb.LoadSettings(db.Cache, db.Root).GameplaySettings;
             var rest = args.Skip(1).ToList();
             bool Option(string name, out double value)
             {

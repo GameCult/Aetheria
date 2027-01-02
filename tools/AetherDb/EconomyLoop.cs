@@ -128,16 +128,17 @@ public static class EconomyLoop
             // The catalog the game boots (the Pirates' station hulls are a package's), composed in the scratch, never written back.
             var composed = AetherDb.ComposeBooted(root, scratch);
             var cache = demo.Cache = AetheriaStores.Open(composed, runPath: Path.Combine(scratch, "run.cc"));
-            var authored = AuthoredSettings.Load(root);
-            var items = demo.Items = new ItemManager(1u, cache, new ProvenanceLedger(), authored.Read<GameplaySettings>("GameplaySettings"), _ => { });
-            var zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
-            var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
-            var startingHull = File.ReadLines(Path.Combine(root, "Assets", "Resources", "Settings.asset"))
-                .Select(line => Regex.Match(line, @"^  StartingHullName: (.+)$")).First(match => match.Success).Groups[1].Value.Trim();
+            var settings = AetherDb.LoadSettings(cache, root);
+            var items = demo.Items = new ItemManager(1u, cache, new ProvenanceLedger(), settings.GameplaySettings, _ => { }, Path.Combine(root, "GameData", "Mods"));
+            var zoneSettings = settings.ZoneSettings;
+            var planetSettings = settings.PlanetSettings;
+            var startingHull = !string.IsNullOrWhiteSpace(settings.StartingHullName)
+                ? settings.StartingHullName.Trim()
+                : AetheriaNjordrWorld.ReadStartingHullName(cache, root);
 
             scenario ??= new DemoTerminus();
-            var stage = new GalaxyStage(authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
-                authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"), authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+            var stage = new GalaxyStage(settings.SectorGenerationSettings,
+                settings.SectorBackgroundSettings, settings.CastBackgroundSettings,
                 cache, _ => { }, null, () => seed);
             var galaxy = RunStart.Generate(scenario, stage);
             RunStart.GenerateArena(items, zoneSettings, planetSettings, galaxy, scenario);

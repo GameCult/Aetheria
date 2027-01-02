@@ -28,12 +28,14 @@ public class ItemManager
 
     public GameplaySettings GameplaySettings { get; }
     public string ModsRoot { get; }
+    public uint InitialSeed { get; }
 
     private readonly Dictionary<HullData, HullHitModel> _hitModels = new Dictionary<HullData, HullHitModel>();
 
     public ItemManager(uint seed, CultCache itemData, ProvenanceLedger lots, GameplaySettings settings, Action<string> logger, string modsRoot = null)
     {
         if (seed == 0) throw new ArgumentOutOfRangeException(nameof(seed), "an item stream needs a nonzero seed");
+        InitialSeed = seed;
         Random = new Random(seed);
         ItemData = itemData;
         Lots = lots;
@@ -63,17 +65,16 @@ public class ItemManager
         HullHitModel built = null;
         if (hull.Visual.IsSet() && !string.IsNullOrEmpty(ModsRoot))
         {
-            var visual = ItemData.Get(hull.Visual);
-            if (visual != null && !string.IsNullOrWhiteSpace(visual.Id) && !string.IsNullOrWhiteSpace(visual.ModelAsset))
-            {
-                var modelPath = Path.GetFullPath(Path.Combine(ModsRoot, visual.Id, visual.ModelAsset));
-                if (File.Exists(modelPath))
-                {
-                    var rawNodes = ShipModCatalog.ReadNodeIds(modelPath);
-                    var nodeIndices = rawNodes.ToDictionary(n => n.Key, n => n.Value.Index, StringComparer.Ordinal);
-                    built = ShipModCatalog.BuildHitModel(hull, visual, modelPath, nodeIndices, GameplaySettings.SchematicCellSize);
-                }
-            }
+            var visual = ItemData.Get(hull.Visual)
+                ?? throw new InvalidOperationException($"Hull '{hull.Name}' references missing ShipAuthoring record '{hull.Visual.Key.Value}'.");
+            if (string.IsNullOrWhiteSpace(visual.Id) || string.IsNullOrWhiteSpace(visual.ModelAsset))
+                throw new InvalidOperationException($"Hull '{hull.Name}' visual record '{hull.Visual.Key.Value}' has empty Id or ModelAsset.");
+            var modelPath = ShipModCatalog.ResolveModAssetPath(ModsRoot, visual.Id, visual.ModelAsset);
+            if (!File.Exists(modelPath))
+                throw new FileNotFoundException($"Missing mod GLB model for hull '{hull.Name}' at '{modelPath}'.", modelPath);
+            var rawNodes = ShipModCatalog.ReadNodeIds(modelPath);
+            var nodeIndices = rawNodes.ToDictionary(n => n.Key, n => n.Value.Index, StringComparer.Ordinal);
+            built = ShipModCatalog.BuildHitModel(hull, visual, modelPath, nodeIndices, GameplaySettings.SchematicCellSize);
         }
 
         built ??= HullHitModel.BuildFallback(hull, GameplaySettings.SchematicCellSize);

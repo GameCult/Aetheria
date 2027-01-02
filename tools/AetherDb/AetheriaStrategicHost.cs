@@ -64,7 +64,7 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
     private readonly AetheriaGateConfig _gateConfig;
     private readonly string _hostScratchDir;
     private readonly string _composedCatalogPath;
-    private readonly AuthoredSettings _authored;
+    private readonly AetheriaSettingsData _settings;
     private readonly string _startingHull;
 
     private AetheriaNjordrWorld _world;
@@ -185,14 +185,17 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
 
         _root = root;
         _gateConfig = gateConfig ?? AetheriaGateConfig.Closed;
-        _authored = AuthoredSettings.Load(_root);
-        _startingHull = AetheriaNjordrWorld.ReadStartingHullName(_root);
 
         _hostScratchDir = Directory.CreateDirectory(
             Path.Combine(Path.GetTempPath(), "aetheria-strategic-host-" + Guid.NewGuid().ToString("N"))).FullName;
         try
         {
             _composedCatalogPath = AetherDb.ComposeBooted(_root, _hostScratchDir);
+            using var probeCache = AetheriaStores.Open(_composedCatalogPath, catalogWritable: false, kindlessStation: _ => { });
+            _settings = AetherDb.LoadSettings(probeCache, _root);
+            _startingHull = !string.IsNullOrWhiteSpace(_settings.StartingHullName)
+                ? _settings.StartingHullName.Trim()
+                : AetheriaNjordrWorld.ReadStartingHullName(probeCache, _root);
         }
         catch
         {
@@ -383,10 +386,11 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
                 runCcPath,
                 fixture,
                 rootSeed,
-                _authored,
-                _startingHull,
-                matchRules,
-                _gateConfig);
+                authored: null,
+                startingHull: _startingHull,
+                matchRules: matchRules,
+                gateConfig: _gateConfig,
+                settings: _settings);
 
             _gate = _world.CreateInitialGate();
             _driver = new NjordrTickDriver(_world, _gate, rootSeed, TickMinutes.OneMinute, matchRules);
@@ -651,10 +655,11 @@ public sealed class AetheriaStrategicHost : IVerseHost<IStrategicBrain>, IDispos
                 runCcPath,
                 _currentFixture,
                 rootSeed,
-                _authored,
-                _startingHull,
-                matchRules,
-                _gateConfig);
+                authored: null,
+                startingHull: _startingHull,
+                matchRules: matchRules,
+                gateConfig: _gateConfig,
+                settings: _settings);
 
             LocalAuthorityGate baselineGate = baselineWorld.CreateInitialGate();
             var baselineDriver = new NjordrTickDriver(

@@ -100,31 +100,17 @@ public static class ShipModCatalog
                 // verdict does not depend on directory order. CultCache indexes names per concrete type and lets the
                 // last writer win, and GetByName over a base type throws on a match across subtypes: a mod hull named
                 // like any shipped item, or like another mod's hull, would make name lookups wrong or throw.
-                var keys = new HashSet<CultRecordKey>(cache.AllStoredDocuments.Select(record => record.Key));
-                var itemNames = new HashSet<string>(cache.GetAll<ItemData>().Select(item => item.Name), StringComparer.Ordinal);
-                var shipIds = new HashSet<string>(cache.GetAll<ShipAuthoring>().Select(existing => existing.Id), StringComparer.Ordinal);
-                var factionKeys = new HashSet<CultRecordKey>(cache.GetAll<Faction>().Select(faction => cache.TryGetHandle(faction).Value.Key));
-                var productNames = new HashSet<string>(cache.GetAll<FactionProductData>().Select(product => product.Name), StringComparer.Ordinal);
+                var index = new CatalogCollisionIndex(cache);
                 foreach (var (directory, package) in packages)
                 {
                     var (hull, ship) = (package.Hull, package.Visual);
-                    if (keys.Contains(HullKey(ship.Id)) || keys.Contains(AuthoringKey(ship.Id)))
-                        Exclude(directory, $"a mod key collides with an existing catalog record.");
-                    if (itemNames.Contains(hull.Name))
-                        Exclude(directory, $"hull name '{hull.Name}' collides with an existing catalog item.");
-                    if (shipIds.Contains(ship.Id))
-                        Exclude(directory, $"ship ID collides with an existing catalog ship authoring record.");
-                    if (StationKinds.HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
-                    if (MarketFault(cache, ship, package.Products) is { } marketFault) Exclude(directory, marketFault);
-                    foreach (var product in package.Products)
-                    {
-                        if (!factionKeys.Contains(product.Manufacturer.Key))
-                            Exclude(directory, $"product '{product.Name}' names a manufacturer the shipped catalog holds no faction for.");
-                        if (keys.Contains(ProductKey(ship.Id, product.Manufacturer.Key)))
-                            Exclude(directory, $"a mod product key collides with an existing catalog record.");
-                        if (productNames.Contains(product.Name))
-                            Exclude(directory, $"product name '{product.Name}' collides with an existing catalog product.");
-                    }
+                    CollectCatalogCollisionFaults(index, hull, ship, package.Products,
+                        reason => Exclude(directory, reason),
+                        () =>
+                        {
+                            if (StationKinds.HullKindFault(cache, hull) is { } kindFault) Exclude(directory, kindFault);
+                            if (MarketFault(cache, ship, package.Products) is { } marketFault) Exclude(directory, marketFault);
+                        });
                 }
                 foreach (var claim in packages.GroupBy(package => package.Package.Hull.Name, StringComparer.Ordinal).Where(group => group.Count() > 1))
                     foreach (var (directory, package) in claim)
@@ -163,6 +149,112 @@ public static class ShipModCatalog
         }
     }
 
+    private readonly struct CatalogCollisionIndex
+    {
+        public readonly HashSet<CultRecordKey> Keys;
+        public readonly HashSet<string> ItemNames;
+        public readonly HashSet<string> ShipIds;
+        public readonly HashSet<CultRecordKey> FactionKeys;
+        public readonly HashSet<string> ProductNames;
+
+        public CatalogCollisionIndex(CultCache cache)
+        {
+            Keys = new HashSet<CultRecordKey>(cache.AllStoredDocuments.Select(record => record.Key));
+            ItemNames = new HashSet<string>(cache.GetAll<ItemData>().Select(item => item.Name), StringComparer.Ordinal);
+            ShipIds = new HashSet<string>(cache.GetAll<ShipAuthoring>().Select(existing => existing.Id), StringComparer.Ordinal);
+            FactionKeys = new HashSet<CultRecordKey>(cache.GetAll<Faction>().Select(faction => cache.TryGetHandle(faction).Value.Key));
+            ProductNames = new HashSet<string>(cache.GetAll<FactionProductData>().Select(product => product.Name), StringComparer.Ordinal);
+        }
+    }
+
+    private static void CollectCatalogCollisionFaults(
+        CatalogCollisionIndex index,
+        HullData hull,
+        ShipAuthoring ship,
+        FactionProductData[] products,
+        Action<string> report,
+        Action betweenHullAndProducts = null)
+    {
+        if (index.Keys.Contains(HullKey(ship.Id)) || index.Keys.Contains(AuthoringKey(ship.Id)))
+            report("a mod key collides with an existing catalog record.");
+        if (index.ItemNames.Contains(hull.Name))
+            report($"hull name '{hull.Name}' collides with an existing catalog item.");
+        if (index.ShipIds.Contains(ship.Id))
+            report("ship ID collides with an existing catalog ship authoring record.");
+        betweenHullAndProducts?.Invoke();
+        foreach (var product in products)
+        {
+            if (!index.FactionKeys.Contains(product.Manufacturer.Key))
+                report($"product '{product.Name}' names a manufacturer the shipped catalog holds no faction for.");
+            if (index.Keys.Contains(ProductKey(ship.Id, product.Manufacturer.Key)))
+                report("a mod product key collides with an existing catalog record.");
+            if (index.ProductNames.Contains(product.Name))
+                report($"product name '{product.Name}' collides with an existing catalog product.");
+        }
+    }
+
+    // Shared shipped-catalog collision verdict for Compose and `ship-authoring validate`.
+    public static List<string> CatalogCollisionFaults(CultCache shipped, HullData hull, ShipAuthoring ship, FactionProductData[] products)
+    {
+        if (shipped == null) throw new ArgumentNullException(nameof(shipped));
+        var faults = new List<string>();
+        CollectCatalogCollisionFaults(new CatalogCollisionIndex(shipped), hull, ship, products ?? Array.Empty<FactionProductData>(), faults.Add);
+        return faults;
+    }
+
+    // Checks a package against valid sibling packages in modsRoot (excluding packageDir itself) for ID, hull-name, and
+    // product-name collisions matching Compose's sibling rules.
+    public static List<string> SiblingCollisionFaults(string modsRoot, string packageDir, HullData hull, ShipAuthoring ship, FactionProductData[] products)
+    {
+        var faults = new List<string>();
+        if (string.IsNullOrWhiteSpace(modsRoot) || !Directory.Exists(modsRoot)) return faults;
+
+        var selfDir = string.IsNullOrWhiteSpace(packageDir)
+            ? null
+            : Path.GetFullPath(packageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var pathComparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var idCollisions = new List<string>();
+        var hullCollisions = new List<string>();
+        var productCollisions = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var ownProductNames = new HashSet<string>((products ?? Array.Empty<FactionProductData>()).Select(p => p.Name), StringComparer.Ordinal);
+
+        foreach (var directory in Directory.GetDirectories(Path.GetFullPath(modsRoot)).OrderBy(p => p, StringComparer.Ordinal))
+        {
+            var normalizedDir = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (selfDir != null && string.Equals(normalizedDir, selfDir, pathComparison)) continue;
+
+            var shipCc = Path.Combine(directory, "ship.cc");
+            if (!File.Exists(shipCc)) continue;
+
+            Package sibling;
+            try { sibling = ReadPackage(shipCc); }
+            catch { continue; }
+
+            var dirName = Path.GetFileName(directory);
+            if (string.Equals(sibling.Visual.Id, ship.Id, StringComparison.Ordinal))
+                idCollisions.Add(dirName);
+            if (string.Equals(sibling.Hull.Name, hull.Name, StringComparison.Ordinal))
+                hullCollisions.Add(dirName);
+            foreach (var sibProduct in sibling.Products)
+            {
+                if (!ownProductNames.Contains(sibProduct.Name)) continue;
+                if (!productCollisions.TryGetValue(sibProduct.Name, out var dirs))
+                    productCollisions[sibProduct.Name] = dirs = new List<string>();
+                if (!dirs.Contains(dirName, StringComparer.Ordinal))
+                    dirs.Add(dirName);
+            }
+        }
+
+        if (idCollisions.Count > 0)
+            faults.Add($"ship ID '{ship.Id}' is also claimed by {string.Join(", ", idCollisions)}.");
+        if (hullCollisions.Count > 0)
+            faults.Add($"hull name '{hull.Name}' is also claimed by {string.Join(", ", hullCollisions)}.");
+        foreach (var kv in productCollisions.OrderBy(e => e.Key, StringComparer.Ordinal))
+            faults.Add($"product name '{kv.Key}' is also claimed by {string.Join(", ", kv.Value)}.");
+        return faults;
+    }
+
     // Why a package's products cannot join the catalog, or null; the one judgement Compose and `ship-authoring validate` share.
     // `items` is the shipped catalog. A product's bin may name only a product line the shipped catalog holds or one of the
     // package's own products (and that line must not be a bin itself): the catalog read refuses any other bin, and a line in
@@ -186,8 +278,12 @@ public static class ShipModCatalog
     public static Package ReadPackage(string shipPath)
     {
         var path = Path.GetFullPath(shipPath);
+        var directory = Path.GetDirectoryName(path);
+        var name = Path.GetFileName(directory);
+        RejectIfReparsePoint(directory, name, "package directory");
+        RejectIfReparsePoint(path, name, "package file");
         var (hull, ship, products) = ShipAuthoringStore.Read(path);
-        return Bind(hull, ship, products, Path.GetDirectoryName(path), path);
+        return Bind(hull, ship, products, directory, path);
     }
 
     // The package a catalog hull names: its two records come from the catalog, and only the GLB comes from the mod
@@ -204,17 +300,24 @@ public static class ShipModCatalog
     // The one game-side choice of catalog: the shipped file when no package is installed or none survives composition,
     // otherwise the derived file, composed afresh from the shipped one and the surviving packages. Recomposed every
     // call, so the derived file is never stale and never an authority. Excluded packages come back named, for the menu.
-    public static (string Catalog, Exclusion[] Excluded) ResolveCatalog(string shippedCatalog, string derivedCatalog, string modsRoot,
-        CultDocumentRegistry registry = null)
+    public static (string Catalog, string[] Included, Exclusion[] Excluded) ResolveCatalogWithIncluded(
+        string shippedCatalog, string derivedCatalog, string modsRoot, CultDocumentRegistry registry = null)
     {
         if (!Directory.Exists(modsRoot) ||
             !Directory.GetDirectories(modsRoot).Any(directory => File.Exists(Path.Combine(directory, "ship.cc"))))
-            return (shippedCatalog, Array.Empty<Exclusion>());
+            return (shippedCatalog, Array.Empty<string>(), Array.Empty<Exclusion>());
         Composition composition;
         // A failure of the composition itself (an unwritable derived path, say) is still a mod problem, never a reason not to boot.
         try { composition = Compose(shippedCatalog, derivedCatalog, modsRoot, registry); }
-        catch (Exception error) { return (shippedCatalog, new[] { new Exclusion { Package = "(all mods)", Reason = error.Message } }); }
-        return (composition.Included.Length == 0 ? shippedCatalog : derivedCatalog, composition.Excluded);
+        catch (Exception error) { return (shippedCatalog, Array.Empty<string>(), new[] { new Exclusion { Package = "(all mods)", Reason = error.Message } }); }
+        return (composition.Included.Length == 0 ? shippedCatalog : derivedCatalog, composition.Included, composition.Excluded);
+    }
+
+    public static (string Catalog, Exclusion[] Excluded) ResolveCatalog(string shippedCatalog, string derivedCatalog, string modsRoot,
+        CultDocumentRegistry registry = null)
+    {
+        var (catalog, _, excluded) = ResolveCatalogWithIncluded(shippedCatalog, derivedCatalog, modsRoot, registry);
+        return (catalog, excluded);
     }
 
     // The one uninstall: presence under Mods is the only enablement (MR1), so a package leaves by moving, never by deletion,
@@ -265,12 +368,86 @@ public static class ShipModCatalog
     private static string RemovedRoot(string modsRoot) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), "RemovedMods");
 
+    // Resolves a package-relative asset path (normalizing '\' to '/') and verifies strict containment inside packageDir.
+    // Refuses rooted paths, drive letters, '..' segments, trailing-separator self-directories ('./', 'sub/../'), and
+    // symlinks / reparse points from packageDir down through every existing segment to the target file.
+    internal static string ResolvePackageRelativePath(string packageDir, string shipId, string relativeAsset)
+    {
+        if (string.IsNullOrWhiteSpace(packageDir))
+            throw new ArgumentException("Package directory cannot be null or whitespace.", nameof(packageDir));
+        if (string.IsNullOrWhiteSpace(relativeAsset))
+            throw new InvalidOperationException($"{shipId}: model asset path cannot be empty.");
+
+        var normalized = relativeAsset.Replace('\\', '/');
+        if (normalized.StartsWith("/", StringComparison.Ordinal) ||
+            normalized.EndsWith("/", StringComparison.Ordinal) ||
+            Path.IsPathRooted(normalized) ||
+            normalized.IndexOf(':') >= 0)
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must be a relative file path inside its package.");
+
+        var rawSegments = normalized.Split('/');
+        var segments = new List<string>(rawSegments.Length);
+        for (var i = 0; i < rawSegments.Length; i++)
+        {
+            var seg = rawSegments[i];
+            if (string.IsNullOrEmpty(seg) || seg == "..")
+                throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' contains a forbidden path segment.");
+            if (seg == ".") continue;
+            segments.Add(seg);
+        }
+        if (segments.Count == 0)
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' must name a file inside its package.");
+
+        var fullDir = Path.GetFullPath(packageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var fullAsset = Path.GetFullPath(Path.Combine(fullDir, string.Join(Path.DirectorySeparatorChar.ToString(), segments)));
+        var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (fullAsset.Length <= fullDir.Length + 1 ||
+            !fullAsset.StartsWith(fullDir + Path.DirectorySeparatorChar, comparison))
+            throw new InvalidOperationException($"{shipId}: asset path '{relativeAsset}' escapes package directory '{fullDir}'.");
+
+        // Never inspect ancestors above fullDir; walk from fullDir down through each existing segment.
+        RejectIfReparsePoint(fullDir, shipId, "package directory");
+        var cursor = fullDir;
+        for (var i = 0; i < segments.Count; i++)
+        {
+            cursor = Path.Combine(cursor, segments[i]);
+            RejectIfReparsePoint(cursor, shipId, "asset path");
+        }
+        return fullAsset;
+    }
+
+    private static void RejectIfReparsePoint(string path, string shipId, string description)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException($"{shipId}: {description} '{path}' must not be a symlink or reparse point.");
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+    }
+
+    // Resolves a mod asset under <modsRoot>/<shipId>/<relativeAsset> with strict package-name and containment checks.
+    public static string ResolveModAssetPath(string modsRoot, string shipId, string relativeAsset)
+    {
+        if (string.IsNullOrWhiteSpace(modsRoot))
+            throw new ArgumentException("Mods root cannot be null or whitespace.", nameof(modsRoot));
+        if (!IsPackageName(shipId))
+            throw new InvalidOperationException($"Invalid mod ship ID '{shipId}'.");
+
+        var fullModsRoot = Path.GetFullPath(modsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var modDir = ChildOf(fullModsRoot, shipId)
+            ?? throw new InvalidOperationException($"Mod '{shipId}' does not resolve directly under '{fullModsRoot}'.");
+        return ResolvePackageRelativePath(modDir, shipId, relativeAsset);
+    }
+
     internal static Package Bind(HullData hull, ShipAuthoring ship, FactionProductData[] products, string directory, string path)
     {
         if (!string.Equals(Path.GetFileName(directory), ship.Id, StringComparison.Ordinal))
             throw new InvalidOperationException($"{path}: ship ID must match its package directory name.");
-        var modelPath = Path.GetFullPath(Path.Combine(directory, ship.ModelAsset));
-        // Containment is ShipAuthoringStore.Validate's job: it refuses rooted and `..` model paths before this line.
+        var modelPath = ResolvePackageRelativePath(directory, ship.Id, ship.ModelAsset);
         if (!File.Exists(modelPath) || !string.Equals(Path.GetExtension(modelPath), ".glb", StringComparison.Ordinal))
             throw new InvalidOperationException($"{ship.Id}: model asset must name an existing GLB inside its package.");
         var modelNodes = ReadNodeIds(modelPath);
@@ -685,6 +862,7 @@ public static class ShipModCatalog
 
         public void ValidateMeshNode(int node, string shipId, string label)
         {
+            _ = World(node);
             var primitives = PrimitivesOf(node, out var meshIndex);
             if (primitives == null)
                 throw new InvalidOperationException($"{shipId}: mesh for {label} is missing.");
@@ -1033,12 +1211,22 @@ public static class ShipModCatalog
                 {
                     if (childrenArray[c].Type != JTokenType.Integer)
                         throw new InvalidOperationException($"GLB node {parent} children[{c}] must be an integer.");
-                    parents[(int)childrenArray[c]] = parent;
+                    var child = (int)childrenArray[c];
+                    if (child < 0 || child >= nodes.Count)
+                        throw Unreadable($"node {parent} children[{c}] index {child} is out of range");
+                    if (parents.TryGetValue(child, out var existingParent))
+                        throw Unreadable($"node {child} has multiple parents ({existingParent} and {parent})");
+                    parents[child] = parent;
                 }
             }
             var world = Matrix4x4.Identity;
-            for (int at = node, steps = 0; steps <= nodes.Count; steps++)
+            var visited = new HashSet<int>();
+            for (int at = node; ;)
             {
+                if (at < 0 || at >= nodes.Count)
+                    throw Unreadable($"node index {at} is out of range");
+                if (!visited.Add(at))
+                    throw Unreadable($"node hierarchy contains a parent cycle involving node {at}");
                 world *= Local((JObject)nodes[at]);
                 if (!parents.TryGetValue(at, out at)) break;
             }
@@ -1213,10 +1401,15 @@ public static class ShipModCatalog
         // Parent is already the nearest ancestor that carries an id, so the walk up is the chain of those.
         string JointAbove(string nodeId)
         {
-            // glTF forbids cycles; the bound keeps a malformed model from hanging the binder.
+            var visited = new HashSet<int>();
             var parent = nodes[nodeId].Parent;
-            for (var steps = 0; parent >= 0 && steps <= nodes.Count; steps++, parent = nodes[idAt[parent]].Parent)
+            while (parent >= 0)
+            {
+                if (!visited.Add(parent))
+                    throw new InvalidOperationException($"{ship.Id}: node hierarchy contains a parent cycle involving node {parent}.");
                 if (joints.Contains(idAt[parent])) return idAt[parent];
+                parent = nodes[idAt[parent]].Parent;
+            }
             return null;
         }
 
@@ -1303,8 +1496,28 @@ public static class ShipModCatalog
                 if (token.Type != JTokenType.Integer)
                     throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] must be an integer.");
                 var child = (int)token;
-                if (child >= 0 && child < nodes.Length) parents[child] = parent;
+                if (child < 0 || child >= nodes.Length)
+                    throw new InvalidOperationException($"{path}: GLB node {parent} children[{c}] index {child} is out of range.");
+                if (parents[child] != -1)
+                    throw new InvalidOperationException($"{path}: GLB node {child} has multiple parents ({parents[child]} and {parent}).");
+                parents[child] = parent;
             }
+        }
+        // glTF 2.0 requires the node hierarchy to be a strict forest: reject any parent cycle across all nodes
+        // (including unnamed helper chains above joints, shields, tractors, and meshless mounts) before binding.
+        var visitState = new byte[nodes.Length];
+        for (var start = 0; start < nodes.Length; start++)
+        {
+            if (visitState[start] == 2) continue;
+            for (var at = start; at >= 0; at = parents[at])
+            {
+                if (visitState[at] == 2) break;
+                if (visitState[at] == 1)
+                    throw new InvalidOperationException($"{path}: GLB node hierarchy contains a parent cycle involving node {at}.");
+                visitState[at] = 1;
+            }
+            for (var at = start; at >= 0 && visitState[at] == 1; at = parents[at])
+                visitState[at] = 2;
         }
         uint index = 0;
         foreach (var node in nodes)

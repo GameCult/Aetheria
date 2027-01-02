@@ -811,8 +811,10 @@ public static class NarrativeCiCommand
         try
         {
             string composedCatalogPath = AetherDb.ComposeBooted(repoRoot, scratchDir);
-            AuthoredSettings authored = AuthoredSettings.Load(repoRoot);
-            string startingHull = AetheriaNjordrWorld.ReadStartingHullName(repoRoot);
+            AetheriaSettingsData settings;
+            using (var probeCache = AetheriaStores.Open(composedCatalogPath, catalogWritable: false, kindlessStation: _ => { }))
+                settings = AetherDb.LoadSettings(probeCache, repoRoot);
+            string startingHull = settings.StartingHullName;
             IReadOnlyDictionary<CommodityKey, PriceBand> baseBands =
                 AetheriaStrategicHost.CreateCatalogQuartermasterConfig(repoRoot).BaseBands;
 
@@ -823,7 +825,7 @@ public static class NarrativeCiCommand
                     repoRoot,
                     composedCatalogPath,
                     scratchDir,
-                    authored,
+                    settings,
                     startingHull,
                     baseBands,
                     seed,
@@ -1356,7 +1358,7 @@ public static class NarrativeCiCommand
         string repoRoot,
         string composedCatalogPath,
         string scratchDir,
-        AuthoredSettings authored,
+        AetheriaSettingsData settings,
         string startingHull,
         IReadOnlyDictionary<CommodityKey, PriceBand> baseBands,
         int seed,
@@ -1391,10 +1393,11 @@ public static class NarrativeCiCommand
             runCcPath,
             fixture,
             rootSeed,
-            authored,
-            startingHull,
-            rules,
-            AetheriaGateConfig.Closed);
+            authored: null,
+            startingHull: startingHull,
+            matchRules: rules,
+            gateConfig: AetheriaGateConfig.Closed,
+            settings: settings);
 
         var voicesByImportKey = BuildFactionVoicesByImportKey(world);
         using var runHost = Al.AetherlightRunHost.CreateForRun(
@@ -1602,8 +1605,10 @@ public static class NarrativeCiCommand
         try
         {
             string composedCatalogPath = AetherDb.ComposeBooted(repoRoot, scratchDir);
-            AuthoredSettings authored = AuthoredSettings.Load(repoRoot);
-            string startingHull = AetheriaNjordrWorld.ReadStartingHullName(repoRoot);
+            AetheriaSettingsData settings;
+            using (var probeCache = AetheriaStores.Open(composedCatalogPath, catalogWritable: false, kindlessStation: _ => { }))
+                settings = AetherDb.LoadSettings(probeCache, repoRoot);
+            string startingHull = settings.StartingHullName;
             IReadOnlyDictionary<CommodityKey, PriceBand> baseBands =
                 AetheriaStrategicHost.CreateCatalogQuartermasterConfig(repoRoot).BaseBands;
 
@@ -1613,7 +1618,7 @@ public static class NarrativeCiCommand
                     repoRoot,
                     composedCatalogPath,
                     scratchDir,
-                    authored,
+                    settings,
                     startingHull,
                     baseBands,
                     options.Seeds[i],
@@ -1741,7 +1746,7 @@ public static class NarrativeCiCommand
         string repoRoot,
         string composedCatalogPath,
         string scratchDir,
-        AuthoredSettings authored,
+        AetheriaSettingsData settings,
         string startingHull,
         IReadOnlyDictionary<CommodityKey, PriceBand> baseBands,
         int seed,
@@ -1771,11 +1776,12 @@ public static class NarrativeCiCommand
             runCcPath,
             fixture,
             rootSeed,
-            authored,
-            startingHull,
-            rules,
-            AetheriaGateConfig.Closed,
-            activeZoneIndex: 0);
+            authored: null,
+            startingHull: startingHull,
+            matchRules: rules,
+            gateConfig: AetheriaGateConfig.Closed,
+            activeZoneIndex: 0,
+            settings: settings);
 
         Zone activeZone = world.Galaxy.Zones[0].Contents
             ?? throw new InvalidOperationException("Zone 0 has no live contents.");

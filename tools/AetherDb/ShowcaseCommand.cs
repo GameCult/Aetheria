@@ -30,16 +30,18 @@ public static class ShowcaseCommand
         var showcasePath = Path.Combine(showcaseDir, "showcase.cc");
         Directory.CreateDirectory(showcaseDir);
 
-        var authored = AuthoredSettings.Load(root);
-        var gameplaySettings = authored.Read<GameplaySettings>("GameplaySettings");
-        var zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
-        var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
-        var sectorSettings = authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
-        var sectorBackground = authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
-        var castBackground = authored.Read<SectorBackgroundSettings>("CastBackgroundSettings");
-        var startingHull = File.ReadLines(Path.Combine(root, "Assets", "Resources", "Settings.asset"))
-            .Select(line => Regex.Match(line, @"^  StartingHullName: (.+)$"))
-            .First(match => match.Success).Groups[1].Value.Trim();
+        AetheriaSettingsData settings;
+        using (var settingsCache = AetheriaStores.Open(baseCatalog))
+            settings = AetherDb.LoadSettings(settingsCache, root);
+        var gameplaySettings = settings.GameplaySettings;
+        var zoneSettings = settings.ZoneSettings;
+        var planetSettings = settings.PlanetSettings;
+        var sectorSettings = settings.SectorGenerationSettings;
+        var sectorBackground = settings.SectorBackgroundSettings;
+        var castBackground = settings.CastBackgroundSettings;
+        var startingHull = !string.IsNullOrWhiteSpace(settings.StartingHullName)
+            ? settings.StartingHullName.Trim()
+            : AetheriaNjordrWorld.ReadStartingHullName(root);
 
         var candidates = new List<(uint seed, int zi, string name, int score)>();
 

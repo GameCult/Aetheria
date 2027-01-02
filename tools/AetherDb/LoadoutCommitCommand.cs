@@ -83,9 +83,9 @@ public static class LoadoutCommitCommand
                     bossOf = cache.RefOf(ExactlyOne(cache.GetAll<Faction>().Where(f => f.Name == bossOfName || f.ShortName == bossOfName).ToArray(), "boss faction"));
 
                 var failures = new List<string>();
-                var settings = AuthoredSettings.Load(root).Read<GameplaySettings>("GameplaySettings");
+                var settings = AetherDb.LoadSettings(cache, root).GameplaySettings;
                 // Validation never draws for play, so the item stream gets a fixed seed.
-                var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { });
+                var itemManager = new ItemManager(1u, cache, new ProvenanceLedger(), settings, _ => { }, Path.Combine(root, "GameData", "Mods"));
                 var entity = Loadouts.Materialize(itemManager, null, loadout, design => ProductsOf(cache, design).FirstOrDefault(), failures);
                 if (entity == null) throw new InvalidOperationException($"the loadout cannot be built: {string.Join("; ", failures)}");
 

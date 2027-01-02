@@ -32,14 +32,24 @@ public sealed class BootedCatalogReadToolsTests : IDisposable
         return ConsoleProbe.WrittenBy(() => Program.Main(args));
     }
 
-    // A game folder with the shipped catalog and one package the compose refuses.
-    private string BrokenRoot()
+    // A game folder with the shipped catalog, one valid mod package, and one broken package that ComposeBooted quarantines.
+    private string BrokenRoot(bool corruptRunFile = false)
     {
         Directory.CreateDirectory(Path.Combine(_broken.Path, "GameData", "Mods", "mod.broken"));
-        File.Copy(Path.Combine(_repo, "GameData", "Aetheria.cc"), Path.Combine(_broken.Path, "GameData", "Aetheria.cc"));
+        var shipped = Path.Combine(_broken.Path, "GameData", "Aetheria.cc");
+        File.Copy(Path.Combine(_repo, "GameData", "Aetheria.cc"), shipped, overwrite: true);
         File.WriteAllBytes(Path.Combine(_broken.Path, "GameData", "Mods", "mod.broken", "ship.cc"), new byte[] { 1, 2, 3 });
-        // The save viewer returns early without a run store, so the fixture holds one; the compose throws before it is read.
-        File.WriteAllBytes(Path.Combine(_broken.Path, "GameData", "run.cc"), Array.Empty<byte>());
+        var runPath = Path.Combine(_broken.Path, "GameData", "run.cc");
+        if (corruptRunFile)
+        {
+            File.WriteAllBytes(runPath, new byte[] { 1, 2, 3 });
+        }
+        else if (!File.Exists(runPath))
+        {
+            using var seed = AetheriaStores.Open(shipped, runPath: runPath);
+            seed.Upsert(new SavedGame());
+            seed.FlushAsync().GetAwaiter().GetResult();
+        }
         return _broken.Path;
     }
 
@@ -63,8 +73,7 @@ public sealed class BootedCatalogReadToolsTests : IDisposable
         Assert.Contains(SeizedRefineryHull(), output);
     }
 
-    // economy report and economy balance print no hull, so the pin is the compose itself: a package the game would skip is a throw
-    // that names it, and only a tool that composes the packages can throw it. The same holds for every other read tool.
+    // One broken WIP mod is quarantined with a stderr warning naming it instead of turning into a global CLI outage.
     [Theory]
     [InlineData("census")]
     [InlineData("station-fit")]
@@ -75,11 +84,12 @@ public sealed class BootedCatalogReadToolsTests : IDisposable
     [InlineData("save")]
     [InlineData("economy", "report")]
     [InlineData("economy", "balance")]
-    public void AReadToolThrowsNamingAnExcludedPackage(params string[] args)
+    public void AReadToolQuarantinesBrokenModAndWarnsWithoutCrashing(params string[] args)
     {
         Environment.CurrentDirectory = BrokenRoot();
-        var error = Assert.Throws<InvalidOperationException>(() => ConsoleProbe.WrittenBy(() => Program.Main(args)));
-        Assert.Contains("mod.broken", error.Message);
+        ConsoleProbe.Capture(() => Program.Main(args), out var output, out var error);
+        Assert.Contains("mod.broken", error);
+        Assert.False(string.IsNullOrWhiteSpace(output));
     }
 
     // A read tool's composed scratch (aetherdb-mods-*) is removed when the tool returns or throws. This class runs alone (its collection
@@ -103,18 +113,27 @@ public sealed class BootedCatalogReadToolsTests : IDisposable
     public void TheSaveViewerLeavesNoScratchBehindWhenItThrows()
     {
         var before = Scratches();
-        Environment.CurrentDirectory = BrokenRoot();
-        Assert.Throws<InvalidOperationException>(() => ConsoleProbe.WrittenBy(() => Program.Main(new[] { "save" })));
+        Environment.CurrentDirectory = BrokenRoot(corruptRunFile: true);
+        Assert.ThrowsAny<Exception>(() => ConsoleProbe.Capture(() => Program.Main(new[] { "save" }), out _, out _));
         Assert.Equal(before, Scratches());
     }
 
     private static string[] Scratches() => Directory.GetDirectories(Path.GetTempPath(), "aetherdb-mods-*");
 
     [Fact]
-    public void ComposeBootedThrowsNamingAnExcludedPackage()
+    public void ComposeBootedQuarantinesBrokenModAndKeepsValidSiblings()
     {
+        var root = BrokenRoot();
+        ShipFixture.WritePackage(Path.Combine(root, "GameData", "Mods"), "mod.valid", hullName: "QuarantineSurvivor");
         var scratch = Directory.CreateDirectory(Path.Combine(_broken.Path, "scratch")).FullName;
-        var error = Assert.Throws<InvalidOperationException>(() => AetherDb.ComposeBooted(BrokenRoot(), scratch));
-        Assert.Contains("mod.broken", error.Message);
+        var warnings = new System.Collections.Generic.List<string>();
+
+        var composed = AetherDb.ComposeBooted(root, scratch, out var excluded, warnings.Add);
+
+        var entry = Assert.Single(excluded);
+        Assert.Equal("mod.broken", entry.Package);
+        Assert.Contains(warnings, w => w.Contains("mod.broken", StringComparison.Ordinal));
+        using var cache = AetheriaStores.Open(composed);
+        Assert.Contains(cache.GetAll<HullData>(), h => h.Name == "QuarantineSurvivor");
     }
 }

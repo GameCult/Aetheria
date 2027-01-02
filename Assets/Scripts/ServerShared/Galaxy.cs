@@ -163,10 +163,18 @@ public class Galaxy
         Background = background;
         Log = log;
         Progress = progressCallback;
-        var factions = cache.GetAll<Faction>();
+        var factions = cache.GetAll<Faction>()
+            .OrderBy(f => cache.RefOf(f).Key.Value, StringComparer.Ordinal)
+            .ToArray();
         Seed = seed != 0 ? seed : throw new ArgumentOutOfRangeException(nameof(seed), "a generated galaxy takes its run's seed from GalaxyStage, never zero");
         var random = new Random(Seed);
-        Factions = factions.OrderBy(x => random.NextFloat()).Take(settings.MegaCount).ToArray();
+        Factions = factions
+            .Select((faction, index) => (faction, roll: random.NextFloat(), index))
+            .OrderBy(entry => entry.roll)
+            .ThenBy(entry => entry.index)
+            .Select(entry => entry.faction)
+            .Take(settings.MegaCount)
+            .ToArray();
         foreach (var f in Factions) FactionRelationships[f] = FactionRelationship.Neutral;
 
         Zones = GenerateZones(settings.ZoneCount, ref random, progressCallback);
@@ -229,7 +237,10 @@ public class Galaxy
 
     public Faction ResolveFaction(string name)
     {
-        return _cache.GetAll<Faction>().FirstOrDefault(f => f.Name.StartsWith(name, StringComparison.InvariantCultureIgnoreCase));
+        return _cache.GetAll<Faction>()
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .ThenBy(f => _cache.RefOf(f).Key.Value, StringComparer.Ordinal)
+            .FirstOrDefault(f => f.Name != null && f.Name.StartsWith(name, StringComparison.InvariantCultureIgnoreCase));
     }
 
     // A cast member of a cast galaxy, by name. A name the catalog does not hold refuses the galaxy, naming the field.

@@ -15,10 +15,7 @@ public static class SettingsImportCommand
     public static AetheriaSettingsData ReadFromAuthoredAsset(string repoRoot, out string[] unplaced)
     {
         var authored = AuthoredSettings.Load(repoRoot);
-        var settingsAssetPath = Path.Combine(repoRoot, "Assets", "Resources", "Settings.asset");
-        var startingHull = File.ReadLines(settingsAssetPath)
-            .FirstOrDefault(line => line.TrimStart().StartsWith("StartingHullName:", StringComparison.Ordinal))
-            ?.Split(':', 2)[1].Trim();
+        var startingHull = authored.ReadString("StartingHullName");
 
         var record = new AetheriaSettingsData
         {
@@ -63,7 +60,7 @@ public static class SettingsImportCommand
             return 0;
         }
 
-        using var db = AetherDb.OpenShipped(catalogWritable: true);
+        using var db = AetherDb.OpenShipped(catalogWritable: true, root: repoRoot);
         db.Cache.Upsert(record, AetheriaSettingsData.SingletonKey);
         db.Cache.FlushAsync().GetAwaiter().GetResult();
         Console.WriteLine($"\nUpserted {AetheriaSettingsData.SingletonKey.Value} into GameData/Aetheria.cc.");

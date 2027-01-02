@@ -378,7 +378,9 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         WarmZonePolicy warmZonePolicy = null,
         bool keepAutonomousHaulers = false,
         bool seedRegionLegs = false,
-        bool allowInstantHaulOrders = true)
+        bool allowInstantHaulOrders = true,
+        AetheriaSettingsData settings = null,
+        string modsRoot = null)
     {
         if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException("Root cannot be null or whitespace.", nameof(root));
         if (string.IsNullOrWhiteSpace(composedCatalogPath)) throw new ArgumentException("ComposedCatalogPath cannot be null or whitespace.", nameof(composedCatalogPath));
@@ -415,27 +417,67 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         _haulsSettledBySide = new long[_sideCount];
         _transfersAppliedBySide = new long[_sideCount];
 
-        authored ??= AuthoredSettings.Load(root);
-        startingHull ??= ReadStartingHullName(root);
-
         _cache = AetheriaStores.Open(composedCatalogPath, runPath: runPath);
         try
         {
+            GameplaySettings gameplaySettings;
+            ZoneGenerationSettings zoneSettings;
+            PlanetSettings planetSettings;
+            SectorGenerationSettings sectorGenerationSettings;
+            SectorBackgroundSettings sectorBackgroundSettings;
+            SectorBackgroundSettings castBackgroundSettings;
+
+            if (settings != null)
+            {
+                gameplaySettings = settings.GameplaySettings;
+                zoneSettings = settings.ZoneSettings;
+                planetSettings = settings.PlanetSettings;
+                sectorGenerationSettings = settings.SectorGenerationSettings;
+                sectorBackgroundSettings = settings.SectorBackgroundSettings;
+                castBackgroundSettings = settings.CastBackgroundSettings;
+                startingHull ??= settings.StartingHullName;
+            }
+            else if (authored != null)
+            {
+                gameplaySettings = authored.Read<GameplaySettings>("GameplaySettings");
+                zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
+                planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
+                sectorGenerationSettings = authored.Read<SectorGenerationSettings>("SectorGenerationSettings");
+                sectorBackgroundSettings = authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings");
+                castBackgroundSettings = authored.Read<SectorBackgroundSettings>("CastBackgroundSettings");
+                startingHull ??= authored.ReadString("StartingHullName");
+            }
+            else
+            {
+                var loaded = AetherDb.LoadSettings(_cache, root);
+                gameplaySettings = loaded.GameplaySettings;
+                zoneSettings = loaded.ZoneSettings;
+                planetSettings = loaded.PlanetSettings;
+                sectorGenerationSettings = loaded.SectorGenerationSettings;
+                sectorBackgroundSettings = loaded.SectorBackgroundSettings;
+                castBackgroundSettings = loaded.CastBackgroundSettings;
+                startingHull ??= loaded.StartingHullName;
+            }
+
+            if (string.IsNullOrWhiteSpace(startingHull))
+            {
+                startingHull = ReadStartingHullName(_cache, root);
+            }
+
             uint galaxySeed = unchecked((uint)fixture.Seed);
             if (galaxySeed == 0u)
             {
                 galaxySeed = 0x9E3779B9u;
             }
 
-            _items = new ItemManager(1u, _cache, new ProvenanceLedger(), authored.Read<GameplaySettings>("GameplaySettings"), _ => { });
-            var zoneSettings = authored.Read<ZoneGenerationSettings>("ZoneSettings");
-            var planetSettings = authored.Read<PlanetSettings>("PlanetSettings");
+            string effectiveModsRoot = modsRoot ?? System.IO.Path.Combine(root, "GameData", "Mods");
+            _items = new ItemManager(galaxySeed, _cache, new ProvenanceLedger(), gameplaySettings, _ => { }, effectiveModsRoot);
 
             Scenario scenario = ResolveScenario(fixture.ScenarioId);
             var stage = new GalaxyStage(
-                authored.Read<SectorGenerationSettings>("SectorGenerationSettings"),
-                authored.Read<SectorBackgroundSettings>("SectorBackgroundSettings"),
-                authored.Read<SectorBackgroundSettings>("CastBackgroundSettings"),
+                sectorGenerationSettings,
+                sectorBackgroundSettings,
+                castBackgroundSettings,
                 _cache,
                 _ => { },
                 null,
@@ -672,18 +714,29 @@ public sealed class AetheriaNjordrWorld : INjordrWorld, IDisposable
         }
     }
 
+    public static string ReadStartingHullName(CultCache cache, string root = null)
+    {
+        var settings = AetherDb.LoadSettings(cache, root);
+        if (string.IsNullOrWhiteSpace(settings.StartingHullName))
+            throw new InvalidOperationException("AetheriaSettingsData.StartingHullName is empty.");
+        return settings.StartingHullName.Trim();
+    }
+
     public static string ReadStartingHullName(string root)
     {
-        string settingsPath = System.IO.Path.Combine(root, "Assets", "Resources", "Settings.asset");
-        foreach (string line in System.IO.File.ReadLines(settingsPath))
+        string catalogPath = System.IO.Path.Combine(root, "GameData", "Aetheria.cc");
+        if (System.IO.File.Exists(catalogPath))
         {
-            var match = System.Text.RegularExpressions.Regex.Match(line, @"^  StartingHullName: (.+)$");
-            if (match.Success)
+            using var cache = AetheriaStores.Open(catalogPath);
+            var fromStore = cache.Get<AetheriaSettingsData>(AetheriaSettingsData.SingletonKey);
+            if (fromStore != null)
             {
-                return match.Groups[1].Value.Trim();
+                if (string.IsNullOrWhiteSpace(fromStore.StartingHullName))
+                    throw new InvalidOperationException("AetheriaSettingsData.StartingHullName is empty.");
+                return fromStore.StartingHullName.Trim();
             }
         }
-        throw new InvalidOperationException($"StartingHullName not found in '{settingsPath}'.");
+        return AuthoredSettings.Load(root).ReadString("StartingHullName");
     }
 
     public static OfficeKey OfficeKeyFor(ActorKey actor, CellKey cell)
