@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using GameCult.Caching;
 using CultMath;
 using static CultMath.math;
@@ -66,6 +67,69 @@ public sealed class WellTree
         }
     }
 
+    private readonly struct CachedTerm
+    {
+        public readonly float Strength, Reference, E2, A2, B2, A2PlusE2, Span, Tau, BandAtZero;
+        public readonly bool IsGlobal;
+
+        public CachedTerm(in Term term)
+        {
+            Strength = term.Strength;
+            Reference = term.Reference;
+            E2 = term.Softening * term.Softening;
+            IsGlobal = float.IsPositiveInfinity(term.Outer);
+            if (IsGlobal)
+            {
+                A2 = B2 = A2PlusE2 = Span = Tau = BandAtZero = 0f;
+            }
+            else
+            {
+                A2 = term.Inner * term.Inner;
+                B2 = term.Outer * term.Outer;
+                A2PlusE2 = A2 + E2;
+                Span = B2 - A2;
+                if (Span > 0f)
+                {
+                    Tau = A2PlusE2 / Span;
+                    BandAtZero = GravityField.Band(Tau, 0f);
+                }
+                else
+                {
+                    Tau = BandAtZero = 0f;
+                }
+            }
+        }
+    }
+
+    // Per-query-time memo of evaluated orbit positions: evaluated at most once per node per (positionAt, time),
+    // checked out via Interlocked.Exchange so concurrent readers stay race-free without locks.
+    private sealed class PositionMemo
+    {
+        public double Time = double.NaN;
+        public Func<CultRecordKey, double, float2> PositionAt;
+        public readonly float2[] Positions;
+        public readonly int[] Stamps;
+        public int Stamp;
+
+        public PositionMemo(int nodeCount)
+        {
+            Positions = new float2[nodeCount];
+            Stamps = new int[nodeCount];
+        }
+
+        public void Prepare(Func<CultRecordKey, double, float2> positionAt, double time)
+        {
+            if (Time == time && ReferenceEquals(PositionAt, positionAt)) return;
+            Time = time;
+            PositionAt = positionAt;
+            if (++Stamp == 0)
+            {
+                Array.Clear(Stamps, 0, Stamps.Length);
+                Stamp = 1;
+            }
+        }
+    }
+
     private readonly Dictionary<CultRecordKey, int> _index = new Dictionary<CultRecordKey, int>();
     private CultRecordKey[] _key;
     private int[][] _kids;
@@ -78,6 +142,8 @@ public sealed class WellTree
     private float _packRadius;
     private int _zoneStart, _zoneCount;
     private Term[] _terms;
+    private CachedTerm[] _cachedTerms;
+    private PositionMemo _positionMemo;
 
     /// <summary>Where the zone node's terms sit (the family-mass-weighted mean of the massive roots' anchors); meaningful when it has terms.</summary>
     public float2 Centre { get; private set; }
@@ -183,6 +249,7 @@ public sealed class WellTree
         for (var i = 0; i < n; i++)
             if (body[i] > 0) ring[i] = null; // a ring stands in for a body only on a bodyless node
         tree.EmitTerms(parent, body, family, ring, lower, group, settings, packRadius);
+        tree._positionMemo = n > 0 ? new PositionMemo(n) : null;
         return tree;
     }
 
@@ -337,6 +404,8 @@ public sealed class WellTree
         }
         _zoneCount = terms.Count - _zoneStart;
         _terms = terms.ToArray();
+        _cachedTerms = new CachedTerm[_terms.Length];
+        for (var t = 0; t < _terms.Length; t++) _cachedTerms[t] = new CachedTerm(in _terms[t]);
     }
 
     // One node's own terms at distance r from it, toward its centre.
@@ -345,17 +414,44 @@ public sealed class WellTree
     private float PullOf(int start, int count, float r)
     {
         var pull = 0f;
+        var cached = _cachedTerms;
         for (var t = start; t < start + count; t++)
         {
-            var term = _terms[t];
-            pull += term.Strength * GravityField.Pull(term.Softening, term.Inner, term.Outer, r);
+            ref readonly var term = ref cached[t];
+            pull += term.Strength * GravityField.PullCached(term.IsGlobal, term.E2, term.A2, term.B2, term.Span, r);
         }
         return pull;
+    }
+
+    private void PotentialOf(int start, int count, float r, ref float sum)
+    {
+        var cached = _cachedTerms;
+        for (var t = start; t < start + count; t++)
+        {
+            ref readonly var term = ref cached[t];
+            sum += term.Strength * GravityField.PotentialCached(term.IsGlobal, term.E2, term.A2, term.B2, term.A2PlusE2, term.Span, term.Tau, term.BandAtZero, r) - term.Reference;
+        }
+    }
+
+    private float2 NodePosition(int node, PositionMemo memo, Func<CultRecordKey, double, float2> positionAt, double time)
+    {
+        if (memo != null)
+        {
+            if (memo.Stamps[node] == memo.Stamp)
+                return memo.Positions[node];
+            var pos = positionAt(_key[node], time);
+            memo.Positions[node] = pos;
+            memo.Stamps[node] = memo.Stamp;
+            return pos;
+        }
+        return positionAt(_key[node], time);
     }
 
     /// <summary>
     /// The field's force at p (toward the wells, u/s^2): every node's terms, walked from the roots; a subtree is skipped
     /// the moment p is outside its reach, which is exact. `positionAt(orbit, time)` is the caller's, so this never owns time.
+    /// Evaluated positions are memoized by `(ReferenceEquals(positionAt), time)` across repeated queries at the same timestamp
+    /// (assumes `positionAt` is pure for a given timestamp, as `Zone.OrbitPositionAt` is).
     /// </summary>
     public float2 Force(float2 p, Func<CultRecordKey, double, float2> positionAt, double time)
     {
@@ -363,43 +459,90 @@ public sealed class WellTree
         var toZone = Centre - p;
         var rz = length(toZone);
         if (_zoneCount > 0 && rz > 0f) force += toZone / rz * PullOf(_zoneStart, _zoneCount, rz);
-        foreach (var root in _roots) ForceFrom(root, p, positionAt, time, ref force);
+
+        var memo = Interlocked.Exchange(ref _positionMemo, null);
+        try
+        {
+            memo?.Prepare(positionAt, time);
+            var roots = _roots;
+            for (var i = 0; i < roots.Length; i++)
+            {
+                var root = roots[i];
+                var reach = _reach[root];
+                if (!(reach > 0f)) continue;
+                var offset = NodePosition(root, memo, positionAt, time) - p;
+                var r = length(offset);
+                if (r < reach)
+                    ForceFrom(root, offset, r, p, memo, positionAt, time, ref force);
+            }
+        }
+        finally
+        {
+            if (memo != null) Volatile.Write(ref _positionMemo, memo);
+        }
         return force;
     }
 
-    private void ForceFrom(int node, float2 p, Func<CultRecordKey, double, float2> positionAt, double time, ref float2 force)
+    private void ForceFrom(int node, float2 offset, float r, float2 p, PositionMemo memo, Func<CultRecordKey, double, float2> positionAt, double time, ref float2 force)
     {
-        var offset = positionAt(_key[node], time) - p;
-        var r = length(offset);
-        if (r > 0f)
-            force += offset / r * PullOf(node, r);
-        foreach (var kid in _kids[node])
-            if (length(positionAt(_key[kid], time) - p) < _reach[kid]) ForceFrom(kid, p, positionAt, time, ref force);
+        if (r > 0f && _termCount[node] > 0)
+            force += offset / r * PullOf(_termStart[node], _termCount[node], r);
+        var kids = _kids[node];
+        for (var i = 0; i < kids.Length; i++)
+        {
+            var kid = kids[i];
+            var reach = _reach[kid];
+            if (!(reach > 0f)) continue;
+            var kidOffset = NodePosition(kid, memo, positionAt, time) - p;
+            var kidR = length(kidOffset);
+            if (kidR < reach) ForceFrom(kid, kidOffset, kidR, p, memo, positionAt, time, ref force);
+        }
     }
 
     /// <summary>The field's potential at p: every node's terms less their references, walked as Force walks.</summary>
     public float Potential(float2 p, Func<CultRecordKey, double, float2> positionAt, double time)
     {
         var sum = 0f;
-        var rz = length(Centre - p);
-        for (var t = _zoneStart; t < _zoneStart + _zoneCount; t++)
-            sum += _terms[t].Strength * GravityField.Potential(_terms[t].Softening, _terms[t].Inner, _terms[t].Outer, rz) - _terms[t].Reference;
-        foreach (var root in _roots) sum += PotentialFrom(root, p, positionAt, time);
+        var memo = Interlocked.Exchange(ref _positionMemo, null);
+        try
+        {
+            memo?.Prepare(positionAt, time);
+            var roots = _roots;
+            for (var i = 0; i < roots.Length; i++)
+            {
+                var root = roots[i];
+                var reach = _reach[root];
+                if (!(reach > 0f)) continue;
+                var r = length(NodePosition(root, memo, positionAt, time) - p);
+                if (r < reach)
+                    PotentialFrom(root, r, p, memo, positionAt, time, ref sum);
+            }
+        }
+        finally
+        {
+            if (memo != null) Volatile.Write(ref _positionMemo, memo);
+        }
+        if (_zoneCount > 0)
+        {
+            var rz = length(Centre - p);
+            PotentialOf(_zoneStart, _zoneCount, rz, ref sum);
+        }
         return sum;
     }
 
-    private float PotentialFrom(int node, float2 p, Func<CultRecordKey, double, float2> positionAt, double time)
+    private void PotentialFrom(int node, float r, float2 p, PositionMemo memo, Func<CultRecordKey, double, float2> positionAt, double time, ref float sum)
     {
-        var r = length(positionAt(_key[node], time) - p);
-        var sum = 0f;
-        for (var t = _termStart[node]; t < _termStart[node] + _termCount[node]; t++)
+        if (_termCount[node] > 0)
+            PotentialOf(_termStart[node], _termCount[node], r, ref sum);
+        var kids = _kids[node];
+        for (var i = 0; i < kids.Length; i++)
         {
-            var term = _terms[t];
-            sum += term.Strength * GravityField.Potential(term.Softening, term.Inner, term.Outer, r) - term.Reference;
+            var kid = kids[i];
+            var reach = _reach[kid];
+            if (!(reach > 0f)) continue;
+            var kidR = length(NodePosition(kid, memo, positionAt, time) - p);
+            if (kidR < reach) PotentialFrom(kid, kidR, p, memo, positionAt, time, ref sum);
         }
-        foreach (var kid in _kids[node])
-            if (length(positionAt(_key[kid], time) - p) < _reach[kid]) sum += PotentialFrom(kid, p, positionAt, time);
-        return sum;
     }
 
     /// <summary>

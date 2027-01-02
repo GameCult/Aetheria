@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-using System.Linq;
+using System;
+using System.Collections.Generic;
 using CultMath;
 using static CultMath.math;
 
@@ -44,6 +45,8 @@ public sealed class GiveOrder
 // transfer-is-give-only). Every unit moves through EquippedCargoBay.TryTransferItem, the one conserving bay-to-bay commit.
 public static class CargoTransfer
 {
+    [ThreadStatic] private static List<Entity> _giversScratch;
+
     internal static void Begin(Entity giver, GiveOrder order)
     {
         End(giver, GiveEnd.Stopped);
@@ -64,61 +67,90 @@ public static class CargoTransfer
     // into the first receiver bay that takes it.
     public static void Step(Zone zone, float deltaTime)
     {
-        foreach (var giver in zone.Entities.ToArray())
+        var zoneEntities = zone.Entities;
+        var entityCount = zoneEntities.Count;
+        var givers = _giversScratch;
+        _giversScratch = null;
+        if (givers == null) givers = new List<Entity>();
+        givers.Clear();
+        try
         {
-            var order = giver.Giving;
-            if (order == null) continue;
-            var settings = giver.ItemManager.GameplaySettings;
-            var range = settings.DockingDistance;
-            if (!zone.Entities.Contains(order.Receiver))
+            for (var i = 0; i < entityCount; i++)
             {
-                End(giver, GiveEnd.ReceiverGone);
-                continue;
+                var entity = zoneEntities[i];
+                if (entity.Giving != null) givers.Add(entity);
             }
-            if (lengthsq(order.Receiver.Position.xz - giver.Position.xz) > range * range)
-            {
-                End(giver, GiveEnd.OutOfRange);
-                continue;
-            }
+            if (givers.Count == 0) return;
 
-            order.Budget += (double) settings.TransferRate * deltaTime;
-            var moved = 0;
-            while (order.Budget >= 1 && order.Remaining > 0)
+            for (var i = 0; i < givers.Count; i++)
             {
-                var source = Source(giver, order);
-                if (source.Bay == null)
+                var giver = givers[i];
+                var order = giver.Giving;
+                if (order == null) continue;
+                var settings = giver.ItemManager.GameplaySettings;
+                var range = settings.DockingDistance;
+                if (!zoneEntities.Contains(order.Receiver))
                 {
-                    End(giver, GiveEnd.NothingLeft, moved);
-                    break;
+                    End(giver, GiveEnd.ReceiverGone);
+                    continue;
                 }
-                if (!Move(source.Bay, source.Item, order.Receiver))
+                if (lengthsq(order.Receiver.Position.xz - giver.Position.xz) > range * range)
                 {
-                    End(giver, GiveEnd.ReceiverFull, moved);
-                    break;
+                    End(giver, GiveEnd.OutOfRange);
+                    continue;
                 }
-                order.Budget -= 1;
-                order.Remaining--;
-                moved++;
+
+                order.Budget += (double) settings.TransferRate * deltaTime;
+                var moved = 0;
+                while (order.Budget >= 1 && order.Remaining > 0)
+                {
+                    var source = Source(giver, order);
+                    if (source.Bay == null)
+                    {
+                        End(giver, GiveEnd.NothingLeft, moved);
+                        break;
+                    }
+                    if (!Move(source.Bay, source.Item, order.Receiver))
+                    {
+                        End(giver, GiveEnd.ReceiverFull, moved);
+                        break;
+                    }
+                    order.Budget -= 1;
+                    order.Remaining--;
+                    moved++;
+                }
+                if (giver.Giving == order)
+                {
+                    if (order.Remaining == 0) End(giver, GiveEnd.Done, moved);
+                    else if (moved > 0) zone.CargoTransferred.OnNext((giver, order.Receiver, giver.ItemManager.GetData(order.Item), moved, null));
+                }
             }
-            if (giver.Giving == order)
-            {
-                if (order.Remaining == 0) End(giver, GiveEnd.Done, moved);
-                else if (moved > 0) zone.CargoTransferred.OnNext((giver, order.Receiver, giver.ItemManager.GetData(order.Item), moved, null));
-            }
+        }
+        finally
+        {
+            givers.Clear();
+            _giversScratch = givers;
         }
     }
 
     // Where the next unit comes from: the first stack in the giver's bays the order's item StacksWith, or the unit itself.
     private static (EquippedCargoBay Bay, ItemInstance Item) Source(Entity giver, GiveOrder order)
     {
-        foreach (var bay in giver.CargoBays)
+        var bays = giver.CargoBays;
+        var bayCount = bays.Count;
+        var wanted = order.Item as ICommodityStack;
+        for (var i = 0; i < bayCount; i++)
         {
-            if (order.Item is ICommodityStack wanted)
+            var bay = bays[i];
+            if (wanted != null)
             {
                 if (bay.ItemsOfType.TryGetValue(order.Item.Data.Key, out var stacks))
                 {
-                    var stack = stacks.FirstOrDefault(wanted.StacksWith);
-                    if (stack != null) return (bay, stack);
+                    for (var j = 0; j < stacks.Count; j++)
+                    {
+                        var stack = stacks[j];
+                        if (wanted.StacksWith(stack)) return (bay, stack);
+                    }
                 }
             }
             else if (bay.Cargo.ContainsKey(order.Item)) return (bay, order.Item);
@@ -127,6 +159,11 @@ public static class CargoTransfer
     }
 
     // One unit of a stack, or the unit itself, into the first receiver bay that takes it.
-    private static bool Move(EquippedCargoBay from, ItemInstance item, Entity receiver) =>
-        receiver.CargoBays.Any(bay => from.TryTransferItem(bay, item, 1));
+    private static bool Move(EquippedCargoBay from, ItemInstance item, Entity receiver)
+    {
+        var bays = receiver.CargoBays;
+        for (var i = 0; i < bays.Count; i++)
+            if (from.TryTransferItem(bays[i], item, 1)) return true;
+        return false;
+    }
 }

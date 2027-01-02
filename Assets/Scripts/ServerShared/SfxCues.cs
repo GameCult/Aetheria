@@ -312,6 +312,7 @@ public sealed class ZoneSfxObserver : IDisposable
     private readonly HashSet<Entity> _lostVisibleThisTick = new HashSet<Entity>();
     private readonly HashSet<ChunkId> _visibleChunksThisTick = new HashSet<ChunkId>();
     private readonly Dictionary<ContactPair, double> _contactCooldowns = new Dictionary<ContactPair, double>();
+    private readonly List<ContactPair> _staleContactPairs = new List<ContactPair>();
 
     private bool _disposed;
     private double _lostVisibleTime = double.NaN;
@@ -353,8 +354,9 @@ public sealed class ZoneSfxObserver : IDisposable
         _prevExitOpen = RunGoal.ExitOpen(_zone);
         SyncListenerBaseline(_getListener?.Invoke());
 
-        foreach (var entity in _zone.Entities)
-            AttachEntity(entity);
+        var zoneEntities = _zone.Entities;
+        for (var i = 0; i < zoneEntities.Count; i++)
+            AttachEntity(zoneEntities[i]);
 
         _zoneSubs.Add(_zone.Entities.ObserveAdd().Subscribe(add => AttachEntity(add.Value)));
         _zoneSubs.Add(_zone.Entities.ObserveRemove().Subscribe(remove => DetachEntity(remove.Value)));
@@ -925,9 +927,13 @@ public sealed class ZoneSfxObserver : IDisposable
             DisposeDockSub(entity);
         if (_contactCooldowns.Count > 0)
         {
-            var stale = _contactCooldowns.Keys.Where(k => ReferenceEquals(k.First, entity) || ReferenceEquals(k.Second, entity)).ToArray();
-            for (var i = 0; i < stale.Length; i++)
-                _contactCooldowns.Remove(stale[i]);
+            _staleContactPairs.Clear();
+            foreach (var pair in _contactCooldowns.Keys)
+                if (ReferenceEquals(pair.First, entity) || ReferenceEquals(pair.Second, entity))
+                    _staleContactPairs.Add(pair);
+            for (var i = 0; i < _staleContactPairs.Count; i++)
+                _contactCooldowns.Remove(_staleContactPairs[i]);
+            _staleContactPairs.Clear();
         }
     }
 
@@ -1133,8 +1139,8 @@ public sealed class ZoneSfxObserver : IDisposable
             rcs = saturate(abs(ship.Turn));
         }
 
-        var miningActive = listener.Target.Value.Chunk.HasValue && listener.Weapons.Any(w => w is ConstantWeapon && w.Firing);
-        var tractorActive = listener.TractorPower > 0.01f;
+        var miningActive = listener.Target.Value.Chunk.HasValue && HasActiveConstantWeapon(listener);
+        var tractorActive = ReadTractorPower(listener) > 0.01f;
 
         var state = new FlightSfxState(thrust, rcs, warp, miningActive, tractorActive);
         CurrentFlightState = state;
@@ -1169,15 +1175,56 @@ public sealed class ZoneSfxObserver : IDisposable
         return bus != null && bus.TotalDemand > 1e-4f && bus.GrantRatio < 0.99f;
     }
 
+    private static bool HasActiveConstantWeapon(Entity listener)
+    {
+        if (listener.Weapons is IReadOnlyList<Weapon> weapons)
+        {
+            for (var i = 0; i < weapons.Count; i++)
+                if (weapons[i] is ConstantWeapon && weapons[i].Firing)
+                    return true;
+            return false;
+        }
+
+        foreach (var w in listener.Weapons)
+            if (w is ConstantWeapon && w.Firing)
+                return true;
+        return false;
+    }
+
+    private static float ReadTractorPower(Entity entity)
+    {
+        var equipment = entity.Equipment;
+        var equipCount = equipment.Count;
+        for (var i = 0; i < equipCount; i++)
+        {
+            var behaviors = equipment[i].Behaviors;
+            if (behaviors == null) continue;
+            for (var j = 0; j < behaviors.Length; j++)
+                if (behaviors[j] is Pickup pickup)
+                    return pickup.Power;
+        }
+        return 0f;
+    }
+
     private static float ComputeCapacitorRatio(Entity entity, out bool hasCapacitor)
     {
         float charge = 0f;
         float capacity = 0f;
-        foreach (var cap in entity.GetBehaviors<Capacitor>())
+        var equipment = entity.Equipment;
+        var equipCount = equipment.Count;
+        for (var i = 0; i < equipCount; i++)
         {
-            var capMax = cap.Capacity > 0f ? cap.Capacity : cap.ResolveCapacity();
-            capacity += capMax;
-            charge += cap.Charge;
+            var behaviors = equipment[i].Behaviors;
+            if (behaviors == null) continue;
+            for (var j = 0; j < behaviors.Length; j++)
+            {
+                if (behaviors[j] is Capacitor cap)
+                {
+                    var capMax = cap.Capacity > 0f ? cap.Capacity : cap.ResolveCapacity();
+                    capacity += capMax;
+                    charge += cap.Charge;
+                }
+            }
         }
         hasCapacitor = capacity > 1e-4f;
         return hasCapacitor ? saturate(charge / capacity) : 1f;
@@ -1223,6 +1270,7 @@ public sealed class ZoneSfxObserver : IDisposable
         _visibleChunksThisTick.Clear();
         _visibleChunksListener = null;
         _contactCooldowns.Clear();
+        _staleContactPairs.Clear();
         _contactCooldownsListener = null;
     }
 }

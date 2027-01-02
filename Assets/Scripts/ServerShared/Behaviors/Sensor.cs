@@ -75,6 +75,11 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
     // Ping() is the one reset. A sweeping tick drops every subject no longer in the zone, so a subject that
     // leaves and comes back inside the front is reached again, as a ship arriving inside the front is.
     private readonly HashSet<Entity> _reached = new HashSet<Entity>();
+    private readonly HashSet<Entity> _zoneEntityScratch = new HashSet<Entity>();
+    private readonly List<Entity> _staleReachedScratch = new List<Entity>();
+    private readonly List<Entity> _allyScratch = new List<Entity>();
+    private readonly Dictionary<Entity, int> _pingReturnHead = new Dictionary<Entity, int>();
+    private int[] _pingReturnNext = Array.Empty<int>();
 
     // The zone the ping began in: a ping belongs to it, and ends when the pinger is anywhere else.
     private Zone _pingZone;
@@ -94,13 +99,6 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
     public float InterceptFactor => _data.InterceptFactor == null ? 1f : Evaluate(_data.InterceptFactor);
 
     public float2 Facing => Direction.xz;
-
-    // Whether the offset `diff` (length `dist`) from this sensor lies inside its beam.
-    private bool InBeam(float2 diff, float dist)
-    {
-        var beam = BeamWidth;
-        return beam >= 360f || dot(Facing, diff) >= dist * cos(beam * .5f * .0174533f);
-    }
 
     public float PingBrightness => pow(saturate(1 - _pingLerp), _data.PingRadiusExponent);
 
@@ -169,78 +167,171 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
         // instance never reaches PowerBus.Step (see Ping()) and so never accrues charge.
         if (Item != null)
             _capacitor.AddCharge(_capacitor.RequestedFill(dt) * Item.PowerSupply);
-        if (_pinging && Entity.Zone != _pingZone) EndPing();
+        var zone = Entity.Zone;
+        if (_pinging && zone != _pingZone) EndPing();
         var sweeping = _pinging;
+        var entities = zone.Entities;
+        var pingRange = 0f;
         if (_pinging)
         {
+            pingRange = Evaluate(_data.PingRange);
             _pingLerp += dt / _data.PingDuration;
-            _pingRadius = lerp(0, Evaluate(_data.PingRange), pow(_pingLerp, _data.PingRadiusExponent));
-            _reached.IntersectWith(Entity.Zone.Entities);
-            Entity.Emit(Item, Evaluate(_data.PingRange) / InterceptFactor);
+            _pingRadius = lerp(0, pingRange, pow(_pingLerp, _data.PingRadiusExponent));
+            PruneReachedNotInZone(entities, entities.Count);
+            Entity.Emit(Item, pingRange / InterceptFactor);
             if (_pingLerp > 1) EndPing();
         }
+        var entityCount = entities.Count;
 
         // A finished timer keeps what the last step overshot, at most one step, so the restart in Ping is exact.
         var pingStep = dt / Evaluate(_data.PingCooldown);
         _pingCooldown = max(_pingCooldown - pingStep, -pingStep);
-        
+
         var infoDecay = ItemManager.GameplaySettings.TargetInfoDecay;
         var decay = exp(-infoDecay * dt);
         var settle = infoDecay > 0 ? (1 - decay) / infoDecay : dt;
 
+        var selfPos = Entity.Position.xz;
         var forward = Direction.xz;
-        foreach (var entity in Entity.Zone.Entities)
+        var sensitivity = Evaluate(_data.Sensitivity);
+        var response = _data.PingBoost == null ? 0f : Evaluate(_data.PingBoost);
+
+        var beamOmnidirectional = true;
+        var cosHalfBeam = -1f;
+        if (sweeping)
         {
+            var beam = BeamWidth;
+            beamOmnidirectional = beam >= 360f;
+            if (!beamOmnidirectional)
+                cosHalfBeam = cos(beam * .5f * .0174533f);
+        }
+
+        // Index PingReturns by Subject once per tick in O(R) so the target loop visits each return once (eliminates O(N^4) fleet scan).
+        var pingReturns = Entity.PingReturns;
+        var pingReturnCount = pingReturns.Count;
+        if (pingReturnCount > 0)
+        {
+            _pingReturnHead.Clear();
+            if (_pingReturnNext.Length < pingReturnCount)
+                _pingReturnNext = new int[pingReturnCount];
+            for (var rIdx = pingReturnCount - 1; rIdx >= 0; rIdx--)
+            {
+                var subj = pingReturns[rIdx].Subject;
+                if (subj == null) continue;
+                _pingReturnNext[rIdx] = _pingReturnHead.TryGetValue(subj, out var head) ? head : -1;
+                _pingReturnHead[subj] = rIdx;
+            }
+        }
+
+        var hasClouds = zone.Clouds.Count > 0;
+        var alliesBuilt = false;
+        var selfFaction = Entity.Faction;
+
+        for (var i = 0; i < entityCount; i++)
+        {
+            var entity = entities[i];
             if (entity == Entity) continue;
 
-            var diff = entity.Position.xz - Entity.Position.xz;
+            var entityPos = entity.Position.xz;
+            var diff = entityPos - selfPos;
             var dist = length(diff);
-            var obscuration = Entity.Zone.Obscuration(Entity.Position.xz, entity.Position.xz);
-            float previous, next;
-            Entity.EntityInfoGathered.TryGetValue(entity, out previous);
-
-            var sensitivity = Evaluate(_data.Sensitivity);
-            var response = _data.PingBoost == null ? 0f : Evaluate(_data.PingBoost);
+            var visibility = entity.Visibility;
+            var hasPrevious = Entity.EntityInfoGathered.TryGetValue(entity, out var previous);
             var credit = 0f;
             var heard = false;
+            var firstReturnIdx = -1;
+            var hasReturnsForEntity = pingReturnCount > 0 && _pingReturnHead.TryGetValue(entity, out firstReturnIdx);
+            var obscuration = hasClouds && (sweeping || visibility > 0f) ? zone.Obscuration(selfPos, entityPos) : 1f;
 
             // The first sweeping tick this ping's wavefront is past the entity is its one crossing. Inside the beam
             // it paints the subject (it learns it is swept), credits this sensor, and is returned to every ally; an
             // ally hears it silently (ruling sensor-stat-set item 3): credit, no paint, no emission.
-            if (sweeping && dist < _pingRadius && _reached.Add(entity) && InBeam(diff, dist))
+            if (sweeping && dist < _pingRadius && _reached.Add(entity) && (beamOmnidirectional || dot(forward, diff) >= dist * cosHalfBeam))
             {
                 heard = true;
                 entity.ReceivePaint(Entity, Item, PaintMode.Search, 0);
-                credit += Gain(entity.Visibility, sensitivity, response, dist, dt, true, obscuration);
-                var pingReturn = new PingReturn(entity, dist, obscuration, Evaluate(_data.PingRange));
-                foreach (var ally in Entity.Zone.Entities)
-                    if (ally != Entity && ally != entity && ally.Faction != null && ally.Faction == Entity.Faction && !ally.IsHostileTo(Entity))
-                        ally.ReceiveReturn(pingReturn);
+                credit += Gain(visibility, sensitivity, response, dist, dt, true, obscuration);
+                if (selfFaction != null)
+                {
+                    if (!alliesBuilt)
+                    {
+                        alliesBuilt = true;
+                        _allyScratch.Clear();
+                        for (var a = 0; a < entityCount; a++)
+                        {
+                            var ally = entities[a];
+                            if (ally != Entity && ally.Faction == selfFaction && !ally.IsHostileTo(Entity))
+                                _allyScratch.Add(ally);
+                        }
+                    }
+
+                    if (_allyScratch.Count > 0)
+                    {
+                        var pingReturn = new PingReturn(entity, dist, obscuration, pingRange);
+                        for (var a = 0; a < _allyScratch.Count; a++)
+                        {
+                            var ally = _allyScratch[a];
+                            if (ally != entity) ally.ReceiveReturn(pingReturn);
+                        }
+                    }
+                }
             }
 
             // An ally's ping returned off this subject (ruling ally-echo-bistatic-oval): heard while the
             // illuminated and received ranges sit inside the oval Rt x Rr < PingRange^2, credited at their geometric mean.
-            foreach (var r in Entity.PingReturns)
+            if (hasReturnsForEntity)
             {
-                if (r.Subject != entity || r.IlluminatedRange * dist >= r.MaxRange * r.MaxRange) continue;
-                heard = true;
-                credit += Gain(entity.Visibility, sensitivity, response, sqrt(r.IlluminatedRange * dist), dt, true, sqrt(r.IlluminatedObscuration * obscuration));
+                var rIdx = firstReturnIdx;
+                do
+                {
+                    var r = pingReturns[rIdx];
+                    if (r.IlluminatedRange * dist < r.MaxRange * r.MaxRange)
+                    {
+                        heard = true;
+                        credit += Gain(visibility, sensitivity, response, sqrt(r.IlluminatedRange * dist), dt, true, sqrt(r.IlluminatedObscuration * obscuration));
+                    }
+                    rIdx = _pingReturnNext[rIdx];
+                }
+                while (rIdx >= 0);
             }
 
             // The exact decay at this step: x <- x e^(-k dt) + (G / k)(1 - e^(-k dt)) for the passive gain G per second,
             // which settles at G / k (Entity.PassiveInfo) at every dt. A ping's credit is an impulse added first.
+            float next;
             if (heard)
                 next = saturate(previous + credit) * decay;
+            else if (visibility == 0f)
+                next = saturate(previous * decay);
             else
             {
                 var angle = dist <= 1e-6f ? 0f : acos(clamp(dot(forward, diff / dist), -1f, 1f));
-                var passive = Gain(entity.Visibility, sensitivity, _data.SensitivityCurve.Evaluate(angle / PI), dist, 1f, false, obscuration);
+                var passive = Gain(visibility, sensitivity, _data.SensitivityCurve.Evaluate(angle / PI), dist, 1f, false, obscuration);
                 next = saturate(previous * decay + passive * settle);
             }
-            //Context.Log($"{entity.Name} visibility {(int)(previous * 100)}% -> {(int)(next * 100)}%");
-            Entity.EntityInfoGathered[entity] = next;
+
+            if (!hasPrevious || next != previous)
+                Entity.EntityInfoGathered[entity] = next;
         }
+
+        if (pingReturnCount > 0) _pingReturnHead.Clear();
+        if (alliesBuilt) _allyScratch.Clear();
         return true;
+    }
+
+    private void PruneReachedNotInZone(Zone.MemberView entities, int entityCount)
+    {
+        if (_reached.Count == 0) return;
+        _zoneEntityScratch.Clear();
+        for (var i = 0; i < entityCount; i++)
+            _zoneEntityScratch.Add(entities[i]);
+        _staleReachedScratch.Clear();
+        foreach (var reached in _reached)
+            if (!_zoneEntityScratch.Contains(reached))
+                _staleReachedScratch.Add(reached);
+        for (var i = 0; i < _staleReachedScratch.Count; i++)
+            _reached.Remove(_staleReachedScratch[i]);
+        _staleReachedScratch.Clear();
+        _zoneEntityScratch.Clear();
     }
 
     private void EndPing()
