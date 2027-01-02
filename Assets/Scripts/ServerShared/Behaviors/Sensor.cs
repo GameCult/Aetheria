@@ -171,17 +171,17 @@ public class Sensor : Behavior, IEventBehavior, IPowerConsumer
         if (_pinging && zone != _pingZone) EndPing();
         var sweeping = _pinging;
         var entities = zone.Entities;
-        var entityCount = entities.Count;
         var pingRange = 0f;
         if (_pinging)
         {
             pingRange = Evaluate(_data.PingRange);
             _pingLerp += dt / _data.PingDuration;
             _pingRadius = lerp(0, pingRange, pow(_pingLerp, _data.PingRadiusExponent));
-            PruneReachedNotInZone(entities, entityCount);
+            PruneReachedNotInZone(entities, entities.Count);
             Entity.Emit(Item, pingRange / InterceptFactor);
             if (_pingLerp > 1) EndPing();
         }
+        var entityCount = entities.Count;
 
         // A finished timer keeps what the last step overshot, at most one step, so the restart in Ping is exact.
         var pingStep = dt / Evaluate(_data.PingCooldown);

@@ -162,20 +162,37 @@ public static class GravityField
         // so early exit once delta <= 1e-8f * acc truncates below 0.25 float32 ULP with zero per-iteration divisions.
         var y = 1f - t;
         if (y <= 0f) return 0f;
-        var y2 = y * y;
-        var y4 = y2 * y2;
-        var s4 = S[4] * y4;
-        var s5 = S[5] * (y4 * y);
-        var s6 = S[6] * (y4 * y2);
-        var s7 = S[7] * (y4 * y2 * y);
         var w = 1f / (1f + tau);
         var wy = w * y;
         var factor = wy;
         var acc = 0f;
         var inv = Reciprocals;
+        if (Order == 4)
+        {
+            var y2 = y * y;
+            var y4 = y2 * y2;
+            var s4 = S[4] * y4;
+            var s5 = S[5] * (y4 * y);
+            var s6 = S[6] * (y4 * y2);
+            var s7 = S[7] * (y4 * y2 * y);
+            for (var k = 0; k < SeriesTerms; k++)
+            {
+                var inner = s4 * inv[5 + k] + s5 * inv[6 + k] + s6 * inv[7 + k] + s7 * inv[8 + k];
+                var delta = factor * inner;
+                acc += delta;
+                if (delta <= 1e-8f * acc) break;
+                factor *= wy;
+            }
+            return -.5f * acc;
+        }
+
+        Span<float> yj = stackalloc float[S.Length];
+        yj[0] = 1f;
+        for (var j = 1; j < yj.Length; j++) yj[j] = yj[j - 1] * y;
         for (var k = 0; k < SeriesTerms; k++)
         {
-            var inner = s4 * inv[5 + k] + s5 * inv[6 + k] + s6 * inv[7 + k] + s7 * inv[8 + k];
+            var inner = 0f;
+            for (var j = Order; j < S.Length; j++) inner += S[j] * yj[j] * inv[j + k + 1];
             var delta = factor * inner;
             acc += delta;
             if (delta <= 1e-8f * acc) break;

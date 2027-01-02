@@ -26,10 +26,16 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
     private Vector3 _listenerPosition;
     private Vector3 _listenerRight = Vector3.right;
 
-    public AquaSynthVoiceEngine Engine => _engine;
+    public AquaSynthVoiceEngine Engine => Volatile.Read(ref _engine);
 
-    public IReadOnlyDictionary<SfxCue, int> UnauthoredCounts =>
-        _engine != null ? _engine.GetUnauthoredCounts() : SfxHooks.UnauthoredCounts;
+    public IReadOnlyDictionary<SfxCue, int> UnauthoredCounts
+    {
+        get
+        {
+            var engine = Volatile.Read(ref _engine);
+            return engine != null ? engine.GetUnauthoredCounts() : SfxHooks.UnauthoredCounts;
+        }
+    }
 
     public static SfxRouter EnsureInitialized(PlayerAudioSettings settings = null)
     {
@@ -80,7 +86,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     private void InitializeEngine()
     {
-        if (_engine != null) return;
+        if (Volatile.Read(ref _engine) != null) return;
 
         int sampleRate = AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : 44100;
         string aquaRoot = Path.Combine(Application.streamingAssetsPath, "AquaSynth");
@@ -89,7 +95,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
         string faustHome = Path.Combine(aquaRoot, "faust");
         string faustLibPath = ResolveFaustLibraryPath();
 
-        _engine = new AquaSynthVoiceEngine(
+        var engine = new AquaSynthVoiceEngine(
             sampleRate: sampleRate,
             patchesDirectory: patchesDir,
             manifestPath: manifestPath,
@@ -97,7 +103,8 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
             faustLibraryPath: faustLibPath,
             startBackgroundCompilation: true);
 
-        _engine.ImportPreAttachCounts(SfxHooks.UnauthoredCounts);
+        engine.ImportPreAttachCounts(SfxHooks.UnauthoredCounts);
+        Volatile.Write(ref _engine, engine);
         SfxHooks.SetSink(this);
     }
 
@@ -167,8 +174,9 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     public void ApplySettings(PlayerAudioSettings settings)
     {
-        if (settings == null || _engine == null) return;
-        _engine.ApplyAudioSettings(settings);
+        var engine = Volatile.Read(ref _engine);
+        if (settings == null || engine == null) return;
+        engine.ApplyAudioSettings(settings);
     }
 
     public void UpdateListenerPose(Vector3 position, Vector3 right)
@@ -182,13 +190,15 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     public Task<bool> ReloadPatchAsync(SfxCue cue, string aquaScript, float trim = 0.7f, float durationSeconds = 0.5f, int polyphony = 2, CancellationToken ct = default)
     {
-        if (_engine == null) return Task.FromResult(false);
-        return _engine.ReloadPatchAsync(cue, aquaScript, trim, durationSeconds, polyphony, ct);
+        var engine = Volatile.Read(ref _engine);
+        if (engine == null) return Task.FromResult(false);
+        return engine.ReloadPatchAsync(cue, aquaScript, trim, durationSeconds, polyphony, ct);
     }
 
     public void Emit(in SfxEvent sfx)
     {
-        if (_engine == null) return;
+        var engine = Volatile.Read(ref _engine);
+        if (engine == null) return;
 
         float pan = 0f;
         float attenuation = 1f;
@@ -213,12 +223,12 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
         }
 
         float intensity = Mathf.Clamp(sfx.Intensity * attenuation, 0f, 2f);
-        _engine.Trigger(sfx.Cue, sfx.Channel, intensity, pan);
+        engine.Trigger(sfx.Cue, sfx.Channel, intensity, pan);
     }
 
     public void UpdateFlight(in FlightSfxState state)
     {
-        _engine?.SetContinuous(in state);
+        Volatile.Read(ref _engine)?.SetContinuous(in state);
     }
 
     // Unity audio thread callback: strictly zero allocations, zero locks, zero compilation.

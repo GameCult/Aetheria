@@ -206,8 +206,19 @@ public static class DrawAhead
     // The sim time a round's drawn line ends, for what is known of its outcome. A round that hit or burst (or whose outcome
     // is not yet published) ends at its ArrivalTime; a round the sim has published as a Miss flies on to the weapon's frozen
     // range and never ends short of its own arrival (a direct round's FireRange is measured to any target, in range or not).
+    // Narrowed toward +infinity so RoundOver(shot, miss, RoundEnd(shot, Miss)) always holds even for non-dyadic durations.
     public static float RoundEnd(in PendingShot shot, ShotResult? known) =>
-        (float) RoundEndDouble(in shot, known);
+        CeilingToFloat(RoundEndDouble(in shot, known));
+
+    private static float CeilingToFloat(double value)
+    {
+        var f = (float) value;
+        if (f >= value || float.IsNaN(f) || float.IsInfinity(f)) return f;
+        if (f == 0f) return float.Epsilon;
+        var bits = System.BitConverter.SingleToInt32Bits(f);
+        bits = bits >= 0 ? bits + 1 : bits - 1;
+        return System.BitConverter.Int32BitsToSingle(bits);
+    }
 
     private static double RoundEndDouble(in PendingShot shot, ShotResult? known) =>
         known == ShotResult.Miss

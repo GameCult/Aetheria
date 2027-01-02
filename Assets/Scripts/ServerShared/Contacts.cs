@@ -67,8 +67,12 @@ public static class Contacts
     // has a Parent and takes its parent's pose) and an inactive one are not hulls in the zone.
     public static void Step(Zone zone)
     {
-        var ships = _shipsScratch ?? (_shipsScratch = new List<Ship>());
-        var radii = _radiiScratch ?? (_radiiScratch = new List<float>());
+        var ships = _shipsScratch;
+        var radii = _radiiScratch;
+        _shipsScratch = null;
+        _radiiScratch = null;
+        if (ships == null) ships = new List<Ship>();
+        if (radii == null) radii = new List<float>();
         ships.Clear();
         radii.Clear();
         try
@@ -140,6 +144,8 @@ public static class Contacts
         {
             ships.Clear();
             radii.Clear();
+            _shipsScratch = ships;
+            _radiiScratch = radii;
         }
     }
 }

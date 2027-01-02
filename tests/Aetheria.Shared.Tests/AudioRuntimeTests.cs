@@ -713,17 +713,20 @@ public sealed class AudioRuntimeTests
         File.WriteAllText(Path.Combine(tempDir, "healthy.dsp"), "import(\"stdfaust.lib\");\nprocess = os.osc(440) * 0.4;\n");
         // Runtime NaN generator: two independent controls defaulting to 0.0 prevent static Faust compile-time fold.
         File.WriteAllText(Path.Combine(tempDir, "nan.dsp"), "x = hslider(\"x\", 0.0, 0.0, 1.0, 0.01);\ny = hslider(\"y\", 0.0, 0.0, 1.0, 0.01);\nprocess = x / y;\n");
+        // Delayed non-finite generator: finite for first 260 samples, then divides by 0 -> +Infinity during steal fade-out.
+        File.WriteAllText(Path.Combine(tempDir, "delayed_inf.dsp"), "n = +(1) ~ _;\nd = max(0.0, 260.0 - n);\nprocess = 0.25 / d;\n");
         File.WriteAllText(Path.Combine(tempDir, "ctrl.dsp"), "p = hslider(\"lvl\", 0.5, 0, 1, 0.01);\nprocess = 0.25 * (p * 0 + 1);\n");
         string manifestPath = Path.Combine(tempDir, "manifest.json");
         File.WriteAllText(manifestPath, @"{
   ""version"": 1,
   ""cues"": {
     ""UiClick"": { ""patch"": ""healthy.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 },
-    ""ImpactBlast"": { ""patch"": ""nan.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 }
+    ""ImpactBlast"": { ""patch"": ""nan.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 },
+    ""HullCollision"": { ""patch"": ""delayed_inf.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 }
   },
   ""continuous"": {
     ""Thruster"": { ""patch"": ""nan.dsp"", ""trim"": 1.0 },
-    ""Rcs"": { ""patch"": ""ctrl.dsp"", ""trim"": 1.0, ""controlPath"": ""/ctrl/lvl"", ""minControl"": -1e38, ""maxControl"": 1e38 }
+    ""Rcs"": { ""patch"": ""ctrl.dsp"", ""trim"": 1.0, ""controlPath"": ""/ctrl/lvl"", ""minControl"": -2e38, ""maxControl"": 2e38 }
   }
 }");
 
@@ -733,7 +736,7 @@ public sealed class AudioRuntimeTests
             await engine.InitialCompilationTask;
             Assert.Equal(0, engine.FailedCompileCount);
 
-            // Engage both the healthy one-shot, the NaN one-shot, the NaN continuous slot, and the overflow-control continuous slot.
+            // Engage healthy one-shot, NaN one-shot, NaN continuous slot, and overflowing control continuous slot (2e38f - (-2e38f) = +Infinity).
             engine.Trigger(SfxCue.UiClick, SfxChannel.Effects, 1f, 0f);
             engine.Trigger(SfxCue.ImpactBlast, SfxChannel.Effects, 1f, 0f);
             engine.SetContinuous(new FlightSfxState(1f, 1f, 0f, false, false));
@@ -746,9 +749,34 @@ public sealed class AudioRuntimeTests
             Assert.True(engine.FaultedVoiceCount >= 2, $"Expected both one-shot and continuous NaN voices to fault, got {engine.FaultedVoiceCount}");
             Assert.True(rms > 0.1f, $"NaN voice poisoned healthy mix bus: RMS={rms}");
 
+            // Verify IsFinite(controlValue) skipped SetControlDirect when (MaxControl - MinControl) overflowed to +Infinity.
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var contVoices = (Array)typeof(AquaSynthVoiceEngine).GetField("_continuousVoices", flags)!.GetValue(engine)!;
+            object rcsVoice = contVoices.GetValue((int)AquaSynthVoiceEngine.ContinuousSlot.Rcs)!;
+            float rcsLastControl = (float)rcsVoice.GetType().GetField("LastControl")!.GetValue(rcsVoice)!;
+            Assert.True(float.IsNaN(rcsLastControl), $"Overflowing controlValue (+Infinity) was erroneously written to LastControl={rcsLastControl}");
+
             // Subsequent mix must remain finite and audible (quarantined one-shot was released & reset).
             engine.MixFrames(buf, 2);
             Assert.True(ComputeRms(buf) > 0.1f);
+
+            // Exercise CaptureStealFadeOut's HasNonFiniteScratch quarantine path: render 256 finite frames, then steal at frame 257..432 (crosses 260 -> +Inf).
+            engine.SetContinuous(default);
+            var drain = new float[2048 * 2];
+            for (int i = 0; i < 6; i++) engine.MixFrames(drain, 2);
+            long faultsBeforeSteal = engine.FaultedVoiceCount;
+
+            engine.Trigger(SfxCue.HullCollision, SfxChannel.Effects, 1f, 0f);
+            var preSteal = new float[256 * 2];
+            engine.MixFrames(preSteal, 2);
+            Assert.True(ComputeRms(preSteal) > 0f);
+            Assert.Equal(faultsBeforeSteal, engine.FaultedVoiceCount);
+
+            engine.Trigger(SfxCue.HullCollision, SfxChannel.Effects, 1f, 0f);
+            var postSteal = new float[256 * 2];
+            engine.MixFrames(postSteal, 2);
+            ComputeRms(postSteal); // Must remain strictly finite even though stolen tail produced +Infinity!
+            Assert.True(engine.FaultedVoiceCount > faultsBeforeSteal, "Expected CaptureStealFadeOut to quarantine non-finite stolen tail");
         }
         finally
         {
@@ -886,7 +914,9 @@ public sealed class AudioRuntimeTests
             Assert.Null(consumerEx);
             var pendingField = typeof(AquaSynthVoiceEngine).GetField("_pendingSlotCount", flags)!;
             Assert.Equal(0, (int)pendingField.GetValue(engine)!);
-            Assert.InRange(engine.DroppedTriggerCount, 0, producerCount * triggersPerProducer);
+            long totalTriggered = (long)producerCount * triggersPerProducer;
+            Assert.True(engine.ConsumedTriggerCount > 0, "Expected consumer to drain triggers under contention");
+            Assert.Equal(totalTriggered, engine.ConsumedTriggerCount + engine.DroppedTriggerCount);
         }
         finally
         {
@@ -953,7 +983,7 @@ public sealed class AudioRuntimeTests
             Assert.Equal(genBefore, (long)genField.GetValue(engine2)!);
             Assert.All(reentrantBuf, s => Assert.Equal(0f, s));
 
-            // Reload patch and verify retired bank is swept deterministically after 2 audio generations.
+            // Reload patch and verify retired bank is swept deterministically after 2 audio generations (explicit SweepRetiredBanks).
             string replacement = File.ReadAllText(Path.Combine(patchesDir, "sfxr", "hit.aqua"));
             Assert.True(await engine2.ReloadPatchAsync(SfxCue.UiClick, replacement, trim: 0.7f, durationSeconds: 0.2f, polyphony: 1));
             Assert.Equal(1, engine2.RetiredBankCount);
@@ -963,6 +993,30 @@ public sealed class AudioRuntimeTests
             engine2.MixFrames(buf, 2);
             Assert.Equal(0, engine2.SweepRetiredBanks());
             Assert.Equal(0, engine2.RetiredBankCount);
+
+            // Second reload verifies the compile worker's automatic RetiredSweepPollMs background sweep (no manual call).
+            string replacement2 = File.ReadAllText(Path.Combine(patchesDir, "sfxr", "blip.aqua"));
+            Assert.True(await engine2.ReloadPatchAsync(SfxCue.UiClick, replacement2, trim: 0.7f, durationSeconds: 0.2f, polyphony: 1));
+            Assert.Equal(1, engine2.RetiredBankCount);
+            engine2.MixFrames(buf, 2);
+            engine2.MixFrames(buf, 2);
+            for (int i = 0; i < 60 && engine2.RetiredBankCount > 0; i++) await Task.Delay(25);
+            Assert.Equal(0, engine2.RetiredBankCount);
+
+            // 3. Audio-thread-initiated deferred cleanup (onAudioThread: true -> ThreadPool finalization) when Dispose() hits active MixFrames.
+            var engine3 = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            mixActiveField.SetValue(engine3, 1);
+            var swAudio = System.Diagnostics.Stopwatch.StartNew();
+            engine3.Dispose();
+            swAudio.Stop();
+            Assert.True(swAudio.ElapsedMilliseconds < 500, $"Dispose() hung on active MixFrames for {swAudio.ElapsedMilliseconds} ms");
+            Assert.False(engine3.IsCleanupFinalized);
+
+            mixActiveField.SetValue(engine3, 0);
+            var deferredMethod = typeof(AquaSynthVoiceEngine).GetMethod("TryFinalizeDeferredCleanup", flags)!;
+            deferredMethod.Invoke(engine3, new object[] { true });
+            for (int i = 0; i < 100 && !engine3.IsCleanupFinalized; i++) await Task.Delay(10);
+            Assert.True(engine3.IsCleanupFinalized, "Audio-thread-triggered deferred native cleanup did not finalize");
         }
         finally
         {

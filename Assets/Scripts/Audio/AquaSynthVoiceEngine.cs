@@ -185,6 +185,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
     private int _queueReadCursor;
     private int _pendingSlotCount;
     private long _droppedTriggerCount;
+    private long _consumedTriggerCount;
     private long _faultedVoiceCount;
     private long _reentrantMixDropCount;
 
@@ -229,6 +230,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
     public int FailedCompileCount => Volatile.Read(ref _failedCompileCount);
     public string LastError => Volatile.Read(ref _lastError);
     public long DroppedTriggerCount => Interlocked.Read(ref _droppedTriggerCount);
+    internal long ConsumedTriggerCount => Interlocked.Read(ref _consumedTriggerCount);
     public long FaultedVoiceCount => Interlocked.Read(ref _faultedVoiceCount);
     public long ReentrantMixDropCount => Interlocked.Read(ref _reentrantMixDropCount);
     internal int RetiredBankCount => Volatile.Read(ref _retiredBankCount);
@@ -760,6 +762,7 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             float pan = _commandQueue[slot].Pan;
             Volatile.Write(ref _commandQueue[slot].State, SlotEmpty);
             int remainingPending = Interlocked.Decrement(ref _pendingSlotCount);
+            Interlocked.Increment(ref _consumedTriggerCount);
             lastConsumedSlot = slot;
 
             var bank = Volatile.Read(ref _cueBanks[cueIndex]);

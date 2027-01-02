@@ -450,6 +450,8 @@ public sealed class WellTree
     /// <summary>
     /// The field's force at p (toward the wells, u/s^2): every node's terms, walked from the roots; a subtree is skipped
     /// the moment p is outside its reach, which is exact. `positionAt(orbit, time)` is the caller's, so this never owns time.
+    /// Evaluated positions are memoized by `(ReferenceEquals(positionAt), time)` across repeated queries at the same timestamp
+    /// (assumes `positionAt` is pure for a given timestamp, as `Zone.OrbitPositionAt` is).
     /// </summary>
     public float2 Force(float2 p, Func<CultRecordKey, double, float2> positionAt, double time)
     {

@@ -69,17 +69,19 @@ public static class CargoTransfer
     {
         var zoneEntities = zone.Entities;
         var entityCount = zoneEntities.Count;
-        var givers = _giversScratch ?? (_giversScratch = new List<Entity>());
+        var givers = _giversScratch;
+        _giversScratch = null;
+        if (givers == null) givers = new List<Entity>();
         givers.Clear();
-        for (var i = 0; i < entityCount; i++)
-        {
-            var entity = zoneEntities[i];
-            if (entity.Giving != null) givers.Add(entity);
-        }
-        if (givers.Count == 0) return;
-
         try
         {
+            for (var i = 0; i < entityCount; i++)
+            {
+                var entity = zoneEntities[i];
+                if (entity.Giving != null) givers.Add(entity);
+            }
+            if (givers.Count == 0) return;
+
             for (var i = 0; i < givers.Count; i++)
             {
                 var giver = givers[i];
@@ -127,6 +129,7 @@ public static class CargoTransfer
         finally
         {
             givers.Clear();
+            _giversScratch = givers;
         }
     }
 

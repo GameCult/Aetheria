@@ -401,5 +401,123 @@ public sealed class SaltyAudioPerfRegressionTests : IDisposable
         var miss = new ShotOutcome { Result = ShotResult.Miss };
         Assert.False(DrawAhead.RoundOver(in shot, miss, 1_000_004.990));
         Assert.True(DrawAhead.RoundOver(in shot, miss, 1_000_005.000));
+
+        // RoundOver(shot, miss, RoundEnd(shot, Miss)) must ALWAYS be true even for non-dyadic durations where nearest-float rounds down,
+        // while still preserving sub-millisecond double precision at 10^6 s.
+        foreach (var (ft, range, spd) in new[] { (0.05f, 1000f, 20f), (0f, 1000f, 30f), (1_000_000f, 8f, 100f), (100_000f, 17f, 33f) })
+        {
+            var nonDyadic = new PendingShot
+            {
+                FireOrigin = origin,
+                TravelDirection = float2(0f, 1f),
+                FireTime = ft,
+                ArrivalTime = ft,
+                Speed = spd,
+                MaxRange = range
+            };
+            float roundEnd = DrawAhead.RoundEnd(in nonDyadic, ShotResult.Miss);
+            Assert.True(DrawAhead.RoundOver(in nonDyadic, miss, roundEnd),
+                $"RoundOver returned false at RoundEnd={roundEnd} for FireTime={ft}, MaxRange={range}, Speed={spd}");
+        }
+
+        // Verify sub-millisecond precision at 10^6 s with non-dyadic 0.08 s duration (not quantized to 62.5 ms float32 steps).
+        var shortHighTime = new PendingShot
+        {
+            FireOrigin = origin,
+            TravelDirection = float2(0f, 1f),
+            FireTime = 1_000_000f,
+            ArrivalTime = 1_000_000f,
+            Speed = 100f,
+            MaxRange = 8f
+        };
+        Assert.False(DrawAhead.RoundOver(in shortHighTime, miss, 1_000_000.070));
+        Assert.True(DrawAhead.RoundOver(in shortHighTime, miss, 1_000_000.080));
+    }
+
+    // Soul P1 regression: same-thread reentrant Contacts.Step and CargoTransfer.Step triggered from synchronous UniRx OnNext
+    // callbacks must never corrupt outer scratch lists (no ArgumentOutOfRangeException, no silently dropped givers).
+    [Fact]
+    public void ContactsStepAndCargoTransferStepAreSafeUnderSameThreadReentrancy()
+    {
+        var (cacheA, itemsA, zoneA, hullA, _, _, _, bayA, oreA, _) = BuildPerfZone("reenter-a");
+        var (cacheB, itemsB, zoneB, hullB, _, _, _, bayB, oreB, _) = BuildPerfZone("reenter-b");
+
+        // 1. Contacts.Step reentrancy: 3 colliding ships in zoneA; first Contacted.OnNext re-enters Contacts.Step(zoneB).
+        var a0 = new Ship(itemsA, zoneA, Mint(cacheA, itemsA, hullA), new EntitySettings()) { Position = float3(0f, 0f, 0f), Velocity = float2(10f, 0f) };
+        var a1 = new Ship(itemsA, zoneA, Mint(cacheA, itemsA, hullA), new EntitySettings()) { Position = float3(4f, 0f, 0f), Velocity = float2(-10f, 0f) };
+        var a2 = new Ship(itemsA, zoneA, Mint(cacheA, itemsA, hullA), new EntitySettings()) { Position = float3(8f, 0f, 0f), Velocity = float2(-10f, 0f) };
+        zoneA.Admit(a0, piloted: false);
+        zoneA.Admit(a1, piloted: false);
+        zoneA.Admit(a2, piloted: false);
+
+        var b0 = new Ship(itemsB, zoneB, Mint(cacheB, itemsB, hullB), new EntitySettings()) { Position = float3(0f, 0f, 0f), Velocity = float2(10f, 0f) };
+        var b1 = new Ship(itemsB, zoneB, Mint(cacheB, itemsB, hullB), new EntitySettings()) { Position = float3(4f, 0f, 0f), Velocity = float2(-10f, 0f) };
+        zoneB.Admit(b0, piloted: false);
+        zoneB.Admit(b1, piloted: false);
+
+        int outerContacts = 0;
+        int innerContacts = 0;
+        bool reenteredContacts = false;
+        using var subBContact = zoneB.Contacted.Subscribe(_ => innerContacts++);
+        using var subAContact = zoneA.Contacted.Subscribe(_ =>
+        {
+            outerContacts++;
+            if (!reenteredContacts)
+            {
+                reenteredContacts = true;
+                Contacts.Step(zoneB);
+            }
+        });
+
+        Contacts.Step(zoneA);
+        Assert.True(reenteredContacts);
+        Assert.True(outerContacts >= 2, $"Expected outer zoneA contacts across 3 colliding ships without crash/drop, got {outerContacts}");
+        Assert.Equal(1, innerContacts);
+
+        // 2. CargoTransfer.Step reentrancy: 2 active givers (g0, g1) in zoneA; first CargoTransferred.OnNext re-enters CargoTransfer.Step(zoneB).
+        Ship MakeCarrier(CultCache cache, ItemManager items, Zone zone, HullData hull, CargoBayData bayData, float x)
+        {
+            var ship = new Ship(items, zone, Mint(cache, items, hull), new EntitySettings()) { Position = float3(x, 0f, 0f) };
+            ship.CargoBays.Add(new EquippedCargoBay(items, Mint(cache, items, bayData), int2(3, 0), ship, "b0"));
+            zone.Admit(ship, piloted: false);
+            return ship;
+        }
+
+        var g0 = MakeCarrier(cacheA, itemsA, zoneA, hullA, bayA, 100f);
+        var r0 = MakeCarrier(cacheA, itemsA, zoneA, hullA, bayA, 103f);
+        var g1 = MakeCarrier(cacheA, itemsA, zoneA, hullA, bayA, 200f);
+        var r1 = MakeCarrier(cacheA, itemsA, zoneA, hullA, bayA, 203f);
+
+        var ore0 = new SimpleCommodity { Data = cacheA.RefOf<ItemData>(oreA), Quantity = 4 };
+        var ore1 = new SimpleCommodity { Data = cacheA.RefOf<ItemData>(oreA), Quantity = 4 };
+        Assert.True(g0.CargoBays[0].TryStore(ore0));
+        Assert.True(g1.CargoBays[0].TryStore(ore1));
+        CargoTransfer.Begin(g0, new GiveOrder(r0, ore0, 4));
+        CargoTransfer.Begin(g1, new GiveOrder(r1, ore1, 4));
+
+        var bg0 = MakeCarrier(cacheB, itemsB, zoneB, hullB, bayB, 100f);
+        var br0 = MakeCarrier(cacheB, itemsB, zoneB, hullB, bayB, 103f);
+        var bore = new SimpleCommodity { Data = cacheB.RefOf<ItemData>(oreB), Quantity = 3 };
+        Assert.True(bg0.CargoBays[0].TryStore(bore));
+        CargoTransfer.Begin(bg0, new GiveOrder(br0, bore, 3));
+
+        bool reenteredCargo = false;
+        using var subACargo = zoneA.CargoTransferred.Subscribe(_ =>
+        {
+            if (!reenteredCargo)
+            {
+                reenteredCargo = true;
+                CargoTransfer.Step(zoneB, 5f);
+            }
+        });
+
+        CargoTransfer.Step(zoneA, 5f);
+        Assert.True(reenteredCargo);
+        Assert.Equal(GiveEnd.Done, g0.LastGiveEnd);
+        Assert.Equal(GiveEnd.Done, g1.LastGiveEnd); // Must NOT be silently dropped when inner Step(zoneB) ran!
+        Assert.Equal(GiveEnd.Done, bg0.LastGiveEnd);
+        Assert.Equal(4, r0.CountItemsInCargo(ore0.Data.Key));
+        Assert.Equal(4, r1.CountItemsInCargo(ore1.Data.Key));
+        Assert.Equal(3, br0.CountItemsInCargo(bore.Data.Key));
     }
 }
