@@ -124,12 +124,15 @@ public static class AetheriaHudBuilder
             else if (headingDeg < 0f) headingDeg += 360f;
         }
 
+        var shipDocked = ship != null && ship.Parent != null;
         var shipLive = ship != null && ship.Active && (zone == null || zone.Entities.Contains(ship));
         var sinkTag = ship == null ? "" : (ship.HeatsinksEnabled ? "SINK ON" : "SINK OFF");
         var heatstroke = ship != null ? Math.Clamp(SanitizeFinite(ship.Heatstroke), 0f, 1f) : 0f;
         var thermalTag = heatstroke > 0.05f ? $"{sinkTag} HEAT {heatstroke * 100f:0}%" : sinkTag;
 
-        var pauseTag = paused ? " [PAUSED]" : (!shipLive && ship != null ? " [DESTROYED]" : "");
+        var pauseTag = paused
+            ? " [PAUSED]"
+            : (shipDocked ? " [DOCKED]" : (!shipLive && ship != null ? " [DESTROYED]" : ""));
         var fpsText = fps > 0f && float.IsFinite(fps) ? $"{fps:0} FPS" : "-- FPS";
         var topLine1 = $"AETHERIA // FENSALIR{pauseTag}";
         var topLine2 = $"{zoneName}  |  {(session?.Credits ?? 0):N0} CR  |  {entityCount} ENT  |  T{tickCount}  {fpsText}";
@@ -154,7 +157,11 @@ public static class AetheriaHudBuilder
             var lockTag = maxLock > 0.01f ? $"  LOCK {maxLock * 100f:0}%" : "";
             targetLine1 = $"TGT: {targetEntity.Name} ({targetEntity.HullData?.Name ?? "?"}) [{stanceTag}] {dist:0} m{lockTag}";
         }
-        else if (targetRef.Chunk is ChunkId chunk && ship != null && zone != null && session?.Settings?.GameplaySettings != null)
+        else if (targetRef.Chunk is ChunkId chunk &&
+                 ship != null &&
+                 zone != null &&
+                 session?.Settings?.GameplaySettings != null &&
+                 zone.ChunkExists(chunk))
         {
             var rockPos = DrawAhead.Chunk(zone, session.Settings.GameplaySettings, chunk, 0f);
             var dx = SanitizeFinite(rockPos.x - ship.Position.x);

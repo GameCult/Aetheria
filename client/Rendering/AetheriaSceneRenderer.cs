@@ -20,7 +20,7 @@ namespace Aetheria.Client.Rendering;
 //   BindlessHeap -> FrameRing -> ZoneEnvironmentMaps (4 2D maps + 10-mip FogTint)
 //   -> AtmospherePass -> ShadowPass (4-split Reverse-Z PSSM)
 //   -> PbrMeshPass (depth prepass + HDR PBR + Velocity MRT) -> LightClusterPass (tiled lights)
-//   -> AetheriaSkyPass (Reverse-Z z==0 lavender/magenta sky + stars + sun halo)
+//   -> AetheriaSkyPass (Reverse-Z z==0 lavender/magenta sky dome + starfield)
 //   -> VolumetricPass (FromNebula cloud sea) -> AmbientParticlePass (CreateStardust)
 //   -> TaaPass (Halton jitter + TAA + RCAS) -> PostPass (HDR Bloom + ACES 2.0)
 //   -> ThingOverlayPass (Thing 3.0 ABI v7 HUD).
@@ -100,6 +100,13 @@ public sealed class AetheriaSceneRenderer : IDisposable
         if (folded < 0.0) folded += periodSeconds;
         return (float)folded;
     }
+
+    /// <summary>
+    /// Seamless wrap period for Fensalir nebula noise scrolling (<c>25.0 / noiseSpeed</c>), never clamped
+    /// below one full seamless cycle for small <paramref name="noiseSpeed"/>.
+    /// </summary>
+    public static double ComputeNoiseTimePeriod(float noiseSpeed) =>
+        float.IsFinite(noiseSpeed) && noiseSpeed > 1e-6f ? 25.0 / noiseSpeed : 4096.0;
 
     /// <summary>
     /// Resolves the camera anchor for the player ship without extrapolating dead velocity across
@@ -290,6 +297,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
             _taaPass?.ResetHistory();
             _volumetricPass?.ResetHistory();
             var nextFrameId = _frameId + 1;
+            Assets.ClearPendingUploads();
             Assets.PrewarmZoneAssets(session, nextFrameId);
             Assets.TrimUnused(nextFrameId, _completedFrameId, maxIdleFrames: 1);
             _forceHudRefresh = true;
@@ -312,8 +320,6 @@ public sealed class AetheriaSceneRenderer : IDisposable
             out var playerPos,
             out var sunDir,
             out var sunColor,
-            out var secondarySunDir,
-            out var secondarySunColor,
             out var fillLightIndex);
 
         // Heroic chase camera framing the player ship clearly above the billowing nebula sea with the luminous sky horizon visible.
@@ -469,7 +475,8 @@ public sealed class AetheriaSceneRenderer : IDisposable
             prevJitterNdc: prevJitter,
             zoneLightmap: zoneLightmap);
 
-        // 5. Aetheria deep violet-magenta luminous sky dome + subtle stars + glowing sun halo at Reverse-Z z == 0.
+        // 5. Aetheria deep violet-magenta luminous sky dome + starfield at Reverse-Z z == 0.
+        //    (Actual zone suns are rendered as 3D spherical well entities, never painted on the skybox.)
         var skyHorizon = Vector3.Lerp(new Vector3(0.46f, 0.12f, 0.50f), EnvironmentMaps.DominantTintColor, 0.25f);
         var skyMid = new Vector3(0.14f, 0.045f, 0.30f);
         var skyZenith = new Vector3(0.022f, 0.012f, 0.085f);
@@ -478,16 +485,10 @@ public sealed class AetheriaSceneRenderer : IDisposable
             slot.Index,
             _pbrPass,
             invViewProjUnjittered,
-            sunDir0: sunDir,
-            sunColor0: sunColor,
             horizonTint: skyHorizon,
             midSkyTint: skyMid,
             zenithTint: skyZenith,
             timeSeconds: drawnTime,
-            sunDir1: secondarySunDir,
-            sunColor1: secondarySunColor,
-            sunIntensity0: 1.75f,
-            sunIntensity1: 0.95f,
             starIntensity: 1.85f,
             exposure: 0.88f);
 
@@ -521,7 +522,7 @@ public sealed class AetheriaSceneRenderer : IDisposable
         // at any gravity-well depth while SurfaceHeightTex & PatchHeightTex track exact uncompressed Zone.GetHeight.
         var refSurfaceBaseY = EnvironmentMaps.ReferenceWorldY - ZoneEnvironmentMaps.SurfaceClearance;
         var noiseSpeed = noise?.Speed ?? 0.0025f;
-        var noisePeriod = noiseSpeed > 1e-6f ? Math.Min(1.0 / noiseSpeed, 4096.0) : 4096.0;
+        var noisePeriod = ComputeNoiseTimePeriod(noiseSpeed);
         var foldedNoiseTime = FoldShaderTime(drawnTimeD, noisePeriod);
         var heightFog = HeightFogParamsGpu.FromNebula(
             fillDensity: neb?.FillDensity ?? 1e-9f,
@@ -678,8 +679,6 @@ public sealed class AetheriaSceneRenderer : IDisposable
         out Vector3 playerPos,
         out Vector3 sunDir,
         out Vector3 sunColor,
-        out Vector3? secondarySunDir,
-        out Vector3? secondarySunColor,
         out int fillLightIndex)
     {
         _drawItems.Clear();
@@ -701,11 +700,9 @@ public sealed class AetheriaSceneRenderer : IDisposable
             _hasLastLivePlayerPos = true;
         }
 
-        // Default heroic rim-sun slightly above the horizon ahead of the player camera.
+        // Default heroic rim-sun direction for shadow/atmosphere lighting when a zone has no SunData well.
         sunDir = Vector3.Normalize(new Vector3(0.06f, 0.13f, 0.99f));
         sunColor = new Vector3(1.0f, 0.86f, 0.72f);
-        secondarySunDir = null;
-        secondarySunColor = null;
 
         if (zone == null) return;
 
@@ -872,11 +869,6 @@ public sealed class AetheriaSceneRenderer : IDisposable
                     {
                         sunDir = dir;
                         sunColor = sColor;
-                    }
-                    else if (sunFoundCount == 1)
-                    {
-                        secondarySunDir = dir;
-                        secondarySunColor = sColor;
                     }
                     sunFoundCount++;
 

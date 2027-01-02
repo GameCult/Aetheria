@@ -419,7 +419,8 @@ public sealed class PilotInputDriver
         }
         else if (ship.Target.Value.Chunk is ChunkId chunk &&
                  ship.Zone != null &&
-                 ship.ItemManager?.GameplaySettings != null)
+                 ship.ItemManager?.GameplaySettings != null &&
+                 ship.Zone.ChunkExists(chunk))
         {
             var chunkPos = DrawAhead.Chunk(ship.Zone, ship.ItemManager.GameplaySettings, chunk, 0f);
             if (TryNormalizeSim(chunkPos - ship.Position, out var toChunk))
@@ -483,10 +484,17 @@ public sealed class PilotInputDriver
             _firing = true;
             foreach (var weapon in ship.Weapons)
             {
-                // Re-pull any weapon whose Firing state dropped mid-hold (e.g. ConstantWeapon StopFiring on arc edge,
-                // blackout, or reload, or ChargedWeapon AbortCharge) while guarding against duplicate 144Hz Pulls.
-                if ((!wasFiring || !weapon.Firing) && !cmd.Pulls(weapon))
+                if (cmd.Pulls(weapon)) continue;
+                if (!wasFiring)
+                {
                     cmd.Pull(weapon);
+                }
+                else if (!weapon.Firing && CanRePullWhileHeld(ship, weapon))
+                {
+                    // Re-pull weapons whose Firing state dropped mid-hold (e.g. ConstantWeapon after swinging back into arc
+                    // or regaining power) ONLY when stance, arc, and power actually allow firing — preventing 30 Hz SFX storms.
+                    cmd.Pull(weapon);
+                }
             }
             return;
         }
@@ -512,6 +520,70 @@ public sealed class PilotInputDriver
         _pendingRelease = false;
         foreach (var weapon in ship.Weapons)
             cmd.Release(weapon);
+    }
+
+    private static bool CanRePullWhileHeld(Ship ship, Weapon weapon)
+    {
+        if (ship == null || weapon == null) return false;
+        if (!weapon.StanceAllowsFire || !weapon.ArcAllowsFire) return false;
+        if (FireControl.Refuses(weapon, ship)) return false;
+        if (weapon.Item != null && ((!weapon.Item.Active.Value && weapon.Item.DurabilityOnline.Value) || weapon.Item.PowerSupply <= 1e-4f))
+            return false;
+
+        if (weapon is ConstantWeapon cw)
+        {
+            // While reloading a magazine-fed beam, wait for reload to finish instead of re-pulling every tick.
+            if (cw.Progress > 0f) return false;
+
+            // PowerBus resets idle tiers (demand == 0) to PowerSupply = 1f on the tick after StopFiring, so
+            // checking PowerSupply alone would oscillate at 15 Hz during a total blackout or higher-tier starvation.
+            if (cw.Item != null &&
+                cw.Data is ConstantWeaponData cwd &&
+                HasPowerBusStepped(ship.PowerBus))
+            {
+                var nominalEnergy = cw.Item.EvaluateNominalPower(cwd.Energy);
+                if (float.IsFinite(nominalEnergy) && nominalEnergy > 1e-6f)
+                {
+                    var available = float.IsFinite(ship.PowerBus.TotalGeneration) ? ship.PowerBus.TotalGeneration : 0f;
+                    var equip = ship.Equipment;
+                    for (var i = 0; i < equip.Count; i++)
+                    {
+                        var behaviors = equip[i]?.Behaviors;
+                        if (behaviors == null) continue;
+                        for (var b = 0; b < behaviors.Length; b++)
+                        {
+                            if (behaviors[b] is Capacitor cap && float.IsFinite(cap.Charge) && cap.Charge > 0f)
+                                available += cap.Charge;
+                        }
+                    }
+                    if (!(available > 1e-6f)) return false;
+
+                    var tier = cw.Item.EquippableItem.PowerTier;
+                    if (tier == PowerTiers.Unassigned) tier = cw.DefaultPowerTier;
+                    tier = Math.Clamp(tier, 0, PowerTiers.Count - 1);
+                    var ratios = ship.PowerBus.TierGrantRatio;
+                    for (var t = 0; t < tier; t++)
+                    {
+                        if (!float.IsNaN(ratios[t]) && ratios[t] < 1f - 1e-4f)
+                            return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasPowerBusStepped(PowerBus bus)
+    {
+        if (bus == null) return false;
+        if (bus.TotalGeneration > 0f || bus.TotalDemand > 0f) return true;
+        var ratios = bus.TierGrantRatio;
+        for (var i = 0; i < ratios.Length; i++)
+        {
+            if (!float.IsNaN(ratios[i])) return true;
+        }
+        return false;
     }
 
     [DllImport("user32.dll")]

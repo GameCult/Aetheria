@@ -133,7 +133,10 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
             InitializeEngine(forceRebuild: true);
         }
 
-        EnsureCarrierPlaying();
+        if (!AudioListener.pause)
+        {
+            EnsureCarrierPlaying();
+        }
         EnforceSingleAudioListener();
     }
 
@@ -147,11 +150,23 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
 
     private void Update()
     {
-        EnsureCarrierPlaying();
-        if (AudioListener.pause || Time.timeScale <= 0f)
+        var engine = Volatile.Read(ref _engine);
+        if (AudioListener.pause)
         {
-            Volatile.Read(ref _engine)?.SetContinuous(default);
+            engine?.SetContinuous(default);
+            return;
         }
+
+        EnsureCarrierPlaying();
+        if (Time.timeScale <= 0f)
+        {
+            engine?.SetContinuous(default);
+            return;
+        }
+
+        // Keep an active flight lease alive during slow-motion (e.g. Tactical View at 0.01x timeScale where
+        // Clock.Advance ticks once every 3.33 real seconds) without resurrecting zeroed/paused/docked voices.
+        engine?.RefreshContinuousLease();
     }
 
     private static string ResolveFaustLibraryPath()

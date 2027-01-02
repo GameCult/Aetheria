@@ -16,7 +16,7 @@ namespace Aetheria.Client.Rendering;
 /// Owns Aetheria's 4 2D zone environment maps registered in <see cref="BindlessHeap"/>:
 ///   - SurfaceHeightTex (256x256 R32_Float): analytical GravityField.Potential sum from Zone.Wells.Terms
 ///   - PatchTex (256x256 R16_Float): smooth sector cloud bank density mask
-///   - PatchHeightTex (256x256 R16_Float): cloud bank ceiling height relative to SurfaceHeight
+///   - PatchHeightTex (256x256 R32_Float): uncompressed world-space cloud bank ceiling height below Zone.GetHeight
 ///   - FogTintTex (512x512 R16G16B16A16_Float, 10-level mip chain): additive lightmap from AmbientBrush +
 ///     every SunData.FogTintColor scaled by LightRadius, GPU-downsampled across mips 1..9 for multi-scatter LODs.
 /// </summary>
@@ -120,15 +120,16 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         float.IsFinite(fieldY) ? fieldY - SurfaceClearance : -SurfaceClearance;
 
     /// <summary>
-    /// Cloud-bank ceiling height (RH world Y) stored in <see cref="PatchHeightTex"/> (R16F bounded).
-    /// Always remains strictly below the ship deck plane (<paramref name="fieldY"/>) at every gravity-well depth.
+    /// Cloud-bank ceiling height (RH world Y) stored in <see cref="PatchHeightTex"/> (R32_Float).
+    /// Always remains strictly below the ship deck plane (<paramref name="fieldY"/>) at every gravity-well depth
+    /// without R16F quantization terracing in deep gravity wells.
     /// </summary>
     public static float ComputeWorldPatchHeight(float fieldY, float fbm01)
     {
         var safeField = float.IsFinite(fieldY) ? fieldY : 0f;
         var safeFbm = float.IsFinite(fbm01) ? Math.Clamp(fbm01, 0f, 1f) : 0.5f;
         var raw = safeField - PatchClearance + safeFbm * 10f;
-        return float.IsFinite(raw) ? Math.Clamp(raw, -65000f, 65000f) : -PatchClearance;
+        return float.IsFinite(raw) ? raw : -PatchClearance;
     }
 
     /// <summary>
@@ -200,7 +201,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatch", _patchUploads);
 
             (_patchHeightTex, _patchHeightSrv, _patchHeightFootprint) =
-                CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatchHeight", _patchHeightUploads);
+                CreateUploadableTex2D(Format.R32_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatchHeight", _patchHeightUploads);
 
             // 512x512 linear HDR FogTint with full 10-level mip chain (GPU-downsampled).
             var fogDesc = ResourceDescription.Texture2D(
@@ -603,7 +604,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
             var surfRow = (float*)(surfBytes + (long)y * _surfaceHeightFootprint.Footprint.RowPitch);
             var patchRow = writePatchMask ? (Half*)(patchBytes + (long)y * _patchFootprint.Footprint.RowPitch) : null;
-            var patchHRow = (Half*)(patchHBytes + (long)y * _patchHeightFootprint.Footprint.RowPitch);
+            var patchHRow = (float*)(patchHBytes + (long)y * _patchHeightFootprint.Footprint.RowPitch);
             var rowOffset = (int)(y * HeightMapSize);
 
             for (uint x = 0; x < HeightMapSize; x++)
@@ -655,7 +656,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 }
 
                 var patchHeight = ComputeWorldPatchHeight(fieldY, fbm);
-                patchHRow[x] = (Half)patchHeight;
+                patchHRow[x] = patchHeight;
                 _lastPatchHeights[rowOffset + (int)x] = patchHeight;
             }
         }

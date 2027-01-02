@@ -13,6 +13,7 @@ using CultMath;
 using Fensalir.Contracts.Input;
 using Fensalir.D3D12;
 using GameCult.Caching;
+using Vortice.DXGI;
 
 namespace Aetheria.Client.Tests;
 
@@ -21,6 +22,7 @@ public sealed class SaltyWave2Tests
     // P0 #3: Uncompressed SurfaceHeight/PatchHeight formulas preserve full ship/camera clearance
     // across deep gravity wells (-450m) and outer rims (+300m); FoldShaderTime prevents 32Hz stutter at t=10^6s.
     [Theory]
+    [InlineData(-4500f)]
     [InlineData(-450f)]
     [InlineData(-250f)]
     [InlineData(0f)]
@@ -29,12 +31,24 @@ public sealed class SaltyWave2Tests
     {
         var surfH = ZoneEnvironmentMaps.ComputeWorldSurfaceHeight(fieldY);
         var patchLow = ZoneEnvironmentMaps.ComputeWorldPatchHeight(fieldY, 0f);
+        var patchMid = ZoneEnvironmentMaps.ComputeWorldPatchHeight(fieldY, 0.37f);
         var patchHigh = ZoneEnvironmentMaps.ComputeWorldPatchHeight(fieldY, 1f);
 
         Assert.Equal(fieldY - ZoneEnvironmentMaps.SurfaceClearance, surfH, 3);
+        Assert.Equal(fieldY - ZoneEnvironmentMaps.PatchClearance + 3.7f, patchMid, 3);
         Assert.True(surfH <= fieldY - 90f, $"SurfaceHeight {surfH} must stay >= 90m below fieldY={fieldY}");
         Assert.True(patchLow < fieldY - 10f, $"PatchHeight low {patchLow} too close to fieldY={fieldY}");
         Assert.True(patchHigh <= fieldY - 4f, $"PatchHeight high {patchHigh} must stay strictly below ship deck fieldY={fieldY}");
+    }
+
+    [Fact]
+    public void AetheriaSkyShader_HasNoFakeSkyboxSun()
+    {
+        var root = FindAetheriaRoot();
+        var hlsl = File.ReadAllText(Path.Combine(root, "client", "Shaders", "AetheriaSky.ps.hlsl"));
+        Assert.DoesNotContain("EvalSunGlow", hlsl, StringComparison.Ordinal);
+        Assert.DoesNotContain("SunDir0", hlsl, StringComparison.Ordinal);
+        Assert.DoesNotContain("SunCount", hlsl, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -52,6 +66,14 @@ public sealed class SaltyWave2Tests
         Assert.True(f3 > f2 + 0.005f, $"144Hz frame 3 quantized: {f2} -> {f3}");
         Assert.Equal(0f, AetheriaSceneRenderer.FoldShaderTime(double.NaN));
         Assert.Equal(0f, AetheriaSceneRenderer.FoldShaderTime(double.PositiveInfinity));
+
+        // Seamless nebula noise wrap period = 25.0 / noiseSpeed without clamping below one full cycle.
+        var period = AetheriaSceneRenderer.ComputeNoiseTimePeriod(0.0025f);
+        Assert.Equal(25.0 / 0.0025f, period, 6);
+        Assert.True(period > 9999.9 && period < 10000.1, $"Expected ~10000s seamless noise period, got {period}");
+        Assert.Equal(0f, AetheriaSceneRenderer.FoldShaderTime(period, period), 5);
+        Assert.Equal(4096.0, AetheriaSceneRenderer.ComputeNoiseTimePeriod(0f), 6);
+        Assert.Equal(4096.0, AetheriaSceneRenderer.ComputeNoiseTimePeriod(float.NaN), 6);
     }
 
     // P0 #4: PilotCommand.Aim wired cleanly (cursor ray -> target aim -> forward fallback), enabling LockWeapon lock & fire,
@@ -166,9 +188,9 @@ public sealed class SaltyWave2Tests
         var zone = session.Zone;
 
         var beamData = session.Cache.GetAll<WeaponItemData>()
-            .FirstOrDefault(w => w.Behaviors.OfType<ConstantWeaponData>().Any() && !w.Behaviors.OfType<ConstantWeaponData>().First().AmmoType.IsSet());
+            .FirstOrDefault(w => w.Hardpoint != HardpointType.Tool && w.Behaviors.OfType<ConstantWeaponData>().Any() && !w.Behaviors.OfType<ConstantWeaponData>().First().AmmoType.IsSet());
         beamData ??= session.Cache.GetAll<WeaponItemData>()
-            .FirstOrDefault(w => w.Behaviors.OfType<ConstantWeaponData>().Any());
+            .FirstOrDefault(w => w.Hardpoint != HardpointType.Tool && w.Behaviors.OfType<ConstantWeaponData>().Any());
         Assert.NotNull(beamData);
 
         var shooter = CreateArmedTestShip(session, beamData, new float3(0f, 0f, 0f), new float2(0f, 1f), requireLimitedArc: true);
@@ -195,34 +217,147 @@ public sealed class SaltyWave2Tests
         var sidePlanar = sPos.xz + new float2(mountUnit.y, -mountUnit.x) * 35f;
         foeB.Position = new float3(sidePlanar.x, foeB.RideHeight(sidePlanar), sidePlanar.y);
 
-        shooter.Command.Iff(foeA, true);
-        shooter.Command.Iff(foeB, true);
-        shooter.Command.Designate(new TargetRef(foeA));
-        PilotApplier.Apply(shooter);
         shooter.VisibleEntities.Add(foeA);
         shooter.VisibleEntities.Add(foeB);
         shooter.EntityInfoGathered[foeA] = 1f;
         shooter.EntityInfoGathered[foeB] = 1f;
-
+        shooter.Command.Iff(foeA, true);
+        shooter.Command.Iff(foeB, true);
+        shooter.Command.Designate(new TargetRef(foeA));
+        PilotApplier.Apply(shooter);
         var driver = new PilotInputDriver(windowHandle: 0);
         driver.Bind(shooter);
         var input = new InputState();
         input.SetFocused(true);
 
-        // 1. Hold Space while foeA is BEHIND shooter -> ConstantWeapon.Execute calls StopFiring() (Firing == false).
-        input.SetKey(KeyCode.Space, isDown: true);
+        // Apply one aim tick before pressing fire so shooter.Aim tracks foeA behind the mount (making both Bears and Free false).
         driver.FeedCommand(input);
         zone.Update(1f / 30f);
-        Assert.False(beam.Firing, "Expected out-of-arc ConstantWeapon to call StopFiring().");
+        var postAimBack = shooter.Position.xz - mountUnit * 35f;
+        foeA.Position = new float3(postAimBack.x, foeA.RideHeight(postAimBack), postAimBack.y);
+        foeA.Velocity = float2.zero;
+        shooter.Velocity = float2.zero;
+        shooter.VisibleEntities.Add(foeA);
+        shooter.EntityInfoGathered[foeA] = 1f;
+        Assert.Same(foeA, shooter.Target.Value.Entity);
+        Assert.False(beam.ArcAllowsFire, "Expected foeA behind mount to be out of firing arc.");
 
-        // Move foeA directly IN FRONT of mount on the same gravity surface while Space STAYS HELD (no release/re-press!) -> must recover automatically!
+        var startEdges = 0;
+        var stopEdges = 0;
+        beam.OnStartFiring += () => startEdges++;
+        beam.OnStopFiring += () => stopEdges++;
+
+        // 1a. Hold Space for 20 ticks while foeA is BEHIND shooter (out-of-arc) -> initial press stops once, ZERO 30 Hz oscillation across held ticks!
+        input.SetKey(KeyCode.Space, isDown: true);
+        for (var t = 0; t < 20; t++)
+        {
+            var curPos = shooter.Position;
+            var keepBack = curPos.xz - mountUnit * 35f;
+            foeA.Position = new float3(keepBack.x, foeA.RideHeight(keepBack), keepBack.y);
+            foeA.Velocity = float2.zero;
+            shooter.Velocity = float2.zero;
+            shooter.VisibleEntities.Add(foeA);
+            shooter.EntityInfoGathered[foeA] = 1f;
+            input.BeginFrame();
+            driver.FeedCommand(input);
+            zone.Update(1f / 30f);
+        }
+        Assert.False(beam.Firing, "Expected out-of-arc ConstantWeapon not to fire.");
+        Assert.Equal(1, startEdges);
+        Assert.Equal(1, stopEdges);
+
+        // 1b. Move foeA directly IN FRONT of mount on the same gravity surface while Space STAYS HELD -> must engage cleanly!
         var frontPlanar = shooter.Position.xz + mountUnit * 35f;
         foeA.Position = new float3(frontPlanar.x, foeA.RideHeight(frontPlanar), frontPlanar.y);
         foeA.Velocity = float2.zero;
+        shooter.VisibleEntities.Add(foeA);
+        shooter.EntityInfoGathered[foeA] = 1f;
         input.BeginFrame();
         driver.FeedCommand(input);
         zone.Update(1f / 30f);
-        Assert.True(beam.Firing, "Held ConstantWeapon stayed permanently dead after StopFiring() when target entered arc.");
+        Assert.True(beam.Firing, "Held ConstantWeapon failed to engage when target entered arc.");
+        Assert.Equal(2, startEdges);
+        Assert.Equal(1, stopEdges);
+
+        // 1c. Target a NEUTRAL ship (safed) while Space STAYS HELD for 20 ticks -> stops once, ZERO oscillation!
+        // (Flipping an active enemy to neutral clears Target via VisibleEnemies.ObserveRemove, so re-designate neutral foeA.)
+        Assert.True(foeA.Active, "Target dummy foeA should survive single tick in 1b.");
+        shooter.Command.Iff(foeA, false);
+        PilotApplier.Apply(shooter);
+        shooter.Command.Designate(new TargetRef(foeA));
+        PilotApplier.Apply(shooter);
+        Assert.Same(foeA, shooter.Target.Value.Entity);
+        Assert.False(beam.StanceAllowsFire, "Expected neutral foeA to safe beam.");
+        for (var t = 0; t < 20; t++)
+        {
+            var keepFront = shooter.Position.xz + mountUnit * 35f;
+            foeA.Position = new float3(keepFront.x, foeA.RideHeight(keepFront), keepFront.y);
+            foeA.Velocity = float2.zero;
+            shooter.Velocity = float2.zero;
+            shooter.VisibleEntities.Add(foeA);
+            shooter.EntityInfoGathered[foeA] = 1f;
+            input.BeginFrame();
+            driver.FeedCommand(input);
+            zone.Update(1f / 30f);
+        }
+        Assert.False(beam.Firing);
+        Assert.Equal(2, startEdges);
+        Assert.Equal(2, stopEdges);
+
+        // Restore hostile stance while still held -> resumes cleanly once.
+        shooter.Command.Iff(foeA, true);
+        PilotApplier.Apply(shooter);
+        input.BeginFrame();
+        driver.FeedCommand(input);
+        zone.Update(1f / 30f);
+        Assert.True(beam.Firing);
+        Assert.Equal(3, startEdges);
+
+        // 1d. Blackout ship (disable reactors + drain capacitors) while Space STAYS HELD for 20 ticks -> stops once, ZERO 15Hz/30Hz oscillation!
+        static void SetItemEnabled(EquippedItem eq, bool enabled)
+        {
+            var prop = typeof(EquippedItem).GetProperty("Enabled", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(eq)!;
+            prop.GetType().GetProperty("Value")!.SetValue(prop, enabled);
+        }
+
+        foreach (var eq in shooter.Equipment)
+        {
+            if (eq?.Behaviors == null) continue;
+            foreach (var b in eq.Behaviors)
+            {
+                if (b is Reactor) SetItemEnabled(eq, false);
+                else if (b is Capacitor cap) cap.AddCharge(-cap.Charge);
+            }
+        }
+        for (var t = 0; t < 20; t++)
+        {
+            var keepFront = shooter.Position.xz + mountUnit * 35f;
+            foeA.Position = new float3(keepFront.x, foeA.RideHeight(keepFront), keepFront.y);
+            foeA.Velocity = float2.zero;
+            shooter.Velocity = float2.zero;
+            shooter.VisibleEntities.Add(foeA);
+            shooter.EntityInfoGathered[foeA] = 1f;
+            input.BeginFrame();
+            driver.FeedCommand(input);
+            zone.Update(1f / 30f);
+        }
+        Assert.False(beam.Firing, "Blacked-out ConstantWeapon should stay off.");
+        Assert.Equal(3, startEdges);
+        Assert.Equal(3, stopEdges);
+
+        // Restore reactor power while Space STAYS HELD -> resumes cleanly!
+        foreach (var eq in shooter.Equipment)
+        {
+            if (eq?.Behaviors != null && eq.Behaviors.OfType<Reactor>().Any())
+                SetItemEnabled(eq, true);
+        }
+        for (var t = 0; t < 4 && !beam.Firing; t++)
+        {
+            input.BeginFrame();
+            driver.FeedCommand(input);
+            zone.Update(1f / 30f);
+        }
+        Assert.True(beam.Firing, "Held ConstantWeapon failed to resume after power restored.");
 
         // Release fire cleanly.
         input.BeginFrame();
@@ -232,8 +367,7 @@ public sealed class SaltyWave2Tests
         Assert.False(beam.Firing);
 
         // 2. 144Hz click-and-release (<33ms): Frame 1 presses Space, Frame 2 releases Space BEFORE Zone.Update runs!
-        var beamStarts = 0;
-        beam.OnStartFiring += () => beamStarts++;
+        var beamStartsBeforeTap = startEdges;
         input.BeginFrame();
         input.SetKey(KeyCode.Space, isDown: true);
         driver.FeedCommand(input); // Render frame 1 (t=0ms): Pull queued
@@ -241,7 +375,7 @@ public sealed class SaltyWave2Tests
         input.SetKey(KeyCode.Space, isDown: false);
         driver.FeedCommand(input); // Render frame 2 (t=7ms): Release deferred until sim tick consumes Pull!
         zone.Update(1f / 30f);     // Sim tick 1 (t=33ms): Weapon MUST activate and execute!
-        Assert.True(beamStarts >= 1 && beam.Firing, "144Hz click-and-release cancelled weapon before Execute(dt) ran!");
+        Assert.True(startEdges > beamStartsBeforeTap && beam.Firing, "144Hz click-and-release cancelled weapon before Execute(dt) ran!");
 
         // Next render frame after sim tick -> deferred Release now dispatches and stops weapon on tick 2.
         input.BeginFrame();
@@ -350,6 +484,35 @@ public sealed class SaltyWave2Tests
         Assert.Contains("SINK OFF", hudRockText, StringComparison.Ordinal);
         Assert.DoesNotContain("TGT: NONE", hudRockText, StringComparison.Ordinal);
 
+        // 3b. Destroyed AND cross-zone TargetRef.Chunk must NOT throw KeyNotFoundException in ComputeFallbackAim or HUD!
+        zone.Wear(visibleChunk.Value, 1e9f);
+        Assert.False(zone.ChunkExists(visibleChunk.Value), "Expected worn asteroid chunk to break.");
+        var fallbackAimBroken = PilotInputDriver.ComputeFallbackAim(player);
+        Assert.InRange(MathF.Sqrt(fallbackAimBroken.x * fallbackAimBroken.x + fallbackAimBroken.y * fallbackAimBroken.y + fallbackAimBroken.z * fallbackAimBroken.z), 0.99f, 1.01f);
+        var hudBrokenChunkText = Encoding.UTF8.GetString(AetheriaHudBuilder.BuildHudSurface(session, 3, 60f, 3, false, 1280f, 720f));
+        Assert.Contains("TGT: NONE", hudBrokenChunkText, StringComparison.Ordinal);
+
+        var staleChunk = new ChunkId(new CultRecordKey("stale-belt-other-zone"), 0);
+        Assert.False(zone.ChunkExists(staleChunk));
+        var targetProp = typeof(Entity).GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(player)!;
+        targetProp.GetType().GetProperty("Value")!.SetValue(targetProp, new TargetRef(staleChunk));
+        var fallbackAimStale = PilotInputDriver.ComputeFallbackAim(player);
+        Assert.InRange(MathF.Sqrt(fallbackAimStale.x * fallbackAimStale.x + fallbackAimStale.y * fallbackAimStale.y + fallbackAimStale.z * fallbackAimStale.z), 0.99f, 1.01f);
+        var hudStaleChunkText = Encoding.UTF8.GetString(AetheriaHudBuilder.BuildHudSurface(session, 4, 60f, 4, false, 1280f, 720f));
+        Assert.Contains("TGT: NONE", hudStaleChunkText, StringComparison.Ordinal);
+
+        // 3c. Docked player ship must display [DOCKED], never [DESTROYED]!
+        var station = zone.Entities.OfType<OrbitalEntity>().FirstOrDefault(e => e.DockingBays.Count > 0);
+        if (station != null)
+        {
+            var bay = station.TryDock(player);
+            Assert.NotNull(bay);
+            var hudDockedText = Encoding.UTF8.GetString(AetheriaHudBuilder.BuildHudSurface(session, 5, 60f, 5, false, 1280f, 720f));
+            Assert.Contains("[DOCKED]", hudDockedText, StringComparison.Ordinal);
+            Assert.DoesNotContain("[DESTROYED]", hudDockedText, StringComparison.Ordinal);
+            Assert.True(station.TryUndock(player, piloted: true));
+        }
+
         // 4. Post-death camera stability & trigger leak prevention.
         driver.Bind(player);
         player.Velocity = new float2(30f, 15f);
@@ -416,8 +579,9 @@ public sealed class SaltyWave2Tests
         var bays = cache.GetAll<CargoBayData>().ToList();
 
         // Pick a real shipped hull where the requested weapon actually fits (matching hardpoint type + shape).
+        // Prefer durable hulls so target dummies survive brief test fire without dying mid-assertion.
         Ship ship = null;
-        foreach (var candidate in cache.GetAll<HullData>())
+        foreach (var candidate in cache.GetAll<HullData>().OrderByDescending(h => h.Durability))
         {
             if (candidate.HullType != HullType.Ship) continue;
             if (weaponData != null && !candidate.Hardpoints.Any(h => h.Type == weaponData.Hardpoint))
@@ -534,10 +698,12 @@ public sealed class SaltyWave2GpuTests
         using var device = FensalirDevice.CreateHeadless(Width, Height, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var renderer = new AetheriaSceneRenderer(device, session, Width, Height);
 
-        // Frame 1: initial zone bake.
+        // Frame 1: initial zone bake + verify PatchHeightTex uses R32_Float (eliminating R16F deep-well terracing).
         renderer.RenderFrame(session, lead: 0f, tickCount: 1, fps: 60f, paused: false);
         Assert.Equal(1, renderer.EnvironmentMaps.HeightBakeCount);
         Assert.Equal(1, renderer.EnvironmentMaps.FogTintBakeCount);
+        Assert.Equal(Format.R32_Float, renderer.EnvironmentMaps.SurfaceHeightTex.Resource.Description.Format);
+        Assert.Equal(Format.R32_Float, renderer.EnvironmentMaps.PatchHeightTex.Resource.Description.Format);
         var initialRefY = renderer.EnvironmentMaps.ReferenceWorldY;
 
         // Frame 2: descend ship deep into a gravity well (e.g. near the deepest well / sun) ->
@@ -625,6 +791,12 @@ public sealed class SaltyWave2GpuTests
         var failedBefore = assets.FailedProcCount;
         assets.ServiceUploadsAndRetirements(frameId: 1001UL, completedFrameId: 0UL, maxUploadsPerFrame: 4);
         Assert.Equal(failedBefore + 1, assets.FailedProcCount);
+
+        // Test ClearPendingUploads drains departing-zone queued uploads cleanly on zone swap.
+        readyProcQueue.GetType().GetMethod("Enqueue")!.Invoke(readyProcQueue, new[] { badPending });
+        Assert.True(assets.PendingUploadCount > 0);
+        assets.ClearPendingUploads();
+        Assert.Equal(0, assets.PendingUploadCount);
 
         // Test AetheriaAssetCache _disposed guards after renderer/cache disposal.
         assets.Dispose();

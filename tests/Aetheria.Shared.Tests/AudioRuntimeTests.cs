@@ -1197,15 +1197,19 @@ public sealed class AudioRuntimeTests
             for (int i = 0; i < 6; i++) engine.MixFrames(buf, 2);
             Assert.True(ComputeRms(buf) > 0.7f, "Expected continuous voices to resume cleanly after unpause");
 
-            // 2. Freshness lease expiry (simulates Unity pause/scene transition halting SampleState() calls).
+            // 2. Freshness lease expiry + Tactical View RefreshContinuousLease() non-pulsing + silent when zeroed.
             engine.SetContinuousTimeoutSeconds(0.15f); // ~6615 frames @ 44.1 kHz
             engine.SetContinuous(active);
-            // Within lease (< 0.15s): stays audible.
-            engine.MixFrames(buf, 2); // 2048 frames
-            engine.MixFrames(buf, 2); // 4096 frames
-            Assert.True(ComputeRms(buf) > 0.7f, "Continuous voice prematurely silenced before lease expired");
+            // Simulate 0.6s (> 4x lease window) of Tactical View slow-mo where SetContinuous is NOT called
+            // but SfxRouter.Update() calls RefreshContinuousLease() each frame -> must stay steady without pulsing!
+            for (int i = 0; i < 14; i++)
+            {
+                engine.RefreshContinuousLease();
+                engine.MixFrames(buf, 2); // 2048 frames (~46ms)
+                Assert.True(ComputeRms(buf) > 0.7f, $"Tactical RefreshContinuousLease pulsed audio at step {i}: RMS={ComputeRms(buf)}");
+            }
 
-            // Stop refreshing SetContinuous and advance past lease + ramp tail -> must ramp smoothly to full silence!
+            // Stop refreshing and advance past lease + ramp tail -> must ramp smoothly to full silence!
             for (int i = 0; i < 16; i++) engine.MixFrames(buf, 2);
             Assert.Equal(0f, ComputeRms(buf));
 
@@ -1213,6 +1217,69 @@ public sealed class AudioRuntimeTests
             engine.SetContinuous(active);
             for (int i = 0; i < 2; i++) engine.MixFrames(buf, 2);
             Assert.True(ComputeRms(buf) > 0.25f, "Expected continuous voice to re-engage on fresh SetContinuous");
+
+            // Once zeroed via SetContinuous(default) (e.g. UiMenuOpen / dock / death), RefreshContinuousLease()
+            // must NEVER resurrect silenced voices!
+            engine.SetContinuous(default);
+            for (int i = 0; i < 10; i++)
+            {
+                engine.RefreshContinuousLease();
+                engine.MixFrames(buf, 2);
+            }
+            Assert.Equal(0f, ComputeRms(buf));
+
+            // 3. Re-enabling timeout from disabled (0 -> 0.15s) after frames have already been mixed must publish
+            // a fresh deadline BEFORE enabling timeout so the immediately following MixFrames never falsely expires.
+            engine.SetContinuousTimeoutSeconds(0f);
+            engine.SetContinuous(active);
+            for (int i = 0; i < 6; i++) engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.7f);
+            engine.SetContinuousTimeoutSeconds(0.15f);
+            engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.7f, "Enabling SetContinuousTimeoutSeconds falsely expired active voice on first block");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    // Salty Wave 2 Soul P2 #7: TryResolveControlZone only strips a single root-module segment when controlPath
+    // starts with '/', and records a diagnostic in LastError when a manifest controlPath fails to resolve.
+    [Fact]
+    public async Task ControlPathResolutionRequiresLeadingSlashForRootStripAndRecordsMissingDiagnostic()
+    {
+        var (_, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string tempDir = Path.Combine(Path.GetTempPath(), "aetheria-ctrlpath-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "p.dsp"), "declare name \"p\";\nv = hslider(\"lvl\", 0.5, 0.0, 1.0, 0.01);\nprocess = 0.25 * v;\n");
+        string manifestPath = Path.Combine(tempDir, "manifest.json");
+        File.WriteAllText(manifestPath, @"{
+  ""version"": 1,
+  ""cues"": {},
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""p.dsp"", ""trim"": 1.0, ""controlPath"": ""/p/lvl"", ""minControl"": 0.0, ""maxControl"": 1.0 },
+    ""Rcs"": { ""patch"": ""p.dsp"", ""trim"": 1.0, ""controlPath"": ""wronggroup/lvl"", ""minControl"": 0.0, ""maxControl"": 1.0 }
+  }
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, tempDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var contVoices = (Array)typeof(AquaSynthVoiceEngine).GetField("_continuousVoices", flags)!.GetValue(engine)!;
+            object thrusterVoice = contVoices.GetValue((int)AquaSynthVoiceEngine.ContinuousSlot.Thruster)!;
+            object rcsVoice = contVoices.GetValue((int)AquaSynthVoiceEngine.ContinuousSlot.Rcs)!;
+
+            // Leading '/' OSC path "/p/lvl" resolves to module-relative "lvl".
+            Assert.NotEqual(IntPtr.Zero, (IntPtr)thrusterVoice.GetType().GetField("ControlZone")!.GetValue(thrusterVoice)!);
+            // Relative "wronggroup/lvl" (no leading '/') must NOT silently strip "wronggroup" and bind unrelated "lvl",
+            // and must record a diagnostic in LastError.
+            Assert.Equal(IntPtr.Zero, (IntPtr)rcsVoice.GetType().GetField("ControlZone")!.GetValue(rcsVoice)!);
+            Assert.Contains("wronggroup/lvl", engine.LastError, StringComparison.Ordinal);
         }
         finally
         {

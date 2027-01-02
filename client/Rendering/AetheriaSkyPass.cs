@@ -16,7 +16,7 @@ namespace Aetheria.Client.Rendering;
 
 /// <summary>
 /// Fullscreen Reverse-Z (depth == 0.0f) sky pass rendering Aetheria's luminous lavender/magenta
-/// nebula sky dome, faint stars, and glowing sun disc/corona halos matching Zone.Wells / SunData.
+/// nebula sky dome and high-altitude starfield. Actual suns are rendered as 3D spherical entities in the zone.
 /// </summary>
 public sealed unsafe class AetheriaSkyPass : IDisposable
 {
@@ -104,47 +104,28 @@ public sealed unsafe class AetheriaSkyPass : IDisposable
         int frameSlotIndex,
         PbrMeshPass pbrPass,
         Matrix4x4 invViewProj,
-        Vector3 sunDir0,
-        Vector3 sunColor0,
         Vector3 horizonTint,
         Vector3 midSkyTint,
         Vector3 zenithTint,
         float timeSeconds,
-        Vector3? sunDir1 = null,
-        Vector3? sunColor1 = null,
-        float sunIntensity0 = 1.65f,
-        float sunIntensity1 = 1.0f,
         float starIntensity = 0.85f,
         float exposure = 1.05f)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, _frameCount);
 
-        static Vector3 SafeNormalize(Vector3 v, Vector3 fallback)
-        {
-            var lenSq = v.LengthSquared();
-            return lenSq > 1e-8f && float.IsFinite(lenSq) ? v * (1.0f / MathF.Sqrt(lenSq)) : fallback;
-        }
-
         var gpu = new SkyParamsGpu
         {
             InvViewProj = invViewProj,
-            SunDir0 = SafeNormalize(sunDir0, new Vector3(0.06f, 0.13f, 0.99f)),
-            SunIntensity0 = float.IsFinite(sunIntensity0) ? sunIntensity0 : 0f,
-            SunColor0 = sunColor0,
-            TimeSeconds = float.IsFinite(timeSeconds) ? timeSeconds : 0f,
-            SunDir1 = sunDir1.HasValue ? SafeNormalize(sunDir1.Value, Vector3.UnitY) : Vector3.UnitY,
-            SunIntensity1 = sunDir1.HasValue && float.IsFinite(sunIntensity1) ? sunIntensity1 : 0f,
-            SunColor1 = sunColor1 ?? Vector3.Zero,
-            SunCount = sunDir1.HasValue ? 2f : 1f,
             HorizonTint = horizonTint,
-            Exposure = exposure,
+            Exposure = float.IsFinite(exposure) ? exposure : 1.0f,
             MidSkyTint = midSkyTint,
-            StarIntensity = starIntensity,
+            StarIntensity = float.IsFinite(starIntensity) ? starIntensity : 0f,
             ZenithTint = zenithTint,
-            Pad0 = 0f,
+            TimeSeconds = float.IsFinite(timeSeconds) ? timeSeconds : 0f,
         };
 
         void* mapped = null;
@@ -190,19 +171,11 @@ public sealed unsafe class AetheriaSkyPass : IDisposable
     private struct SkyParamsGpu
     {
         public Matrix4x4 InvViewProj;
-        public Vector3 SunDir0;
-        public float SunIntensity0;
-        public Vector3 SunColor0;
-        public float TimeSeconds;
-        public Vector3 SunDir1;
-        public float SunIntensity1;
-        public Vector3 SunColor1;
-        public float SunCount;
         public Vector3 HorizonTint;
         public float Exposure;
         public Vector3 MidSkyTint;
         public float StarIntensity;
         public Vector3 ZenithTint;
-        public float Pad0;
+        public float TimeSeconds;
     }
 }

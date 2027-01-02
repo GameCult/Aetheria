@@ -427,8 +427,28 @@ public sealed class AquaSynthVoiceEngine : IDisposable
 
         double frames = Math.Min((double)seconds * _sampleRate, int.MaxValue / 2);
         int clamped = frames < 1.0 ? 1 : (int)Math.Ceiling(frames);
-        Volatile.Write(ref _continuousTimeoutFrames, clamped);
+        // Publish the fresh deadline BEFORE enabling _continuousTimeoutFrames so a concurrent audio thread
+        // transitioning from disabled (0) -> enabled (>0) cannot observe a stale expired deadline.
         Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, Interlocked.Read(ref _mixedFrames) + clamped);
+        Volatile.Write(ref _continuousTimeoutFrames, clamped);
+    }
+
+    // Extends an active continuous flight lease without altering voice targets, so slow-motion modes
+    // (e.g. Tactical View at 0.01x timeScale where sim steps arrive every 3.33 real seconds) never pulse
+    // off and back on, while zeroed voices stay silent and a halted/paused host still expires cleanly.
+    public void RefreshContinuousLease()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        int timeoutFrames = Volatile.Read(ref _continuousTimeoutFrames);
+        if (timeoutFrames <= 0) return;
+        for (int s = 0; s < ContinuousSlotCount; s++)
+        {
+            if (Volatile.Read(ref _continuousTargets[s]) > 0f)
+            {
+                Interlocked.Exchange(ref _continuousLeaseDeadlineFrame, Interlocked.Read(ref _mixedFrames) + timeoutFrames);
+                return;
+            }
+        }
     }
 
     public void SetContinuous(in FlightSfxState state)
@@ -1373,9 +1393,12 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             {
                 instance = factory.CreateStreamingPatch();
                 IntPtr controlZone = IntPtr.Zero;
-                if (!string.IsNullOrEmpty(spec.ControlPath))
+                if (!string.IsNullOrEmpty(spec.ControlPath) &&
+                    !TryResolveControlZone(instance, spec.ControlPath, out controlZone))
                 {
-                    TryResolveControlZone(instance, spec.ControlPath, out controlZone);
+                    Volatile.Write(
+                        ref _lastError,
+                        $"Continuous slot {(ContinuousSlot)s} ('{spec.PatchRelativePath}') failed to resolve controlPath '{spec.ControlPath}'.");
                 }
 
                 var voice = new CompiledContinuousVoice(instance, controlZone, Clamp(spec.Trim, 0f, 2f), spec.MinControl, spec.MaxControl);
@@ -1398,9 +1421,9 @@ public sealed class AquaSynthVoiceEngine : IDisposable
         }
     }
 
-    // Standard Faust OSC control paths include the root module box (e.g. "/thruster/rpm"), whereas
-    // AquaSynth.Faust's FaustControlCollector strips boxStack[0] and registers module-relative paths ("rpm" / "/rpm").
-    // Try exact path first, then strip a single leading root-module segment so manifest paths bind cleanly.
+    // Standard Faust OSC control paths start with '/' and include the root module box (e.g. "/thruster/rpm"),
+    // whereas AquaSynth.Faust's FaustControlCollector strips boxStack[0] and registers module-relative paths ("rpm").
+    // Try exact path first; only strip a single leading root-module segment when controlPath starts with '/'.
     private static bool TryResolveControlZone(AquaSynthStreamingPatch instance, string controlPath, out IntPtr controlZone)
     {
         if (instance.TryGetControlZone(controlPath, out controlZone) && controlZone != IntPtr.Zero)
@@ -1408,14 +1431,17 @@ public sealed class AquaSynthVoiceEngine : IDisposable
             return true;
         }
 
-        string trimmed = controlPath.Trim('/');
-        int slash = trimmed.IndexOf('/');
-        if (slash > 0 && slash + 1 < trimmed.Length)
+        if (controlPath.Length > 1 && controlPath[0] == '/')
         {
-            string withoutRoot = trimmed.Substring(slash + 1);
-            if (instance.TryGetControlZone(withoutRoot, out controlZone) && controlZone != IntPtr.Zero)
+            string trimmed = controlPath.TrimStart('/');
+            int slash = trimmed.IndexOf('/');
+            if (slash > 0 && slash + 1 < trimmed.Length)
             {
-                return true;
+                string withoutRoot = trimmed.Substring(slash + 1);
+                if (instance.TryGetControlZone(withoutRoot, out controlZone) && controlZone != IntPtr.Zero)
+                {
+                    return true;
+                }
             }
         }
 

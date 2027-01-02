@@ -1,21 +1,10 @@
-// SM 6.6 Aetheria luminous lavender/magenta nebula sky dome with subtle stars and glowing sun halo.
+// SM 6.6 Aetheria luminous lavender/magenta nebula sky dome with crisp high-altitude starfield.
+// Actual zone suns are rendered as 3D spherical well entities in the scene — never painted onto the skybox.
 // Runs at Reverse-Z depth == 0.0f so only uncovered sky pixels are shaded.
 
 struct AetheriaSkyParams
 {
     row_major float4x4 InvViewProj; // 64 bytes
-
-    float3 SunDir0;                 // 12
-    float SunIntensity0;            // 4
-
-    float3 SunColor0;               // 12
-    float TimeSeconds;              // 4
-
-    float3 SunDir1;                 // 12
-    float SunIntensity1;            // 4
-
-    float3 SunColor1;               // 12
-    float SunCount;                 // 4
 
     float3 HorizonTint;             // 12
     float Exposure;                 // 4
@@ -24,7 +13,7 @@ struct AetheriaSkyParams
     float StarIntensity;            // 4
 
     float3 ZenithTint;              // 12
-    float Pad0;                     // 4
+    float TimeSeconds;              // 4
 };
 
 struct SkyRoot
@@ -109,23 +98,6 @@ float3 EvalStarfield(float3 dir, float timeSec)
     return stars;
 }
 
-float3 EvalSunGlow(float3 dir, float3 sunDir, float3 sunColor, float intensity)
-{
-    float sunLenSq = dot(sunDir, sunDir);
-    if (sunLenSq <= 1e-8f || !isfinite(sunLenSq))
-    {
-        return 0.0f;
-    }
-    float d = dot(dir, sunDir * rsqrt(sunLenSq));
-    // Core disc + tight inner aura + wide atmospheric lavender-tinted corona.
-    float disc = smoothstep(0.9970f, 0.9993f, d);
-    float innerHalo = pow(saturate(d), 220.0f) * 2.2f;
-    float midHalo = pow(saturate(d), 26.0f) * 0.42f;
-    float wideScatter = pow(saturate(d), 5.0f) * 0.14f;
-    float3 coreColor = lerp(sunColor, float3(1.0f, 0.98f, 0.94f), 0.72f);
-    return (coreColor * disc * 3.8f + sunColor * (innerHalo + midHalo + wideScatter)) * intensity;
-}
-
 struct PsIn
 {
     float4 Position : SV_Position;
@@ -173,17 +145,6 @@ float4 main(PsIn input) : SV_Target0
     // Subtle high-altitude stars above the nebula deck.
     float starFade = smoothstep(0.0f, 0.22f, elev) * (1.0f - 0.55f * wispMask);
     skyGrad += EvalStarfield(dir, p.TimeSeconds) * p.StarIntensity * starFade;
-
-    // Glowing sun discs + corona halos matching Zone.Wells / SunData colors.
-    float sunHorizonFade = smoothstep(-0.10f, 0.06f, elev);
-    if (p.SunCount > 0.5f)
-    {
-        skyGrad += EvalSunGlow(dir, p.SunDir0, p.SunColor0, p.SunIntensity0) * sunHorizonFade;
-    }
-    if (p.SunCount > 1.5f)
-    {
-        skyGrad += EvalSunGlow(dir, p.SunDir1, p.SunColor1, p.SunIntensity1) * sunHorizonFade;
-    }
 
     return float4(max(skyGrad, 0.0f) * p.Exposure, 1.0f);
 }

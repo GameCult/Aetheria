@@ -54,7 +54,7 @@ public sealed class AetheriaAssetCache : IDisposable
     private GltfGpuMesh _fallbackShipMesh;
     private GltfGpuMesh _fallbackStationMesh;
     private ulong _lastSeenFrameId;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public int LoadedGlbCount => _glbMeshCache.Count;
     public int LoadedProcCount => _procMeshCache.Count;
@@ -253,6 +253,20 @@ public sealed class AetheriaAssetCache : IDisposable
     }
 
     /// <summary>
+    /// Discards queued departing-zone uploads before prewarming the incoming zone on zone swap.
+    /// </summary>
+    public void ClearPendingUploads()
+    {
+        if (_disposed) return;
+        while (_readyUploads.TryDequeue(out _)) { }
+        while (_failedDecodePaths.TryDequeue(out var failedPath))
+            _failedPaths.Add(failedPath);
+        while (_readyProcUploads.TryDequeue(out _)) { }
+        _pendingDecodePaths.Clear();
+        _pendingProcKeys.Clear();
+    }
+
+    /// <summary>
     /// Drains deferred GPU disposals for evicted meshes whose retiring frame has completed,
     /// and uploads ready background-decoded GLBs and deferred procedural hulls strictly BEFORE
     /// frame command-list recording.
@@ -274,7 +288,7 @@ public sealed class AetheriaAssetCache : IDisposable
         while (uploaded < maxUploadsPerFrame && _readyUploads.TryDequeue(out var item))
         {
             _pendingDecodePaths.Remove(item.CanonicalPath);
-            if (_glbMeshCache.ContainsKey(item.CanonicalPath)) continue;
+            if (_glbMeshCache.ContainsKey(item.CanonicalPath) || _failedPaths.Contains(item.CanonicalPath)) continue;
 
             try
             {
