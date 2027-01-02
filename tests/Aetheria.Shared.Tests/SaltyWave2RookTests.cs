@@ -1141,4 +1141,73 @@ public sealed class SaltyWave2RookTests : IDisposable
             Assert.Contains("armor and firing arc must be finite and not negative", ex.Message);
         }
     }
+
+    // =========================================================================
+    // Soul R2 HOLD: double-negative joint TRS scale, Locate() 64-bit wraparound, BigInteger JSON int
+    // =========================================================================
+
+    [Fact]
+    public void SoulHoldR2_DoubleNegativeJointScale_LocateSigned64Wraparound_AndBigIntegerJsonInt()
+    {
+        var (_, mods, _, _, _, _) = CreateWorkspace(_dir.Path);
+
+        // 1. P1 #1: Double-negative TRS scale [-1, -1, 1] + rotation [0, 0, 1, 0] (world matrix == Identity!) on joint & ancestor -> rejected.
+        string WriteJointTrsMod(string id, float[] ancScale, float[] ancRot, float[] jointScale, float[] jointRot)
+        {
+            var pkgDir = Path.Combine(mods, id);
+            Directory.CreateDirectory(pkgDir);
+            var ship = ShipAuthoringTests.Fixture();
+            ship.WithId(id);
+            ship.Visual.ModelAsset = "trs.glb";
+            ship.Hull.Hardpoints.Add(new HardpointData { Type = HardpointType.Energy, Position = new int2(0, 0), Shape = new Shape(), Transform = "gun", FiringArc = 90f });
+            ship.Visual.Joints.Add(MakeJoint("j.turret", null, new[] { 0f, 1f, 0f }, new[] { -60f }, new[] { 60f }));
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "gun", Role = "weapon-mount", ModelNodeId = "gun", Joint = "j.turret" });
+            ship.Visual.Anchors.Add(new ShipAnchor { Id = "gun.m", Role = "weapon-muzzle", ModelNodeId = "gun.m", ParentId = "gun" });
+            var glb = BuildRichGlb(
+                ("map", "map", 0, -1, null, null, null, "map-icon"),
+                ("collider", "collider", 0, -1, null, null, null, "hull-collider"),
+                ("shield", "shield", -1, -1, null, null, new[] { 4f, 4f, 4f }, "shield"),
+                ("tractor", "tractor", -1, -1, null, null, null, "tractor"),
+                ("thruster-port", "thruster-port", 1, -1, null, null, null, "thruster-emitter"),
+                ("AncHelper", null, -1, -1, null, ancRot, ancScale, null),
+                ("j.turret", "j.turret", -1, 5, new[] { 0f, 0f, 1f }, jointRot, jointScale, "joint"),
+                ("gun", "gun", -1, 6, null, null, null, "weapon-mount"),
+                ("gun.m", "gun.m", -1, 7, new[] { 0f, 0f, 1f }, null, null, "weapon-muzzle"));
+            File.WriteAllBytes(Path.Combine(pkgDir, "trs.glb"), glb);
+            var cc = Path.Combine(pkgDir, "ship.cc");
+            using (var store = ShipAuthoringStore.Open(cc, writable: true))
+            {
+                ShipAuthoringStore.Write(store, ship.Hull, ship.Visual);
+                store.FlushAsync().Wait();
+            }
+            return cc;
+        }
+
+        var jointNegScaleCc = WriteJointTrsMod("mod.jneg.self", null, null, new[] { -1f, -1f, 1f }, new[] { 0f, 0f, 1f, 0f });
+        Assert.Contains("non-positive local scale", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(jointNegScaleCc)).Message);
+
+        var ancNegScaleCc = WriteJointTrsMod("mod.jneg.anc", new[] { -1f, -1f, 1f }, new[] { 0f, 0f, 1f, 0f }, null, null);
+        Assert.Contains("non-positive local scale", Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(ancNegScaleCc)).Message);
+
+        // 2. P1 #2: Locate() 64-bit signed integer wraparound (0x4000000000000000 + 0x4000000000000000 -> long.MinValue) rejected cleanly.
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, "mod.wrapoffset", "Wrap Offset");
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            json["bufferViews"][0]["byteOffset"] = 0x4000000000000000L;
+            json["accessors"][0]["byteOffset"] = 0x4000000000000000L;
+            WriteGlbFromJson(glbPath, json, bin);
+            Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(Path.Combine(pkgDir, "ship.cc")));
+        }
+
+        // 3. P2 #3: BigInteger JSON int (>= 2^63, e.g. 9223372036854775808) throws InvalidOperationException (never raw InvalidCastException).
+        {
+            var pkgDir = ShipFixture.WritePackage(mods, "mod.bigintscene", "BigInt Scene");
+            var glbPath = Path.Combine(pkgDir, "skiff.glb");
+            var (json, bin) = ReadGlb(glbPath);
+            var rawJson = json.ToString(Formatting.None).Replace("\"scene\":0", "\"scene\":9223372036854775808", StringComparison.Ordinal);
+            File.WriteAllBytes(glbPath, ShipFixture.Glb(rawJson, bin));
+            Assert.Throws<InvalidOperationException>(() => ShipModCatalog.ReadPackage(Path.Combine(pkgDir, "ship.cc")));
+        }
+    }
 }

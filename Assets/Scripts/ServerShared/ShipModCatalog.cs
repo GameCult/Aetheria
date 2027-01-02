@@ -941,15 +941,37 @@ public static class ShipModCatalog
     private static bool TryReadJsonLong(JToken token, out long value)
     {
         value = 0;
-        if (token == null || token.Type != JTokenType.Integer) return false;
-        try
+        if (token is not JValue jv || jv.Type != JTokenType.Integer) return false;
+        switch (jv.Value)
         {
-            value = token.Value<long>();
-            return true;
-        }
-        catch (OverflowException)
-        {
-            return false;
+            case long l:
+                value = l;
+                return true;
+            case int i:
+                value = i;
+                return true;
+            case ulong ul:
+                if (ul > long.MaxValue) return false;
+                value = (long)ul;
+                return true;
+            case BigInteger bi:
+                if (bi < long.MinValue || bi > long.MaxValue) return false;
+                value = (long)bi;
+                return true;
+            default:
+                try
+                {
+                    value = (long)token;
+                    return true;
+                }
+                catch (OverflowException)
+                {
+                    return false;
+                }
+                catch (InvalidCastException)
+                {
+                    return false;
+                }
         }
     }
 
@@ -1144,6 +1166,30 @@ public static class ShipModCatalog
             float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24) &&
             float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34) &&
             float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
+
+        public void ValidatePositiveUniformLocalScale(int node, string shipId, string label)
+        {
+            var nodes = _json["nodes"] as JArray;
+            if (nodes == null || node < 0 || node >= nodes.Count || nodes[node] is not JObject nodeObj)
+                throw new InvalidOperationException($"{shipId}: node transform for {label} is missing.");
+            var scaleTok = nodeObj["scale"];
+            if (scaleTok == null || scaleTok.Type == JTokenType.Null) return;
+            if (scaleTok is not JArray arr || arr.Count != 3)
+                throw new InvalidOperationException($"{shipId}: {label} has invalid local scale array.");
+            var s = new float[3];
+            for (var i = 0; i < 3; i++)
+            {
+                if (arr[i].Type != JTokenType.Integer && arr[i].Type != JTokenType.Float)
+                    throw new InvalidOperationException($"{shipId}: {label} local scale[{i}] must be a number.");
+                s[i] = (float)arr[i];
+            }
+            if (!float.IsFinite(s[0]) || !float.IsFinite(s[1]) || !float.IsFinite(s[2]) ||
+                !(s[0] > 0f) || !(s[1] > 0f) || !(s[2] > 0f))
+                throw new InvalidOperationException($"{shipId}: {label} has non-positive local scale ({s[0]:G4}, {s[1]:G4}, {s[2]:G4}); joint nodes and their ancestors must use strictly positive uniform local scale.");
+            var maxS = MathF.Max(s[0], MathF.Max(s[1], s[2]));
+            if (MathF.Abs(s[0] - s[1]) > 1e-3f * maxS || MathF.Abs(s[0] - s[2]) > 1e-3f * maxS || MathF.Abs(s[1] - s[2]) > 1e-3f * maxS)
+                throw new InvalidOperationException($"{shipId}: {label} has non-uniform scale ({s[0]:G4}, {s[1]:G4}, {s[2]:G4}); joint nodes and their ancestors must use strictly positive uniform local scale.");
+        }
 
         public Matrix4x4 ValidateWorldTransform(int node, string shipId, string label, bool requirePositiveDeterminant)
         {
@@ -1656,38 +1702,33 @@ public static class ShipModCatalog
                 default: throw Unreadable($"accessor {accessor} has unsupported type {type}");
             }
             var width = compBytes * compCount;
-            var viewOffset = view["byteOffset"] != null ? ReadUnreadableLong(view["byteOffset"], $"bufferView {viewIdx} byteOffset") : 0L;
-            var accOffset = a["byteOffset"] != null ? ReadUnreadableLong(a["byteOffset"], $"accessor {accessor} byteOffset") : 0L;
-            if (viewOffset < 0 || accOffset < 0)
-                throw Unreadable($"accessor {accessor} has negative byteOffset");
-            var offsetLong = viewOffset + accOffset;
-            if (offsetLong > int.MaxValue)
-                throw Unreadable($"accessor {accessor} byteOffset overflows");
+            var viewOffset = view["byteOffset"] != null ? ReadUnreadableInt(view["byteOffset"], $"bufferView {viewIdx} byteOffset") : 0;
+            var accOffset = a["byteOffset"] != null ? ReadUnreadableInt(a["byteOffset"], $"accessor {accessor} byteOffset") : 0;
+            var offsetLong = (long)viewOffset + accOffset;
+            if (offsetLong > _bin.Length)
+                throw Unreadable($"accessor {accessor} byteOffset reaches past the BIN chunk");
             int stride;
             if (view["byteStride"] != null)
             {
                 if (view["byteStride"].Type != JTokenType.Integer)
                     throw Unreadable($"bufferView {viewIdx} has non-integer byteStride");
-                var strideLong = ReadUnreadableLong(view["byteStride"], $"bufferView {viewIdx} byteStride");
-                if (strideLong < width || strideLong > int.MaxValue)
-                    throw Unreadable($"bufferView {viewIdx} byteStride {strideLong} is smaller than element width {width}");
-                stride = (int)strideLong;
+                stride = ReadUnreadableInt(view["byteStride"], $"bufferView {viewIdx} byteStride");
+                if (stride < width)
+                    throw Unreadable($"bufferView {viewIdx} byteStride {stride} is smaller than element width {width}");
             }
             else
             {
                 stride = width;
             }
-            var countLong = ReadUnreadableLong(a["count"], $"accessor {accessor} count");
-            if (countLong < 0 || countLong > int.MaxValue) throw Unreadable($"accessor {accessor} has negative count");
-            var count = (int)countLong;
+            var count = ReadUnreadableInt(a["count"], $"accessor {accessor} count");
             if (view["byteLength"] != null)
             {
                 if (view["byteLength"].Type != JTokenType.Integer)
                     throw Unreadable($"bufferView {viewIdx} has invalid byteLength");
-                var viewLen = ReadUnreadableLong(view["byteLength"], $"bufferView {viewIdx} byteLength");
-                if (viewLen < 0 || viewOffset + viewLen > _bin.Length)
+                var viewLen = ReadUnreadableInt(view["byteLength"], $"bufferView {viewIdx} byteLength");
+                if ((long)viewOffset + viewLen > _bin.Length)
                     throw Unreadable($"bufferView {viewIdx} reaches past the BIN chunk");
-                if (count > 0 && accOffset + (long)(count - 1) * stride + width > viewLen)
+                if (count > 0 && (long)accOffset + (long)(count - 1) * stride + width > viewLen)
                     throw Unreadable($"accessor {accessor} reaches past bufferView {viewIdx}");
             }
             if (count > 0 && offsetLong + (long)(count - 1) * stride + width > _bin.Length)
@@ -1793,9 +1834,11 @@ public static class ShipModCatalog
             var world = model.ValidateWorldTransform(jointNodeIdx, ship.Id, $"joint {joint.Id}", requirePositiveDeterminant: true);
             for (var cur = jointNodeIdx; cur >= 0; cur = model.ParentOf(cur))
             {
+                var nodeLabel = cur == jointNodeIdx ? $"joint {joint.Id}" : $"ancestor node {cur} of joint {joint.Id}";
+                model.ValidatePositiveUniformLocalScale(cur, ship.Id, nodeLabel);
                 var w = cur == jointNodeIdx
                     ? world
-                    : model.ValidateWorldTransform(cur, ship.Id, $"ancestor node {cur} of joint {joint.Id}", requirePositiveDeterminant: true);
+                    : model.ValidateWorldTransform(cur, ship.Id, nodeLabel, requirePositiveDeterminant: true);
                 var cr0 = new Vector3(w.M11, w.M12, w.M13);
                 var cr1 = new Vector3(w.M21, w.M22, w.M23);
                 var cr2 = new Vector3(w.M31, w.M32, w.M33);
