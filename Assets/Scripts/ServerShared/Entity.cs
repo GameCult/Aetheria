@@ -2892,7 +2892,7 @@ public abstract class Entity
                 else if (behavior is Capacitor cap && !item.EquippableItem.IsDestroyed)
                 {
                     capacitors.Add(cap);
-                    if (cap.Charge > 0f) totalCapCharge += cap.Charge;
+                    if (cap.Charge > 1e-6f) totalCapCharge += cap.Charge;
                 }
 
                 if (behavior is IPowerConsumer consumer && online && !IsClosedByThermostat(item, behavior))
@@ -2923,9 +2923,8 @@ public abstract class Entity
         return mask;
     }
 
-    internal (double totalDemand, int lowestPriorityTier) FillUnitTierDemand(EquippedItem unit, double[] tierDemand, bool includeTransientBuffers)
+    internal int FillUnitTierDemand(EquippedItem unit, double[] tierDemand, bool includeTransientBuffers)
     {
-        var total = 0.0;
         var lowestPriorityTier = -1;
         for (var i = 0; i < unit.Behaviors.Length; i++)
         {
@@ -2936,11 +2935,10 @@ public abstract class Entity
             {
                 var tier = ResolveConsumerTier(unit, consumer);
                 tierDemand[tier] += req;
-                total += req;
                 if (tier > lowestPriorityTier) lowestPriorityTier = tier;
             }
         }
-        return (total, lowestPriorityTier);
+        return lowestPriorityTier;
     }
 
     // Mirrors PowerBus.AllocateTiers in double precision: grant ratio [0, 1] for `tier` given available power/energy
@@ -2975,7 +2973,7 @@ public abstract class Entity
             return true;
 
         var tickDt = (double) SimClock.GameStep;
-        if (snapshot.TotalCapCharge > 1e-4d &&
+        if (snapshot.TotalCapCharge > 1e-6d &&
             TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > 1e-4d)
             return true;
 
@@ -2986,7 +2984,7 @@ public abstract class Entity
     {
         if (capacitors == null || capacitors.Count == 0 || !(amount > 0f)) return;
         var remaining = amount;
-        for (var pass = 0; pass < capacitors.Count + 1 && remaining > 1e-6f; pass++)
+        for (var pass = 0; pass < capacitors.Count + 1 && (pass == 0 || remaining > 1e-6f) && remaining > 0f; pass++)
         {
             var chargedCount = 0;
             for (var i = 0; i < capacitors.Count; i++)

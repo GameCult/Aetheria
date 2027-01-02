@@ -115,29 +115,50 @@ public static class RegionClock
         public readonly EquippedItem Unit;
         public readonly double WearRate;
         public readonly double[] TierDemand;
-        public readonly double TotalDemand;
         public readonly int LowestPriorityTier;
         public double RemainingDurability;
         public double PoweredSeconds;
         public bool Alive;
         public bool DiedByWear;
 
-        public PlantState(EquippedItem unit, double wearRate, double[] tierDemand, double totalDemand, int lowestPriorityTier)
+        public PlantState(EquippedItem unit, double wearRate, double[] tierDemand, int lowestPriorityTier)
         {
             Unit = unit;
             WearRate = wearRate;
             TierDemand = tierDemand;
-            TotalDemand = totalDemand;
             LowestPriorityTier = lowestPriorityTier;
             RemainingDurability = unit.EquippableItem.Durability;
             Alive = true;
         }
     }
 
+    // Largest IEEE-754 double strictly less than `value` (for value > 0).
+    private static double StepDownDouble(double value)
+    {
+        if (!(value > 0.0)) return 0.0;
+        var bits = BitConverter.DoubleToInt64Bits(value);
+        return BitConverter.Int64BitsToDouble(bits - 1);
+    }
+
+    // Nudges `capRemaining` down by ULPs of `(genTickEnergy + capRemaining)` so floating-point absorption
+    // (when `capRemaining << genTickEnergy`) never leaves TierGrantRatio stuck above 1e-4d on the next step.
+    private static double StepDownBelowCutoff(double capRemaining, double genTickEnergy, double[] busTierDemand, int cutoffTier, double tickDt)
+    {
+        var cap = Math.Max(0.0, capRemaining);
+        for (var nudge = 0; nudge < 8 && cap > 0.0 &&
+             Entity.TierGrantRatio(genTickEnergy + cap, busTierDemand, cutoffTier, tickDt) > 1e-4d; nudge++)
+        {
+            var nextTotal = StepDownDouble(genTickEnergy + cap);
+            var nextCap = Math.Max(0.0, nextTotal - genTickEnergy);
+            cap = nextCap < cap ? nextCap : StepDownDouble(cap);
+        }
+        return cap;
+    }
+
     // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and sustained
-    // priority-tier power supply integrated piecewise across powered wear-death (EquippableItem.IsDestroyed < 0.01f)
-    // and battery-exhaustion events in double precision. Entities without active installed plant (e.g., cold-zone
-    // ships) exit untouched without draining capacitors.
+    // priority-tier power supply integrated piecewise across powered wear-death (EquippableItem.IsDestroyed < 0.01f),
+    // battery tier-cutoff, and battery-exhaustion events in double precision. Entities without active installed plant
+    // (e.g., cold-zone ships) exit untouched without draining capacitors.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
@@ -160,8 +181,8 @@ public static class RegionClock
             // transient deltaTemp cooling shock and would destroy optimal-temperature rim facilities off-screen.
             var wearRate = unit.Data.Durability > 0f ? (double) unit.SteadyThermalWearRate() : 0.0;
             var tierDemand = new double[PowerTiers.Count];
-            var (totalDemand, lowestTier) = entity.FillUnitTierDemand(unit, tierDemand, includeTransientBuffers: false);
-            plantUnits.Add(new PlantState(unit, wearRate, tierDemand, totalDemand, lowestTier));
+            var lowestTier = entity.FillUnitTierDemand(unit, tierDemand, includeTransientBuffers: false);
+            plantUnits.Add(new PlantState(unit, wearRate, tierDemand, lowestTier));
         }
         if (plantUnits.Count == 0) return;
 
@@ -174,16 +195,18 @@ public static class RegionClock
             nonPlantTierDemand[tier] = Math.Max(0.0, powerSnapshot.TierDemand[tier] - plantTierSum);
         }
 
-        var capRemaining = powerSnapshot.TotalCapCharge > 1e-4d ? powerSnapshot.TotalCapCharge : 0.0;
+        var capRemaining = powerSnapshot.TotalCapCharge > 1e-6d ? powerSnapshot.TotalCapCharge : 0.0;
         var capInitial = capRemaining;
         var genRate = powerSnapshot.TotalGenRate;
         var tickDt = (double) SimClock.GameStep;
         var busTierDemand = new double[PowerTiers.Count];
+        var steadyFunded = new bool[PowerTiers.Count];
+        var batteryFunded = new bool[PowerTiers.Count];
         var tierFunded = new bool[PowerTiers.Count];
         var powered = new bool[plantUnits.Count];
 
         var t = 0.0;
-        var maxSteps = plantUnits.Count * 2 + 8;
+        var maxSteps = (plantUnits.Count + 1) * (PowerTiers.Count + 2) + 8;
         for (var step = 0; step < maxSteps && t < seconds - 1e-12; step++)
         {
             // 1. Live bus tier demand from non-plant sustained loads + all currently alive plant units.
@@ -196,46 +219,70 @@ public static class RegionClock
             }
 
             // 2. Evaluate tier funding against current live tier demands (grant ratio > 1e-4f matching PowerBus/EnergyDraw).
-            var hasBattery = capRemaining > 1e-4d;
+            var hasBattery = capRemaining > 1e-6d;
             for (var tier = 0; tier < PowerTiers.Count; tier++)
             {
                 var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > 1e-4d;
                 var battery = hasBattery && Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > 1e-4d;
+                steadyFunded[tier] = steady;
+                batteryFunded[tier] = battery;
                 tierFunded[tier] = steady || battery;
             }
 
-            var anyPowered = false;
+            // Bill every funded bus tier uniformly (including higher-tier draws on partially-funded multi-tier plant units).
             var billedDemand = 0.0;
             for (var tier = 0; tier < PowerTiers.Count; tier++)
-                if (tierFunded[tier]) billedDemand += nonPlantTierDemand[tier];
+                if (tierFunded[tier]) billedDemand += busTierDemand[tier];
 
+            var anyPowered = false;
             for (var p = 0; p < plantUnits.Count; p++)
             {
                 var st = plantUnits[p];
                 var isOn = st.Alive && (st.LowestPriorityTier < 0 || tierFunded[st.LowestPriorityTier]);
                 powered[p] = isOn;
-                if (isOn)
-                {
-                    anyPowered = true;
-                    billedDemand += st.TotalDemand;
-                }
+                if (isOn) anyPowered = true;
             }
 
             var deficit = billedDemand - genRate;
             var draining = hasBattery && deficit > 0.0;
             if (!anyPowered && !draining) break;
 
-            // 3. Step to the earliest regime-changing event: span end, battery exhaustion, or next wear-death among
-            //    currently powered plant units crossing IsDestroyed (< 0.01f).
+            // 3. Step to the earliest regime-changing event: span end, battery exhaustion, earliest battery tier-cutoff
+            //    breakpoint among battery-dependent tiers, or next wear-death among currently powered plant units.
             var dt = seconds - t;
-            var exhaustsBattery = false;
+            var capEvent = 0; // 0 = none, 1 = exhaust to 0.0, 2 = tier cutoff
+            var capTarget = 0.0;
+            var cutoffTier = -1;
             if (draining)
             {
                 var dtExhaust = capRemaining / deficit;
                 if (dtExhaust <= dt + 1e-12)
                 {
                     dt = Math.Max(0.0, Math.Min(dt, dtExhaust));
-                    exhaustsBattery = true;
+                    capEvent = 1;
+                    capTarget = 0.0;
+                }
+
+                var higherTickEnergy = 0.0;
+                for (var tier = 0; tier < PowerTiers.Count; tier++)
+                {
+                    var tierTickEnergy = busTierDemand[tier] * tickDt;
+                    if (!steadyFunded[tier] && batteryFunded[tier] && tierTickEnergy > 0.0)
+                    {
+                        var cutoff = Math.Max(0.0, higherTickEnergy + 1e-4d * tierTickEnergy - genRate * tickDt);
+                        if (cutoff > 0.0)
+                        {
+                            var dtCut = Math.Max(0.0, (capRemaining - cutoff) / deficit);
+                            if (dtCut < dt - 1e-12 || (capEvent == 1 && dtCut <= dt + 1e-12))
+                            {
+                                dt = dtCut;
+                                capEvent = 2;
+                                capTarget = cutoff;
+                                cutoffTier = tier;
+                            }
+                        }
+                    }
+                    higherTickEnergy += tierTickEnergy;
                 }
             }
 
@@ -248,7 +295,8 @@ public static class RegionClock
                 if (dtWear < dt - 1e-12)
                 {
                     dt = dtWear;
-                    exhaustsBattery = false;
+                    capEvent = 0;
+                    cutoffTier = -1;
                 }
             }
 
@@ -272,7 +320,20 @@ public static class RegionClock
                 }
 
                 if (draining)
-                    capRemaining = exhaustsBattery ? 0.0 : Math.Max(0.0, capRemaining - deficit * dt);
+                {
+                    if (capEvent == 1)
+                    {
+                        capRemaining = 0.0;
+                    }
+                    else if (capEvent == 2)
+                    {
+                        capRemaining = StepDownBelowCutoff(capTarget, genRate * tickDt, busTierDemand, cutoffTier, tickDt);
+                    }
+                    else
+                    {
+                        capRemaining = Math.Max(0.0, capRemaining - deficit * dt);
+                    }
+                }
                 t += dt;
             }
             else
@@ -289,10 +350,17 @@ public static class RegionClock
                         progressed = true;
                     }
                 }
-                if (exhaustsBattery && capRemaining > 0.0)
+                if (capEvent == 1 && capRemaining > 0.0)
                 {
                     capRemaining = 0.0;
                     progressed = true;
+                }
+                else if (capEvent == 2 && cutoffTier >= 0)
+                {
+                    var before = capRemaining;
+                    capRemaining = StepDownBelowCutoff(Math.Min(capRemaining, capTarget), genRate * tickDt, busTierDemand, cutoffTier, tickDt);
+                    if (capRemaining < before || Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, cutoffTier, tickDt) <= 1e-4d)
+                        progressed = true;
                 }
                 if (!progressed) break;
             }

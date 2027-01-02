@@ -2082,13 +2082,16 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.Equal(0f, cap.Charge, 4);
         Assert.Null(WorkshopCommands.FindWorkshop(batStation));
 
-        // Now give residual 0.001f charge and run 600s off-screen -> drains to 0f cleanly and produces 0 bars (never infinite free spans!).
+        // Now give residual 0.001f charge and run 600s off-screen -> drains down to tier cutoff (<= 1.34e-4 J where PowerSupply <= 1e-4f)
+        // and produces 0 bars on both this span and subsequent spans (never infinite free spans!).
         cap.AddCharge(0.001f);
         Assert.Equal(0.001f, cap.Charge, 5);
         RegionClock.AdvanceInstalled(batStation, 600);
-        Assert.Equal(0f, cap.Charge, 5);
+        Assert.True(cap.Charge < 0.0002f, $"Expected cap to drain to tier cutoff (~1.33e-4 J), got {cap.Charge}");
+        var afterFirstCharge = cap.Charge;
         Assert.Equal(0, StationWants.RoleBays(batStation, BayRole.Products).Single().Count(cache.RefOf<ItemData>(bar).Key));
         RegionClock.AdvanceInstalled(batStation, 600);
+        Assert.Equal(afterFirstCharge, cap.Charge, 6);
         Assert.Equal(0, StationWants.RoleBays(batStation, BayRole.Products).Single().Count(cache.RefOf<ItemData>(bar).Key));
     }
 
@@ -2531,8 +2534,11 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.Equal(0f, capA.Charge, 4);
         Assert.Equal(0, StationWants.RoleBays(stA, BayRole.Products).Single().Count(cache.RefOf<ItemData>(barA).Key));
         Assert.Equal(0, StationWants.RoleBays(stA, BayRole.Products).Single().Count(cache.RefOf<ItemData>(barB).Key));
-        Assert.Equal(1.0, unitA.Run.Progress, 3);
-        Assert.Equal(1.0, unitB.Run.Progress, 3);
+        // Utility cuts off at capCutoff(Utility) = (10 + 1e-4*90)/30 = 0.33363 J (t = 0.99666 s), handing the final tick's
+        // 0.3336 J exclusively to High (t = 1.0300 s), conserving exact 10*1.0300 + 90*0.99666 = 100.000 J (NEVER 190 J!).
+        Assert.Equal(1.0300, unitA.Run.Progress, 3);
+        Assert.Equal(0.9967, unitB.Run.Progress, 3);
+        Assert.Equal(100.0, 10.0 * unitA.Run.Progress + 90.0 * unitB.Run.Progress, 2);
 
         // Case B: Partial reactor deficit — 10W reactor + 100 J cap + 100W Utility Facility (90W bus deficit).
         // AdvanceInstalled(60.0) MUST drain all 100 J from the capacitor (not leave 100 J untouched!).
@@ -3432,7 +3438,9 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.True(cB.IsDestroyed);
         Assert.Equal(10.0, cA.Run.Progress, 2);
         Assert.Equal(20.0, cB.Run.Progress, 2);
-        Assert.Equal(46.667, cC.Run.Progress, 2);
+        // Utility cuts off at capCutoff(Utility)=3.3334 J (t=8.3056 s), Low runs to 8.3389 s before A dies at 10 s,
+        // B finishes at 21.6611 s, and C runs [0, 8.3056] U [21.6611, 60] = 46.6445 s (split-span invariant!).
+        Assert.Equal(46.6445, cC.Run.Progress, 2);
         Assert.Equal(0f, capCasc.Charge, 2);
     }
 
@@ -3607,7 +3615,7 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         RegionClock.AdvanceInstalled(stB, 1.0);
         Assert.Equal(0.030, uCrit.Run.Progress, 4);
         Assert.Null(uUtil.Run);
-        Assert.Equal(0f, capB.Charge, 4);
+        Assert.True(capB.Charge < 0.001f);
 
         // Case C (P2 #4 repeating AutoWeapon charge clamp): AutoWeapon charged to 100 J, then heated so perShot drops below 100 J while firing.
         // LiveConsumerRate MUST still report full rate (> 200 W), starving Utility Workshop on 150 W reactor!
@@ -3641,5 +3649,427 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         RegionClock.AdvanceInstalled(stD, 60.0);
         Assert.True(uSlow.IsDestroyed);
         Assert.Equal(1.0, uSlow.Run.Progress, 2);
+    }
+
+    [Fact]
+    public void SoulR6_P2_1_BatteryTierCutoffsMonotonicAndSplitSpanInvariant()
+    {
+        var cache = OpenCache("soulr6-p2-1-cutoffs");
+        var stationHull = new HullData
+        {
+            Name = "CutoffBase", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(3, 1), Shape = Solid(1, 1) }
+            }
+        };
+        GearData MakeReactor(string name, float watts) => new GearData
+        {
+            Name = name, Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new ReactorData
+                {
+                    Charge = new PerformanceStat { Min = watts, Max = watts },
+                    Efficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    OverloadEfficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    ThrottlingFactor = new PerformanceStat { Min = 1f, Max = 1f }
+                }
+            }
+        };
+        GearData MakeLoad(string name, float watts) => new GearData
+        {
+            Name = name, Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = watts, Max = watts }, PerSecond = true } }
+        };
+        GearData MakeFac(string name, float watts) => new GearData
+        {
+            Name = name, Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100, ThermalResilience = 0.01f,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = watts, Max = watts }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var reactor100 = MakeReactor("Reactor100", 100f);
+        var critLoad100 = MakeLoad("CritLoad100", 100f);
+        var facCrit100 = MakeFac("FacCrit100", 100f);
+        var facUtil1000 = MakeFac("FacUtil1000", 1000f);
+        var facHigh1 = MakeFac("FacHigh1", 1f);
+        var facUtil100k = MakeFac("FacUtil100k", 100_000f);
+        var facHigh100 = MakeFac("FacHigh100", 100f);
+        var facLow100 = MakeFac("FacLow100", 100f);
+        var facUtil20 = MakeFac("FacUtil20", 20f);
+        var battery = new GearData
+        {
+            Name = "Cap5000", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new CapacitorData { Capacity = new PerformanceStat { Min = 5000f, Max = 5000f } } }
+        };
+        var ingBay = new IngredientBayData { Name = "In", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var prodBay = new ProductBayData { Name = "Out", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var ore = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 100 };
+        var bars = Enumerable.Range(0, 7).Select(i => new SimpleCommodityData { Name = $"Bar{i}", Shape = Solid(1, 1), MaxStack = 100 }).ToArray();
+        cache.Upsert(stationHull); cache.Upsert(reactor100); cache.Upsert(critLoad100);
+        cache.Upsert(facCrit100); cache.Upsert(facUtil1000); cache.Upsert(facHigh1); cache.Upsert(facUtil100k);
+        cache.Upsert(facHigh100); cache.Upsert(facLow100); cache.Upsert(facUtil20);
+        cache.Upsert(battery); cache.Upsert(ingBay); cache.Upsert(prodBay); cache.Upsert(ore);
+        var facs = new[] { facCrit100, facUtil1000, facHigh1, facUtil100k, facHigh100, facLow100, facUtil20 };
+        var recs = new RecipeData[facs.Length];
+        for (var i = 0; i < facs.Length; i++)
+        {
+            cache.Upsert(bars[i]);
+            recs[i] = new RecipeData { Output = cache.RefOf<ItemData>(bars[i]), OutputCount = 1, Cycle = 100, Facility = cache.RefOf<ItemData>(facs[i]), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+            cache.Upsert(typeof(RecipeData), recs[i], RecipeData.KeyOf(recs[i].Output.Key));
+        }
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(49u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "CutZ" }, null);
+
+        // Case A: SoulR5 Case B station (0W gen, Critical 100W, Utility 1000W):
+        //   - Monotonicity across 3.00 J < 3.33 J < 3.34 J < 30.0 J (NO 11x cliff at 3.34 J!).
+        //   - Split-span invariance at 10.0 J: AdvanceInstalled(1.0) == AdvanceInstalled(0.0061) + AdvanceInstalled(0.9939).
+        (OrbitalEntity st, EquippableItem uC, EquippableItem uU, Capacitor cap) BuildCaseA(float charge)
+        {
+            var st = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+            var uC = Mint(cache, items, facCrit100, 1f); uC.PowerTier = PowerTiers.Critical; Tooling.Tool(cache, uC, recs[0]);
+            var uU = Mint(cache, items, facUtil1000, 1f); uU.PowerTier = PowerTiers.Utility; Tooling.Tool(cache, uU, recs[1]);
+            Assert.True(st.TryEquip(uC, new int2(1, 1)));
+            Assert.True(st.TryEquip(uU, new int2(2, 1)));
+            Assert.True(st.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+            Assert.True(st.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+            Assert.True(st.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+            Assert.True(StationWants.RoleBays(st, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 20 }));
+            zone.Admit(st, piloted: false);
+            var cap = st.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+            cap.Execute(0.01f);
+            cap.AddCharge(charge);
+            return (st, uC, uU, cap);
+        }
+
+        var (st300, c300, _, _) = BuildCaseA(3.00f); RegionClock.AdvanceInstalled(st300, 1.0);
+        var (st333, c333, _, _) = BuildCaseA(3.33f); RegionClock.AdvanceInstalled(st333, 1.0);
+        var (st334, c334, _, _) = BuildCaseA(3.34f); RegionClock.AdvanceInstalled(st334, 1.0);
+        var (st30, c30, _, _) = BuildCaseA(30.0f); RegionClock.AdvanceInstalled(st30, 1.0);
+        Assert.True(c333.Run.Progress > c300.Run.Progress);
+        Assert.True(c334.Run.Progress > c333.Run.Progress, $"Expected monotonic Critical runtime across 3.33->3.34 J, got {c333.Run.Progress} vs {c334.Run.Progress}");
+        Assert.True(c30.Run.Progress > c334.Run.Progress);
+
+        var (st10Single, c10S, u10S, _) = BuildCaseA(10.0f);
+        RegionClock.AdvanceInstalled(st10Single, 1.0);
+        var (st10Split, c10P, u10P, _) = BuildCaseA(10.0f);
+        RegionClock.AdvanceInstalled(st10Split, 0.0061);
+        RegionClock.AdvanceInstalled(st10Split, 0.9939);
+        Assert.Equal(c10S.Run.Progress, c10P.Run.Progress, 4);
+        Assert.Equal(u10S.Run.Progress, u10P.Run.Progress, 4);
+
+        // Case B: 100,000x cliff probe (100W reactor, 100W Critical non-plant, 1W High Facility, 100 kW Utility Facility):
+        //   - cap = 0.36 J vs 0.37 J: High runtime is monotonic (~0.360s -> ~0.367s, NEVER drops to 3.7 us!).
+        //   - cap = 1.0 J: single 60s == split (1e-5 + rest) to 1e-4s (~0.3667s).
+        (OrbitalEntity st, EquippableItem uH, EquippableItem uU) BuildCaseB(float charge)
+        {
+            var st = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+            var cLoad = Mint(cache, items, critLoad100, 1f); cLoad.PowerTier = PowerTiers.Critical;
+            var uH = Mint(cache, items, facHigh1, 1f); uH.PowerTier = PowerTiers.High; Tooling.Tool(cache, uH, recs[2]);
+            var uU = Mint(cache, items, facUtil100k, 1f); uU.PowerTier = PowerTiers.Utility; Tooling.Tool(cache, uU, recs[3]);
+            Assert.True(st.TryEquip(Mint(cache, items, reactor100, 1f), new int2(3, 2)));
+            Assert.True(st.TryEquip(cLoad, new int2(3, 4)));
+            Assert.True(st.TryEquip(uH, new int2(1, 1)));
+            Assert.True(st.TryEquip(uU, new int2(2, 1)));
+            Assert.True(st.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+            Assert.True(st.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+            Assert.True(st.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+            Assert.True(StationWants.RoleBays(st, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 20 }));
+            zone.Admit(st, piloted: false);
+            var cap = st.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+            cap.Execute(0.01f);
+            cap.AddCharge(charge);
+            return (st, uH, uU);
+        }
+
+        var (st036, h036, _) = BuildCaseB(0.36f); RegionClock.AdvanceInstalled(st036, 60.0);
+        var (st037, h037, _) = BuildCaseB(0.37f); RegionClock.AdvanceInstalled(st037, 60.0);
+        Assert.Equal(0.360, h036.Run.Progress, 3);
+        Assert.True(h037.Run.Progress > h036.Run.Progress, $"Expected monotonic High runtime across 0.36->0.37 J, got {h036.Run.Progress} vs {h037.Run.Progress}");
+
+        var (st1S, h1S, _) = BuildCaseB(1.0f); RegionClock.AdvanceInstalled(st1S, 60.0);
+        var (st1P, h1P, _) = BuildCaseB(1.0f); RegionClock.AdvanceInstalled(st1P, 1e-5); RegionClock.AdvanceInstalled(st1P, 60.0 - 1e-5);
+        Assert.Equal(0.3667, h1S.Run.Progress, 3);
+        Assert.Equal(h1S.Run.Progress, h1P.Run.Progress, 4);
+
+        // Case C: SoulR5 Case E multi-wearing cascade split-span invariance (60.0s vs 8.31s + 51.69s).
+        (OrbitalEntity st, EquippableItem cA, EquippableItem cB, EquippableItem cC) BuildCaseE()
+        {
+            var st = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+            var cA = Mint(cache, items, facHigh100, 0.5f); cA.PowerTier = PowerTiers.High; Tooling.Tool(cache, cA, recs[4]);
+            var cB = Mint(cache, items, facLow100, 0.5f); cB.PowerTier = PowerTiers.Low; Tooling.Tool(cache, cB, recs[5]);
+            var cC = Mint(cache, items, facUtil20, 1f); cC.PowerTier = PowerTiers.Utility; Tooling.Tool(cache, cC, recs[6]);
+            Assert.True(st.TryEquip(cA, new int2(1, 1)));
+            Assert.True(st.TryEquip(cB, new int2(2, 1)));
+            Assert.True(st.TryEquip(cC, new int2(3, 1)));
+            Assert.True(st.TryEquip(Mint(cache, items, reactor100, 1f), new int2(3, 2)));
+            Assert.True(st.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+            Assert.True(st.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+            Assert.True(st.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+            Assert.True(StationWants.RoleBays(st, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 20 }));
+            zone.Admit(st, piloted: false);
+            var cap = st.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+            cap.Execute(0.01f);
+            cap.AddCharge(1000f);
+            st.Temperature[1, 1] = 750f;
+            st.Temperature[2, 1] = 750f;
+            cA.Durability = 0.01f + st.Equipment.Single(e => ReferenceEquals(e.EquippableItem, cA)).SteadyThermalWearRate() * 10.0f;
+            cB.Durability = 0.01f + st.Equipment.Single(e => ReferenceEquals(e.EquippableItem, cB)).SteadyThermalWearRate() * 20.0f;
+            return (st, cA, cB, cC);
+        }
+
+        var (stES, eAS, eBS, eCS) = BuildCaseE(); RegionClock.AdvanceInstalled(stES, 60.0);
+        var (stEP, eAP, eBP, eCP) = BuildCaseE(); RegionClock.AdvanceInstalled(stEP, 8.31); RegionClock.AdvanceInstalled(stEP, 51.69);
+        Assert.Equal(eAS.Run.Progress, eAP.Run.Progress, 3);
+        Assert.Equal(eBS.Run.Progress, eBP.Run.Progress, 3);
+        Assert.Equal(eCS.Run.Progress, eCP.Run.Progress, 3);
+    }
+
+    [Fact]
+    public void SoulR6_P2_2_MultiTierPlantBillsAllFundedTiersWithoutFreeBatteryPower()
+    {
+        var cache = OpenCache("soulr6-p2-2-multitier-plant");
+        var stationHull = new HullData
+        {
+            Name = "MultiTierBase", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 1), Shape = Solid(1, 1) }
+            }
+        };
+        var reactor100 = new GearData
+        {
+            Name = "Reactor100", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new ReactorData
+                {
+                    Charge = new PerformanceStat { Min = 100f, Max = 100f },
+                    Efficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    OverloadEfficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    ThrottlingFactor = new PerformanceStat { Min = 1f, Max = 1f }
+                }
+            }
+        };
+        // Plant unit P with PowerTier = Unassigned: Critical 100W Radiator + Utility 2000W EnergyDraw + Facility.
+        var multiTierFacP = new GearData
+        {
+            Name = "MultiTierFacP", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new RadiatorData
+                {
+                    Emissivity = new PerformanceStat { Min = 1f, Max = 1f },
+                    PumpedHeat = new PerformanceStat { Min = 1000f, Max = 1000f },
+                    WasteHeat = new PerformanceStat { Min = 1f, Max = 1f },
+                    EnergyUsage = new PerformanceStat { Min = 100f, Max = 100f },
+                    ThermalMass = new PerformanceStat { Min = 100f, Max = 100f }
+                },
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 2000f, Max = 2000f }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var facQ10 = new GearData
+        {
+            Name = "FacQ10", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 10f, Max = 10f }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var battery = new GearData
+        {
+            Name = "Cap", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new CapacitorData { Capacity = new PerformanceStat { Min = 100f, Max = 100f } } }
+        };
+        var ingBay = new IngredientBayData { Name = "In", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var prodBay = new ProductBayData { Name = "Out", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var ore = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 100 };
+        var barP = new SimpleCommodityData { Name = "BarP", Shape = Solid(1, 1), MaxStack = 100 };
+        var barQ = new SimpleCommodityData { Name = "BarQ", Shape = Solid(1, 1), MaxStack = 100 };
+        cache.Upsert(stationHull); cache.Upsert(reactor100); cache.Upsert(multiTierFacP); cache.Upsert(facQ10);
+        cache.Upsert(battery); cache.Upsert(ingBay); cache.Upsert(prodBay); cache.Upsert(ore); cache.Upsert(barP); cache.Upsert(barQ);
+        var recP = new RecipeData { Output = cache.RefOf<ItemData>(barP), OutputCount = 1, Cycle = 100, Facility = cache.RefOf<ItemData>(multiTierFacP), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+        var recQ = new RecipeData { Output = cache.RefOf<ItemData>(barQ), OutputCount = 1, Cycle = 100, Facility = cache.RefOf<ItemData>(facQ10), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+        cache.Upsert(typeof(RecipeData), recP, RecipeData.KeyOf(recP.Output.Key));
+        cache.Upsert(typeof(RecipeData), recQ, RecipeData.KeyOf(recQ.Output.Key));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(50u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "MultiZ" }, null);
+
+        var st = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var uP = Mint(cache, items, multiTierFacP, 1f); uP.PowerTier = PowerTiers.Unassigned; Tooling.Tool(cache, uP, recP);
+        var uQ = Mint(cache, items, facQ10, 1f); uQ.PowerTier = PowerTiers.High; Tooling.Tool(cache, uQ, recQ);
+        Assert.True(st.TryEquip(uP, new int2(1, 1)));
+        Assert.True(st.TryEquip(uQ, new int2(2, 1)));
+        // Ensure uP keeps PowerTier == Unassigned so its Critical Radiator and Utility EnergyDraw sit in distinct tiers.
+        uP.PowerTier = PowerTiers.Unassigned;
+        Assert.True(st.TryEquip(Mint(cache, items, reactor100, 1f), new int2(3, 2)));
+        Assert.True(st.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+        Assert.True(st.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+        Assert.True(st.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+        Assert.True(StationWants.RoleBays(st, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 20 }));
+        zone.Admit(st, piloted: false);
+        var cap = st.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+        cap.Execute(0.01f);
+        cap.AddCharge(0.34f);
+
+        // Critical (100W) + High (10W) are funded -> deficit = 10W -> drains 0.34 J in 0.034s! Q MUST NOT get 60s free power!
+        RegionClock.AdvanceInstalled(st, 60.0);
+        Assert.Null(uP.Run);
+        Assert.NotNull(uQ.Run);
+        Assert.Equal(0.034, uQ.Run.Progress, 3);
+        Assert.True(cap.Charge < 0.001f);
+    }
+
+    [Fact]
+    public void SoulR6_P2_3_ResidualBatteryGateAlignedToDrainThreshold1e6()
+    {
+        var cache = OpenCache("soulr6-p2-3-1e6-gate");
+        var stationHull = new HullData
+        {
+            Name = "TinyCapBase", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 1), Shape = Solid(1, 1) }
+            }
+        };
+        var wsTiny = new GearData
+        {
+            Name = "WsTiny", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 5e-7f, Max = 5e-7f }, PerSecond = true },
+                new WorkshopData { MaxQuality = 1f }
+            }
+        };
+        var facTiny = new GearData
+        {
+            Name = "FacTiny", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 5e-7f, Max = 5e-7f }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var facHigh10 = new GearData
+        {
+            Name = "FacHigh10", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100, ThermalResilience = 0.01f,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 10f, Max = 10f }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var facUtil1e5 = new GearData
+        {
+            Name = "FacUtil1e5", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 1e-5f, Max = 1e-5f }, PerSecond = true },
+                new FacilityData()
+            }
+        };
+        var battery = new GearData
+        {
+            Name = "Cap", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new CapacitorData { Capacity = new PerformanceStat { Min = 500f, Max = 500f } } }
+        };
+        var ingBay = new IngredientBayData { Name = "In", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var prodBay = new ProductBayData { Name = "Out", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var ore = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 100 };
+        var bar1 = new SimpleCommodityData { Name = "Bar1", Shape = Solid(1, 1), MaxStack = 100 };
+        var bar2 = new SimpleCommodityData { Name = "Bar2", Shape = Solid(1, 1), MaxStack = 100 };
+        var bar3 = new SimpleCommodityData { Name = "Bar3", Shape = Solid(1, 1), MaxStack = 100 };
+        cache.Upsert(stationHull); cache.Upsert(wsTiny); cache.Upsert(facTiny); cache.Upsert(facHigh10); cache.Upsert(facUtil1e5);
+        cache.Upsert(battery); cache.Upsert(ingBay); cache.Upsert(prodBay); cache.Upsert(ore);
+        cache.Upsert(bar1); cache.Upsert(bar2); cache.Upsert(bar3);
+        var rec1 = new RecipeData { Output = cache.RefOf<ItemData>(bar1), OutputCount = 1, Cycle = 200, Facility = cache.RefOf<ItemData>(facTiny), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+        var rec2 = new RecipeData { Output = cache.RefOf<ItemData>(bar2), OutputCount = 1, Cycle = 100, Facility = cache.RefOf<ItemData>(facHigh10), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+        var rec3 = new RecipeData { Output = cache.RefOf<ItemData>(bar3), OutputCount = 1, Cycle = 100, Facility = cache.RefOf<ItemData>(facUtil1e5), Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } } };
+        cache.Upsert(typeof(RecipeData), rec1, RecipeData.KeyOf(rec1.Output.Key));
+        cache.Upsert(typeof(RecipeData), rec2, RecipeData.KeyOf(rec2.Output.Key));
+        cache.Upsert(typeof(RecipeData), rec3, RecipeData.KeyOf(rec3.Output.Key));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(51u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "TinyZ" }, null);
+
+        // Case A: 0W reactor + 5e-5 J cap + 5e-7 W Workshop & Facility -> operational AND runs full 100s on battery!
+        var stWs = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(stWs.TryEquip(Mint(cache, items, wsTiny, 1f), new int2(1, 1)));
+        Assert.True(stWs.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+        zone.Admit(stWs, piloted: false);
+        var capWs = stWs.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+        capWs.Execute(0.01f);
+        capWs.AddCharge(5e-5f);
+        Assert.NotNull(WorkshopCommands.FindWorkshop(stWs));
+
+        // Undrainable <= 1e-6f cap charge MUST be rejected cleanly by IsUnitOperational (matching DrainCapacitorsEvenly).
+        capWs.AddCharge(5e-7f - capWs.Charge);
+        Assert.Null(WorkshopCommands.FindWorkshop(stWs));
+
+        var stFac = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var uTiny = Mint(cache, items, facTiny, 1f); Tooling.Tool(cache, uTiny, rec1);
+        Assert.True(stFac.TryEquip(uTiny, new int2(1, 1)));
+        Assert.True(stFac.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+        Assert.True(stFac.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+        Assert.True(stFac.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+        Assert.True(StationWants.RoleBays(stFac, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 10 }));
+        zone.Admit(stFac, piloted: false);
+        var capFac = stFac.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+        capFac.Execute(0.01f);
+        capFac.AddCharge(5e-5f);
+        RegionClock.AdvanceInstalled(stFac, 200.0);
+        Assert.Equal(100.0, uTiny.Run.Progress, 2);
+        Assert.Equal(0f, capFac.Charge, 6);
+
+        // Case B: Mid-span stranding fix — 0W reactor + 10.00006 J cap + wearing 10W High (dies at 1.0s, capCutoff=3.33e-5 J < 5e-5 J) + 1e-5 W Utility:
+        // High consumes 10.0 J + Utility consumes ~1e-5 J during [0, 0.967], leaving ~5e-5 J (> 1e-6d, < 1e-4d) at High's death:
+        // Utility resumes and runs an extra ~5.0s (total ~5.97s, NOT stranded at ~0.97s by a 1e-4d floor!).
+        var stStrand = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var uH = Mint(cache, items, facHigh10, 0.5f); uH.PowerTier = PowerTiers.High; Tooling.Tool(cache, uH, rec2);
+        var uU = Mint(cache, items, facUtil1e5, 1f); uU.PowerTier = PowerTiers.Utility; Tooling.Tool(cache, uU, rec3);
+        Assert.True(stStrand.TryEquip(uH, new int2(1, 1)));
+        Assert.True(stStrand.TryEquip(uU, new int2(2, 1)));
+        Assert.True(stStrand.TryEquip(Mint(cache, items, battery, 1f), new int2(3, 3)));
+        Assert.True(stStrand.TryEquip(Mint(cache, items, ingBay, 1f), new int2(4, 2)));
+        Assert.True(stStrand.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+        Assert.True(StationWants.RoleBays(stStrand, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 10 }));
+        zone.Admit(stStrand, piloted: false);
+        var capStrand = stStrand.Equipment.Single(e => e.GetBehavior<Capacitor>() != null).GetBehavior<Capacitor>();
+        capStrand.Execute(0.01f);
+        capStrand.AddCharge(10.00006f);
+        stStrand.Temperature[1, 1] = 750f;
+        uH.Durability = 0.01f + stStrand.Equipment.Single(e => ReferenceEquals(e.EquippableItem, uH)).SteadyThermalWearRate() * 1.0f;
+
+        RegionClock.AdvanceInstalled(stStrand, 60.0);
+        Assert.True(uH.IsDestroyed);
+        Assert.Equal(1.0, uH.Run.Progress, 3);
+        Assert.True(uU.Run.Progress > 5.5, $"Expected Utility to run ~5.97s on post-death ~5e-5 J residual, got {uU.Run.Progress}");
     }
 }
