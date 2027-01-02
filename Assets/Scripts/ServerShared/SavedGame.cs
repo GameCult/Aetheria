@@ -246,7 +246,8 @@ public static class RunSave
 
                 if (GridMismatch(pack.Conductivity, hull.Shape) ||
                     GridMismatch(pack.Temperature, hull.Shape) ||
-                    GridMismatch(pack.Armor, hull.Shape))
+                    GridMismatch(pack.Armor, hull.Shape) ||
+                    GridMismatch(pack.CoreInnerArmor, hull.Shape))
                     moved.Add(hull.Name);
 
                 if (pack.Equipment != null)
@@ -266,7 +267,8 @@ public static class RunSave
                         }
                         if (GridMismatch(partPack.Conductivity, part.Shape) ||
                             GridMismatch(partPack.Temperature, part.Shape) ||
-                            GridMismatch(partPack.Armor, part.Shape))
+                            GridMismatch(partPack.Armor, part.Shape) ||
+                            GridMismatch(partPack.InnerArmor, part.Shape))
                             moved.Add(hull.Name);
                         if (partPack.Equipment == null || partPack.Equipment.Length == 0) continue;
                         var partInterior = (part.Shape ?? new Shape()).Shrink();

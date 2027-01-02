@@ -128,7 +128,9 @@ public static class RegionClock
             }
             if (!hasInstalledWork) continue;
 
-            var wearRate = Math.Max(unit.Wear, unit.SteadyThermalWearRate());
+            // Use steady-state thermal wear only; never read unit.Wear, which freezes the last on-screen tick's
+            // transient deltaTemp cooling shock and would destroy optimal-temperature rim facilities off-screen.
+            var wearRate = unit.SteadyThermalWearRate();
             var activeSeconds = seconds;
             if (wearRate > 0f && unit.Data.Durability > 0f)
                 activeSeconds = Math.Min(seconds, unit.EquippableItem.Durability / wearRate);

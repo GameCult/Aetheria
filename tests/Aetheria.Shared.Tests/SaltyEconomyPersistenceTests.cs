@@ -131,10 +131,12 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.True(bay.TryStore(pill, new int2(2, 0)));
         Assert.True(bay.TryStore(ore, new int2(3, 0)));
 
-        var massBefore = ship.Mass;
-        var thermalBefore = SumGrid(ship.ThermalMass);
+        var bayMassBefore = bay.Mass;
+        var bayThermalBefore = bay.ThermalMass;
+        Assert.True(bayMassBefore > bayData.Mass);
+        Assert.True(bayThermalBefore > bayData.Mass * bayData.SpecificHeat);
 
-        // Self-transfer must return false and leave items, occupancy, counts, and mass completely intact.
+        // Self-transfer must return false and leave items, occupancy, counts, and bay mass/thermal mass intact.
         Assert.False(bay.TryTransferItem(bay, gear, 1));
         Assert.False(bay.TryTransferItem(bay, pill, 1));
         Assert.False(bay.TryTransferItem(bay, ore, 5));
@@ -150,8 +152,8 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.Equal(1, bay.Count(gear.Data.Key));
         Assert.Equal(1, bay.Count(pill.Data.Key));
         Assert.Equal(12, bay.Count(ore.Data.Key));
-        Assert.Equal(massBefore, ship.Mass, 4);
-        Assert.Equal(thermalBefore, SumGrid(ship.ThermalMass), 4);
+        Assert.Equal(bayMassBefore, bay.Mass, 4);
+        Assert.Equal(bayThermalBefore, bay.ThermalMass, 4);
 
         // Duplicate store of an already-held unit or stack must return false without double-counting.
         Assert.False(bay.TryStore(gear, new int2(0, 2)));
@@ -160,8 +162,8 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.Equal(1, bay.Count(gear.Data.Key));
         Assert.Equal(1, bay.Count(pill.Data.Key));
         Assert.Equal(12, bay.Count(ore.Data.Key));
-        Assert.Equal(massBefore, ship.Mass, 4);
-        Assert.Equal(thermalBefore, SumGrid(ship.ThermalMass), 4);
+        Assert.Equal(bayMassBefore, bay.Mass, 4);
+        Assert.Equal(bayThermalBefore, bay.ThermalMass, 4);
 
         // Out-of-bounds store coordinates must return false cleanly without IndexOutOfRangeException.
         var freshOre = new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 5 };
@@ -333,6 +335,14 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         Assert.Single(restored.DockingBays);
         Assert.NotNull(restored.DockingBays[0].DockedShip);
         Assert.Equal(ship1.Hull.Lot, restored.DockingBays[0].DockedShip.Hull.Lot);
+
+        // Unassignable ship0 is NOT left stranded in restored.Children with Parent == restored; it is cleanly ejected into zone.
+        Assert.Single(restored.Children);
+        Assert.Same(restored.DockingBays[0].DockedShip, restored.Children[0]);
+        var ejectedShip0 = zone.Entities.OfType<Ship>().SingleOrDefault(s => s.Hull.Lot == ship0.Hull.Lot);
+        Assert.NotNull(ejectedShip0);
+        Assert.Null(ejectedShip0.Parent);
+        Assert.True(ejectedShip0.Active);
 
         // Diagnostics were logged for failed bays, spilled/orphaned cargo, and invalid docking assignment.
         Assert.Contains(logs, m => m.Contains("Spilled") || m.Contains("Dropped"));
@@ -1222,5 +1232,588 @@ public sealed class SaltyEconomyPersistenceTests : IDisposable
         // Further advances produce zero additional bars while broken.
         RegionClock.AdvanceInstalled(powered, 600.0);
         Assert.Equal(producedAtDeath, prod.Count(cache.RefOf<ItemData>(bar).Key));
+    }
+
+    // =========================================================================
+    // Soul Counterexample Regression Tests (P0 #1, P1 #2-#6, P2 #7-#9)
+    // =========================================================================
+
+    [Fact]
+    public void Soul_P0_1_OnScreenTransientDeltaTempWearDoesNotDestroyOptimalRimFacilityOffScreen()
+    {
+        var cache = OpenCache("soul-p0-1-transient-wear");
+        var stationHull = new HullData
+        {
+            Name = "RimStation", HullType = HullType.Station, Shape = Solid(6, 6), Durability = 100, Mass = 5000,
+            SpecificHeat = 1f, Conductivity = 1f,
+            Hardpoints = { new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(1, 1) } }
+        };
+        var refinery = new GearData
+        {
+            Name = "RimRefinery", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            ThermalResilience = 1f,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new FacilityData() }
+        };
+        var ingBay = new IngredientBayData { Name = "In", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var prodBay = new ProductBayData { Name = "Out", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var ore = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 1000 };
+        var bar = new SimpleCommodityData { Name = "Bar", Shape = Solid(1, 1), MaxStack = 1000 };
+        cache.Upsert(stationHull);
+        cache.Upsert(refinery);
+        cache.Upsert(ingBay);
+        cache.Upsert(prodBay);
+        cache.Upsert(ore);
+        cache.Upsert(bar);
+        var recipe = new RecipeData
+        {
+            Output = cache.RefOf<ItemData>(bar), OutputCount = 1, Cycle = 10, Facility = cache.RefOf<ItemData>(refinery),
+            Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(ore), Count = 1 } }
+        };
+        cache.Upsert(typeof(RecipeData), recipe, RecipeData.KeyOf(recipe.Output.Key));
+        cache.FlushAsync().Wait();
+
+        var settings = TestCatalog.TestSettings(s =>
+        {
+            s.DeltaTempWearExponent = 0.0005f;
+            s.HeatRadiationExponent = 1f;
+            s.HeatRadiationMultiplier = 1f;
+            s.HeatConductionMultiplier = 1f;
+        });
+        var items = new ItemManager(21u, cache, new ProvenanceLedger(), settings, _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "RimZone" }, null);
+
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var unit = Mint(cache, items, refinery, 0.5f);
+        Tooling.Tool(cache, unit, recipe);
+        Assert.True(station.TryEquip(unit, new int2(0, 0))); // rim hardpoint (exterior cell cools radiatively on screen)
+        Assert.True(station.TryEquip(Mint(cache, items, ingBay, 1f), new int2(2, 2)));
+        Assert.True(station.TryEquip(Mint(cache, items, prodBay, 1f), new int2(3, 2)));
+        Assert.True(StationWants.RoleBays(station, BayRole.Ingredients).Single().TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = 500 }));
+        zone.Admit(station, piloted: false);
+
+        var equipped = station.Equipment.Single(e => ReferenceEquals(e.EquippableItem, unit));
+        // Step one on-screen tick so rim radiative cooling creates a non-zero transient deltaTemp shock in unit.Wear.
+        zone.Update(0.05f);
+        Assert.True(equipped.Wear > 0f, "Expected transient on-screen deltaTemp wear to be non-zero.");
+        Assert.Equal(0f, equipped.SteadyThermalWearRate(), 6);
+
+        // Player leaves zone: 1 hour off-screen at optimal temperature must cause ZERO durability loss and run full cycles.
+        RegionClock.AdvanceInstalled(station, 3600.0);
+        Assert.Equal(100f, unit.Durability, 4);
+        Assert.True(equipped.DurabilityOnline.Value);
+        Assert.True(StationWants.RoleBays(station, BayRole.Products).Single().Count(cache.RefOf<ItemData>(bar).Key) >= 350);
+    }
+
+    [Fact]
+    public void Soul_P1_2_IsUnitOperationalRejectsStalePowerBusOverheatedReactorAndHandlesUntickedTermedStats()
+    {
+        var cache = OpenCache("soul-p1-2-operational");
+        var stationHull = new HullData
+        {
+            Name = "PowerStation", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 1), Shape = Solid(1, 1) },
+                new HardpointData { Type = HardpointType.Facility, Position = new int2(2, 1), Shape = Solid(1, 1) }
+            }
+        };
+        // Heat+Durability termed consumer and reactor with Min = 0 so unticked ThermalPerformance/DurabilityPerformance == 0
+        // would evaluate to 0 if IsUnitOperational used stale unticked PowerRequest/Generation alone.
+        var termedDraw = new PerformanceStat
+        {
+            Min = 0f, Max = 25f,
+            Terms = { new StatTerm { Source = StatSource.Heat, Exponent = 1f }, new StatTerm { Source = StatSource.Durability, Exponent = 1f } }
+        };
+        var termedCharge = new PerformanceStat
+        {
+            Min = 0f, Max = 100f,
+            Terms = { new StatTerm { Source = StatSource.Heat, Exponent = 1f }, new StatTerm { Source = StatSource.Durability, Exponent = 1f } }
+        };
+        var workshop = new GearData
+        {
+            Name = "TermedWorkshop", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new EnergyDrawData { EnergyDraw = termedDraw, PerSecond = true },
+                new WorkshopData { MaxQuality = 1f }
+            }
+        };
+        var drainDummy = new GearData
+        {
+            Name = "OtherConsumer", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new EnergyDrawData { EnergyDraw = new PerformanceStat { Min = 10f, Max = 10f }, PerSecond = true } }
+        };
+        var reactor = new GearData
+        {
+            Name = "TermedReactor", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 100,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors =
+            {
+                new ReactorData
+                {
+                    Charge = termedCharge,
+                    Efficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    OverloadEfficiency = new PerformanceStat { Min = 1f, Max = 1f },
+                    ThrottlingFactor = new PerformanceStat { Min = 1f, Max = 1f }
+                }
+            }
+        };
+        cache.Upsert(stationHull);
+        cache.Upsert(workshop);
+        cache.Upsert(drainDummy);
+        cache.Upsert(reactor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(22u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "PowerZone" }, null);
+
+        // Case A: Unticked powered station with Heat+Durability termed Charge & EnergyDraw (Min=0) MUST pass BEFORE tick 1.
+        var powered = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(powered.TryEquip(Mint(cache, items, workshop, 0.9f), new int2(1, 1)));
+        Assert.True(powered.TryEquip(Mint(cache, items, reactor, 0.9f), new int2(3, 3)));
+        zone.Admit(powered, piloted: false);
+        Assert.NotNull(WorkshopCommands.FindWorkshop(powered));
+
+        // Case B: Unticked unpowered station with Heat+Durability termed EnergyDraw (Min=0) MUST fail BEFORE tick 1.
+        var unpowered = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var disabledWs = Mint(cache, items, workshop, 0.9f);
+        Assert.True(unpowered.TryEquip(disabledWs, new int2(1, 1)));
+        Assert.True(unpowered.TryEquip(Mint(cache, items, drainDummy, 0.9f), new int2(3, 3)));
+        zone.Admit(unpowered, piloted: false);
+        Assert.Null(WorkshopCommands.FindWorkshop(unpowered));
+
+        // Case C: Stale PowerBus bypass on reactorless station: disable workshop, step 1 tick so OtherConsumer sets
+        // PowerBus.TotalDemand > 0 while disabled workshop keeps default PowerSupply == 1f, then re-enable workshop -> MUST still fail!
+        var eqDisabledWs = unpowered.Equipment.Single(e => ReferenceEquals(e.EquippableItem, disabledWs));
+        eqDisabledWs.Enabled.Value = false;
+        zone.Update(0.05f);
+        Assert.True(unpowered.PowerBus.TotalDemand > 0f);
+        Assert.Equal(1f, eqDisabledWs.PowerSupply, 4);
+        eqDisabledWs.Enabled.Value = true;
+        Assert.Null(WorkshopCommands.FindWorkshop(unpowered));
+
+        // Case D: Post-tick-1 reactor disabled or overheated (1500 K with stale ThermalOnline=true) -> MUST immediately fail!
+        zone.Update(0.05f);
+        Assert.True(powered.PowerBus.TotalGeneration > 0f);
+        var eqReactor = powered.Equipment.Single(e => e.GetBehavior<Reactor>() != null);
+
+        eqReactor.Enabled.Value = false;
+        Assert.Null(WorkshopCommands.FindWorkshop(powered));
+        eqReactor.Enabled.Value = true;
+        Assert.NotNull(WorkshopCommands.FindWorkshop(powered));
+
+        // Overheat reactor cell without ticking UpdatePerformance (ThermalOnline still stale true) -> MUST fail!
+        powered.Temperature[3, 3] = 1500f;
+        Assert.True(eqReactor.ThermalOnline.Value);
+        Assert.Null(WorkshopCommands.FindWorkshop(powered));
+        powered.Temperature[3, 3] = 280f;
+        Assert.NotNull(WorkshopCommands.FindWorkshop(powered));
+    }
+
+    [Fact]
+    public void Soul_P1_3_P2_7_RestorePreservesNullChildIndicesDedupsAssignmentsRefreshesRestoredTempAndChecksInnerArmor()
+    {
+        var cache = OpenCache("soul-p1-3-restore");
+        var stationHull = new HullData
+        {
+            Name = "TwoSidedStation", HullType = HullType.Station, Shape = Solid(8, 8), CoreTwoSided = true,
+            Durability = 100, Mass = 5000,
+            Parts = { new HullPartData { Id = "wing.a", Shape = Solid(3, 3), Armor = 10, IsTwoSided = true } }
+        };
+        var shipHull = new HullData { Name = "Shuttle", HullType = HullType.Ship, Shape = Solid(2, 2), Durability = 20, Mass = 200 };
+        var dockData = new DockingBayData { Name = "Berth", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), MaxSize = new int2(4, 4), Durability = 10 };
+        var highTempGear = new GearData
+        {
+            Name = "FurnaceUnit", Hardpoint = HardpointType.Tool, Shape = Solid(1, 1), Durability = 10,
+            MinimumTemperature = 400f, OptimalTemperature = 600f, MaximumTemperature = 800f, PlateauWidth = 200f
+        };
+        var bayData = new CargoBayData { Name = "Crate", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), Durability = 10 };
+        cache.Upsert(stationHull);
+        cache.Upsert(shipHull);
+        cache.Upsert(dockData);
+        cache.Upsert(highTempGear);
+        cache.Upsert(bayData);
+        cache.FlushAsync().Wait();
+
+        var logs = new List<string>();
+        var items = new ItemManager(23u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), msg => logs.Add(msg));
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Z" }, null);
+
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(station.TryEquip(Mint(cache, items, dockData, 1f), new int2(1, 1)));
+        Assert.True(station.TryEquip(Mint(cache, items, dockData, 1f), new int2(3, 1)));
+        Assert.True(station.TryEquip(Mint(cache, items, highTempGear, 1f), new int2(5, 5)));
+        Assert.True(station.TryEquip(Mint(cache, items, bayData, 1f), new int2(2, 5)));
+        station.Temperature[5, 5] = 600f; // optimal for FurnaceUnit (400..800), whereas default 280 K is offline!
+
+        var ship1 = new Ship(items, zone, Mint(cache, items, shipHull, 1f), new EntitySettings()) { Name = "Ship1" };
+        var ship2 = new Ship(items, zone, Mint(cache, items, shipHull, 1f), new EntitySettings()) { Name = "Ship2" };
+        ship1.SetParent(station);
+        ship2.SetParent(station);
+        station.DockingBays[0].DockedShip = ship1;
+        station.DockingBays[1].DockedShip = ship2;
+
+        // Case A: Leading null in pack.Children ([null, ship1, ship2]) with assignments [1, 2] must NOT shift ship2 into bay 0.
+        var pack = EntitySerializer.Pack(station);
+        pack.Children = new EntityPack[] { null, pack.Children[0], pack.Children[1] };
+        pack.DockingBayAssignments = new[] { 1, 2 };
+        // Also inject a null item into CargoContents to verify RestoreStack null guard.
+        pack.CargoContents[0] = new (int2, ItemInstance)[] { (new int2(0, 0), null) };
+
+        logs.Clear();
+        var restored = EntitySerializer.Unpack(items, zone, pack);
+        Assert.Equal(2, restored.DockingBays.Count);
+        Assert.Equal(ship1.Hull.Lot, restored.DockingBays[0].DockedShip.Hull.Lot);
+        Assert.Equal(ship2.Hull.Lot, restored.DockingBays[1].DockedShip.Hull.Lot);
+        Assert.Contains(logs, m => m.Contains("Dropped null saved item"));
+
+        // Restored FurnaceUnit (saved at 600 K) must IMMEDIATELY have ThermalOnline == true right after Unpack (before Admit).
+        var furnace = restored.Equipment.Single(e => items.GetData(e.EquippableItem).Name == "FurnaceUnit");
+        Assert.True(furnace.ThermalOnline.Value);
+
+        // Case B: Duplicate childIndex [1, 1] binds bay 0 to ship1 and leaves bay 1 empty (never dual-bound).
+        var dupPack = EntitySerializer.Pack(station);
+        dupPack.Children = new EntityPack[] { null, dupPack.Children[0] };
+        dupPack.DockingBayAssignments = new[] { 1, 1 };
+        logs.Clear();
+        var dupRestored = EntitySerializer.Unpack(items, zone, dupPack);
+        Assert.Equal(ship1.Hull.Lot, dupRestored.DockingBays[0].DockedShip.Hull.Lot);
+        Assert.Null(dupRestored.DockingBays[1].DockedShip);
+        Assert.Contains(logs, m => m.Contains("duplicate child index"));
+
+        // Case C: RequireDesigns rejects mismatched CoreInnerArmor and articulated part InnerArmor grids.
+        var innerCorePack = EntitySerializer.Pack(station);
+        innerCorePack.CoreInnerArmor = new float[2, 2];
+        var savedZoneCore = new SavedZone { Name = "ZCore", Contents = new ZonePack { Entities = new List<EntityPack> { innerCorePack } } };
+        cache.Upsert(savedZoneCore);
+        Assert.Throws<InvalidOperationException>(() => RunSave.RequireDesigns(cache, new SavedGame { Zones = new[] { cache.RefOf(savedZoneCore) }, Factions = Array.Empty<CultRecordRef<Faction>>() }));
+
+        var innerPartPack = EntitySerializer.Pack(station);
+        innerPartPack.PartStates[0].InnerArmor = new float[2, 2];
+        var savedZonePart = new SavedZone { Name = "ZPart", Contents = new ZonePack { Entities = new List<EntityPack> { innerPartPack } } };
+        cache.Upsert(savedZonePart);
+        Assert.Throws<InvalidOperationException>(() => RunSave.RequireDesigns(cache, new SavedGame { Zones = new[] { cache.RefOf(savedZonePart) }, Factions = Array.Empty<CultRecordRef<Faction>>() }));
+    }
+
+    [Fact]
+    public void Soul_P1_4_SpillOrphanedTopsUpSplitPartialSurvivingBayRoom()
+    {
+        var cache = OpenCache("soul-p1-4-split-spill");
+        var hull = new HullData { Name = "Hauler", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000 };
+        var bay1x1 = new CargoBayData { Name = "Pocket", Shape = Solid(1, 1), InteriorShape = Solid(1, 1), Durability = 10 };
+        var oreData = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 100 };
+        cache.Upsert(hull);
+        cache.Upsert(bay1x1);
+        cache.Upsert(oreData);
+        cache.FlushAsync().Wait();
+
+        var logs = new List<string>();
+        var items = new ItemManager(24u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), msg => logs.Add(msg));
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Z" }, null);
+
+        // Case A: Bay 0 (failed on restore) has Ore x 50; Bay 1 and Bay 2 each hold Ore x 70 (30 free each, 0 empty cells).
+        // Total free = 60 -> ALL 50 units must spill across Bay 1 (100) + Bay 2 (90), 0 dropped.
+        var stationA = new OrbitalEntity(items, zone, Mint(cache, items, hull, 1f), default, new EntitySettings());
+        Assert.True(stationA.TryEquip(Mint(cache, items, bay1x1, 1f), new int2(1, 1)));
+        Assert.True(stationA.TryEquip(Mint(cache, items, bay1x1, 1f), new int2(2, 1)));
+        Assert.True(stationA.TryEquip(Mint(cache, items, bay1x1, 1f), new int2(3, 1)));
+        Assert.True(stationA.CargoBays[0].TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 50 }));
+        Assert.True(stationA.CargoBays[1].TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 70 }));
+        Assert.True(stationA.CargoBays[2].TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 70 }));
+
+        var packA = EntitySerializer.Pack(stationA);
+        packA.CargoBays[0] = (new int2(99, 99), packA.CargoBays[0].item);
+        logs.Clear();
+        var restoredA = EntitySerializer.Unpack(items, zone, packA);
+        var oreKey = cache.RefOf<ItemData>(oreData).Key;
+        Assert.Equal(2, restoredA.CargoBays.Count);
+        Assert.Equal(190, restoredA.CargoBays.Sum(b => b.Count(oreKey)));
+        Assert.DoesNotContain(logs, m => m.Contains("Dropped saved units"));
+
+        // Case B: Only 1 surviving bay with 30 free room -> 30 saved (100 total), 20 dropped & logged.
+        var stationB = new OrbitalEntity(items, zone, Mint(cache, items, hull, 1f), default, new EntitySettings());
+        Assert.True(stationB.TryEquip(Mint(cache, items, bay1x1, 1f), new int2(1, 1)));
+        Assert.True(stationB.TryEquip(Mint(cache, items, bay1x1, 1f), new int2(2, 1)));
+        Assert.True(stationB.CargoBays[0].TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 50 }));
+        Assert.True(stationB.CargoBays[1].TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(oreData), Quantity = 70 }));
+        var packB = EntitySerializer.Pack(stationB);
+        packB.CargoBays[0] = (new int2(99, 99), packB.CargoBays[0].item);
+        logs.Clear();
+        var restoredB = EntitySerializer.Unpack(items, zone, packB);
+        Assert.Equal(100, restoredB.CargoBays.Single().Count(oreKey));
+        Assert.Contains(logs, m => m.Contains("Spilled") && m.Contains("x30"));
+        Assert.Contains(logs, m => m.Contains("Dropped saved units") && m.Contains("x20"));
+    }
+
+    [Fact]
+    public void Soul_P1_5_MixedFacilityNeverDoubleSpendsDtOrStarvesOthersOnMidCycleOreStall()
+    {
+        var cache = OpenCache("soul-p1-5-mixed");
+        var stationHull = new HullData
+        {
+            Name = "MixedStation", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints = { new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(2, 2) } }
+        };
+        var hybrid = new GearData
+        {
+            Name = "HybridRig", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 10,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new FacilityData() }
+        };
+        var prodBay = new ProductBayData { Name = "Out", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), Durability = 10 };
+        var ore = new SimpleCommodityData { Name = "Ore", Shape = Solid(1, 1), MaxStack = 10 };
+        var gas = new SimpleCommodityData { Name = "Gas", Shape = Solid(1, 1), MaxStack = 10 };
+        cache.Upsert(stationHull);
+        cache.Upsert(hybrid);
+        cache.Upsert(prodBay);
+        cache.Upsert(ore);
+        cache.Upsert(gas);
+
+        var field = new FieldKindData { Name = "Belt", CrossSection = 1f, GenerationWeight = 0f };
+        field.Yields.Add(new FieldYield { Commodity = cache.RefOf(ore), Abundance = 1f });
+        cache.Upsert(field);
+        var atmo = new AtmosphereData { Name = "Atmo" };
+        atmo.Yields.Add(new FieldYield { Commodity = cache.RefOf(gas), Abundance = 1f });
+        cache.Upsert(typeof(AtmosphereData), atmo, AtmosphereData.KeyOf(Deposits.GasGiantAtmosphere));
+
+        // Ore cycle = 2s -> 1 ore; Gas cycle = 1s -> 1 gas (both raw, split into _ores and _others).
+        cache.Upsert(typeof(RecipeData), new RecipeData { Output = cache.RefOf<ItemData>(ore), OutputCount = 1, Cycle = 2, Facility = cache.RefOf<ItemData>(hybrid) }, RecipeData.KeyOf(cache.RefOf<ItemData>(ore).Key));
+        cache.Upsert(typeof(RecipeData), new RecipeData { Output = cache.RefOf<ItemData>(gas), OutputCount = 1, Cycle = 1, Facility = cache.RefOf<ItemData>(hybrid) }, RecipeData.KeyOf(cache.RefOf<ItemData>(gas).Key));
+
+        var sunOrbit = cache.Upsert(new OrbitData { FixedPosition = float2.zero }).Key;
+        var sunKey = cache.Upsert(new SunData { Orbit = new CultRecordRef<OrbitData>(sunOrbit), Mass = 1f }).Key;
+        var beltOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 150f }).Key;
+        var beltKey = cache.Upsert(new AsteroidBeltData
+        {
+            Orbit = new CultRecordRef<OrbitData>(beltOrbit), Kind = cache.RefOf(field),
+            Asteroids = Enumerable.Range(0, 40).Select(i => MiningFixture.Rock(100f + 3f * i, (i * 0.6180339887f) % 1f, 0.5f)).ToArray()
+        }).Key;
+        var giantOrbit = cache.Upsert(new OrbitData { Parent = new CultRecordRef<OrbitData>(sunOrbit), Distance = 600f }).Key;
+        var giantKey = cache.Upsert(new GasGiantData { Orbit = new CultRecordRef<OrbitData>(giantOrbit), Mass = 1f }).Key;
+        cache.FlushAsync().Wait();
+
+        var planetSettings = MiningFixture.PlanetSettings();
+        planetSettings.ChunkCompositionVariance = 0f;
+        var items = new ItemManager(25u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var pack = new ZonePack
+        {
+            Orbits = { new CultRecordRef<OrbitData>(sunOrbit), new CultRecordRef<OrbitData>(beltOrbit), new CultRecordRef<OrbitData>(giantOrbit) },
+            Planets = { new CultRecordRef<BodyData>(sunKey), new CultRecordRef<BodyData>(beltKey), new CultRecordRef<BodyData>(giantKey) },
+            Radius = 5000f, Mass = 10000f
+        };
+        var zone = new Zone(items, planetSettings, pack, new GalaxyZone { Name = "MixZ" }, null);
+
+        // Scenario A: Mid-cycle ore stall (ore bay fills to allocation cap while _working is mid-cycle) MUST NOT starve _others (Gas).
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(station.TryEquip(Mint(cache, items, hybrid, 1f), new int2(0, 0)));
+        Assert.True(station.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4))); // 4 cells / 2 outputs = 2 stacks (20 units) per good
+        zone.Admit(station, piloted: false);
+
+        var outBay = StationWants.RoleBays(station, BayRole.Products).Single();
+        var oreKey = cache.RefOf<ItemData>(ore).Key;
+        var gasKey = cache.RefOf<ItemData>(gas).Key;
+
+        // Step 0.5s so ore starts mid-cycle (_working != null, _into = 0.5 < Cycle = 2.0).
+        zone.Update(0.5f);
+        // Now fill Ore to its full allocation (20 units -> Stall.Room on ore).
+        var needOre = 20 - outBay.Count(oreKey);
+        while (needOre > 0)
+        {
+            var chunk = Math.Min(needOre, 10);
+            Assert.True(outBay.TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(ore), Quantity = chunk }));
+            needOre -= chunk;
+        }
+        Assert.Equal(0, StationWants.Room(station, oreKey));
+
+        // Step 10 seconds: Gas (_others) MUST advance and produce ~10 units (not permanently starved at 0!).
+        for (var i = 0; i < 20; i++) zone.Update(0.5f);
+        Assert.True(outBay.Count(gasKey) >= 8, $"Expected Gas to advance while Ore stalled mid-cycle, got {outBay.Count(gasKey)}.");
+
+        // Scenario B: Large dt = 1.5s when _preferOthers completes a 1.0s Gas cycle and then stalls on Gas Room
+        // must give ONLY the remaining 0.5s to Ore (never full 1.5s -> total cycles across both <= 1.5s budget).
+        var stationB = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(stationB.TryEquip(Mint(cache, items, hybrid, 1f), new int2(0, 0)));
+        Assert.True(stationB.TryEquip(Mint(cache, items, prodBay, 1f), new int2(4, 4)));
+        zone.Admit(stationB, piloted: false);
+        var outBayB = StationWants.RoleBays(stationB, BayRole.Products).Single();
+        // Finish one ore cycle (2.0s) so _preferOthers flips to true while both streams are idle.
+        zone.Update(2.0f);
+        // Fill Gas to 19/20 (room for exactly 1 more 1.0s cycle before Gas stalls on Room).
+        var oreBefore = outBayB.Count(oreKey);
+        var needGas = 19 - outBayB.Count(gasKey);
+        while (needGas > 0)
+        {
+            var chunk = Math.Min(needGas, 10);
+            Assert.True(outBayB.TryStore(new SimpleCommodity { Data = cache.RefOf<ItemData>(gas), Quantity = chunk }));
+            needGas -= chunk;
+        }
+        // Step 1.5s: 1.0s finishes Gas (20/20 -> Room), leaving ONLY 0.5s for Ore (at 0.5 units/s => 0.25 expected ore, max 1 unit, never 1.5s worth).
+        zone.Update(1.5f);
+        Assert.Equal(20, outBayB.Count(gasKey));
+        var oreDelta = outBayB.Count(oreKey) - oreBefore;
+        Assert.InRange(oreDelta, 0, 1);
+    }
+
+    [Fact]
+    public void Soul_P1_6_RetrofitFromDonorAndAllMatchingRolesEnforceRoleCount()
+    {
+        var cache = OpenCache("soul-p1-6-donor-count");
+        var stationHull = new HullData
+        {
+            Name = "Works", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints = { new HardpointData { Type = HardpointType.Facility, Position = new int2(1, 1), Shape = Solid(1, 1) } }
+        };
+        var shipHull = new HullData
+        {
+            Name = "Ship", HullType = HullType.Ship, Shape = Solid(8, 8), Durability = 50, Mass = 500,
+            Hardpoints = { new HardpointData { Type = HardpointType.Energy, Position = new int2(1, 1), Shape = Solid(1, 1) } }
+        };
+        var workshop = new GearData
+        {
+            Name = "Workshop", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 10,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
+            Behaviors = { new WorkshopData { MaxQuality = 1f } }
+        };
+        var dockData = new DockingBayData { Name = "Dock", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), MaxSize = new int2(8, 8), Durability = 10 };
+        var bayData = new CargoBayData { Name = "Bay", Shape = Solid(1, 1), InteriorShape = Solid(4, 4), Durability = 10 };
+        var quadLaser = new GearData
+        {
+            Name = "QuadLaser", Hardpoint = HardpointType.Energy, Shape = Solid(1, 1), Durability = 10,
+            Roles = { new ItemRole { Name = "emitter", Count = 4 } }
+        };
+        var singleLaser = new GearData
+        {
+            Name = "SingleLaser", Hardpoint = HardpointType.Energy, Shape = Solid(1, 1), Durability = 10,
+            Roles = { new ItemRole { Name = "emitter", Count = 1 } }
+        };
+        var heavyQuadDonor = new GearData
+        {
+            Name = "HeavyQuadDonor", Hardpoint = HardpointType.Energy, Shape = Solid(1, 1), Durability = 10,
+            Roles = { new ItemRole { Name = "emitter", Count = 4 } }
+        };
+        cache.Upsert(stationHull);
+        cache.Upsert(shipHull);
+        cache.Upsert(workshop);
+        cache.Upsert(dockData);
+        cache.Upsert(bayData);
+        cache.Upsert(quadLaser);
+        cache.Upsert(singleLaser);
+        cache.Upsert(heavyQuadDonor);
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(26u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "Z" }, null);
+
+        var station = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(station.TryEquip(Mint(cache, items, workshop, 1f), new int2(1, 1)));
+        Assert.True(station.TryEquip(Mint(cache, items, dockData, 1f), new int2(4, 4)));
+        zone.Admit(station, piloted: false);
+
+        var ship = new Ship(items, zone, Mint(cache, items, shipHull, 0.8f), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, bayData, 1f), new int2(4, 4)));
+        var target = Mint(cache, items, quadLaser, 0.8f, new RoleFill { Role = "emitter", Quality = 0.30f });
+        Assert.True(ship.TryEquip(target, new int2(1, 1)));
+        var cheapDonor = Mint(cache, items, singleLaser, 0.95f, new RoleFill { Role = "emitter", Quality = 0.95f });
+        var validDonor = Mint(cache, items, heavyQuadDonor, 0.95f, new RoleFill { Role = "emitter", Quality = 0.95f });
+        Assert.True(ship.CargoBays.Single().TryStore(cheapDonor, new int2(0, 0)));
+        Assert.True(ship.CargoBays.Single().TryStore(validDonor, new int2(1, 0)));
+        ship.SetParent(station);
+        station.DockingBays[0].DockedShip = ship;
+
+        // Count=1 donor cannot fill Count=4 role via either RetrofitFromDonor or RetrofitAllMatchingRoles.
+        var singleRes = WorkshopCommands.RetrofitFromDonor(station, ship, target, "emitter", cheapDonor);
+        Assert.False(singleRes.Succeeded);
+        Assert.Equal(WorkshopRefusal.InsufficientParts, singleRes.Refusal);
+        Assert.True(ship.CargoBays.Single().Cargo.ContainsKey(cheapDonor));
+
+        var allRes = WorkshopCommands.RetrofitAllMatchingRoles(station, ship, target, cheapDonor);
+        Assert.False(allRes.Succeeded);
+        Assert.Equal(WorkshopRefusal.InsufficientParts, allRes.Refusal);
+        Assert.True(ship.CargoBays.Single().Cargo.ContainsKey(cheapDonor));
+
+        // Count=4 donor succeeds cleanly.
+        var okRes = WorkshopCommands.RetrofitFromDonor(station, ship, target, "emitter", validDonor);
+        Assert.True(okRes.Succeeded);
+        Assert.False(ship.CargoBays.Single().Cargo.ContainsKey(validDonor));
+    }
+
+    [Fact]
+    public void Soul_P2_8_P2_9_NestedCarrierDeathAndBulkyCommodityFootprintAllocation()
+    {
+        var cache = OpenCache("soul-p2-8-9");
+        var stationHull = new HullData
+        {
+            Name = "OuterStation", HullType = HullType.Station, Shape = Solid(8, 8), Durability = 100, Mass = 5000,
+            Hardpoints = { new HardpointData { Type = HardpointType.Facility, Position = new int2(0, 0), Shape = Solid(1, 1) } }
+        };
+        var carrierHull = new HullData { Name = "MidCarrier", HullType = HullType.Ship, Shape = Solid(4, 4), Durability = 50, Mass = 1000 };
+        var shuttleHull = new HullData { Name = "InnerShuttle", HullType = HullType.Ship, Shape = Solid(2, 2), Durability = 20, Mass = 200 };
+        var dockData = new DockingBayData { Name = "Hangar", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), MaxSize = new int2(6, 6), Durability = 10 };
+        var prodBay4 = new ProductBayData { Name = "Prod4", Shape = Solid(1, 1), InteriorShape = Solid(2, 2), Durability = 10 };
+        var fab = new GearData { Name = "Fab", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 10, Behaviors = { new FacilityData() } };
+        var bulkyPart = new CompoundCommodityData { Name = "BulkyEmitter", Shape = Solid(2, 2), Price = 100, MaxStack = 50 };
+        var rawOre = new SimpleCommodityData { Name = "RawOre", Shape = Solid(1, 1), Price = 5, MaxStack = 50 };
+        cache.Upsert(stationHull);
+        cache.Upsert(carrierHull);
+        cache.Upsert(shuttleHull);
+        cache.Upsert(dockData);
+        cache.Upsert(prodBay4);
+        cache.Upsert(fab);
+        cache.Upsert(bulkyPart);
+        cache.Upsert(rawOre);
+        var bulkyRecipe = new RecipeData
+        {
+            Output = cache.RefOf<ItemData>(bulkyPart), OutputCount = 1, Cycle = 10, Facility = cache.RefOf<ItemData>(fab),
+            Inputs = { new CommodityCount { Commodity = cache.RefOf<ItemData>(rawOre), Count = 1 } }
+        };
+        cache.Upsert(typeof(RecipeData), bulkyRecipe, RecipeData.KeyOf(bulkyRecipe.Output.Key));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(27u, cache, new ProvenanceLedger(), TestCatalog.TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "NestedZ" }, null);
+
+        // P2 #9: Bulky 2x2 commodity (footprint = 4, MaxStack = 50) in 4-cell Products bay (1 slot) -> Allocation == 50 (1 stack), NOT 200.
+        var fabStation = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        var fabUnit = Mint(cache, items, fab, 1f);
+        Tooling.Tool(cache, fabUnit, bulkyRecipe);
+        Assert.True(fabStation.TryEquip(fabUnit, new int2(0, 0)));
+        Assert.True(fabStation.TryEquip(Mint(cache, items, prodBay4, 1f), new int2(4, 4)));
+        zone.Admit(fabStation, piloted: false);
+        Assert.Equal(50, StationWants.Allocation(fabStation, cache.RefOf<ItemData>(bulkyPart).Key));
+
+        // P2 #8: Outer station holds destroyed mid-carrier which holds surviving inner shuttle.
+        // Killing outer station drops mid-carrier's loot, does NOT emit Undocked for destroyed mid-carrier,
+        // and recursively ejects surviving inner shuttle into Zone.Entities with Undocked emitted.
+        var outer = new OrbitalEntity(items, zone, Mint(cache, items, stationHull, 1f), default, new EntitySettings());
+        Assert.True(outer.TryEquip(Mint(cache, items, dockData, 1f), new int2(2, 2)));
+        zone.Admit(outer, piloted: false);
+
+        var mid = new Ship(items, zone, Mint(cache, items, carrierHull, 1f), new EntitySettings());
+        Assert.True(mid.TryEquip(Mint(cache, items, dockData, 1f), new int2(1, 1)));
+        var inner = new Ship(items, zone, Mint(cache, items, shuttleHull, 1f), new EntitySettings()) { IsPlayerShip = true };
+        inner.SetParent(mid);
+        mid.DockingBays[0].DockedShip = inner;
+
+        mid.Hull.Durability = 0f; // mid-carrier is destroyed inside outer station
+        Assert.True(mid.Hull.IsDestroyed);
+        mid.SetParent(outer);
+        outer.DockingBays[0].DockedShip = mid;
+
+        var midUndocked = false;
+        var innerUndocked = false;
+        mid.Undocked.Subscribe(_ => midUndocked = true);
+        inner.Undocked.Subscribe(_ => innerUndocked = true);
+
+        outer.HeatstrokeDeath.OnNext(Unit.Default);
+
+        Assert.False(midUndocked, "Destroyed docked carrier must not emit Undocked.");
+        Assert.DoesNotContain(mid, zone.Entities);
+        Assert.True(innerUndocked, "Surviving nested shuttle must emit Undocked when recursively ejected.");
+        Assert.Contains(inner, zone.Entities);
+        Assert.Null(inner.Parent);
+        Assert.True(inner.Active);
     }
 }

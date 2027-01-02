@@ -888,8 +888,10 @@ public class Zone
 
     // Releases every ship docked inside a dying carrier or station back into the zone so no ship is orphaned in
     // limbo with a dead parent. Called right after the dead carrier leaves the zone and deactivates.
-    private void EjectDockedShips(Entity dead)
+    private void EjectDockedShips(Entity dead, HashSet<Entity> visited = null)
     {
+        visited ??= new HashSet<Entity>();
+        if (dead == null || !visited.Add(dead)) return;
         var ejected = new List<Ship>();
         foreach (var bay in dead.DockingBays.ToArray())
         {
@@ -910,10 +912,16 @@ public class Zone
             ship.Position = new float3(dead.Position.x, ship.RideHeight(dead.Position.xz), dead.Position.z);
             ship.Velocity = dead.Velocity;
             if (ship.Hull != null && ship.Hull.IsDestroyed)
+            {
                 DropLoot(ship);
-            else if (!_entities.Contains(ship))
-                Admit(ship, piloted: !ship.IsPlayerShip);
-            ship.Undocked.OnNext(dead);
+                EjectDockedShips(ship, visited);
+            }
+            else
+            {
+                if (!_entities.Contains(ship))
+                    Admit(ship, piloted: !ship.IsPlayerShip);
+                ship.Undocked.OnNext(dead);
+            }
         }
     }
 

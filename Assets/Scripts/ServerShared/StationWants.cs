@@ -104,7 +104,8 @@ public static class StationWants
             var cells = RoleBays(station, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
             var commodityFootprint = Math.Max(1, catalog.Get<ItemData>(good)?.Shape?.Coordinates.Length ?? 1);
             if (cells < commodityFootprint) return 0;
-            return Math.Max(1, cells / slots) * Stack(catalog, good);
+            var stacksPerSlot = Math.Max(1, cells / slots / commodityFootprint);
+            return (int) Math.Min((long) stacksPerSlot * Stack(catalog, good), int.MaxValue);
         }
         var stockOutputs = outputs.Where(output => !IsCommodityOutput(catalog, output)).ToArray();
         if (stockOutputs.Length == 0) return null;

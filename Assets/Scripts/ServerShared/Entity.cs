@@ -2704,33 +2704,47 @@ public abstract class Entity
         Messages[message] = ItemManager.GameplaySettings.MessageDuration;
     }
 
-    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation off-screen):
-    // requires live host hull, enabled/intact unit, thermal online state matching live temperature, and power supply.
-    internal bool IsUnitOperational(EquippedItem unit)
+    // Live thermal/liveness check for any equipped unit on this entity, verifying both the online flags and the
+    // unit's current hull temperature against Settings.ShutdownPerformance.
+    private bool IsItemThermallyOnline(EquippedItem unit)
     {
         if (unit?.EquippableItem == null || !ReferenceEquals(unit.Entity, this)) return false;
-        if (Hull != null && Hull.IsDestroyed) return false;
         if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) return false;
         if (!unit.ThermalOnline.Value || !unit.Active.Value) return false;
 
         var thermalPerformance = unit.Data.Performance(unit.Temperature);
-        if (!(thermalPerformance > Settings.ShutdownPerformance || (OverrideShutdown && unit.EquippableItem.OverrideShutdown)))
-            return false;
+        return thermalPerformance > Settings.ShutdownPerformance || (OverrideShutdown && unit.EquippableItem.OverrideShutdown);
+    }
 
+    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation off-screen):
+    // requires live host hull, enabled/intact unit, thermal online state matching live temperature, and live power supply.
+    internal bool IsUnitOperational(EquippedItem unit)
+    {
+        if (Hull != null && Hull.IsDestroyed) return false;
+        if (!IsItemThermallyOnline(unit)) return false;
         if (unit.PowerSupply <= 1e-4f) return false;
 
-        // If this unit draws power and PowerBus has not yet stepped on this host (e.g. off-screen or before tick 1),
-        // require at least one active reactor or charged capacitor so unpowered stations cannot bypass power checks.
+        // Evaluate consumer demand with live temperature/durability as well as current PowerRequest so unticked
+        // items (ThermalPerformance/DurabilityPerformance == 0 before tick 1) cannot bypass power gating.
         var hasConsumer = false;
         for (var i = 0; i < unit.Behaviors.Length; i++)
         {
-            if (unit.Behaviors[i] is IPowerConsumer consumer && consumer.PowerRequest(1f) > 0f)
+            var behavior = unit.Behaviors[i];
+            if (!(behavior is IPowerConsumer consumer)) continue;
+            var demand = consumer.PowerRequest(1f);
+            if (!(demand > 0f) && behavior.Data is EnergyDrawData edData)
+                demand = unit.EvaluateLiveNominal(edData.EnergyDraw);
+            if (demand > 0f)
             {
                 hasConsumer = true;
                 break;
             }
         }
-        if (hasConsumer && PowerBus.TotalDemand <= 0f && PowerBus.TotalGeneration <= 0f)
+
+        // Always require at least one live power source whenever the unit draws power, preventing stale
+        // PowerBus totals (disabled consumer retaining default PowerSupply=1, or reactor disabled/destroyed/
+        // overheated after an earlier tick) from bypassing power checks.
+        if (hasConsumer)
         {
             var hasSupply = false;
             for (var i = 0; i < Equipment.Count && !hasSupply; i++)
@@ -2739,12 +2753,19 @@ public abstract class Entity
                 if (other == null) continue;
                 for (var j = 0; j < other.Behaviors.Length; j++)
                 {
-                    if (other.Behaviors[j] is Reactor reactor && other.Active.Value && other.ThermalOnline.Value && reactor.Generation(1f) > 0f)
+                    var behavior = other.Behaviors[j];
+                    if (behavior is Reactor reactor && IsItemThermallyOnline(other))
                     {
-                        hasSupply = true;
-                        break;
+                        var gen = behavior.Data is ReactorData rd
+                            ? other.EvaluateLiveNominal(rd.Charge)
+                            : reactor.Generation(1f);
+                        if (gen > 0f)
+                        {
+                            hasSupply = true;
+                            break;
+                        }
                     }
-                    if (other.Behaviors[j] is Capacitor cap && cap.Charge > 1e-4f)
+                    if (behavior is Capacitor cap && !other.EquippableItem.IsDestroyed && cap.Charge > 1e-4f)
                     {
                         hasSupply = true;
                         break;
@@ -3151,6 +3172,39 @@ public class EquippedItem : IStatContext
     {
         foreach(var hullCoord in InsetShape.Coordinates)
             Entity.AddHeat(PartIndex, hullCoord, heat / InsetShape.Coordinates.Length, ignoreThermalMass);
+    }
+
+    // Pure read of a stat against this item's live temperature and durability (nominal PowerSupply = 1),
+    // without mutating ThermalPerformance, DurabilityPerformance, or the entity's StatResolver cache.
+    // Used by IsUnitOperational so unticked items before tick 1 evaluate Heat/Durability-termed power stats truthfully.
+    internal float EvaluateLiveNominal(PerformanceStat stat)
+    {
+        if (stat == null) return 0f;
+        var heatPerf = Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null
+            ? Data.Performance(Temperature)
+            : 1f;
+        var durPerf = Data.Durability > 0f ? saturate(EquippableItem.Durability / Data.Durability) : 1f;
+        return stat.Evaluate(new LiveNominalContext(this, heatPerf, durPerf));
+    }
+
+    private readonly struct LiveNominalContext : IStatContext
+    {
+        private readonly EquippedItem _item;
+        private readonly float _heatPerf;
+        private readonly float _durPerf;
+        public LiveNominalContext(EquippedItem item, float heatPerf, float durPerf)
+        {
+            _item = item;
+            _heatPerf = heatPerf;
+            _durPerf = durPerf;
+        }
+        public Lot Lot => _item.Lot;
+        public float HeatFactor(float exponent) => pow(_heatPerf, _item.ThermalExponent * exponent);
+        public float DurabilityFactor(float exponent) => pow(_durPerf, _item.DurabilityExponent * exponent);
+        public float ConsumableProgressFactor(float exponent) => 1f;
+        public float PowerSupplyFactor(float exponent) => 1f;
+        public float ScaleModifier(PerformanceStat stat) => _item.ScaleModifier(stat);
+        public float ConstantModifier(PerformanceStat stat) => _item.ConstantModifier(stat);
     }
 
     internal void RefreshOnlineState()

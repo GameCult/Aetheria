@@ -101,7 +101,10 @@ public static class WorkshopCommands
         if (!ValidateTarget(ship, targetItem, out var target, out var equippedTarget, out var targetData, out var targetRefusal)) return targetRefusal;
         if (!ValidateDonor(ship, donorItem, target, out var donor, out var donorBay, out var donorRefusal)) return donorRefusal;
 
-        if (string.IsNullOrEmpty(roleName) || targetData.Roles == null || !targetData.Roles.Any(r => r.Name == roleName))
+        var targetRole = !string.IsNullOrEmpty(roleName)
+            ? targetData.Roles?.FirstOrDefault(r => r != null && r.Name == roleName)
+            : null;
+        if (targetRole == null)
             return WorkshopResult.Refuse(WorkshopRefusal.RoleNotOnTarget, $"Target '{targetData.Name}' has no role '{roleName}'.");
 
         var lots = station.ItemManager.Lots;
@@ -109,6 +112,14 @@ public static class WorkshopCommands
         var donorLot = lots[donor.Lot];
         if (!TryFindRoleFill(donorLot, roleName, out var donorFill))
             return WorkshopResult.Refuse(WorkshopRefusal.RoleNotOnDonor, $"Donor lot lacks role '{roleName}'.");
+
+        var donorData = station.ItemManager.GetData(donor) as CraftedItemData;
+        var donorRole = donorData?.Roles?.FirstOrDefault(r => r != null && r.Name == roleName);
+        var requiredCount = Math.Max(1, targetRole.Count);
+        var donorCount = donorRole != null ? Math.Max(1, donorRole.Count) : 1;
+        if (donorCount < requiredCount)
+            return WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts,
+                $"Donor '{donorData?.Name ?? "item"}' supplies {donorCount} unit(s) for role '{roleName}', but target '{targetData.Name}' requires {requiredCount}.");
 
         if (donorFill.Quality <= RawQualityForRole(oldLot, roleName))
             return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, $"Donor role '{roleName}' does not exceed the target's current raw role quality.");
@@ -135,9 +146,11 @@ public static class WorkshopCommands
         var lots = station.ItemManager.Lots;
         var oldLot = lots[target.Lot];
         var donorLot = lots[donor.Lot];
+        var donorData = station.ItemManager.GetData(donor) as CraftedItemData;
         var replacements = new Dictionary<string, RoleFill>(StringComparer.Ordinal);
         var replacedRoles = new List<string>();
         var sourceLots = new List<int> { target.Lot, donor.Lot };
+        var skippedForCount = false;
 
         foreach (var declared in targetData.Roles ?? new List<ItemRole>())
         {
@@ -145,6 +158,14 @@ public static class WorkshopCommands
             if (!TryFindRoleFill(donorLot, declared.Name, out var donorFill)) continue;
             var targetRaw = RawQualityForRole(oldLot, declared.Name);
             if (donorFill.Quality <= targetRaw) continue;
+            var donorRole = donorData?.Roles?.FirstOrDefault(r => r != null && r.Name == declared.Name);
+            var requiredCount = Math.Max(1, declared.Count);
+            var donorCount = donorRole != null ? Math.Max(1, donorRole.Count) : 1;
+            if (donorCount < requiredCount)
+            {
+                skippedForCount = true;
+                continue;
+            }
             var sourceLot = donorFill.InputLot != 0 ? donorFill.InputLot : donor.Lot;
             replacements[declared.Name] = new RoleFill { Role = declared.Name, Quality = donorFill.Quality, InputLot = sourceLot, Id = "" };
             replacedRoles.Add(declared.Name);
@@ -152,7 +173,9 @@ public static class WorkshopCommands
         }
 
         if (replacedRoles.Count == 0)
-            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Donor has no matching role with strictly higher raw quality.");
+            return skippedForCount
+                ? WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts, "Donor does not supply enough units for any higher-quality matching role on target.")
+                : WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Donor has no matching role with strictly higher raw quality.");
 
         if (!MeetsEffectiveImprovement(oldLot, targetData, replacements, workshop.AssemblyQuality))
             return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");

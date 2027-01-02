@@ -167,25 +167,32 @@ public static class Production
     public static (FacilityRun run, Stall stall) Advance(CultCache catalog, IReadOnlyList<RecipeData> runList, FacilityRun run,
         double seconds, IProductionHold hold, int facilityLot = 0)
     {
+        var (nextRun, stall, _) = AdvanceWithRemainder(catalog, runList, run, seconds, hold, facilityLot);
+        return (nextRun, stall);
+    }
+
+    internal static (FacilityRun run, Stall stall, double unspent) AdvanceWithRemainder(CultCache catalog,
+        IReadOnlyList<RecipeData> runList, FacilityRun run, double seconds, IProductionHold hold, int facilityLot = 0)
+    {
         // A run whose recipe the catalog no longer has, or no longer runs here (a save outliving a catalog edit), is dropped: its
         // progress is gone and the inputs it took stay consumed, as they are taken whole at cycle start and the recipe that named
         // them is not there to return them against. The facility then starts its next recipe. Nothing below can meet a run that is not
         // live: a start is of a recipe the catalog holds and runs, so Advance never throws on one and never spins.
         var cycles = run?.Cycles ?? 0;
         if (run != null && run.Progress > 0 && Live(catalog, run.Recipe) == null) run = null;
-        if (runList.Count == 0) return (run, Stall.Unrunnable);
+        if (runList.Count == 0) return (run, Stall.Unrunnable, Math.Max(0.0, seconds));
         var raw = runList.All(recipe => Recipes.IsRaw(catalog, recipe));
         while (true)
         {
             if (run == null || run.Progress <= 0)
             {
-                if (seconds <= 0) return (run, Stall.None);
+                if (seconds <= 0) return (run, Stall.None, 0.0);
                 var cursor = run == null ? -1 : IndexOf(runList, run.Recipe.Key);
                 if (raw)
                 {
                     // The cursor sits one before the pick, so the pick is the first candidate.
                     var pick = Pick(runList, cycles, hold);
-                    if (pick < 0) return (run, Stall.Barren);
+                    if (pick < 0) return (run, Stall.Barren, seconds);
                     cursor = pick - 1;
                 }
                 RecipeData start = null;
@@ -264,7 +271,7 @@ public static class Production
                         if (hold.TryTake(units)) start = candidate;
                     }
                 }
-                if (start == null) return (run, skippedForRoom ? Stall.Room : (!anyRunnable && sawUnrunnable) ? Stall.Unrunnable : Stall.Inputs);
+                if (start == null) return (run, skippedForRoom ? Stall.Room : (!anyRunnable && sawUnrunnable) ? Stall.Unrunnable : Stall.Inputs, seconds);
                 run = new FacilityRun
                 {
                     Recipe = new CultRecordRef<RecipeData>(RecipeData.KeyOf(start.Output.Key)),
@@ -279,7 +286,7 @@ public static class Production
             var recipe = Live(catalog, run.Recipe);
             var isGradedRun = catalog.Get(recipe.Output) is CraftedItemData;
             if (isGradedRun && (!(hold is IGradedProductionHold) || facilityLot <= 0))
-                return (run, Stall.Unrunnable);
+                return (run, Stall.Unrunnable, seconds);
 
             var progress = run.Progress;
             if (progress < recipe.Cycle)
@@ -297,7 +304,7 @@ public static class Production
                     InputLots = run.InputLots,
                     RoleFills = run.RoleFills,
                     AssemblyQuality = run.AssemblyQuality
-                }, Stall.None);
+                }, Stall.None, seconds);
 
             if (isGradedRun)
             {
@@ -329,15 +336,15 @@ public static class Production
                         InputLots = run.InputLots,
                         RoleFills = run.RoleFills,
                         AssemblyQuality = run.AssemblyQuality
-                    }, Stall.Room);
+                    }, Stall.Room, seconds);
                 }
             }
             else if (!hold.TryPut(recipe.Output.Key, recipe.OutputCount))
             {
-                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room);
+                return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room, seconds);
             }
             run = new FacilityRun { Recipe = run.Recipe, Progress = 0, Cycles = cycles };
-            if (seconds <= 0) return (run, Stall.None);
+            if (seconds <= 0) return (run, Stall.None, 0.0);
         }
     }
 
