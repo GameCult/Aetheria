@@ -404,6 +404,8 @@ namespace Aetheria.Aetherlight.Sifter
             new Dictionary<(SubjectId, PressureSourceKey), uint>();
         private readonly Dictionary<SubjectId, Dictionary<PressureSourceKey, uint>> _pressuresByTarget =
             new Dictionary<SubjectId, Dictionary<PressureSourceKey, uint>>();
+        private readonly Dictionary<SubjectId, ulong> _genesisPressureByTarget =
+            new Dictionary<SubjectId, ulong>();
         private readonly Dictionary<(SubjectId Subject, ReputationAspect Aspect), List<ReputationEventEntry>> _reputationEvents =
             new Dictionary<(SubjectId, ReputationAspect), List<ReputationEventEntry>>();
         private readonly Dictionary<(SubjectId Subject, ReputationAspect Aspect), HashSet<string>> _reputationEventRefs =
@@ -420,6 +422,7 @@ namespace Aetheria.Aetherlight.Sifter
         public IReadOnlyDictionary<OfficeSeat, SubjectId> CurrentIncumbents => _currentIncumbents;
         public IReadOnlyDictionary<(SubjectId Subject, CommitmentKey Key), CommitmentEntry> Commitments => _commitments;
         public IReadOnlyDictionary<(SubjectId Target, PressureSourceKey Source), uint> PressureTotals => _pressureTotals;
+        public IReadOnlyDictionary<SubjectId, ulong> GenesisPressureByTarget => _genesisPressureByTarget;
 
         internal void Clear()
         {
@@ -443,6 +446,7 @@ namespace Aetheria.Aetherlight.Sifter
             _dependencies.Clear();
             _pressureTotals.Clear();
             _pressuresByTarget.Clear();
+            _genesisPressureByTarget.Clear();
             _reputationEvents.Clear();
             _reputationEventRefs.Clear();
         }
@@ -806,6 +810,23 @@ namespace Aetheria.Aetherlight.Sifter
             else if (delta.Effect is CommitEffect.TimeAdvancedEffect timed)
             {
                 ApplyTimeAdvanced(timed);
+            }
+
+            if (delta.Revision == 0UL && _pressuresByTarget.Count > 0)
+            {
+                foreach (KeyValuePair<SubjectId, Dictionary<PressureSourceKey, uint>> kvp in _pressuresByTarget)
+                {
+                    ulong total = 0UL;
+                    foreach (uint mag in kvp.Value.Values)
+                    {
+                        total += mag;
+                    }
+
+                    if (total > 0UL)
+                    {
+                        _genesisPressureByTarget[kvp.Key] = total;
+                    }
+                }
             }
 
             return transitions;

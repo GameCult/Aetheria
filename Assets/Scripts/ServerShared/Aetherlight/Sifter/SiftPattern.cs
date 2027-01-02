@@ -401,16 +401,11 @@ namespace Aetheria.Aetherlight.Sifter
         {
             if (entry == null) throw new ArgumentNullException(nameof(entry));
 
-            if (!_partialsByPattern.TryGetValue(entry.PatternId, out Dictionary<string, PartialEntry> bucket))
-            {
-                bucket = new Dictionary<string, PartialEntry>(StringComparer.Ordinal);
-                _partialsByPattern[entry.PatternId] = bucket;
-            }
-
-            if (bucket.TryGetValue(entry.PartialKey, out PartialEntry existing))
+            if (_partialsByPattern.TryGetValue(entry.PatternId, out Dictionary<string, PartialEntry> existingBucket)
+                && existingBucket.TryGetValue(entry.PartialKey, out PartialEntry existing))
             {
                 UnindexSubjectRoles(existing);
-                bucket[entry.PartialKey] = entry;
+                existingBucket[entry.PartialKey] = entry;
                 IndexSubjectRoles(entry);
                 return;
             }
@@ -425,6 +420,12 @@ namespace Aetheria.Aetherlight.Sifter
 
                 RemovePartialInternal(victim.PatternId, victim.PartialKey);
                 EvictedPartials++;
+            }
+
+            if (!_partialsByPattern.TryGetValue(entry.PatternId, out Dictionary<string, PartialEntry> bucket))
+            {
+                bucket = new Dictionary<string, PartialEntry>(StringComparer.Ordinal);
+                _partialsByPattern[entry.PatternId] = bucket;
             }
 
             bucket[entry.PartialKey] = entry;

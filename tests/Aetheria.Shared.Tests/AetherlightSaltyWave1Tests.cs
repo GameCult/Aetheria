@@ -939,6 +939,438 @@ public sealed class AetherlightSaltyWave1Tests : IDisposable
         Assert.Throws<InvalidOperationException>(() => binding.ExecuteAction(offer.Action, host.HeadRevision));
     }
 
+    [Fact]
+    public void Soul_P0_1_UpsertPartial_EvictingSolePartialOfSamePattern_NeverDetachesBucketOrLeaksCount()
+    {
+        var worldId = new WorldId(new Guid("dddddddd-1111-2222-3333-444444444444"));
+        var s1 = new SubjectId(new Guid("dddddddd-0000-0000-0000-000000000001"));
+        var s2 = new SubjectId(new Guid("dddddddd-0000-0000-0000-000000000002"));
+        var s3 = new SubjectId(new Guid("dddddddd-0000-0000-0000-000000000003"));
+
+        var probe = new SamePatternEvictionProbePattern(s1, s2, s3);
+        var options = new SifterOptions(maxPoolSize: 1, maxIdleCommits: 5, maxCompletedThreads: 4);
+        var sifter = new AetherlightDeltaSifter(new ISiftPattern[] { probe }, options);
+
+        sifter.Fold(new CommitDelta(
+            0UL,
+            worldId,
+            "s0",
+            "c0",
+            new CommitEffect.WorldCreatedEffect(new PrincipalId("owner@example.test"), "EvictTest", new ResolvedPatch(null, null, null, null, null, null, null))));
+
+        // Rev 1: insert k1 (sole partial of probe pattern).
+        sifter.Fold(new CommitDelta(1UL, worldId, "s1", "c1", new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(null, null, null, null, null, null, null))));
+        Assert.Equal(1, sifter.Diagnostics.LivePartials);
+        Assert.Equal(0L, sifter.Diagnostics.EvictedPartials);
+
+        // Rev 2: insert k2 -> evicts k1 (same PatternId!) -> k2 MUST live in attached bucket with zero phantom k1.
+        sifter.Fold(new CommitDelta(2UL, worldId, "s2", "c2", new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(null, null, null, null, null, null, null))));
+        Assert.Equal(1, sifter.Diagnostics.LivePartials);
+        Assert.Equal(1L, sifter.Diagnostics.EvictedPartials);
+        Assert.True(probe.SawK2Attached);
+        Assert.False(probe.SawK1Phantom);
+
+        // Rev 3: insert k3 -> evicts k2 cleanly, then removes k3 cleanly -> LivePartials drops to 0 (no leak!).
+        sifter.Fold(new CommitDelta(3UL, worldId, "s3", "c3", new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(null, null, null, null, null, null, null))));
+        Assert.Equal(0, sifter.Diagnostics.LivePartials);
+        Assert.Equal(2L, sifter.Diagnostics.EvictedPartials);
+        Assert.True(probe.RemovedK3Cleanly);
+    }
+
+    [Fact]
+    public void Soul_P1_2_UnregisteredAndEmptyAboutGuid_NeverBrickFlushOrCaptureRunState()
+    {
+        Assert.False(ParsedFactKey.TryParseAboutSubject($"scandal:empty:about:{Guid.Empty:D}", out _));
+        Assert.False(ParsedFactKey.TryParseAboutSubject($"bounty:empty:about:{Guid.Empty:D}", out _));
+        Assert.False(ParsedFactKey.TryParseEconomyTargetTag($"econ-Shortage:{Guid.Empty:D}", out _));
+
+        using var f = BuildFixture();
+        using var host = AetherlightRunHost.CreateForRun(
+            f.Cache,
+            f.Galaxy,
+            pilots: new[]
+            {
+                new RunPilotSeed("sender", "Kael", f.FreewayFaction, zoneIndex: 0),
+                new RunPilotSeed("vex", "Vex", f.HarborFaction, zoneIndex: 0, office: new OfficeName("harbor_master")),
+            });
+
+        SubjectId sender = host.LookupPilot("sender");
+        SubjectId harborInst = host.LookupFaction(f.Cache, f.HarborFaction);
+        Guid unregisteredGuid = new Guid("eeeeeeee-1111-2222-3333-44444444aaaa");
+
+        EntityId ghostCanonical = DeclareCanonicalRecord(
+            host,
+            $"scandal:ghost-ref:about:{unregisteredGuid:D}",
+            "Ghost Scandal",
+            "Implicates an unregistered subject.",
+            new[] { sender });
+
+        // ShareDiplomaticFact communicates passively without enqueuing a poison pill.
+        Assert.True(host.ShareDiplomaticFact(sender, ghostCanonical, harborInst));
+        host.FlushPendingNarrativeOutcomes();
+        Assert.NotEmpty(host.CaptureRunState().JournalBytes);
+
+        // Direct ReportExposedIntel with another unregistered :about: fact MUST also never brick flush or save.
+        EntityId ghostDirect = DeclareCanonicalRecord(
+            host,
+            $"scandal:ghost-direct:about:{unregisteredGuid:D}",
+            "Ghost Direct",
+            "Direct exposure of unregistered subject.",
+            new[] { sender });
+        host.ReportExposedIntel(sender, ghostDirect, harborInst, channelId: null);
+        host.FlushPendingNarrativeOutcomes();
+        Assert.NotEmpty(host.CaptureRunState().JournalBytes);
+    }
+
+    [Fact]
+    public void Soul_P2_3_DangerousKnowledgeLeverage_SameCommitForgetOp_EmitsZeroPhantomLeverage()
+    {
+        var worldId = new WorldId(new Guid("abababab-1111-2222-3333-444444444444"));
+        var placeId = new EntityId(new Guid("abababab-0000-0000-0000-000000000001"));
+        var instId = new SubjectId(new Guid("abababab-0000-0000-0000-000000000002"));
+        var holderId = new SubjectId(new Guid("abababab-0000-0000-0000-000000000003"));
+        var impId = new SubjectId(new Guid("abababab-0000-0000-0000-000000000004"));
+        var fact1 = new EntityId(new Guid("abababab-0000-0000-0000-000000000010"));
+        var fact2 = new EntityId(new Guid("abababab-0000-0000-0000-000000000011"));
+        var chair = new OfficeName("chair");
+
+        var sifter = new AetherlightDeltaSifter(new ISiftPattern[] { new DangerousKnowledgeLeveragePattern() });
+        sifter.Fold(new CommitDelta(
+            0UL,
+            worldId,
+            "s0",
+            "c0",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@example.test"),
+                "SameCommitForget",
+                new ResolvedPatch(
+                    subjects: new[]
+                    {
+                        new ResolvedSubject(instId, "Guild", SubjectKind.Institution, null, null, placeId),
+                        new ResolvedSubject(holderId, "Holder", SubjectKind.Person, null, null, placeId),
+                        new ResolvedSubject(impId, "Implicated", SubjectKind.Person, null, null, placeId),
+                    },
+                    entities: new[] { new ResolvedEntity(placeId, "Station", EntityKind.Place, null, new ImportKey("aetheria.installation", "st")) },
+                    routes: null,
+                    affordances: null,
+                    facts: new[]
+                    {
+                        new ResolvedFact(fact1, "F1", new ImportKey("aetheria.record", "f1"), new Statement("F1"), FactStandingView.Claimed(impId)),
+                        new ResolvedFact(fact2, "F2", new ImportKey("aetheria.record", "f2"), new Statement("F2"), FactStandingView.Claimed(impId)),
+                    },
+                    channels: null,
+                    operations: new ResolvedOp[]
+                    {
+                        new ResolvedOp.OpenOfficeOp(instId, chair, new[] { new AuthorityKindName("chair_auth") }),
+                    }))));
+
+        // Case A: AcquireKnowledge(holder, fact1) + Forget(holder, fact1) in same commit while imp holds office.
+        sifter.Fold(new CommitDelta(
+            1UL,
+            worldId,
+            "s1",
+            "c1",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                new ResolvedOp[]
+                {
+                    new ResolvedOp.InstallIncumbentOp(instId, chair, impId),
+                    new ResolvedOp.AcquireKnowledgeOp(holderId, fact1, AuthoredSource.Witnessed, Confidence.Certain),
+                    new ResolvedOp.ForgetOp(holderId, fact1),
+                }))));
+
+        Assert.False(sifter.PatternCounts.ContainsKey(StarterPatternIds.DangerousKnowledgeLeverage));
+        Assert.Equal(0, sifter.Diagnostics.LivePartials);
+
+        // Case B: Vacate office, acquire fact2 (creates partial), then [InstallIncumbent(imp), Forget(holder, fact2)] in same commit.
+        sifter.Fold(new CommitDelta(
+            2UL,
+            worldId,
+            "s2",
+            "c2",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                new ResolvedOp[]
+                {
+                    new ResolvedOp.VacateOfficeOp(instId, chair),
+                    new ResolvedOp.AcquireKnowledgeOp(holderId, fact2, AuthoredSource.Witnessed, Confidence.Certain),
+                }))));
+        Assert.Equal(1, sifter.Diagnostics.LivePartials);
+
+        sifter.Fold(new CommitDelta(
+            3UL,
+            worldId,
+            "s3",
+            "c3",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                new ResolvedOp[]
+                {
+                    new ResolvedOp.InstallIncumbentOp(instId, chair, impId),
+                    new ResolvedOp.ForgetOp(holderId, fact2),
+                }))));
+
+        Assert.False(sifter.PatternCounts.ContainsKey(StarterPatternIds.DangerousKnowledgeLeverage));
+        Assert.Equal(0, sifter.Diagnostics.LivePartials);
+    }
+
+    [Fact]
+    public void Soul_P2_4_PredatorySqueeze_Commit1PressureNotAttributedToGenesisRev0()
+    {
+        var worldId = new WorldId(new Guid("bcbcbcbc-1111-2222-3333-444444444444"));
+        var cellId = new EntityId(new Guid("bcbcbcbc-0000-0000-0000-000000000001"));
+        var depotId = new EntityId(new Guid("bcbcbcbc-0000-0000-0000-000000000002"));
+        var routeId = new EdgeId(new Guid("bcbcbcbc-0000-0000-0000-000000000003"));
+        var targetId = new SubjectId(new Guid("bcbcbcbc-0000-0000-0000-000000000004"));
+        var aggId = new SubjectId(new Guid("bcbcbcbc-0000-0000-0000-000000000005"));
+        var factId = new EntityId(new Guid("bcbcbcbc-0000-0000-0000-000000000006"));
+
+        var sifter = new AetherlightDeltaSifter(new ISiftPattern[] { new PredatorySqueezeEscalationPattern() });
+
+        // Rev 0: zero genesis pressure and zero genesis economy facts.
+        sifter.Fold(new CommitDelta(
+            0UL,
+            worldId,
+            "s0",
+            "c0",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@example.test"),
+                "Commit1Squeeze",
+                new ResolvedPatch(
+                    subjects: new[]
+                    {
+                        new ResolvedSubject(targetId, "Target", SubjectKind.Person, null, null, cellId),
+                        new ResolvedSubject(aggId, "Agg", SubjectKind.Person, null, null, cellId),
+                    },
+                    entities: new[]
+                    {
+                        new ResolvedEntity(cellId, "Cell", EntityKind.Place, null, new ImportKey("aetheria.installation", "cell")),
+                        new ResolvedEntity(depotId, "Depot", EntityKind.Place, null, null),
+                    },
+                    routes: new[] { new ResolvedRoute(routeId, "Lane", cellId, depotId, AccessKind.Public, new Cost(1), open: true) },
+                    affordances: null,
+                    facts: null,
+                    channels: null,
+                    operations: null))));
+
+        // Commit 1: declares economy fact + applies pressure 2u.
+        sifter.Fold(new CommitDelta(
+            1UL,
+            worldId,
+            "s1",
+            "c1",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null,
+                facts: new[]
+                {
+                    new ResolvedFact(factId, $"econ-Shortage:{targetId.Value:D}", new ImportKey("aetheria.record", "short-1"), new Statement("Shortage"), FactStandingView.Canonical),
+                },
+                channels: null,
+                operations: new ResolvedOp[]
+                {
+                    new ResolvedOp.WitnessOp(factId, cellId, Confidence.Certain),
+                    new ResolvedOp.AdvancePressureOp(PressureSource.Subject(aggId), targetId, new PressureMagnitude(2u)),
+                }))));
+
+        // Commit 2: closes route -> completes Squeeze; SupportingRevisions MUST NOT contain spurious 0UL!
+        sifter.Fold(new CommitDelta(
+            2UL,
+            worldId,
+            "s2",
+            "c2",
+            new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                null, null, null, null, null, null,
+                new ResolvedOp[] { new ResolvedOp.CloseRouteOp(routeId) }))));
+
+        DetectedArc squeeze = Assert.Single(sifter.GetRankedThreads(), a => a.PatternId == StarterPatternIds.PredatorySqueezeEscalation);
+        Assert.Equal(1UL, squeeze.AnchorRevision);
+        Assert.DoesNotContain(0UL, squeeze.SupportingRevisions);
+        Assert.Contains(1UL, squeeze.SupportingRevisions);
+        Assert.Contains(2UL, squeeze.SupportingRevisions);
+    }
+
+    [Fact]
+    public void Soul_P2_5_DiscretionStreak_NeverDuplicatesThreadIdAfterEmittedKeyEviction()
+    {
+        var worldId = new WorldId(new Guid("cdcdcdcd-1111-2222-3333-444444444444"));
+        var subjA = new SubjectId(new Guid("cdcdcdcd-0000-0000-0000-000000000001"));
+        var subjB = new SubjectId(new Guid("cdcdcdcd-0000-0000-0000-000000000002"));
+        var subjC = new SubjectId(new Guid("cdcdcdcd-0000-0000-0000-000000000003"));
+
+        // MaxEmittedKeys=2 < MaxCompletedThreads=16: forces FIFO eviction of subjA's rep_streak dedupKey while arc stays live.
+        var options = new SifterOptions(maxPoolSize: 16, maxIdleCommits: 50, maxCompletedThreads: 16, maxEmittedKeys: 2);
+        var sifter = new AetherlightDeltaSifter(new ISiftPattern[] { new DiscretionOrCapabilityStreakPattern() }, options);
+
+        sifter.Fold(new CommitDelta(
+            0UL,
+            worldId,
+            "s0",
+            "c0",
+            new CommitEffect.WorldCreatedEffect(
+                new PrincipalId("owner@example.test"),
+                "StreakDedup",
+                new ResolvedPatch(
+                    subjects: new[]
+                    {
+                        new ResolvedSubject(subjA, "A", SubjectKind.Person, null, null, null),
+                        new ResolvedSubject(subjB, "B", SubjectKind.Person, null, null, null),
+                        new ResolvedSubject(subjC, "C", SubjectKind.Person, null, null, null),
+                    },
+                    null, null, null, null, null, null))));
+
+        ulong rev = 1UL;
+        void AddRep(SubjectId s, int idx)
+        {
+            var fid = new EntityId(new Guid(0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)(s.Value.ToByteArray()[15]), (byte)idx));
+            sifter.Fold(new CommitDelta(
+                rev++,
+                worldId,
+                $"s{rev}",
+                $"c{rev}",
+                new CommitEffect.PatchAdmittedEffect(new ResolvedPatch(
+                    null, null, null, null,
+                    facts: new[]
+                    {
+                        new ResolvedFact(fid, "Rep", new ImportKey("aetheria.reputation", $"{s.Value:D}/dis/ev-{idx}"), new Statement("Rep"), FactStandingView.Ruled),
+                    },
+                    null, null))));
+        }
+
+        // 3 events for A -> emits T1 (rep_streak|A|0).
+        AddRep(subjA, 1);
+        AddRep(subjA, 2);
+        AddRep(subjA, 3);
+        DetectedArc t1 = Assert.Single(sifter.GetRankedThreads());
+
+        // 3 events for B + 3 events for C -> evicts A's rep_streak key from FIFO _emittedKeys (cap=2) while T1 stays in _completedThreads.
+        AddRep(subjB, 1);
+        AddRep(subjB, 2);
+        AddRep(subjB, 3);
+        AddRep(subjC, 1);
+        AddRep(subjC, 2);
+        AddRep(subjC, 3);
+        Assert.Equal(3, sifter.GetRankedThreads().Count);
+
+        // 4th event for A MUST NOT duplicate T1's ThreadId in _completedThreads!
+        AddRep(subjA, 4);
+        Assert.Equal(3, sifter.GetRankedThreads().Count);
+        Assert.Single(sifter.GetRankedThreads(), a => a.ThreadId == t1.ThreadId);
+    }
+
+    [Fact]
+    public void Soul_P2_6_PlaceChannelFallback_FollowsLastDeclaredPrecedence()
+    {
+        using var f = BuildFixture();
+        using var host = AetherlightRunHost.CreateForRun(
+            f.Cache,
+            f.Galaxy,
+            pilots: new[] { new RunPilotSeed("p1", "P1", f.FreewayFaction, zoneIndex: 0) });
+
+        EntityId zone0 = host.LookupZonePlace(0);
+        EntityId zone1 = host.LookupZonePlace(1);
+        EntityId c0 = host.LookupZoneChannel(0);
+
+        SubmitReceipt r1 = host.SubmitPlay(NarrativeCommand.DeclareChannel(
+            new DraftHandle("z0_c1"),
+            "Zone0 Relay 1",
+            ChannelReach.Place(zone0)));
+        EntityId c1 = ExtractChannelId(host, r1.ResultingRevision);
+
+        SubmitReceipt r2 = host.SubmitPlay(NarrativeCommand.DeclareChannel(
+            new DraftHandle("z0_c2"),
+            "Zone0 Relay 2",
+            ChannelReach.Place(zone0)));
+        EntityId c2 = ExtractChannelId(host, r2.ResultingRevision);
+
+        Assert.Equal(c2, host.LookupZoneChannel(0));
+
+        // Moving c2 away from zone0 MUST fall back to c1 (most recently declared on zone0), NOT c0.
+        host.SubmitPlay(NarrativeCommand.SetChannelReach(c2, ChannelReach.Place(zone1)));
+        Assert.Equal(c1, host.LookupZoneChannel(0));
+        Assert.Equal(c2, host.LookupZoneChannel(1));
+
+        // Moving c1 away from zone0 MUST fall back to c0, and zone1 updates to c1.
+        host.SubmitPlay(NarrativeCommand.SetChannelReach(c1, ChannelReach.Place(zone1)));
+        Assert.Equal(c0, host.LookupZoneChannel(0));
+        Assert.Equal(c1, host.LookupZoneChannel(1));
+    }
+
+    private sealed class SamePatternEvictionProbePattern : ISiftPattern
+    {
+        private readonly SubjectId _s1;
+        private readonly SubjectId _s2;
+        private readonly SubjectId _s3;
+
+        public PatternId Id => new PatternId("same_pattern_evict_probe");
+        public uint Version => 1u;
+        public uint BaseWeight => 1000u;
+
+        public bool SawK2Attached { get; private set; }
+        public bool SawK1Phantom { get; private set; }
+        public bool RemovedK3Cleanly { get; private set; }
+
+        public SamePatternEvictionProbePattern(SubjectId s1, SubjectId s2, SubjectId s3)
+        {
+            _s1 = s1;
+            _s2 = s2;
+            _s3 = s3;
+        }
+
+        public void ProcessCommit(CommitDelta commit, SiftPatternContext context)
+        {
+            if (commit.Revision == 1UL)
+            {
+                context.UpsertPartial(new PartialEntry(
+                    Id,
+                    "k1",
+                    1UL,
+                    1UL,
+                    1,
+                    1,
+                    0u,
+                    ThreadBindings.Create(new ThreadBindingEntry(SiftRole.Victim, RoleValue.Subject(_s1))),
+                    new[] { 1UL }));
+            }
+            else if (commit.Revision == 2UL)
+            {
+                context.UpsertPartial(new PartialEntry(
+                    Id,
+                    "k2",
+                    2UL,
+                    2UL,
+                    1,
+                    1,
+                    0u,
+                    ThreadBindings.Create(new ThreadBindingEntry(SiftRole.Victim, RoleValue.Subject(_s2))),
+                    new[] { 2UL }));
+
+                SawK2Attached = context.TryGetPartial(Id, "k2", out PartialEntry foundK2)
+                    && foundK2 != null
+                    && context.GetPartials(Id).Count == 1
+                    && context.GetPartialsBySubject(Id, SiftRole.Victim, _s2).Count == 1;
+                SawK1Phantom = context.TryGetPartial(Id, "k1", out _)
+                    || context.GetPartialsBySubject(Id, SiftRole.Victim, _s1).Count > 0;
+            }
+            else if (commit.Revision == 3UL)
+            {
+                context.UpsertPartial(new PartialEntry(
+                    Id,
+                    "k3",
+                    3UL,
+                    3UL,
+                    1,
+                    1,
+                    0u,
+                    ThreadBindings.Create(new ThreadBindingEntry(SiftRole.Victim, RoleValue.Subject(_s3))),
+                    new[] { 3UL }));
+
+                RemovedK3Cleanly = context.RemovePartial(Id, "k3")
+                    && !context.TryGetPartial(Id, "k3", out _)
+                    && context.GetPartialsBySubject(Id, SiftRole.Victim, _s3).Count == 0;
+            }
+        }
+    }
+
     private static EntityId DeclareCanonicalRecord(
         AetherlightRunHost host,
         string recordKey,

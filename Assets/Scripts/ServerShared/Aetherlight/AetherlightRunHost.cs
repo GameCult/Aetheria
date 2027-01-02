@@ -128,6 +128,8 @@ namespace Aetheria.Aetherlight
         private readonly Dictionary<EdgeId, bool> _routeOpenById = new Dictionary<EdgeId, bool>();
         private readonly Dictionary<EntityId, EntityId> _channelsByPlace = new Dictionary<EntityId, EntityId>();
         private readonly Dictionary<EntityId, string> _channelLabels = new Dictionary<EntityId, string>();
+        private readonly Dictionary<EntityId, ulong> _channelPlaceRecency = new Dictionary<EntityId, ulong>();
+        private ulong _channelPlaceSeq;
         private readonly Dictionary<(SubjectId A, SubjectId B), EntityId> _diplomaticChannels = new Dictionary<(SubjectId, SubjectId), EntityId>();
         private EntityId? _broadcastDiplomaticChannel;
         private readonly Dictionary<string, AffordanceId> _affordancesByKind = new Dictionary<string, AffordanceId>(StringComparer.Ordinal);
@@ -1590,6 +1592,8 @@ namespace Aetheria.Aetherlight
             bool shouldEscalate = implicated.HasValue
                 && implicated.Value != sender
                 && implicated.Value != recipient
+                && _sifter.Projection.Subjects.TryGetValue(implicated.Value, out SubjectEntry victimEntry)
+                && !victimEntry.Retired
                 && recipientEntry.Kind == SubjectKind.Institution
                 && IsVerifiedOrRuledStanding(factId);
 
@@ -1792,7 +1796,10 @@ namespace Aetheria.Aetherlight
             bool employerAlreadyHeld = _sifter.Projection.HasKnowledge(employer, factId);
             SubmitPlay(NarrativeCommand.CommunicateFact(reporter, factId, audience));
 
-            if (!employerAlreadyHeld && CanExecuteExposedIntelPunishment(factId, reporterKnowledge.Confidence))
+            if (!employerAlreadyHeld
+                && _sifter.Projection.Subjects.TryGetValue(implicated.Value, out SubjectEntry victimEntry)
+                && !victimEntry.Retired
+                && CanExecuteExposedIntelPunishment(factId, reporterKnowledge.Confidence))
             {
                 _pendingExposedIntel.Add(new PendingExposedIntel(
                     reporter,
@@ -1809,7 +1816,8 @@ namespace Aetheria.Aetherlight
             while (_pendingContractCapOutcomes.Count > 0)
             {
                 PendingContractCapOutcome outcome = _pendingContractCapOutcomes[0];
-                if (!_sifter.Projection.IsRetired(outcome.Actor))
+                if (_sifter.Projection.Subjects.TryGetValue(outcome.Actor, out SubjectEntry actorEntry)
+                    && !actorEntry.Retired)
                 {
                     DeclareClaimedReputation(
                         outcome.Actor,
@@ -1830,8 +1838,10 @@ namespace Aetheria.Aetherlight
                 if (!implicated.HasValue
                     || implicated.Value == item.Reporter
                     || implicated.Value == item.Employer
-                    || _sifter.Projection.IsRetired(implicated.Value)
-                    || _sifter.Projection.IsRetired(item.Employer)
+                    || !_sifter.Projection.Subjects.TryGetValue(implicated.Value, out SubjectEntry victimEntry)
+                    || victimEntry.Retired
+                    || !_sifter.Projection.Subjects.TryGetValue(item.Employer, out SubjectEntry employerEntry)
+                    || employerEntry.Retired
                     || !CanExecuteExposedIntelPunishment(item.FactId, item.ReportedConfidence))
                 {
                     _pendingExposedIntel.RemoveAt(0);
@@ -1879,14 +1889,18 @@ namespace Aetheria.Aetherlight
                     SubmitPlay(NarrativeCommand.VacateOffice(ov.Institution, ov.Office));
                 }
 
-                uint curPressure = _sifter.Projection.GetPressure(victim, PressureSourceKey.FromWire(PressureSource.Subject(item.Reporter)));
-                if (curPressure < uint.MaxValue)
+                if (_sifter.Projection.Subjects.TryGetValue(item.Reporter, out SubjectEntry reporterEntry)
+                    && !reporterEntry.Retired)
                 {
-                    uint delta = curPressure > uint.MaxValue - 2u ? uint.MaxValue - curPressure : 2u;
-                    SubmitPlay(NarrativeCommand.AdvancePressure(
-                        PressureSource.Subject(item.Reporter),
-                        victim,
-                        delta));
+                    uint curPressure = _sifter.Projection.GetPressure(victim, PressureSourceKey.FromWire(PressureSource.Subject(item.Reporter)));
+                    if (curPressure < uint.MaxValue)
+                    {
+                        uint delta = curPressure > uint.MaxValue - 2u ? uint.MaxValue - curPressure : 2u;
+                        SubmitPlay(NarrativeCommand.AdvancePressure(
+                            PressureSource.Subject(item.Reporter),
+                            victim,
+                            delta));
+                    }
                 }
 
                 _pendingExposedIntel.RemoveAt(0);
@@ -2038,6 +2052,8 @@ namespace Aetheria.Aetherlight
             _routeOpenById.Clear();
             _channelsByPlace.Clear();
             _channelLabels.Clear();
+            _channelPlaceRecency.Clear();
+            _channelPlaceSeq = 0UL;
             _diplomaticChannels.Clear();
             _broadcastDiplomaticChannel = null;
             _affordancesByKind.Clear();
@@ -2149,6 +2165,7 @@ namespace Aetheria.Aetherlight
         {
             if (chan.Reach is ChannelReach.PlaceReach placeReach)
             {
+                _channelPlaceRecency[chan.EntityId] = ++_channelPlaceSeq;
                 _channelsByPlace[placeReach.PlaceId] = chan.EntityId;
                 return;
             }
@@ -2175,21 +2192,26 @@ namespace Aetheria.Aetherlight
             }
         }
 
-        private void ReindexChannelAfterMutation(EntityId channelId)
+        private void ReindexChannelAfterMutation(EntityId channelId, bool reachChanged)
         {
             EntityId? vacatedPlace = null;
-            foreach (KeyValuePair<EntityId, EntityId> kv in _channelsByPlace)
+            if (reachChanged)
             {
-                if (kv.Value == channelId)
+                foreach (KeyValuePair<EntityId, EntityId> kv in _channelsByPlace)
                 {
-                    vacatedPlace = kv.Key;
-                    break;
+                    if (kv.Value == channelId)
+                    {
+                        vacatedPlace = kv.Key;
+                        break;
+                    }
                 }
-            }
 
-            if (vacatedPlace.HasValue)
-            {
-                _channelsByPlace.Remove(vacatedPlace.Value);
+                if (vacatedPlace.HasValue)
+                {
+                    _channelsByPlace.Remove(vacatedPlace.Value);
+                }
+
+                _channelPlaceRecency.Remove(channelId);
             }
 
             (SubjectId A, SubjectId B)? vacatedPair = null;
@@ -2216,7 +2238,11 @@ namespace Aetheria.Aetherlight
             {
                 if (entry.Reach is ChannelReach.PlaceReach pr)
                 {
-                    _channelsByPlace[pr.PlaceId] = channelId;
+                    if (reachChanged)
+                    {
+                        _channelPlaceRecency[channelId] = ++_channelPlaceSeq;
+                        _channelsByPlace[pr.PlaceId] = channelId;
+                    }
                 }
                 else if (!entry.Controller.HasValue
                     && entry.Reach is ChannelReach.SubjectsReach sr
@@ -2240,15 +2266,28 @@ namespace Aetheria.Aetherlight
                 }
             }
 
-            if (vacatedPlace.HasValue && !_channelsByPlace.ContainsKey(vacatedPlace.Value))
+            if (reachChanged && vacatedPlace.HasValue && !_channelsByPlace.ContainsKey(vacatedPlace.Value))
             {
+                EntityId? bestFallback = null;
+                ulong bestRecency = 0UL;
                 foreach (KeyValuePair<EntityId, ChannelEntry> kv in _sifter.Projection.Channels)
                 {
                     if (kv.Value.Reach is ChannelReach.PlaceReach pr && pr.PlaceId == vacatedPlace.Value)
                     {
-                        _channelsByPlace[vacatedPlace.Value] = kv.Key;
-                        break;
+                        ulong recency = _channelPlaceRecency.TryGetValue(kv.Key, out ulong r) ? r : 0UL;
+                        if (!bestFallback.HasValue
+                            || recency > bestRecency
+                            || (recency == bestRecency && kv.Key.CompareTo(bestFallback.Value) > 0))
+                        {
+                            bestFallback = kv.Key;
+                            bestRecency = recency;
+                        }
                     }
+                }
+
+                if (bestFallback.HasValue)
+                {
+                    _channelsByPlace[vacatedPlace.Value] = bestFallback.Value;
                 }
             }
         }
@@ -2378,11 +2417,11 @@ namespace Aetheria.Aetherlight
                 }
                 else if (op is ResolvedOp.SetReachOp setReach)
                 {
-                    ReindexChannelAfterMutation(setReach.Channel);
+                    ReindexChannelAfterMutation(setReach.Channel, reachChanged: true);
                 }
                 else if (op is ResolvedOp.SetControllerOp setController)
                 {
-                    ReindexChannelAfterMutation(setController.Channel);
+                    ReindexChannelAfterMutation(setController.Channel, reachChanged: false);
                 }
                 else if (op is ResolvedOp.RetireOp retired)
                 {

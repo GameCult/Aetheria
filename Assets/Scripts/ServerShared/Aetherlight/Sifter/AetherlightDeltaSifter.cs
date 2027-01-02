@@ -20,6 +20,7 @@ namespace Aetheria.Aetherlight.Sifter
         private readonly HashSet<string> _emittedKeys = new HashSet<string>(StringComparer.Ordinal);
         private readonly Queue<string> _emittedKeyOrder = new Queue<string>();
         private readonly List<DetectedArc> _completedThreads = new List<DetectedArc>();
+        private readonly HashSet<ThreadId> _completedThreadIds = new HashSet<ThreadId>();
         private IReadOnlyList<DetectedArc> _rankedCache = Array.Empty<DetectedArc>();
         private bool _rankedDirty;
 
@@ -92,6 +93,7 @@ namespace Aetheria.Aetherlight.Sifter
             _emittedKeys.Clear();
             _emittedKeyOrder.Clear();
             _completedThreads.Clear();
+            _completedThreadIds.Clear();
             _rankedCache = Array.Empty<DetectedArc>();
             _rankedDirty = false;
         }
@@ -297,7 +299,9 @@ namespace Aetheria.Aetherlight.Sifter
 
         private uint IncrementPatternCount(PatternId patternId)
         {
-            uint next = _patternCounts.TryGetValue(patternId, out uint prev) ? prev + 1u : 1u;
+            uint next = _patternCounts.TryGetValue(patternId, out uint prev)
+                ? (prev == uint.MaxValue ? uint.MaxValue : prev + 1u)
+                : 1u;
             _patternCounts[patternId] = next;
 
             if (_patternCountNodes.TryGetValue(patternId, out LinkedListNode<PatternId> existingNode))
@@ -323,7 +327,9 @@ namespace Aetheria.Aetherlight.Sifter
 
         private uint IncrementSignatureCount(string sigKey)
         {
-            uint next = _signatureCounts.TryGetValue(sigKey, out uint prev) ? prev + 1u : 1u;
+            uint next = _signatureCounts.TryGetValue(sigKey, out uint prev)
+                ? (prev == uint.MaxValue ? uint.MaxValue : prev + 1u)
+                : 1u;
             _signatureCounts[sigKey] = next;
 
             if (_signatureCountNodes.TryGetValue(sigKey, out LinkedListNode<string> existingNode))
@@ -370,12 +376,19 @@ namespace Aetheria.Aetherlight.Sifter
                 return null;
             }
 
+            ThreadBindings effectiveBindings = bindings ?? ThreadBindings.Empty;
+            ThreadId threadId = ThreadIdHasher.Compute(patternId, patternVersion, effectiveBindings, anchorRevision);
+            if (_completedThreadIds.Contains(threadId))
+            {
+                MarkEmittedInternal(dedupKey);
+                return null;
+            }
+
             MarkEmittedInternal(dedupKey);
 
             // Increment occurrence counts BEFORE dividing so the 1st occurrence gets full weight / 1.
             uint patCount = IncrementPatternCount(patternId);
 
-            ThreadBindings effectiveBindings = bindings ?? ThreadBindings.Empty;
             string sigKey = BuildSignatureKey(patternId, effectiveBindings);
             uint sigCount = IncrementSignatureCount(sigKey);
 
@@ -398,7 +411,6 @@ namespace Aetheria.Aetherlight.Sifter
             var sortedRevs = new ulong[revSet.Count];
             revSet.CopyTo(sortedRevs, 0);
 
-            ThreadId threadId = ThreadIdHasher.Compute(patternId, patternVersion, effectiveBindings, anchorRevision);
             var arc = new DetectedArc(
                 WorldId,
                 threadId,
@@ -413,13 +425,16 @@ namespace Aetheria.Aetherlight.Sifter
                 observableRequirements);
 
             _completedThreads.Add(arc);
+            _completedThreadIds.Add(threadId);
             _completedTotal++;
             _rankedDirty = true;
 
             while (_completedThreads.Count > Options.MaxCompletedThreads)
             {
                 int victimIndex = FindEvictionVictimIndex();
+                ThreadId evictedId = _completedThreads[victimIndex].ThreadId;
                 _completedThreads.RemoveAt(victimIndex);
+                _completedThreadIds.Remove(evictedId);
                 _evictedThreads++;
             }
 

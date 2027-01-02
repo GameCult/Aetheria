@@ -728,6 +728,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             string guidText = recordId.Substring(markerIndex + AboutMarker.Length);
             if (!Guid.TryParseExact(guidText, "D", out Guid guid)
+                || guid == Guid.Empty
                 || !string.Equals(guidText, guid.ToString("D"), StringComparison.Ordinal))
             {
                 recordKind = null;
@@ -764,6 +765,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             string guidText = label.Substring(colonIndex + 1);
             if (!Guid.TryParseExact(guidText, "D", out Guid guid)
+                || guid == Guid.Empty
                 || !string.Equals(guidText, guid.ToString("D"), StringComparison.Ordinal))
             {
                 return false;

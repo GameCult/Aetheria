@@ -844,7 +844,8 @@ namespace Aetheria.Aetherlight.Sifter
 
                         foreach (SubjectId holder in sortedRecipients)
                         {
-                            if (context.Projection.IsRetired(holder))
+                            if (context.Projection.IsRetired(holder)
+                                || !context.Projection.HasKnowledge(holder, fact))
                             {
                                 continue;
                             }
@@ -913,6 +914,7 @@ namespace Aetheria.Aetherlight.Sifter
                         if (implicated == inst.Incumbent
                             && !context.Projection.IsRetired(holder)
                             && !context.Projection.IsRetired(implicated)
+                            && context.Projection.HasKnowledge(holder, fact)
                             && context.Projection.HasLiveOfficeHeld(implicated)
                             && context.Projection.Facts.TryGetValue(fact, out FactEntry factEntry))
                         {
@@ -1058,7 +1060,8 @@ namespace Aetheria.Aetherlight.Sifter
             string dedupKey,
             SiftPatternContext context)
         {
-            if (context.HasEmitted(dedupKey))
+            if (context.HasEmitted(dedupKey)
+                || !context.Projection.HasKnowledge(holder, factEntry.Id))
             {
                 return;
             }
@@ -1269,17 +1272,17 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void SeedGenesisArmedPartials(SiftPatternContext context)
         {
-            if (context.Projection.PressureTotals.Count == 0)
+            if (context.Projection.GenesisPressureByTarget.Count == 0)
             {
                 return;
             }
 
             var targets = new SortedSet<SubjectId>();
-            foreach (KeyValuePair<(SubjectId Target, PressureSourceKey Source), uint> kvp in context.Projection.PressureTotals)
+            foreach (KeyValuePair<SubjectId, ulong> kvp in context.Projection.GenesisPressureByTarget)
             {
-                if (kvp.Value > 0u)
+                if (kvp.Value >= context.Options.SqueezePressureThreshold)
                 {
-                    targets.Add(kvp.Key.Target);
+                    targets.Add(kvp.Key);
                 }
             }
 
@@ -1287,12 +1290,16 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 if (context.Projection.GetTotalPressure(target) >= context.Options.SqueezePressureThreshold)
                 {
-                    TryUpsertArmedPartial(0UL, target, context);
+                    TryUpsertArmedPartial(0UL, target, context, maxDeclaredRevision: 0UL);
                 }
             }
         }
 
-        private void TryUpsertArmedPartial(ulong commitRevision, SubjectId target, SiftPatternContext context)
+        private void TryUpsertArmedPartial(
+            ulong commitRevision,
+            SubjectId target,
+            SiftPatternContext context,
+            ulong? maxDeclaredRevision = null)
         {
             if (context.Projection.IsRetired(target))
             {
@@ -1309,7 +1316,7 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
-            FactEntry recordFact = FindLinkedEconomyRecordFact(target, context);
+            FactEntry recordFact = FindLinkedEconomyRecordFact(target, context, maxDeclaredRevision);
             if (recordFact == null)
             {
                 return;
@@ -1537,7 +1544,10 @@ namespace Aetheria.Aetherlight.Sifter
             return false;
         }
 
-        private static FactEntry FindLinkedEconomyRecordFact(SubjectId target, SiftPatternContext context)
+        private static FactEntry FindLinkedEconomyRecordFact(
+            SubjectId target,
+            SiftPatternContext context,
+            ulong? maxDeclaredRevision = null)
         {
             FactEntry best = null;
             if (context.Projection.TryGetLinkedFacts(target, out IReadOnlyCollection<EntityId> facts))
@@ -1545,7 +1555,8 @@ namespace Aetheria.Aetherlight.Sifter
                 foreach (EntityId factId in facts)
                 {
                     if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
-                        || !(entry.Key is ParsedFactKey.EconomyRecordKey))
+                        || !(entry.Key is ParsedFactKey.EconomyRecordKey)
+                        || (maxDeclaredRevision.HasValue && entry.DeclaredAtRevision > maxDeclaredRevision.Value))
                     {
                         continue;
                     }
@@ -1571,6 +1582,7 @@ namespace Aetheria.Aetherlight.Sifter
             {
                 if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
                     || !(entry.Key is ParsedFactKey.EconomyRecordKey)
+                    || (maxDeclaredRevision.HasValue && entry.DeclaredAtRevision > maxDeclaredRevision.Value)
                     || !(entry.Standing is FactStandingView.CanonicalStanding || entry.Standing is FactStandingView.RuledStanding)
                     || !ParsedFactKey.TryParseEconomyTargetTag(entry.Label, out SubjectId tagged)
                     || tagged != target)
