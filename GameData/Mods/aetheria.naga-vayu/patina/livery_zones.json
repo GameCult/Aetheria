@@ -1,0 +1,358 @@
+{
+  "schema_version": 1,
+  "asset_id": "aetheria.naga-vayu",
+  "source_blend": "naga_vayu_juiced.blend",
+  "target_glb": "ship.glb",
+  "target_mesh": "NagaVayu_HeroHull",
+  "uv_layer": "UVMap",
+  "resolution": [
+    2048,
+    2048
+  ],
+  "margin_px": 8,
+  "coordinate_frame": {
+    "space": "gltf_2_0_object_space_y_up",
+    "axes": "+X=starboard, +Y=dorsal_up, +Z=forward",
+    "normal_encoding": "Encoded01",
+    "normal_formula": "n * 0.5 + 0.5"
+  },
+  "maps": {
+    "livery_id": {
+      "file": "livery_id.png",
+      "format": "PNG_GRAY8_L",
+      "atlas_feed": "mesh:id",
+      "unique_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "covered_fraction": 0.642579
+    },
+    "curvature": {
+      "file": "curvature.png",
+      "format": "PNG_GRAY8_L",
+      "atlas_feed": "mesh:curvature",
+      "neutral_flat": 0.5,
+      "pointiness_gain": 4.5,
+      "covered_min": 0.0,
+      "covered_p05": 0.2118,
+      "covered_median": 0.5333,
+      "covered_p95": 0.9216,
+      "covered_max": 1.0,
+      "covered_std": 0.204
+    },
+    "ao": {
+      "file": "ao.png",
+      "format": "PNG_GRAY8_L",
+      "atlas_feed": "mesh:ao",
+      "distance_m": 0.65,
+      "cycles_samples": 16,
+      "covered_min": 0.0,
+      "covered_p05": 0.0,
+      "covered_mean": 0.5543,
+      "covered_p95": 1.0,
+      "covered_max": 1.0,
+      "covered_std": 0.3921
+    },
+    "normal_os": {
+      "file": "normal_os.png",
+      "format": "PNG_RGB8",
+      "atlas_feed": "mesh:normal_os",
+      "covered_min_xyz": [
+        -1.0,
+        -1.0,
+        -1.0
+      ],
+      "covered_max_xyz": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "covered_mean_xyz": [
+        0.0014,
+        0.0056,
+        -0.0031
+      ],
+      "covered_unit_len_min": 0.9937,
+      "covered_unit_len_max": 1.0063
+    }
+  },
+  "zones": [
+    {
+      "id": 0,
+      "key": "background",
+      "name": "Background / Unpainted",
+      "description": "Unmapped UV gutter beyond dilation margin.",
+      "patina_params": [],
+      "pixel_count_with_margin": 119547,
+      "pixel_count_covered": 119547,
+      "area_fraction_total": 0.028502
+    },
+    {
+      "id": 1,
+      "key": "primary_hull",
+      "name": "Primary Hull Armor",
+      "description": "Main ceramic hull plating (Mat_IvoryCeramic excluding racing stripe and dorsal fin gold pinstripe).",
+      "patina_params": [
+        "hull_color",
+        "hull_metallic",
+        "hull_roughness"
+      ],
+      "pixel_count_with_margin": 1116938,
+      "pixel_count_covered": 943330,
+      "area_fraction_total": 0.266299,
+      "ship_glb_albedo_mean_srgb": [
+        0.8928,
+        0.8707,
+        0.8167
+      ]
+    },
+    {
+      "id": 2,
+      "key": "racing_stripe",
+      "name": "Racing Stripe / Livery Accent Band",
+      "description": "Analytical SDF dorsal sweep, outer wingtip bevel wrap, parallel pinstripe, and dorsal fin trailing-edge/tip accent.",
+      "patina_params": [
+        "stripe_color",
+        "stripe_metallic",
+        "stripe_roughness"
+      ],
+      "pixel_count_with_margin": 102015,
+      "pixel_count_covered": 84587,
+      "area_fraction_total": 0.024322,
+      "ship_glb_albedo_mean_srgb": [
+        0.4816,
+        0.1517,
+        0.1697
+      ]
+    },
+    {
+      "id": 3,
+      "key": "gold_trim",
+      "name": "Gold Filigree / Trim",
+      "description": "Nose gold caps & outer rails, breech gold U-collar & baroque filigree plates, gold fin roots, and dorsal fin gold pinstripe.",
+      "patina_params": [
+        "trim_color",
+        "trim_metallic",
+        "trim_roughness"
+      ],
+      "pixel_count_with_margin": 248571,
+      "pixel_count_covered": 141593,
+      "area_fraction_total": 0.059264,
+      "ship_glb_albedo_mean_srgb": [
+        0.8509,
+        0.7493,
+        0.5043
+      ]
+    },
+    {
+      "id": 4,
+      "key": "gunmetal_mechanical",
+      "name": "Gunmetal / Mechanical Undercarriage & Cannon",
+      "description": "Carved mechanical bay cavities, main cannon, cannon trough liners, dorsal machinery, landing skids, intakes, aft pods, verniers, and thruster nozzle.",
+      "patina_params": [
+        "gunmetal_color",
+        "gunmetal_metallic",
+        "gunmetal_roughness"
+      ],
+      "pixel_count_with_margin": 2266996,
+      "pixel_count_covered": 1363901,
+      "area_fraction_total": 0.540494,
+      "ship_glb_albedo_mean_srgb": [
+        0.2939,
+        0.2942,
+        0.3016
+      ]
+    },
+    {
+      "id": 5,
+      "key": "radiator_thermal",
+      "name": "Radiator / Thermal Vents",
+      "description": "Fin radiator assemblies (L/R) and thermal vent emitters (Mat_RadiatorAmberGold, Mat_ThrusterAmberCore, Mat_IntakeWarmRim).",
+      "patina_params": [
+        "radiator_color",
+        "radiator_metallic",
+        "radiator_roughness"
+      ],
+      "pixel_count_with_margin": 140974,
+      "pixel_count_covered": 54645,
+      "area_fraction_total": 0.033611,
+      "ship_glb_albedo_mean_srgb": [
+        0.6148,
+        0.485,
+        0.308
+      ]
+    },
+    {
+      "id": 6,
+      "key": "canopy_cockpit",
+      "name": "Canopy Frame / Cockpit",
+      "description": "Canopy coaming frame, canopy arch bow, and cockpit interior.",
+      "patina_params": [
+        "canopy_color",
+        "canopy_metallic",
+        "canopy_roughness"
+      ],
+      "pixel_count_with_margin": 199263,
+      "pixel_count_covered": 107115,
+      "area_fraction_total": 0.047508,
+      "ship_glb_albedo_mean_srgb": [
+        0.5904,
+        0.5325,
+        0.4122
+      ]
+    }
+  ],
+  "source_object_zones": {
+    "NagaVayu_AftPodInlay_L": [
+      4,
+      5
+    ],
+    "NagaVayu_AftPodInlay_R": [
+      4,
+      5
+    ],
+    "NagaVayu_AftVernier_L": [
+      4,
+      5
+    ],
+    "NagaVayu_AftVernier_R": [
+      4,
+      5
+    ],
+    "NagaVayu_BreechGoldAssembly": [
+      3
+    ],
+    "NagaVayu_CannonTroughLiner_L": [
+      4
+    ],
+    "NagaVayu_CannonTroughLiner_R": [
+      4
+    ],
+    "NagaVayu_CanopyArchBow": [
+      6
+    ],
+    "NagaVayu_Canopy_Coaming": [
+      6
+    ],
+    "NagaVayu_CockpitInterior": [
+      6
+    ],
+    "NagaVayu_DorsalMachinery": [
+      4
+    ],
+    "NagaVayu_FinRadiator_L": [
+      5
+    ],
+    "NagaVayu_FinRadiator_R": [
+      5
+    ],
+    "NagaVayu_FlankIntake_L": [
+      4,
+      5
+    ],
+    "NagaVayu_FlankIntake_R": [
+      4,
+      5
+    ],
+    "NagaVayu_GoldFinRoot_L": [
+      3
+    ],
+    "NagaVayu_GoldFinRoot_R": [
+      3
+    ],
+    "NagaVayu_Hull": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "NagaVayu_MainCannon": [
+      4
+    ],
+    "NagaVayu_NoseGold_Cap_L": [
+      3
+    ],
+    "NagaVayu_NoseGold_Cap_R": [
+      3
+    ],
+    "NagaVayu_NoseGold_OuterRail_L": [
+      3
+    ],
+    "NagaVayu_NoseGold_OuterRail_R": [
+      3
+    ],
+    "NagaVayu_Skid_Aft_L": [
+      4
+    ],
+    "NagaVayu_Skid_Aft_R": [
+      4
+    ],
+    "NagaVayu_Skid_Fwd": [
+      4
+    ],
+    "NagaVayu_ThrusterNozzle": [
+      4,
+      5
+    ]
+  },
+  "correspondence": {
+    "hero_hull_mesh": "NagaVayu_HeroHull",
+    "triangle_count": 33364,
+    "uniform_scale_blend_to_glb": 1.47492444,
+    "offset_blend_to_glb_zup": [
+      2.7e-05,
+      0.329197,
+      -0.884956
+    ],
+    "mean_bvh_dist_m": 7e-05,
+    "max_bvh_dist_m": 0.008121,
+    "object_triangle_counts": {
+      "NagaVayu_AftPodInlay_L": 920,
+      "NagaVayu_AftPodInlay_R": 920,
+      "NagaVayu_AftVernier_L": 900,
+      "NagaVayu_AftVernier_R": 900,
+      "NagaVayu_BreechGoldAssembly": 2168,
+      "NagaVayu_CannonTroughLiner_L": 928,
+      "NagaVayu_CannonTroughLiner_R": 928,
+      "NagaVayu_CanopyArchBow": 284,
+      "NagaVayu_Canopy_Coaming": 1632,
+      "NagaVayu_CockpitInterior": 532,
+      "NagaVayu_DorsalMachinery": 448,
+      "NagaVayu_FinRadiator_L": 588,
+      "NagaVayu_FinRadiator_R": 588,
+      "NagaVayu_FlankIntake_L": 952,
+      "NagaVayu_FlankIntake_R": 952,
+      "NagaVayu_GoldFinRoot_L": 284,
+      "NagaVayu_GoldFinRoot_R": 284,
+      "NagaVayu_Hull": 9440,
+      "NagaVayu_MainCannon": 3296,
+      "NagaVayu_NoseGold_Cap_L": 108,
+      "NagaVayu_NoseGold_Cap_R": 108,
+      "NagaVayu_NoseGold_OuterRail_L": 326,
+      "NagaVayu_NoseGold_OuterRail_R": 326,
+      "NagaVayu_Skid_Aft_L": 532,
+      "NagaVayu_Skid_Aft_R": 532,
+      "NagaVayu_Skid_Fwd": 532,
+      "NagaVayu_ThrusterNozzle": 3956
+    },
+    "material_triangle_counts": {
+      "Mat_BaroqueGoldFiligree": 216,
+      "Mat_BrushedGold": 5348,
+      "Mat_CockpitLeather": 220,
+      "Mat_DarkCavity": 4836,
+      "Mat_Gunmetal": 12258,
+      "Mat_HeatBluedBronze": 712,
+      "Mat_IntakeWarmRim": 308,
+      "Mat_IvoryCeramic": 6348,
+      "Mat_MachinedBronze": 2828,
+      "Mat_RadiatorAmberGold": 208,
+      "Mat_ThrusterAmberCore": 82
+    }
+  },
+  "bake_device": "GPU:CUDA(NVIDIA GeForce GTX 1070)"
+}

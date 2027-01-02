@@ -1,0 +1,1045 @@
+{
+  "patina_ir": 1,
+  "kind": "material",
+  "seed": 909,
+  "wrap": false,
+  "tile": "none",
+  "atlas_fill": false,
+  "atlas_feeds": [
+    "mesh:id",
+    "mesh:curvature",
+    "mesh:ao",
+    "mesh:normal_os"
+  ],
+  "nodes": [
+    {
+      "id": "z1_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[1, 0]], "count": 1, "seed": 1 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "z2_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[2, 0]], "count": 1, "seed": 2 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "z3_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[3, 0]], "count": 1, "seed": 3 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "z4_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[4, 0]], "count": 1, "seed": 4 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "z5_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[5, 0]], "count": 1, "seed": 5 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "z6_mask",
+      "type": "pick_cells",
+      "version": 1,
+      "params": { "columns": 8, "rows": 1, "cells": [[6, 0]], "count": 1, "seed": 6 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+    {
+      "id": "zone_rand",
+      "type": "tile_random",
+      "version": 2,
+      "params": { "seed": 101 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+
+    {
+      "id": "hull_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.815, 0.772, 0.678] },
+      "inputs": {}
+    },
+    {
+      "id": "hull_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.03 },
+      "inputs": {}
+    },
+    {
+      "id": "hull_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.26 },
+      "inputs": {}
+    },
+
+    {
+      "id": "stripe_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.195, 0.012, 0.018] },
+      "inputs": {}
+    },
+    {
+      "id": "stripe_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.05 },
+      "inputs": {}
+    },
+    {
+      "id": "stripe_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.17 },
+      "inputs": {}
+    },
+
+    {
+      "id": "trim_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.76, 0.57, 0.24] },
+      "inputs": {}
+    },
+    {
+      "id": "trim_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.94 },
+      "inputs": {}
+    },
+    {
+      "id": "trim_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.24 },
+      "inputs": {}
+    },
+
+    {
+      "id": "gunmetal_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.115, 0.122, 0.135] },
+      "inputs": {}
+    },
+    {
+      "id": "gunmetal_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.86 },
+      "inputs": {}
+    },
+    {
+      "id": "gunmetal_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.36 },
+      "inputs": {}
+    },
+
+    {
+      "id": "radiator_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.68, 0.28, 0.06] },
+      "inputs": {}
+    },
+    {
+      "id": "radiator_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.78 },
+      "inputs": {}
+    },
+    {
+      "id": "radiator_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.32 },
+      "inputs": {}
+    },
+
+    {
+      "id": "canopy_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.64, 0.48, 0.21] },
+      "inputs": {}
+    },
+    {
+      "id": "canopy_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.88 },
+      "inputs": {}
+    },
+    {
+      "id": "canopy_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.28 },
+      "inputs": {}
+    },
+
+    {
+      "id": "wear_amount",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.35 },
+      "inputs": {}
+    },
+    {
+      "id": "grime_amount",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.28 },
+      "inputs": {}
+    },
+    {
+      "id": "dust_amount",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.15 },
+      "inputs": {}
+    },
+
+    {
+      "id": "panel_grain",
+      "type": "fbm",
+      "version": 2,
+      "params": { "basis": "perlin", "freq": 24, "octaves": 5, "gain": 0.55, "mode": "fbm", "seed": 201 },
+      "inputs": {}
+    },
+    {
+      "id": "wear_breakup",
+      "type": "fbm",
+      "version": 2,
+      "params": { "basis": "perlin", "freq": 48, "octaves": 4, "gain": 0.62, "mode": "ridged", "seed": 202 },
+      "inputs": {}
+    },
+    {
+      "id": "micro_detail",
+      "type": "fine_detail",
+      "version": 5,
+      "params": { "size": 0.008, "specks": 0.35, "pits": 0.12, "cracks": 0.04, "bumps": 0.22, "patchy": 0.3, "vary": 0.45, "seed": 203 },
+      "inputs": { "id": "mesh:id.out" }
+    },
+
+    {
+      "id": "alb_z12",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "hull_color.out", "b": "stripe_color.out", "t": "z2_mask.mask" }
+    },
+    {
+      "id": "alb_z123",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_z12.out", "b": "trim_color.out", "t": "z3_mask.mask" }
+    },
+    {
+      "id": "alb_z1234",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_z123.out", "b": "gunmetal_color.out", "t": "z4_mask.mask" }
+    },
+    {
+      "id": "alb_z12345",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_z1234.out", "b": "radiator_color.out", "t": "z5_mask.mask" }
+    },
+    {
+      "id": "alb_zones",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_z12345.out", "b": "canopy_color.out", "t": "z6_mask.mask" }
+    },
+
+    {
+      "id": "met_z12",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "hull_metallic.out", "b": "stripe_metallic.out", "t": "z2_mask.mask" }
+    },
+    {
+      "id": "met_z123",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_z12.out", "b": "trim_metallic.out", "t": "z3_mask.mask" }
+    },
+    {
+      "id": "met_z1234",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_z123.out", "b": "gunmetal_metallic.out", "t": "z4_mask.mask" }
+    },
+    {
+      "id": "met_z12345",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_z1234.out", "b": "radiator_metallic.out", "t": "z5_mask.mask" }
+    },
+    {
+      "id": "met_zones",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_z12345.out", "b": "canopy_metallic.out", "t": "z6_mask.mask" }
+    },
+
+    {
+      "id": "rgh_z12",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "hull_roughness.out", "b": "stripe_roughness.out", "t": "z2_mask.mask" }
+    },
+    {
+      "id": "rgh_z123",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_z12.out", "b": "trim_roughness.out", "t": "z3_mask.mask" }
+    },
+    {
+      "id": "rgh_z1234",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_z123.out", "b": "gunmetal_roughness.out", "t": "z4_mask.mask" }
+    },
+    {
+      "id": "rgh_z12345",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_z1234.out", "b": "radiator_roughness.out", "t": "z5_mask.mask" }
+    },
+    {
+      "id": "rgh_zones",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_z12345.out", "b": "canopy_roughness.out", "t": "z6_mask.mask" }
+    },
+
+    {
+      "id": "c_050",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.5 },
+      "inputs": {}
+    },
+    {
+      "id": "c_100",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 1.0 },
+      "inputs": {}
+    },
+    {
+      "id": "c_grain_base",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.94 },
+      "inputs": {}
+    },
+    {
+      "id": "c_grain_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.08 },
+      "inputs": {}
+    },
+    {
+      "id": "c_zrand_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.04 },
+      "inputs": {}
+    },
+    {
+      "id": "grain_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "panel_grain.out", "b": "c_grain_amp.out" }
+    },
+    {
+      "id": "zrand_centered",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "zone_rand.value", "b": "c_050.out" }
+    },
+    {
+      "id": "zrand_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "zrand_centered.out", "b": "c_zrand_amp.out" }
+    },
+    {
+      "id": "tone_mod_0",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_grain_base.out", "b": "grain_scaled.out" }
+    },
+    {
+      "id": "tone_mod",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "tone_mod_0.out", "b": "zrand_scaled.out" }
+    },
+    {
+      "id": "alb_textured",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_zones.out", "b": "tone_mod.out" }
+    },
+    {
+      "id": "c_rgh_var_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.07 },
+      "inputs": {}
+    },
+    {
+      "id": "rgh_micro_d",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "micro_detail.tone", "b": "c_050.out" }
+    },
+    {
+      "id": "rgh_micro_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_micro_d.out", "b": "c_rgh_var_amp.out" }
+    },
+    {
+      "id": "rgh_textured",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_zones.out", "b": "rgh_micro_s.out" }
+    },
+
+    {
+      "id": "curv_convex",
+      "type": "smoothstep",
+      "version": 2,
+      "params": { "lo": 0.56, "hi": 0.86 },
+      "inputs": { "x": "mesh:curvature.out" }
+    },
+    {
+      "id": "c_wear_base",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.45 },
+      "inputs": {}
+    },
+    {
+      "id": "c_wear_noise",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.55 },
+      "inputs": {}
+    },
+    {
+      "id": "wear_noise_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "wear_breakup.out", "b": "c_wear_noise.out" }
+    },
+    {
+      "id": "wear_noise_mod",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_wear_base.out", "b": "wear_noise_scaled.out" }
+    },
+    {
+      "id": "wear_edge_raw",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "curv_convex.out", "b": "wear_noise_mod.out" }
+    },
+    {
+      "id": "painted_zone_mask",
+      "type": "max",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "z1_mask.mask", "b": "z2_mask.mask" }
+    },
+    {
+      "id": "c_wear_metal_floor",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.25 },
+      "inputs": {}
+    },
+    {
+      "id": "c_wear_paint_boost",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.75 },
+      "inputs": {}
+    },
+    {
+      "id": "wear_paint_w",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "painted_zone_mask.out", "b": "c_wear_paint_boost.out" }
+    },
+    {
+      "id": "wear_zone_weight",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_wear_metal_floor.out", "b": "wear_paint_w.out" }
+    },
+    {
+      "id": "wear_weighted",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "wear_edge_raw.out", "b": "wear_zone_weight.out" }
+    },
+    {
+      "id": "wear_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "wear_weighted.out", "b": "wear_amount.out" }
+    },
+    {
+      "id": "wear_mask",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "wear_scaled.out" }
+    },
+    {
+      "id": "chip_alloy_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.66, 0.68, 0.71] },
+      "inputs": {}
+    },
+    {
+      "id": "chip_alloy_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.9 },
+      "inputs": {}
+    },
+    {
+      "id": "chip_alloy_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.28 },
+      "inputs": {}
+    },
+    {
+      "id": "alb_worn",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_textured.out", "b": "chip_alloy_color.out", "t": "wear_mask.out" }
+    },
+    {
+      "id": "met_worn",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_zones.out", "b": "chip_alloy_metallic.out", "t": "wear_mask.out" }
+    },
+    {
+      "id": "rgh_worn",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_textured.out", "b": "chip_alloy_roughness.out", "t": "wear_mask.out" }
+    },
+
+    {
+      "id": "ao_crevice",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_100.out", "b": "mesh:ao.out" }
+    },
+    {
+      "id": "curv_neg",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_050.out", "b": "mesh:curvature.out" }
+    },
+    {
+      "id": "curv_concave",
+      "type": "smoothstep",
+      "version": 2,
+      "params": { "lo": 0.04, "hi": 0.32 },
+      "inputs": { "x": "curv_neg.out" }
+    },
+    {
+      "id": "c_ao_w",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.7 },
+      "inputs": {}
+    },
+    {
+      "id": "c_cav_w",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.45 },
+      "inputs": {}
+    },
+    {
+      "id": "ao_crev_w",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "ao_crevice.out", "b": "c_ao_w.out" }
+    },
+    {
+      "id": "cav_crev_w",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "curv_concave.out", "b": "c_cav_w.out" }
+    },
+    {
+      "id": "crevice_sum",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "ao_crev_w.out", "b": "cav_crev_w.out" }
+    },
+    {
+      "id": "crevice_clamped",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "crevice_sum.out" }
+    },
+    {
+      "id": "c_grime_nb",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.65 },
+      "inputs": {}
+    },
+    {
+      "id": "c_grime_na",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.35 },
+      "inputs": {}
+    },
+    {
+      "id": "grime_noise_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "panel_grain.out", "b": "c_grime_na.out" }
+    },
+    {
+      "id": "grime_noise_mod",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_grime_nb.out", "b": "grime_noise_s.out" }
+    },
+    {
+      "id": "grime_raw",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "crevice_clamped.out", "b": "grime_noise_mod.out" }
+    },
+    {
+      "id": "grime_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "grime_raw.out", "b": "grime_amount.out" }
+    },
+    {
+      "id": "grime_mask",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "grime_scaled.out" }
+    },
+    {
+      "id": "grime_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.055, 0.05, 0.045] },
+      "inputs": {}
+    },
+    {
+      "id": "grime_metallic",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.04 },
+      "inputs": {}
+    },
+    {
+      "id": "grime_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.86 },
+      "inputs": {}
+    },
+    {
+      "id": "alb_grimed",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_worn.out", "b": "grime_color.out", "t": "grime_mask.out" }
+    },
+    {
+      "id": "met_grimed",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_worn.out", "b": "grime_metallic.out", "t": "grime_mask.out" }
+    },
+    {
+      "id": "rgh_grimed",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_worn.out", "b": "grime_roughness.out", "t": "grime_mask.out" }
+    },
+
+    {
+      "id": "nrm_os_split",
+      "type": "split_vec3",
+      "version": 1,
+      "params": {},
+      "inputs": { "v": "mesh:normal_os.out" }
+    },
+    {
+      "id": "dorsal_up",
+      "type": "smoothstep",
+      "version": 2,
+      "params": { "lo": 0.15, "hi": 0.78 },
+      "inputs": { "x": "nrm_os_split.y" }
+    },
+    {
+      "id": "c_dust_nb",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.55 },
+      "inputs": {}
+    },
+    {
+      "id": "c_dust_na",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.45 },
+      "inputs": {}
+    },
+    {
+      "id": "dust_noise_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "micro_detail.tone", "b": "c_dust_na.out" }
+    },
+    {
+      "id": "dust_noise_mod",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_dust_nb.out", "b": "dust_noise_s.out" }
+    },
+    {
+      "id": "dust_raw",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "dorsal_up.out", "b": "dust_noise_mod.out" }
+    },
+    {
+      "id": "dust_scaled",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "dust_raw.out", "b": "dust_amount.out" }
+    },
+    {
+      "id": "dust_mask",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "dust_scaled.out" }
+    },
+    {
+      "id": "dust_color",
+      "type": "const_color",
+      "version": 1,
+      "params": { "value": [0.58, 0.55, 0.49] },
+      "inputs": {}
+    },
+    {
+      "id": "dust_roughness",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.76 },
+      "inputs": {}
+    },
+    {
+      "id": "alb_dusted",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "alb_grimed.out", "b": "dust_color.out", "t": "dust_mask.out" }
+    },
+    {
+      "id": "albedo_final",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "alb_dusted.out" }
+    },
+    {
+      "id": "rgh_dusted",
+      "type": "mix",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "rgh_grimed.out", "b": "dust_roughness.out", "t": "dust_mask.out" }
+    },
+    {
+      "id": "roughness_final",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.06, "hi": 0.96 },
+      "inputs": { "x": "rgh_dusted.out" }
+    },
+    {
+      "id": "dust_met_damp",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "dust_mask.out", "b": "c_050.out" }
+    },
+    {
+      "id": "dust_met_keep",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_100.out", "b": "dust_met_damp.out" }
+    },
+    {
+      "id": "met_dusted",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "met_grimed.out", "b": "dust_met_keep.out" }
+    },
+    {
+      "id": "metallic_final",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "met_dusted.out" }
+    },
+
+    {
+      "id": "c_h_detail_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.18 },
+      "inputs": {}
+    },
+    {
+      "id": "c_h_grain_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": 0.08 },
+      "inputs": {}
+    },
+    {
+      "id": "c_h_wear_amp",
+      "type": "const_gray",
+      "version": 1,
+      "params": { "value": -0.14 },
+      "inputs": {}
+    },
+    {
+      "id": "h_detail_c",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "micro_detail.height", "b": "c_050.out" }
+    },
+    {
+      "id": "h_detail_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "h_detail_c.out", "b": "c_h_detail_amp.out" }
+    },
+    {
+      "id": "h_grain_c",
+      "type": "sub",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "panel_grain.out", "b": "c_050.out" }
+    },
+    {
+      "id": "h_grain_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "h_grain_c.out", "b": "c_h_grain_amp.out" }
+    },
+    {
+      "id": "h_wear_s",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "wear_mask.out", "b": "c_h_wear_amp.out" }
+    },
+    {
+      "id": "h_sum_0",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "c_050.out", "b": "h_detail_s.out" }
+    },
+    {
+      "id": "h_sum_1",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "h_sum_0.out", "b": "h_grain_s.out" }
+    },
+    {
+      "id": "h_sum_2",
+      "type": "add",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "h_sum_1.out", "b": "h_wear_s.out" }
+    },
+    {
+      "id": "height_final",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "h_sum_2.out" }
+    },
+    {
+      "id": "normal_enc",
+      "type": "normal_from_height",
+      "version": 2,
+      "params": { "relief": 0.008, "convention": "gl" },
+      "inputs": { "height": "height_final.out" }
+    },
+    {
+      "id": "normal_final",
+      "type": "stack_decode_normal",
+      "version": 1,
+      "params": {},
+      "inputs": { "enc": "normal_enc.out" }
+    },
+    {
+      "id": "micro_ao",
+      "type": "ao",
+      "version": 2,
+      "params": { "relief": 0.008, "radius": 0.03 },
+      "inputs": { "height": "height_final.out" }
+    },
+    {
+      "id": "ao_combined",
+      "type": "mul",
+      "version": 1,
+      "params": {},
+      "inputs": { "a": "mesh:ao.out", "b": "micro_ao.out" }
+    },
+    {
+      "id": "ao_final",
+      "type": "clamp",
+      "version": 1,
+      "params": { "lo": 0.0, "hi": 1.0 },
+      "inputs": { "x": "ao_combined.out" }
+    }
+  ],
+  "outputs": {
+    "albedo": "albedo_final.out",
+    "normal": "normal_final.out",
+    "roughness": "roughness_final.out",
+    "metallic": "metallic_final.out",
+    "ao": "ao_final.out",
+    "height": "height_final.out"
+  },
+  "names": {
+    "hull_color": "hull_color.out",
+    "hull_metallic": "hull_metallic.out",
+    "hull_roughness": "hull_roughness.out",
+    "stripe_color": "stripe_color.out",
+    "stripe_metallic": "stripe_metallic.out",
+    "stripe_roughness": "stripe_roughness.out",
+    "trim_color": "trim_color.out",
+    "trim_metallic": "trim_metallic.out",
+    "trim_roughness": "trim_roughness.out",
+    "gunmetal_color": "gunmetal_color.out",
+    "gunmetal_metallic": "gunmetal_metallic.out",
+    "gunmetal_roughness": "gunmetal_roughness.out",
+    "radiator_color": "radiator_color.out",
+    "radiator_metallic": "radiator_metallic.out",
+    "radiator_roughness": "radiator_roughness.out",
+    "canopy_color": "canopy_color.out",
+    "canopy_metallic": "canopy_metallic.out",
+    "canopy_roughness": "canopy_roughness.out",
+    "wear_amount": "wear_amount.out",
+    "grime_amount": "grime_amount.out",
+    "dust_amount": "dust_amount.out",
+    "wear_mask": "wear_mask.out",
+    "grime_mask": "grime_mask.out",
+    "dust_mask": "dust_mask.out",
+    "zone_hull": "z1_mask.mask",
+    "zone_stripe": "z2_mask.mask",
+    "zone_trim": "z3_mask.mask",
+    "zone_gunmetal": "z4_mask.mask",
+    "zone_radiator": "z5_mask.mask",
+    "zone_canopy": "z6_mask.mask"
+  }
+}
