@@ -87,6 +87,10 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     private bool _burstStarted;
     private float _burstTimer;
     private float _burstInterval;
+    private double _perRoundEnergy;
+    private double _burstRoundEnergy;
+    private double _burstEnergyRemaining;
+    private float _requestedFillThisTick;
     protected float _cooldown; // Normalized
     private int _ammo = 0;
     protected bool _coolingDown;
@@ -177,6 +181,8 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         _burstRemaining = burstCount;
         _burstInterval = BurstTime > 0f && float.IsFinite(BurstTime) ? BurstTime / _burstRemaining : 0f;
         _burstTimer = 0;
+        _burstRoundEnergy = 0d;
+        _burstEnergyRemaining = 0d;
         // The cooldown starts with the burst's first round that is not refused (Execute), not here: a burst whose
         // every round is refused fires nothing and leaves no cooldown behind.
         _burstStarted = false;
@@ -199,27 +205,56 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
         Damage = InstantWeaponData.PerRound(Damage, BurstCount);
         Heat = InstantWeaponData.PerRound(Heat, BurstCount);
         Energy = InstantWeaponData.PerRound(Energy, BurstCount);
+        RefreshInputCapacitor();
     }
 
     // Cut 4 (docs/stats-and-power-cut.md §7 Q4): capacity and rate, resolved fresh rather than off the cached
     // Energy/Cooldown properties above -- Capacitor.ResolveCapacity's precedent (PowerBus.Step, which calls
     // PowerRequest below, runs before this behaviour's own Execute this tick, so those cached properties would
-    // still hold last tick's value). Capacity is one shot's own energy cost, exactly what the two deleted
-    // direct-spend call sites measured. Default rate keeps sustained fire exactly at Cooldown's pace when the
-    // bus grants the full request; RateOverride lets an owner replace that (ChargedWeapon does).
+    // still hold last tick's value). Capacity holds a full burst's energy so multi-round bursts never truncate
+    // rounds 2..N on SingleAmmoBurst = false and pay full burst energy on SingleAmmoBurst = true. Default rate
+    // keeps sustained burst fire at Cooldown's pace when the bus grants the full request; RateOverride lets an
+    // owner replace that (ChargedWeapon does).
     protected virtual float RateOverride => 0f;
+
+    protected virtual int MaxBurstCount(float nominalCount) => InstantWeaponData.SafeBurstCount(nominalCount);
 
     // Nominal-request ruling (docs/stats-and-power-cut.md, operator ruling 2026-09-19): Count, Energy and
     // Cooldown are all registered request fields (StatValidation.PowerRequestFields) -- read nominally here so
     // the capacitor's own Capacity/Rate this feeds into PowerRequest below never depends on this tick's own
-    // grant. Nothing here needs the real, curved value: PowerRequest only ever asks "how much would a full shot
+    // grant. Nothing here needs the real, curved value: PowerRequest only ever asks "how much would a full burst
     // cost," and the actual charge added back in Execute is separately scaled by Item.PowerSupply.
     protected void RefreshInputCapacitor()
     {
-        var burstCount = InstantWeaponData.SafeBurstCount(EvaluateNominalPower(_data.Count));
-        var perShotEnergy = EvaluateNominalPower(_data.Energy) / burstCount;
+        var nominalCount = EvaluateNominalPower(_data.Count);
+        var baseBurstCount = InstantWeaponData.SafeBurstCount(nominalCount);
+        var maxBurstCount = MaxBurstCount(nominalCount);
+        var nominalEnergy = EvaluateNominalPower(_data.Energy);
+        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? (double)nominalEnergy : 0d;
+        _perRoundEnergy = safeBurstEnergy / baseBurstCount;
+        var fullBurstEnergyD = maxBurstCount == baseBurstCount
+            ? safeBurstEnergy
+            : safeBurstEnergy * maxBurstCount / baseBurstCount;
+        var fullBurstEnergy = double.IsFinite(fullBurstEnergyD) && fullBurstEnergyD > 0d
+            ? (float)Math.Min(fullBurstEnergyD, (double)float.MaxValue)
+            : 0f;
+        if (fullBurstEnergy > 0f && (double)fullBurstEnergy < fullBurstEnergyD && fullBurstEnergy < float.MaxValue)
+            fullBurstEnergy = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(fullBurstEnergy) + 1);
         var cooldown = ClampCooldown(EvaluateNominalPower(_data.Cooldown));
-        _capacitor.UpdateStats(perShotEnergy, cooldown, rateOverride: RateOverride);
+        _capacitor.UpdateStats(fullBurstEnergy, cooldown, rateOverride: RateOverride);
+    }
+
+    private double BurstEnergyFor(int rounds)
+    {
+        if (rounds <= 0) return 0d;
+        var nominalCount = EvaluateNominalPower(_data.Count);
+        var baseBurstCount = InstantWeaponData.SafeBurstCount(nominalCount);
+        var nominalEnergy = EvaluateNominalPower(_data.Energy);
+        var safeBurstEnergy = float.IsFinite(nominalEnergy) && nominalEnergy > 0f ? (double)nominalEnergy : 0d;
+        if (safeBurstEnergy <= 0d) return 0d;
+        return rounds == baseBurstCount
+            ? safeBurstEnergy
+            : safeBurstEnergy * rounds / baseBurstCount;
     }
 
     // What the capacitor asks the bus for this step: a weapon held through it may fire several rounds in it, so it asks for
@@ -227,10 +262,14 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     private float Fill(float dt) => Repeats ? _capacitor.RequestedStepFill(dt) : _capacitor.RequestedFill(dt);
 
     // Cut 4: the request PowerBus needs before Execute runs, mirroring EnergyDraw's IPowerConsumer pattern.
+    // P0 #6 conservation: snapshot the exact fill amount billed by PowerBus so a mid-tick Activate() (e.g. from
+    // TurretController flipping Repeats from false to true after PowerBus.Step) can never fabricate unbilled charge.
     public float PowerRequest(float dt)
     {
         RefreshInputCapacitor();
-        return Fill(dt);
+        var req = Fill(dt);
+        _requestedFillThisTick = float.IsFinite(req) && req > 0f ? req : 0f;
+        return _requestedFillThisTick;
     }
 
     // Cut 5 (docs/stats-and-power-cut.md §1.3, PowerTiers.cs): Low -- offense. The ruling's own example of what
@@ -238,13 +277,17 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     public int DefaultPowerTier => PowerTiers.Low;
 
     // Cut 4: whole-or-nothing against this behaviour's own input capacitor -- the operator's ruling ("no item
-    // ever receives a fraction of a shot") means a fire attempt only ever succeeds at full charge, so the cost
-    // spent is always exactly Capacity, never the possibly-stale cached Energy. A consumable-hosted instance
-    // (Item == null) has no PowerBus entry (Behaviors.cs: "no PowerBus entry ... always succeeds"), so nothing
-    // would ever fill this capacitor -- bypass it entirely rather than starving such an instance forever.
-    protected bool CanSpendActivationEnergy() => Item == null || _capacitor.Capacity < .01f || _capacitor.CanSpend(_capacitor.Capacity);
+    // ever receives a fraction of a shot") means a fire attempt only ever succeeds when the required energy is
+    // covered in full. A consumable-hosted instance (Item == null) has no PowerBus entry (Behaviors.cs: "no
+    // PowerBus entry ... always succeeds"), so nothing would ever fill this capacitor -- bypass it entirely
+    // rather than starving such an instance forever.
+    protected bool CanSpendActivationEnergy() => Item == null || _capacitor.Capacity <= 0f || _capacitor.CanSpend(_capacitor.Capacity);
 
     protected bool TrySpendActivationEnergy() => Item == null || _capacitor.TrySpend(_capacitor.Capacity);
+
+    private bool CanSpendEnergy(double cost) => Item == null || cost <= 0d || _capacitor.CanSpend(cost);
+
+    private bool TrySpendEnergy(double cost) => Item == null || cost <= 0d || _capacitor.TrySpend(cost);
 
     // Ends the countdown once it is below zero, keeping what it ran past zero (at most one step) for the next one.
     // True when it ended the countdown now.
@@ -337,10 +380,17 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
     private bool Step(float dt)
     {
         base.Execute(dt);
-        // Cut 4: this tick's grant, read back via Item.PowerSupply -- Item is non-null here because a null-Item
-        // instance never reaches PowerBus.Step (see TrySpendActivationEnergy) and so never accrues charge.
+        // Cut 4 + P0 #6: credit only the exact fill PowerBus requested and billed in PowerRequest(dt), scaled by
+        // this tick's Item.PowerSupply, so mid-tick Activate() after PowerBus.Step can never fabricate energy.
         if (Item != null)
-            _capacitor.AddStepCharge(Fill(dt) * Item.PowerSupply, dt);
+        {
+            var billedFill = _requestedFillThisTick;
+            _requestedFillThisTick = 0f;
+            var supply = float.IsFinite(Item.PowerSupply) ? saturate(Item.PowerSupply) : 0f;
+            var grant = billedFill * supply;
+            if (float.IsFinite(grant) && grant > 0f)
+                _capacitor.AddStepCharge(grant, dt);
+        }
         var ended = false;
         var retriggered = false;
         if (_coolingDown)
@@ -363,12 +413,48 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
             // reload never burns capacitor charge, and an undercharged capacitor never burns magazine ammo.
             if (!refused && !_burstPaid)
             {
-                if (!CanSpendActivationEnergy() || !UseAmmo(dt))
+                double requiredEnergy;
+                double spendEnergy;
+                if (_data.SingleAmmoBurst)
+                {
+                    var burstCost = BurstEnergyFor(_burstRemaining);
+                    requiredEnergy = burstCost;
+                    spendEnergy = burstCost;
+                }
+                else if (!_burstStarted)
+                {
+                    var burstCost = BurstEnergyFor(_burstRemaining);
+                    requiredEnergy = burstCost;
+                    spendEnergy = _burstRemaining == 1 ? burstCost : Math.Min(_perRoundEnergy, burstCost);
+                }
+                else
+                {
+                    var roundCost = _burstRemaining == 1
+                        ? _burstEnergyRemaining
+                        : Math.Min(_burstRoundEnergy, _burstEnergyRemaining);
+                    requiredEnergy = roundCost;
+                    spendEnergy = roundCost;
+                }
+
+                if (!CanSpendEnergy(requiredEnergy) || !UseAmmo(dt))
                 {
                     _burstRemaining = 0;
+                    _burstEnergyRemaining = 0d;
                     return false;
                 }
-                TrySpendActivationEnergy();
+                TrySpendEnergy(spendEnergy);
+                if (!_data.SingleAmmoBurst)
+                {
+                    if (!_burstStarted)
+                    {
+                        _burstRoundEnergy = _perRoundEnergy;
+                        _burstEnergyRemaining = Math.Max(0d, requiredEnergy - spendEnergy);
+                    }
+                    else
+                    {
+                        _burstEnergyRemaining = Math.Max(0d, _burstEnergyRemaining - spendEnergy);
+                    }
+                }
             }
             if (!refused)
             {
@@ -381,6 +467,10 @@ public class InstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerCo
                     // countdown's overshoot to it, so the cadence stays Cooldown
                     _coolingDown = true;
                 }
+            }
+            else if (_burstStarted && !_data.SingleAmmoBurst && _burstEnergyRemaining > 0d)
+            {
+                _burstEnergyRemaining = Math.Max(0d, _burstEnergyRemaining - _burstRoundEnergy);
             }
 
             _burstRemaining--;

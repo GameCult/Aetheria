@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using System.Collections.Generic;
 using CultMath;
 using GameCult.Caching;
@@ -25,7 +26,19 @@ public readonly struct TurnCommand
     public static TurnCommand OfRate(float rate) => new TurnCommand(false, rate, default);
     public static TurnCommand Toward(float2 heading) => new TurnCommand(true, 0, heading);
 
-    public float Resolve(Ship ship) => _toward ? Steering.Toward(ship, _heading) : _rate;
+    public float Resolve(Ship ship)
+    {
+        if (!_toward) return float.IsFinite(_rate) ? Math.Clamp(_rate, -1f, 1f) : 0f;
+        if (!float.IsFinite(_heading.x) || !float.IsFinite(_heading.y)) return 0f;
+        var hx = (double)_heading.x;
+        var hy = (double)_heading.y;
+        var lenSq = hx * hx + hy * hy;
+        if (!double.IsFinite(lenSq) || lenSq <= 1e-12) return 0f;
+        var len = Math.Sqrt(lenSq);
+        var safeHeading = new float2((float)(hx / len), (float)(hy / len));
+        var resolved = Steering.Toward(ship, safeHeading);
+        return float.IsFinite(resolved) ? Math.Clamp(resolved, -1f, 1f) : 0f;
+    }
 }
 
 // The player's target presses, each answered by the entity's own chooser (Entity.TargetNext and the rest) when applied.
@@ -185,16 +198,61 @@ public static class PilotApplier
         }
         if (command.CallVerb.IsSet() && entity is Ship caller) HaulRun.Call(caller, command.CallVerb);
         if (command.JumpVerb is GalaxyZone hop && entity is Ship jumper) HaulRun.Jump(jumper, hop);
-        if (command.Aim is float3 aim) entity.Aim = aim;
+        if (command.Aim is float3 aim && TrySanitizeAim(aim, out var safeAim))
+            entity.Aim = safeAim;
         foreach (var (behavior, pull) in command.Triggers)
             if (pull) behavior.Activate();
             else behavior.Deactivate();
         if (entity is Ship ship)
         {
             if (command.Turn is TurnCommand turn) ship.Turn = turn.Resolve(ship);
-            if (command.Movement is float2 movement) ship.MovementDirection = movement;
+            if (command.Movement is float2 movement) ship.MovementDirection = SanitizeMovement(movement);
         }
-        if (command.Tractor is float tractor) entity.TractorCommand = tractor;
+        if (command.Tractor is float tractor) entity.TractorCommand = float.IsFinite(tractor) ? tractor : 0f;
         command.ClearOneShots();
+    }
+
+    private static bool TrySanitizeAim(float3 aim, out float3 sanitized)
+    {
+        sanitized = default;
+        if (!float.IsFinite(aim.x) || !float.IsFinite(aim.y) || !float.IsFinite(aim.z)) return false;
+        var ax = (double)aim.x;
+        var ay = (double)aim.y;
+        var az = (double)aim.z;
+        var planarLenSq = ax * ax + az * az;
+        if (planarLenSq < 1e-12)
+        {
+            // Reject any non-planar / pure-vertical aim vector (including tiny Y like (0, 1e-20f, 0)).
+            if (ay != 0d) return false;
+            sanitized = float3.zero;
+            return true;
+        }
+        var maxComp = Math.Max(Math.Abs(ax), Math.Max(Math.Abs(ay), Math.Abs(az)));
+        if (maxComp > 1e15 || planarLenSq < 1e-6)
+        {
+            // Normalize planarly so huge Y (e.g. (1, 1e16, 0)) cannot crush X/Z to zero and tiny planar
+            // directions (e.g. (0, 0, -1e-4f)) preserve their exact planar heading through downstream AimDirection.
+            var planarLen = Math.Sqrt(planarLenSq);
+            if (!double.IsFinite(planarLen) || !(planarLen > 0d)) return false;
+            sanitized = new float3((float)(ax / planarLen), 0f, (float)(az / planarLen));
+            return true;
+        }
+        sanitized = aim;
+        return true;
+    }
+
+    private static float2 SanitizeMovement(float2 movement)
+    {
+        if (!float.IsFinite(movement.x) || !float.IsFinite(movement.y)) return float2.zero;
+        var mx = (double)movement.x;
+        var my = (double)movement.y;
+        var maxComp = Math.Max(Math.Abs(mx), Math.Abs(my));
+        if (maxComp > 1e15)
+        {
+            var len = Math.Sqrt(mx * mx + my * my);
+            if (!double.IsFinite(len) || !(len > 0d)) return float2.zero;
+            return new float2((float)(mx / len), (float)(my / len));
+        }
+        return movement;
     }
 }

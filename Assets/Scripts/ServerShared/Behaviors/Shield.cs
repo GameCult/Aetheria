@@ -72,6 +72,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public bool Broken { get; private set; }
     public float ReserveCharge => _reserve.Charge;
     public float ReserveCapacity => _reserve.Capacity;
+    public bool IsOperational => Item == null || (Item.Active.Value && !PowerBus.IsClosedByThermostat(Item, this));
 
     public event Action OnBroken;
     public event Action OnRestored;
@@ -80,6 +81,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     private float _restoreProgress;
     private float _offlineRestoreRequested;
     private float _offlineRestoreSupply;
+    private float _requestedFillThisTick;
 
     // Operator ruling, 2026-09-19: reserve capacity is now an authored number (Capacity), independent of
     // EnergyUsage (which stays the per-damage-point cost multiplier applied in CanTakeHit/TakeHit below). Rate
@@ -120,7 +122,9 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public float PowerRequest(float dt)
     {
         RefreshReserve();
-        return _reserve.RequestedFill(dt);
+        var req = _reserve.RequestedFill(dt);
+        _requestedFillThisTick = float.IsFinite(req) && req > 0f ? req : 0f;
+        return _requestedFillThisTick;
     }
 
     internal float OfflineRestorePowerRequest(float dt)
@@ -174,11 +178,14 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         // Item is non-null-checked the same way Execute's old version was: a null-Item (consumable-hosted)
         // instance never reaches PowerBus.Step and so never accrues charge -- see CanTakeHit's own comment.
         if (Item == null) return;
+        var billedFill = _requestedFillThisTick;
+        _requestedFillThisTick = 0f;
         RefreshReserve();
         var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
-        if (Item.Active.Value)
+        if (IsOperational)
         {
-            var fill = _reserve.RequestedFill(safeDt) * Item.PowerSupply;
+            var supply = float.IsFinite(Item.PowerSupply) ? saturate(Item.PowerSupply) : 0f;
+            var fill = billedFill * supply;
             _reserve.AddCharge(fill);
             if (Broken)
             {
@@ -202,7 +209,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
                 }
             }
         }
-        else if (Broken && safeDt > 0f && !Item.EquippableItem.IsDestroyed)
+        else if (!Item.Active.Value && Broken && safeDt > 0f && !Item.EquippableItem.IsDestroyed)
         {
             // PowerBus resets Item.PowerSupply = 0 for inactive items so the reserve never recharges for free,
             // and budgets non-destroyed offline broken-shield restore directly inside PowerBus.Step/AllocateTiers
@@ -252,9 +259,14 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     // reserve's own CanSpend, nothing more. See Break() below for where the mutation moved.
     public bool CanTakeHit(DamageType type, float damage)
     {
+        if (!float.IsFinite(damage) || damage < 0f) return false;
         if (Item == null) return true;
-        if (Broken) return false;
-        return _reserve.CanSpend(damage * EnergyUsage);
+        if (Broken || !IsOperational) return false;
+        var energyUsage = Evaluate(_data.EnergyUsage);
+        if (!float.IsFinite(energyUsage) || energyUsage < 0f) return false;
+        var cost = damage * energyUsage;
+        if (!float.IsFinite(cost)) return false;
+        return _reserve.CanSpend(cost);
     }
 
     // F5: the mutation CanTakeHit used to perform when it returned false, now a caller invokes explicitly at the
@@ -270,15 +282,31 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         _restoreProgress = 0f;
         _offlineRestoreRequested = 0f;
         _offlineRestoreSupply = 0f;
-        _reserve.AddCharge(-_reserve.Charge); // emptied by the break, not left at its pre-hit charge
+        _reserve.Clear(); // emptied by the break, not left at its pre-hit charge
         OnBroken?.Invoke();
     }
 
     public void TakeHit(DamageType type, float damage)
     {
-        if (Item != null) _reserve.TrySpend(damage * EnergyUsage);
-        if (Efficiency > 0f && float.IsFinite(Efficiency))
-            AddHeat(damage / Efficiency);
+        if (!float.IsFinite(damage) || damage < 0f) return;
+        if (Item != null)
+        {
+            if (!IsOperational) return;
+            var energyUsage = Evaluate(_data.EnergyUsage);
+            if (float.IsFinite(energyUsage) && energyUsage >= 0f)
+            {
+                var cost = damage * energyUsage;
+                if (float.IsFinite(cost))
+                    _reserve.TrySpend(cost);
+            }
+        }
+        var efficiency = Evaluate(_data.Efficiency);
+        if (efficiency > 0f && float.IsFinite(efficiency))
+        {
+            var heat = damage / max(efficiency, 1e-4f);
+            if (float.IsFinite(heat) && heat > 0f)
+                AddHeat(heat);
+        }
     }
 
     public virtual float Progress => Item.ThermalPerformance;

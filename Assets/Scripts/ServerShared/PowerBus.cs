@@ -101,9 +101,11 @@ public class PowerBus
         }
     }
 
-    private static bool ClosedByThermostat(EquippedItem item, Behavior consumer)
+    internal static bool IsClosedByThermostat(EquippedItem item, Behavior consumer)
     {
-        foreach (var behavior in item.BehaviorGroups[consumer.Data.Group].Behaviors)
+        if (item == null || consumer == null) return false;
+        if (!item.BehaviorGroups.TryGetValue(consumer.Data.Group, out var group)) return false;
+        foreach (var behavior in group.Behaviors)
         {
             if (behavior == consumer) return false;
             if (behavior is Thermotoggle { Open: false }) return true;
@@ -126,17 +128,16 @@ public class PowerBus
 
             switch (behavior)
             {
-                // F2 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): this must agree with the one predicate
-                // Entity.Update actually gates Execute on (Active.Value, Entity.cs -- Enabled && Online), in both
-                // directions. Gating on Online alone let a reactor the player switched off (Enabled = false, so
-                // Active is false but Online stays true) keep generating here even though Reactor.Execute -- the
-                // behaviour that produces the heat receipt -- never runs for it: free, heat-free power. Capacitor
-                // has no IPowerConsumer/generation role and is unconditionally a store regardless of its own
-                // item's state (mirrors pre-existing behaviour; nothing in the ruling asks for that to change).
-                case Reactor reactor when item.Active.Value:
+                // F2 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): this must agree with the exact predicate
+                // Entity.Update / EquippedItem.Update actually gates Execute on (Active.Value && !IsClosedByThermostat)
+                // in both directions. Skipping ClosedByThermostat here let a thermostat-closed Reactor keep generating
+                // power while Reactor.Execute (which emits the heat receipt) never ran: free, zero-heat power.
+                // Likewise, destroyed, disabled, thermally shut down, or thermostat-closed Capacitors must not remain
+                // operational stores on the bus.
+                case Reactor reactor when item.Active.Value && !item.EquippableItem.IsDestroyed && !IsClosedByThermostat(item, behavior):
                     reactors.Add(reactor);
                     break;
-                case Capacitor capacitor:
+                case Capacitor capacitor when item.Active.Value && !item.EquippableItem.IsDestroyed && !IsClosedByThermostat(item, behavior):
                     capacitors.Add(capacitor);
                     break;
             }
@@ -147,7 +148,7 @@ public class PowerBus
             // not billed: a heater above its target draws nothing.
             if (behavior is IPowerConsumer consumer)
             {
-                if (item.Active.Value && !ClosedByThermostat(item, behavior))
+                if (item.Active.Value && !IsClosedByThermostat(item, behavior))
                 {
                     // Cut 5 (docs/stats-and-power-cut.md §1.3): the item's own stored choice wins once it has one;
                     // PowerTiers.Unassigned only survives past EquippedItem's constructor for a consumer added to

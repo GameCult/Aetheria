@@ -713,14 +713,9 @@ public static class ValhallaCommand
                 return 6;
             }
 
-            using VerifyBotResolution<IEinherjarBrain> botRes = ValhallaBotLoader.LoadTacticalForVerify(
-                expected,
-                botBindings,
-                stderr,
-                out int botExitCode);
-            if (botRes == null)
+            if (!ValhallaBotLoader.ValidateVerifyBotBindings(expected, botBindings, isTactical: true, stderr, out int bindingExitCode))
             {
-                return botExitCode;
+                return bindingExitCode;
             }
 
             using AetheriaArenaAssets assets = AetheriaArenaAssets.Load(resolvedRoot);
@@ -731,6 +726,22 @@ public static class ValhallaCommand
                 actualHostClass,
                 expected.CpuBudgetMs,
                 expected.CpuPolicy);
+
+            if (TryValidateEnvelopeConfigPreLoad(expected, config, out ReplayVerifyResult metaFail))
+            {
+                WriteVerifyResult(stdout, stderr, format, expected, metaFail);
+                return 6;
+            }
+
+            using VerifyBotResolution<IEinherjarBrain> botRes = ValhallaBotLoader.LoadTacticalForVerify(
+                expected,
+                botBindings,
+                stderr,
+                out int botExitCode);
+            if (botRes == null)
+            {
+                return botExitCode;
+            }
 
             var fixture = new MatchFixture(
                 0,
@@ -756,19 +767,9 @@ public static class ValhallaCommand
                 return 6;
             }
 
-            var lazyQmConfig = new Lazy<QuartermasterConfig>(
-                () => AetheriaStrategicHost.CreateCatalogQuartermasterConfig(resolvedRoot),
-                System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
-
-            using VerifyBotResolution<IStrategicBrain> botRes = ValhallaBotLoader.LoadStrategicForVerify(
-                expected,
-                botBindings,
-                () => lazyQmConfig.Value,
-                stderr,
-                out int botExitCode);
-            if (botRes == null)
+            if (!ValhallaBotLoader.ValidateVerifyBotBindings(expected, botBindings, isTactical: false, stderr, out int bindingExitCode))
             {
-                return botExitCode;
+                return bindingExitCode;
             }
 
             string catalogRev = AetheriaStrategicHost.ComputeBootedCatalogSha256(resolvedRoot);
@@ -790,6 +791,27 @@ public static class ValhallaCommand
                 cpuBudgetMs: expected.CpuBudgetMs,
                 cpuPolicy: expected.CpuPolicy,
                 ontologyDigest: ontologyDigest);
+
+            if (TryValidateEnvelopeConfigPreLoad(expected, config, out ReplayVerifyResult metaFail))
+            {
+                WriteVerifyResult(stdout, stderr, format, expected, metaFail);
+                return 6;
+            }
+
+            var lazyQmConfig = new Lazy<QuartermasterConfig>(
+                () => AetheriaStrategicHost.CreateCatalogQuartermasterConfig(resolvedRoot),
+                System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
+
+            using VerifyBotResolution<IStrategicBrain> botRes = ValhallaBotLoader.LoadStrategicForVerify(
+                expected,
+                botBindings,
+                () => lazyQmConfig.Value,
+                stderr,
+                out int botExitCode);
+            if (botRes == null)
+            {
+                return botExitCode;
+            }
 
             var fixture = new MatchFixture(
                 0,
@@ -931,8 +953,81 @@ public static class ValhallaCommand
         return 0;
     }
 
+    private static bool TryValidateEnvelopeConfigPreLoad(
+        ValhallaReplayEnvelope expected,
+        VerseConfig config,
+        out ReplayVerifyResult failResult)
+    {
+        if (expected.VerseRev != config.Revision)
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"VerseRev mismatch: expected {expected.VerseRev}, actual {config.Revision}.");
+            return true;
+        }
+        if (!string.Equals(expected.CodeRev, config.CodeRev, StringComparison.Ordinal))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"CodeRev mismatch: expected '{expected.CodeRev}', actual '{config.CodeRev}'.");
+            return true;
+        }
+        if (!string.Equals(expected.CatalogRev, config.CatalogRev, StringComparison.Ordinal))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"CatalogRev mismatch: expected '{expected.CatalogRev}', actual '{config.CatalogRev}'.");
+            return true;
+        }
+        if (!string.Equals(expected.OntologyDigest, config.OntologyDigest, StringComparison.Ordinal))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"OntologyDigest mismatch: expected '{expected.OntologyDigest}', actual '{config.OntologyDigest}'.");
+            return true;
+        }
+        if (!expected.Roster.Equals(config.Roster))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch("Roster mismatch.");
+            return true;
+        }
+        if (!expected.FixedDt.Equals(config.FixedDt))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"FixedDt mismatch: expected {expected.FixedDt}, actual {config.FixedDt}.");
+            return true;
+        }
+        if (!expected.MaxSimSeconds.Equals(config.MaxSimSeconds))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"MaxSimSeconds mismatch: expected {expected.MaxSimSeconds}, actual {config.MaxSimSeconds}.");
+            return true;
+        }
+        failResult = default;
+        return false;
+    }
+
     private static bool TryValidateTacticalEnvelopeRoster(ValhallaReplayEnvelope expected, out ReplayVerifyResult failResult)
     {
+        if (!double.IsFinite(expected.FixedDt) || expected.FixedDt <= 0.0)
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"Tactical replay requires finite FixedDt > 0, found {expected.FixedDt}.");
+            return true;
+        }
+        if (!double.IsFinite(expected.MaxSimSeconds) || expected.MaxSimSeconds <= 0.0 ||
+            !double.IsFinite(expected.MaxSimSeconds / expected.FixedDt))
+        {
+            failResult = ReplayVerifyResult.MetadataMismatch(
+                $"Tactical replay requires finite MaxSimSeconds > 0, found {expected.MaxSimSeconds}.");
+            return true;
+        }
+        for (int i = 0; i < expected.Roster.SideCount; i++)
+        {
+            if (expected.Roster.Sides[i].UnitCount < 1)
+            {
+                failResult = ReplayVerifyResult.MetadataMismatch(
+                    $"Tactical replay Sides[{i}] requires UnitCount >= 1, found {expected.Roster.Sides[i].UnitCount}.");
+                return true;
+            }
+        }
+
         switch (expected.LeagueId)
         {
             case "duelist-1v1":
@@ -958,12 +1053,24 @@ public static class ValhallaCommand
                         $"Escort replay requires SideCount == 2, found {expected.Roster.SideCount}.");
                     return true;
                 }
+                if (expected.Roster.Sides[0].UnitCount < 1 || expected.Roster.Sides[1].UnitCount < 1)
+                {
+                    failResult = ReplayVerifyResult.MetadataMismatch(
+                        "Escort replay requires DefenderShipCount >= 1 and RaiderShipCount >= 1.");
+                    return true;
+                }
                 break;
             case "facility-raid":
                 if (expected.Roster.SideCount != 2)
                 {
                     failResult = ReplayVerifyResult.MetadataMismatch(
                         $"Raid replay requires SideCount == 2, found {expected.Roster.SideCount}.");
+                    return true;
+                }
+                if (expected.Roster.Sides[0].UnitCount < 1 || expected.Roster.Sides[1].UnitCount < 1)
+                {
+                    failResult = ReplayVerifyResult.MetadataMismatch(
+                        "Raid replay requires AttackerShipCount >= 1 and DefenderShipCount >= 1.");
                     return true;
                 }
                 break;
