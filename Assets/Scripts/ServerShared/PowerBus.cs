@@ -337,17 +337,17 @@ public class PowerBus
         var predicted = min(before + candidate, limit);
         if ((double)predicted - before > capBudget)
         {
-            // Float32 addition rounded UP past capBudget (by at most 1 ULP): step down 1 ULP so deposited
-            // energy never exceeds available surplus (zero phantom energy creation).
+            // Float32 addition rounded UP past capBudget (by at most 1 ULP): step down 1 ULP and floor
+            // in double so float32 subtraction cannot round candidate back up to the overflowing step.
             var safeNext = StepDownPositive(predicted);
             if (safeNext <= before) return false;
-            candidate = safeNext - before;
+            candidate = ToFloatFloor((double)safeNext - before);
             if (candidate <= 0f) return false;
             predicted = min(before + candidate, limit);
             if ((double)predicted - before > capBudget) return false;
         }
         if (predicted <= before) return false;
-        var exactStep = predicted - before;
+        var exactStep = ToFloatFloor((double)predicted - before);
         if (exactStep > 0f && min(before + exactStep, limit) == predicted)
             candidate = exactStep;
         wantF = candidate;
@@ -471,28 +471,57 @@ public class PowerBus
                 if (float.IsFinite(limit) && TryComputeSafeFill(cap.Charge, limit, share, remaining, out _))
                     eligibleCount++;
             }
-            if (eligibleCount == 0) break;
-
-            var eligShare = remaining / eligibleCount;
-            var passAdded = 0d;
-            for (var i = 0; i < capacitors.Count; i++)
+            if (eligibleCount > 0)
             {
-                var capBudget = remaining - passAdded;
-                if (capBudget <= 0d) break;
-                var cap = capacitors[i];
-                var limit = min(cap.Capacity, cap.ResolveCapacity());
-                var before = cap.Charge;
-                if (!float.IsFinite(limit) || !TryComputeSafeFill(before, limit, share, remaining, out _))
-                    continue;
-                if (!TryComputeSafeFill(before, limit, eligShare, capBudget, out var wantF))
-                    continue;
-                cap.AddCharge(wantF);
-                var actual = Math.Max(0d, (double)cap.Charge - before);
-                passAdded += actual;
+                var eligShare = remaining / eligibleCount;
+                var passAdded = 0d;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var capBudget = remaining - passAdded;
+                    if (capBudget <= 0d) break;
+                    var cap = capacitors[i];
+                    var limit = min(cap.Capacity, cap.ResolveCapacity());
+                    var before = cap.Charge;
+                    if (!float.IsFinite(limit) || !TryComputeSafeFill(before, limit, share, remaining, out _))
+                        continue;
+                    if (!TryComputeSafeFill(before, limit, eligShare, capBudget, out var wantF))
+                        continue;
+                    cap.AddCharge(wantF);
+                    var actual = Math.Max(0d, (double)cap.Charge - before);
+                    passAdded += actual;
+                }
+                if (passAdded <= 0d) break;
+                totalFilled += passAdded;
+                remaining = Math.Max(0d, amount - totalFilled);
             }
-            if (passAdded <= 0d) break;
-            totalFilled += passAdded;
-            remaining = Math.Max(0d, amount - totalFilled);
+            else
+            {
+                // Sub-ULP share against every non-full capacitor: deposit safely into the smallest-charge
+                // non-full capacitor that can absorb remaining without exceeding capBudget.
+                Capacitor minCap = null;
+                var minCharge = float.PositiveInfinity;
+                var minWant = 0f;
+                for (var i = 0; i < capacitors.Count; i++)
+                {
+                    var c = capacitors[i];
+                    var limit = min(c.Capacity, c.ResolveCapacity());
+                    if (!float.IsFinite(limit) || !(c.Charge < limit)) continue;
+                    if (c.Charge >= minCharge) continue;
+                    if (TryComputeSafeFill(c.Charge, limit, remaining, remaining, out var wantF))
+                    {
+                        minCharge = c.Charge;
+                        minCap = c;
+                        minWant = wantF;
+                    }
+                }
+                if (minCap == null) break;
+                var before = minCap.Charge;
+                minCap.AddCharge(minWant);
+                var actual = Math.Max(0d, (double)minCap.Charge - before);
+                if (actual <= 0d) break;
+                totalFilled += actual;
+                remaining = Math.Max(0d, amount - totalFilled);
+            }
         }
         return totalFilled;
     }

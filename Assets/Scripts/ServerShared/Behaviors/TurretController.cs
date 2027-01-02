@@ -65,7 +65,10 @@ public class TurretController : Behavior, IInitializableBehavior
                 if (weapon.Item != null &&
                     (!weapon.Item.Enabled.Value ||
                      weapon.Item.EquippableItem.IsDestroyed ||
-                     (weapon.Item.DurabilityOnline.Value && !weapon.Item.Active.Value)))
+                     (weapon.Item.DurabilityOnline.Value && !weapon.Item.Active.Value) ||
+                     (!weapon.Item.DurabilityOnline.Value &&
+                      !(weapon.Item.Data.Performance(weapon.Item.Temperature) > Entity.Settings.ShutdownPerformance ||
+                        (Entity.OverrideShutdown && weapon.Item.EquippableItem.OverrideShutdown)))))
                     continue;
                 var liveVel = weapon.Evaluate(weapon.WeaponData.Velocity);
                 if (float.IsFinite(liveVel) && abs(weapon.Velocity - liveVel) > 1e-4f)

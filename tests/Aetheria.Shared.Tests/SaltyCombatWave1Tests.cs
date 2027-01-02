@@ -2623,4 +2623,188 @@ public sealed class SaltyCombatWave1Tests : CombatFixture
         part.ThermalMass[c1.x, c1.y] = 10f;
         Assert.Equal(0f, zeroMassRad.PowerRequest(1f));
     }
+
+    // ---- Soul r4 regression pins (Findings #1-#3) ----
+
+    [Theory]
+    [InlineData(2.1f, 100f, 0.1f, 1000f)]   // bit-exact Charge=2.1f, surplus=10.0f deadlock
+    [InlineData(16.3f, 100f, 1f, 1000f)]    // Charge=16.3f, surplus=100.0f
+    [InlineData(50.1f, 128.1f, 1f, 1000f)]  // Charge=50.1f, surplus=128.1f
+    public void SoulR4_1_TryComputeSafeFillNeverDeadlocksWhenSafeNextMinusBeforeRoundsUp(
+        float initialCharge, float reactorWatts, float dt, float capacity)
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+        cache.Upsert(ToolGear("Reactor", new ReactorData
+        {
+            Charge = Constant(reactorWatts), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+        }));
+        cache.Upsert(ToolGear("Cap", new CapacitorData { Capacity = Constant(capacity), Efficiency = Constant(1f) }));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "FillDeadlock", Owner = null }, null);
+        var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Reactor"))));
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Cap"))));
+        zone.Admit(ship, piloted: false);
+
+        ship.Update(0f);
+        var cap = ship.GetBehavior<Capacitor>();
+        cap.AddCharge(initialCharge);
+        Assert.Equal(initialCharge, cap.Charge);
+
+        var expectedSurplus = (double)reactorWatts * dt;
+        ship.Update(dt);
+
+        var deposited = (double)cap.Charge - initialCharge;
+        Assert.True(deposited >= expectedSurplus * 0.9999d,
+            $"Capacitor froze or dropped surplus at Charge={initialCharge}, surplus={expectedSurplus}: deposited={deposited}");
+        Assert.True(deposited <= expectedSurplus,
+            $"Phantom energy created: deposited={deposited} > surplus={expectedSurplus}");
+        // Multi-tick charging must continue progressing smoothly without stalling.
+        var afterFirst = cap.Charge;
+        ship.Update(dt);
+        Assert.True(cap.Charge > afterFirst + (float)(expectedSurplus * 0.999d));
+    }
+
+    [Fact]
+    public void SoulR4_2_FillEvenlyFallsBackToSmallestCapWhenPerCapShareIsSubUlp()
+    {
+        // 2a. 2 x 1e8f caps (Capacity = 2e8f, ulp = 8.0f), surplus = 8.0 J: share = 4.0f rounds to 0,
+        // so fallback must deposit exact 8.0 J into one cap with NetDraw == 0 (never drop all 8 J).
+        using (var cache = OpenTempCatalog())
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+            cache.Upsert(ToolGear("Reactor8", new ReactorData
+            {
+                Charge = Constant(8f), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+            }));
+            cache.Upsert(ToolGear("HugeCap", new CapacitorData { Capacity = Constant(2e8f), Efficiency = Constant(1f) }));
+            cache.FlushAsync().Wait();
+
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "FillFallback2x1e8", Owner = null }, null);
+            var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Reactor8"))));
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("HugeCap"))));
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("HugeCap"))));
+            zone.Admit(ship, piloted: false);
+
+            ship.Update(0f);
+            var caps = ship.GetBehaviors<Capacitor>().ToArray();
+            foreach (var c in caps) c.AddCharge(1e8f);
+
+            ship.Update(1f);
+            var gained = caps.Sum(c => (double)c.Charge - 1e8d);
+            Assert.Equal(8.0d, gained, 5);
+            Assert.Equal(0f, ship.PowerBus.NetDraw, 4);
+        }
+
+        // 2b. 4 x 1e6f caps (Capacity = 2e6f, ulp = 0.0625f), surplus = 0.12 J/tick: share = 0.03 < 0.03125f,
+        // so fallback must deposit 0.0625 J per tick (no stall, zero phantom charge, rotating across caps).
+        using (var cache = OpenTempCatalog())
+        {
+            cache.Upsert(new VerseGrammar { Revision = 1 });
+            cache.Upsert(new HullData { Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000 });
+            cache.Upsert(ToolGear("Reactor012", new ReactorData
+            {
+                Charge = Constant(0.12f), Efficiency = Constant(1f), OverloadEfficiency = Constant(1f), ThrottlingFactor = Constant(2f)
+            }));
+            cache.Upsert(ToolGear("MegaCap", new CapacitorData { Capacity = Constant(2e6f), Efficiency = Constant(1f) }));
+            cache.FlushAsync().Wait();
+
+            var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+            var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "FillFallback4x1e6", Owner = null }, null);
+            var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+            Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("Reactor012"))));
+            for (var i = 0; i < 4; i++)
+                Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("MegaCap"))));
+            zone.Admit(ship, piloted: false);
+
+            ship.Update(0f);
+            var caps = ship.GetBehaviors<Capacitor>().ToArray();
+            foreach (var c in caps) c.AddCharge(1e6f);
+
+            for (var t = 0; t < 4; t++)
+                ship.Update(1f);
+
+            var totalGained = caps.Sum(c => (double)c.Charge - 1e6d);
+            Assert.Equal(0.25d, totalGained, 5); // 4 ticks * 0.0625 J = 0.25 J
+            Assert.All(caps, c => Assert.Equal(1000000.0625f, c.Charge));
+        }
+    }
+
+    [Fact]
+    public void SoulR4_3_TurretControllerSkipsOverheatedPreTickWeaponForLeadCalculation()
+    {
+        using var cache = OpenTempCatalog();
+        cache.Upsert(new VerseGrammar { Revision = 1 });
+        cache.Upsert(new HullData
+        {
+            Name = "Skiff", HullType = HullType.Ship, Shape = SolidShape(5, 5), Durability = 100, Mass = 1000,
+            Hardpoints =
+            {
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(0, 0), Shape = new Shape() },
+                new HardpointData { Type = HardpointType.Sensors, Position = new int2(4, 0), Shape = new Shape() }
+            }
+        });
+        cache.Upsert(ToolGear("TurretCtrl", new TurretControllerData()));
+        var slowHealthy = new WeaponItemData
+        {
+            Name = "HealthySlow", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 10f,
+            MinimumTemperature = 0f, MaximumTemperature = 1000f, OptimalTemperature = 280f, PlateauWidth = 400f,
+            Behaviors =
+            {
+                new InstantWeaponData
+                {
+                    Damage = Constant(10f), Velocity = Constant(200f), Range = Constant(1000f),
+                    MinRange = Constant(0f), Cooldown = Constant(0.5f), Count = Constant(1f)
+                }
+            }
+        };
+        var fastOverheated = new WeaponItemData
+        {
+            Name = "OverheatedFast", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 10f,
+            MinimumTemperature = 0f, MaximumTemperature = 400f, OptimalTemperature = 280f, PlateauWidth = 100f,
+            Behaviors =
+            {
+                new InstantWeaponData
+                {
+                    Damage = Constant(10f), Velocity = Constant(2000f), Range = Constant(1000f),
+                    MinRange = Constant(0f), Cooldown = Constant(0.5f), Count = Constant(1f)
+                }
+            }
+        };
+        cache.Upsert(typeof(WeaponItemData), slowHealthy, new CultRecordKey("gear:r4slow"));
+        cache.Upsert(typeof(WeaponItemData), fastOverheated, new CultRecordKey("gear:r4fast"));
+        cache.FlushAsync().Wait();
+
+        var items = new ItemManager(1u, cache, new ProvenanceLedger(), TestSettings(), _ => { });
+        var zone = new Zone(items, new PlanetSettings(), new ZonePack(), new GalaxyZone { Name = "TurretOverheatLead", Owner = null }, null);
+        var ship = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        var target = new Ship(items, zone, Mint(cache, items, cache.GetByName<HullData>("Skiff")), new EntitySettings());
+        Assert.True(ship.TryEquip(Mint(cache, items, cache.GetByName<GearData>("TurretCtrl"))));
+        Assert.True(ship.TryEquip(Mint(cache, items, slowHealthy), new int2(0, 0)));
+        Assert.True(ship.TryEquip(Mint(cache, items, fastOverheated), new int2(4, 0)));
+
+        // Overheat ONLY cell (4,0) under the fast weapon before any UpdatePerformance() tick runs.
+        ship.Parts[0].Temperature[4, 0] = 900f;
+        ship.Parts[0].NewTemperature[4, 0] = 900f;
+
+        ship.Position = float3.zero;
+        target.Position = float3(200f, 0f, 0f);
+        target.Velocity = float2(0f, 50f);
+        zone.Admit(ship, piloted: false);
+        zone.Admit(target, piloted: false);
+        ship.SetTarget(target);
+
+        var turret = ship.GetBehavior<TurretController>();
+        turret.Execute(0.02f);
+
+        // Healthy weapon has Velocity=200 -> intercept lead z ~ 50/200 = 0.25 (vs overheated Velocity=2000 -> ~0.025).
+        Assert.InRange(ship.Aim.z, 0.20f, 0.30f);
+    }
 }
