@@ -172,7 +172,8 @@ public static class Production
     }
 
     internal static (FacilityRun run, Stall stall, double unspent) AdvanceWithRemainder(CultCache catalog,
-        IReadOnlyList<RecipeData> runList, FacilityRun run, double seconds, IProductionHold hold, int facilityLot = 0)
+        IReadOnlyList<RecipeData> runList, FacilityRun run, double seconds, IProductionHold hold, int facilityLot = 0,
+        bool singleCycle = false)
     {
         // A run whose recipe the catalog no longer has, or no longer runs here (a save outliving a catalog edit), is dropped: its
         // progress is gone and the inputs it took stay consumed, as they are taken whole at cycle start and the recipe that named
@@ -344,7 +345,7 @@ public static class Production
                 return (new FacilityRun { Recipe = run.Recipe, Progress = recipe.Cycle, Cycles = cycles }, Stall.Room, seconds);
             }
             run = new FacilityRun { Recipe = run.Recipe, Progress = 0, Cycles = cycles };
-            if (seconds <= 0) return (run, Stall.None, 0.0);
+            if (singleCycle || seconds <= 0) return (run, Stall.None, Math.Max(0.0, seconds));
         }
     }
 

@@ -134,7 +134,9 @@ public static class EntitySerializer
             var maxStack = itemManager.MaxStack(item);
             var first = stack.Split(maxStack);
             var rest = stack.Split(stack.Quantity - maxStack);
-            if (!bay.TryStore(first, position)) ((ICommodityStack) rest).Quantity += maxStack;
+            // A refused TryStore(first, position) may still have partially merged into an existing stack and
+            // decremented first.Quantity; only add what actually remained unplaced.
+            if (!bay.TryStore(first, position)) ((ICommodityStack) rest).Quantity += ((ICommodityStack) first).Quantity;
             spill.Add((bay, rest));
             return;
         }
@@ -180,21 +182,26 @@ public static class EntitySerializer
     {
 
         var entity = new Ship(itemManager, zone, pack.Hull, pack.Settings);
-        Restore(itemManager, zone, pack, entity);
         entity.Position = pack.Position;
         entity.Direction = pack.Direction;
         entity.IsPlayerShip = pack.IsPlayerShip;
+        Restore(itemManager, zone, pack, entity);
         return entity;
     }
 
     private static OrbitalEntity Unpack(ItemManager itemManager, Zone zone, OrbitalEntityPack pack)
     {
         var entity = new OrbitalEntity(itemManager, zone, pack.Hull, pack.Orbit.Key, pack.Settings);
-        Restore(itemManager, zone, pack, entity);
+        if (zone != null && pack.Orbit.Key.IsSet() && zone.Orbits.ContainsKey(pack.Orbit.Key))
+        {
+            var xz = zone.GetOrbitPosition(pack.Orbit.Key);
+            entity.Position = new float3(xz.x, entity.RideHeight(xz), xz.y);
+        }
         entity.SecurityLevel = pack.SecurityLevel;
         entity.SecurityRadius = pack.SecurityRadius;
         entity.Kind = pack.Kind;
         if (pack.Story >= 0) entity.Story = zone.GalaxyZone.Locations[pack.Story];
+        Restore(itemManager, zone, pack, entity);
         return entity;
     }
 
@@ -215,8 +222,13 @@ public static class EntitySerializer
             restoredChildren[i] = child;
             if (child != null)
             {
-                child.Parent = entity;
-                entity.Children.Add(child);
+                // Attach via SetParent so host Entity.Mass includes restored children and RemoveParent()
+                // during undock or ejection never corrupts host mass below hull+equipment mass.
+                child.SetParent(entity);
+                // Bubble any unassignable ships from a nested docked carrier up to the enclosing host so they
+                // are surfaced to callers or admitted when the root host enters the zone.
+                foreach (var nested in child.DrainUnassignedDockedShips())
+                    entity.RecordUnassignedDockedShip(nested);
             }
         }
         var packEquipment = pack.Equipment ?? Array.Empty<(int2 position, EquippableItem item)>();
@@ -335,26 +347,14 @@ public static class EntitySerializer
             }
             else
             {
+                // Detach cleanly (keeping host Entity.Mass balanced) and surface on entity.UnassignedDockedShips
+                // without prematurely mutating Zone during Unpack; Zone.Admit drains and releases them at the
+                // host's final world position (including loot/grandchildren if destroyed), and zone == null
+                // callers retain full references without silent deletion.
                 ship.RemoveParent();
                 ship.Zone = zone;
-                var hostPos = float3.zero;
-                if (pack is ShipPack shipPack)
-                    hostPos = shipPack.Position;
-                else if (pack is OrbitalEntityPack orbitalPack && zone != null && orbitalPack.Orbit.Key.IsSet() && zone.Orbits.ContainsKey(orbitalPack.Orbit.Key))
-                {
-                    var xz = zone.GetOrbitPosition(orbitalPack.Orbit.Key);
-                    hostPos = new float3(xz.x, ship.RideHeight(xz), xz.y);
-                }
-                ship.Position = hostPos;
-                if (zone != null && !(ship.Hull != null && ship.Hull.IsDestroyed) && !zone.Entities.Contains(ship))
-                {
-                    zone.Admit(ship, piloted: !ship.IsPlayerShip);
-                    itemManager.Log($"Saved docking bay {bayIndex} could not be restored and no free docking bay is available for docked ship '{ship.Name}'; ejected into zone.");
-                }
-                else
-                {
-                    itemManager.Log($"Saved docking bay {bayIndex} could not be restored and no free docking bay is available for docked ship '{ship.Name}'; unparented cleanly.");
-                }
+                entity.RecordUnassignedDockedShip(ship);
+                itemManager.Log($"Saved docking bay {bayIndex} could not be restored and no free docking bay is available for docked ship '{ship.Name}'; detached for ejection.");
             }
         }
 
@@ -389,9 +389,11 @@ public static class EntitySerializer
         }
 
         var bays = entity.CargoBays.Cast<EquippedCargoBay>().Concat(entity.DockingBays).ToList();
+        // Consolidate saved fragments BEFORE spilling so freed cells are available to oversize and orphaned items.
+        foreach (var bay in bays) bay.Consolidate();
         SpillOversize(itemManager, bays, spill);
         SpillOrphaned(itemManager, bays, orphanedItems);
-        // Fragments saved before the bay merged them, and the parts a spill placed, fold into the stacks that take them.
+        // Fold any parts a spill placed into stacks that can take them.
         foreach (var bay in bays) bay.Consolidate();
 
         var hullData = itemManager.GetData(entity.Hull);

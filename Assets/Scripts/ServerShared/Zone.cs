@@ -456,6 +456,7 @@ public class Zone
         _deathWatches.Add(entity, entity.Death.Subscribe(_ => { EntityDying.OnNext(entity); DropLoot(entity); Remove(entity); entity.Deactivate(); EjectDockedShips(entity); }));
         entity.Activate();
         if (piloted) Agents.Add(CreateAgent((Ship) entity, task));
+        ReleasePendingEjected(entity);
     }
 
     // The one removal from this zone (death, dock, jump): membership and its death watch leave together, and so does the
@@ -884,6 +885,33 @@ public class Zone
                 bay.Remove(stack);
                 Release(stack, at, Heading() * settings.LootDropVelocity);
             }
+    }
+
+    // Releases unassignable docked ships detached during EntitySerializer.Restore at the host's live world position
+    // once the host is admitted into this zone (matching EjectDockedShips for both surviving and destroyed ships).
+    private void ReleasePendingEjected(Entity host)
+    {
+        var pending = host.DrainUnassignedDockedShips();
+        if (pending.Length == 0) return;
+        var visited = new HashSet<Entity> { host };
+        for (var i = 0; i < pending.Length; i++)
+        {
+            var ship = pending[i];
+            if (ship == null) continue;
+            ship.RemoveParent();
+            ship.Zone = this;
+            ship.Position = new float3(host.Position.x, ship.RideHeight(host.Position.xz), host.Position.z);
+            ship.Velocity = host.Velocity;
+            if (ship.Hull != null && ship.Hull.IsDestroyed)
+            {
+                DropLoot(ship);
+                EjectDockedShips(ship, visited);
+            }
+            else if (!_entities.Contains(ship))
+            {
+                Admit(ship, piloted: !ship.IsPlayerShip);
+            }
+        }
     }
 
     // Releases every ship docked inside a dying carrier or station back into the zone so no ship is orphaned in

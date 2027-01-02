@@ -2704,6 +2704,25 @@ public abstract class Entity
         Messages[message] = ItemManager.GameplaySettings.MessageDuration;
     }
 
+    // Ships detached from failed/corrupt docking bays during EntitySerializer.Restore when no free fallback bay
+    // existed: surfaced here so zone == null callers never lose references, and drained into Zone on Zone.Admit.
+    private readonly List<Ship> _unassignedDockedShips = new List<Ship>();
+    public IReadOnlyList<Ship> UnassignedDockedShips => _unassignedDockedShips;
+
+    internal void RecordUnassignedDockedShip(Ship ship)
+    {
+        if (ship != null && !_unassignedDockedShips.Contains(ship))
+            _unassignedDockedShips.Add(ship);
+    }
+
+    internal Ship[] DrainUnassignedDockedShips()
+    {
+        if (_unassignedDockedShips.Count == 0) return Array.Empty<Ship>();
+        var drained = _unassignedDockedShips.ToArray();
+        _unassignedDockedShips.Clear();
+        return drained;
+    }
+
     // Live thermal/liveness check for any equipped unit on this entity, verifying both the online flags and the
     // unit's current hull temperature against Settings.ShutdownPerformance.
     private bool IsItemThermallyOnline(EquippedItem unit)
@@ -2716,66 +2735,194 @@ public abstract class Entity
         return thermalPerformance > Settings.ShutdownPerformance || (OverrideShutdown && unit.EquippableItem.OverrideShutdown);
     }
 
-    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation off-screen):
-    // requires live host hull, enabled/intact unit, thermal online state matching live temperature, and live power supply.
+    private static bool IsClosedByThermostat(EquippedItem item, Behavior consumer)
+    {
+        if (!item.BehaviorGroups.TryGetValue(consumer.Data.Group, out var group)) return false;
+        for (var i = 0; i < group.Behaviors.Length; i++)
+        {
+            var b = group.Behaviors[i];
+            if (ReferenceEquals(b, consumer)) return false;
+            if (b is Thermotoggle { Open: false }) return true;
+        }
+        return false;
+    }
+
+    private static int ResolveConsumerTier(EquippedItem item, IPowerConsumer consumer)
+    {
+        var tier = item.EquippableItem.PowerTier;
+        if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
+        return clamp(tier, 0, PowerTiers.Count - 1);
+    }
+
+    internal readonly struct LivePowerSnapshot
+    {
+        public readonly float TotalGenRate;
+        public readonly float TotalCapCharge;
+        public readonly float[] TierDemand;
+        public readonly List<Capacitor> Capacitors;
+
+        public LivePowerSnapshot(float totalGenRate, float totalCapCharge, float[] tierDemand, List<Capacitor> capacitors)
+        {
+            TotalGenRate = totalGenRate;
+            TotalCapCharge = totalCapCharge;
+            TierDemand = tierDemand;
+            Capacitors = capacitors;
+        }
+    }
+
+    internal LivePowerSnapshot ComputeLivePowerSnapshot()
+    {
+        var totalGenRate = 0f;
+        var totalCapCharge = 0f;
+        var tierDemand = new float[PowerTiers.Count];
+        var capacitors = new List<Capacitor>();
+
+        for (var i = 0; i < Equipment.Count; i++)
+        {
+            var item = Equipment[i];
+            if (item?.EquippableItem == null) continue;
+            var online = IsItemThermallyOnline(item);
+            for (var j = 0; j < item.Behaviors.Length; j++)
+            {
+                var behavior = item.Behaviors[j];
+                if (behavior is Reactor reactor && online)
+                {
+                    var gen = behavior.Data is ReactorData rd
+                        ? item.EvaluateLiveNominal(rd.Charge)
+                        : reactor.Generation(1f);
+                    if (gen > 0f) totalGenRate += gen;
+                }
+                else if (behavior is Capacitor cap && !item.EquippableItem.IsDestroyed)
+                {
+                    capacitors.Add(cap);
+                    if (cap.Charge > 0f) totalCapCharge += cap.Charge;
+                }
+
+                if (behavior is IPowerConsumer consumer && online && !IsClosedByThermostat(item, behavior))
+                {
+                    var req = item.LivePowerRequest(consumer);
+                    if (req > 0f)
+                        tierDemand[ResolveConsumerTier(item, consumer)] += req;
+                }
+            }
+        }
+
+        return new LivePowerSnapshot(totalGenRate, totalCapCharge, tierDemand, capacitors);
+    }
+
+    private uint GetUnitLiveDemandTierMask(EquippedItem unit)
+    {
+        uint mask = 0;
+        for (var i = 0; i < unit.Behaviors.Length; i++)
+        {
+            var behavior = unit.Behaviors[i];
+            if (!(behavior is IPowerConsumer consumer) || IsClosedByThermostat(unit, behavior)) continue;
+            if (unit.LivePowerRequest(consumer) > 0f)
+                mask |= 1u << ResolveConsumerTier(unit, consumer);
+        }
+        return mask;
+    }
+
+    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation):
+    // requires live host hull, enabled/intact unit, live thermal bounds, and live priority-tier power supply.
     internal bool IsUnitOperational(EquippedItem unit)
     {
         if (Hull != null && Hull.IsDestroyed) return false;
         if (!IsItemThermallyOnline(unit)) return false;
-        if (unit.PowerSupply <= 1e-4f) return false;
 
-        // Evaluate consumer demand with live temperature/durability as well as current PowerRequest so unticked
-        // items (ThermalPerformance/DurabilityPerformance == 0 before tick 1) cannot bypass power gating.
-        var hasConsumer = false;
-        for (var i = 0; i < unit.Behaviors.Length; i++)
-        {
-            var behavior = unit.Behaviors[i];
-            if (!(behavior is IPowerConsumer consumer)) continue;
-            var demand = consumer.PowerRequest(1f);
-            if (!(demand > 0f) && behavior.Data is EnergyDrawData edData)
-                demand = unit.EvaluateLiveNominal(edData.EnergyDraw);
-            if (demand > 0f)
-            {
-                hasConsumer = true;
-                break;
-            }
-        }
+        var tierMask = GetUnitLiveDemandTierMask(unit);
+        if (tierMask == 0) return true;
 
-        // Always require at least one live power source whenever the unit draws power, preventing stale
-        // PowerBus totals (disabled consumer retaining default PowerSupply=1, or reactor disabled/destroyed/
-        // overheated after an earlier tick) from bypassing power checks.
-        if (hasConsumer)
+        var snapshot = ComputeLivePowerSnapshot();
+        var lowestPriorityTier = 0;
+        for (var t = 0; t < PowerTiers.Count; t++)
+            if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
+
+        var higherTierDemand = 0f;
+        for (var t = 0; t < lowestPriorityTier; t++) higherTierDemand += snapshot.TierDemand[t];
+
+        // Live reactors sustainably cover higher tiers with surplus left for this unit's tier (handles pre-tick-1,
+        // multi-unit priority-tier saturation, and immediate post-blackout recovery).
+        if (snapshot.TotalGenRate > higherTierDemand + 1e-6f) return true;
+
+        // Stored bus capacitor charge covers the current deficit above higher tiers.
+        if (snapshot.TotalCapCharge > 1e-4f && snapshot.TotalGenRate + snapshot.TotalCapCharge > higherTierDemand + 1e-6f)
+            return true;
+
+        // On-screen final-drain tick of a capacitor-supplied bus: PowerBus.Step just drained the last charge to 0
+        // while granting positive PowerSupply matching TierGrantRatio for this tick.
+        if (snapshot.Capacitors.Count > 0 && PowerBus.TotalGrant > 0f && PowerBus.TotalDemand > 0f && unit.PowerSupply > 1e-4f)
         {
-            var hasSupply = false;
-            for (var i = 0; i < Equipment.Count && !hasSupply; i++)
+            var matchedTickGrant = true;
+            for (var t = 0; t < PowerTiers.Count; t++)
             {
-                var other = Equipment[i];
-                if (other == null) continue;
-                for (var j = 0; j < other.Behaviors.Length; j++)
+                if ((tierMask & (1u << t)) == 0) continue;
+                var tierRatio = PowerBus.TierGrantRatio[t];
+                if (float.IsNaN(tierRatio) || tierRatio <= 1e-4f || abs(unit.PowerSupply - tierRatio) > 1e-3f)
                 {
-                    var behavior = other.Behaviors[j];
-                    if (behavior is Reactor reactor && IsItemThermallyOnline(other))
-                    {
-                        var gen = behavior.Data is ReactorData rd
-                            ? other.EvaluateLiveNominal(rd.Charge)
-                            : reactor.Generation(1f);
-                        if (gen > 0f)
-                        {
-                            hasSupply = true;
-                            break;
-                        }
-                    }
-                    if (behavior is Capacitor cap && !other.EquippableItem.IsDestroyed && cap.Charge > 1e-4f)
-                    {
-                        hasSupply = true;
-                        break;
-                    }
+                    matchedTickGrant = false;
+                    break;
                 }
             }
-            if (!hasSupply) return false;
+            if (matchedTickGrant) return true;
         }
 
-        return true;
+        return false;
+    }
+
+    // Off-screen powered duration for `unit` over `seconds` given a host-wide live power snapshot, returning
+    // how many seconds `unit` may operate and the capacitor charge needed over that window (0 when reactor-sustained).
+    internal double ComputeOffScreenPoweredSeconds(EquippedItem unit, double seconds, in LivePowerSnapshot snapshot, out double capDrainNeeded)
+    {
+        capDrainNeeded = 0.0;
+        if (!(seconds > 0.0) || (Hull != null && Hull.IsDestroyed) || !IsItemThermallyOnline(unit))
+            return 0.0;
+
+        var tierMask = GetUnitLiveDemandTierMask(unit);
+        if (tierMask == 0) return seconds;
+
+        var lowestPriorityTier = 0;
+        for (var t = 0; t < PowerTiers.Count; t++)
+            if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
+
+        var higherTierDemand = 0f;
+        for (var t = 0; t < lowestPriorityTier; t++) higherTierDemand += snapshot.TierDemand[t];
+
+        if (snapshot.TotalGenRate > higherTierDemand + 1e-6f)
+            return seconds;
+
+        if (snapshot.TotalCapCharge <= 1e-4f)
+            return 0.0;
+
+        var upToTierDemand = higherTierDemand + snapshot.TierDemand[lowestPriorityTier];
+        var deficitRate = max(1e-6f, upToTierDemand - snapshot.TotalGenRate);
+        var poweredSeconds = Math.Min(seconds, snapshot.TotalCapCharge / (double) deficitRate);
+        if (poweredSeconds <= 0.0) return 0.0;
+
+        capDrainNeeded = Math.Min(snapshot.TotalCapCharge, deficitRate * poweredSeconds);
+        return poweredSeconds;
+    }
+
+    internal static void DrainCapacitorsEvenly(List<Capacitor> capacitors, float amount)
+    {
+        if (capacitors == null || capacitors.Count == 0 || !(amount > 0f)) return;
+        var remaining = amount;
+        for (var pass = 0; pass < capacitors.Count + 1 && remaining > 1e-6f; pass++)
+        {
+            var chargedCount = 0;
+            for (var i = 0; i < capacitors.Count; i++)
+                if (capacitors[i].Charge > 1e-6f) chargedCount++;
+            if (chargedCount == 0) break;
+            var share = remaining / chargedCount;
+            for (var i = 0; i < capacitors.Count; i++)
+            {
+                var cap = capacitors[i];
+                if (cap.Charge <= 1e-6f) continue;
+                var drawn = min(share, cap.Charge);
+                cap.AddCharge(-drawn);
+                remaining -= drawn;
+            }
+        }
     }
 }
 
@@ -3084,7 +3231,20 @@ public class EquippedItem : IStatContext
     // Bypasses the resolver's (owner, stat) cache the same way ConditionRatio's NominalContext below does and for
     // the same reason: the cache key is (this, stat) alone, so resolving a second, different context under that
     // key would clobber whatever Execute's own real Evaluate(stat) call cached for this same tick.
-    public float EvaluateNominalPower(PerformanceStat stat) => stat.Evaluate(new PowerRequestContext(this));
+    private bool _evaluateNominalLive;
+
+    public float EvaluateNominalPower(PerformanceStat stat) =>
+        _evaluateNominalLive ? EvaluateLiveNominal(stat) : stat.Evaluate(new PowerRequestContext(this));
+
+    // Evaluates an IPowerConsumer's 1-second request against this item's live temperature and durability without
+    // mutating ThermalPerformance, DurabilityPerformance, or the entity's StatResolver cache.
+    internal float LivePowerRequest(IPowerConsumer consumer)
+    {
+        if (consumer == null) return 0f;
+        _evaluateNominalLive = true;
+        try { return max(0f, consumer.PowerRequest(1f)); }
+        finally { _evaluateNominalLive = false; }
+    }
 
     // Real-condition view of this same item for EvaluateNominalPower above: everything but PowerSupply is
     // forwarded to the real item, including ScaleModifier/ConstantModifier -- deliberately NOT pinned, so a
@@ -3212,6 +3372,7 @@ public class EquippedItem : IStatContext
         if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null)
         {
             var temp = Temperature;
+            oldTemperature = temp;
             ThermalOnline.Value = Data.Performance(temp) > Entity.Settings.ShutdownPerformance || Entity.OverrideShutdown && EquippableItem.OverrideShutdown;
         }
         DurabilityOnline.Value = !EquippableItem.IsDestroyed;

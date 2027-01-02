@@ -102,93 +102,88 @@ public class Facility : Behavior
         Tooled();
         if (_ores.Count == 0)
         {
-            Advance(dt, offScreen: false, out _);
+            Advance(dt, offScreen: false, singleCycle: false, out _);
             return true;
         }
         if (_others.Count == 0)
         {
-            Work(dt);
-            return true;
-        }
-
-        var run = Item.EquippableItem.Run;
-        if (run != null && run.Progress > 0)
-        {
-            var live = Production.Live(ItemManager.ItemData, run.Recipe);
-            var rem = live != null ? Math.Max(0.0, live.Cycle - run.Progress) : dt;
-            var slice = rem > 0.0 && rem < dt ? rem : dt;
-            Advance(slice, offScreen: false, out var unspent);
-            var left = (dt - slice) + unspent;
-            var after = Item.EquippableItem.Run;
-            if (after == null || after.Progress <= 0 || Stall != Stall.None)
+            double rem = dt;
+            for (var slice = 0; slice < 128 && rem > 1e-9; slice++)
             {
-                _preferOthers = false;
-                if (left > 1e-9)
-                {
-                    var otherStall = Stall;
-                    var oreSpent = Work(left);
-                    if (oreSpent <= 0.0 && Stall != Stall.None)
-                    {
-                        if (after == null || after.Progress <= 0)
-                            Advance(left, offScreen: false, out _);
-                        else if (otherStall != Stall.None)
-                            Stall = otherStall;
-                    }
-                }
+                var spent = Work(rem, slice, out var roomThrottled);
+                rem = Math.Max(0.0, rem - spent);
+                if (Stall != Stall.None || roomThrottled || spent <= 1e-9) break;
             }
             return true;
         }
 
-        if (_working != null)
+        // Mixed ore + other run list: alternate single-cycle slices over the single dt budget so neither stream
+        // double-spends dt, starves on a mid-cycle stall, drops room-throttled remainders, or hogs multi-cycle dt.
+        double remaining = dt;
+        var oreBlocked = false;
+        var otherBlocked = false;
+        var oreSlices = 0;
+        for (var guard = 0; guard < 128 && remaining > 1e-9 && !(oreBlocked && otherBlocked); guard++)
         {
-            var rem = Math.Max(0.0, _working.Cycle - _into);
-            var slice = rem > 0.0 && rem < dt ? rem : dt;
-            var spent = Work(slice);
-            var left = dt - spent;
-            if (_working == null || Stall != Stall.None)
+            var run = Item.EquippableItem.Run;
+            var runInProgress = run != null && run.Progress > 0;
+            var oreInProgress = _working != null;
+
+            bool pickOther;
+            if (otherBlocked) pickOther = false;
+            else if (oreBlocked) pickOther = true;
+            else if (runInProgress && !oreInProgress) pickOther = true;
+            else if (oreInProgress && !runInProgress) pickOther = false;
+            else pickOther = _preferOthers;
+
+            if (pickOther)
             {
-                // Yield remaining dt when an ore cycle finishes OR stalls mid-cycle (Room/Barren)
-                // so _others is never permanently starved by a blocked ore stream.
-                if (left > 1e-9)
+                Advance(remaining, offScreen: false, singleCycle: true, out var unspent);
+                var spent = Math.Max(0.0, remaining - unspent);
+                remaining = unspent;
+                var after = Item.EquippableItem.Run;
+                var cycleFinished = after == null || after.Progress <= 0;
+                if (Stall != Stall.None)
                 {
-                    var oreStall = Stall;
-                    Advance(left, offScreen: false, out _);
-                    if (Stall == Stall.None || (Item.EquippableItem.Run != null && Item.EquippableItem.Run.Progress > 0))
-                        _preferOthers = true;
-                    else if (_working != null && oreStall != Stall.None)
-                        Stall = oreStall;
+                    otherBlocked = true;
+                    if (cycleFinished) _preferOthers = false;
                 }
-                else if (_working == null && Stall == Stall.None)
+                else if (cycleFinished)
+                {
+                    _preferOthers = false;
+                    oreBlocked = false;
+                }
+                else if (spent > 1e-9)
                 {
                     _preferOthers = true;
                 }
+                else
+                {
+                    otherBlocked = true;
+                }
             }
-            return true;
-        }
-
-        if (_preferOthers)
-        {
-            Advance(dt, offScreen: false, out var unspent);
-            var after = Item.EquippableItem.Run;
-            if (after == null || after.Progress <= 0)
+            else
             {
-                _preferOthers = false;
-                if (Stall != Stall.None && unspent > 1e-9) Work(unspent);
-            }
-        }
-        else
-        {
-            var spent = Work(dt);
-            var unspent = dt - spent;
-            if (_working == null)
-            {
-                _preferOthers = true;
-                if (Stall != Stall.None && unspent > 1e-9) Advance(unspent, offScreen: false, out _);
-            }
-            else if (Stall != Stall.None && unspent > 1e-9)
-            {
-                Advance(unspent, offScreen: false, out _);
-                if (Item.EquippableItem.Run != null && Item.EquippableItem.Run.Progress > 0) _preferOthers = true;
+                var spent = Work(remaining, oreSlices++, out var roomThrottled);
+                remaining = Math.Max(0.0, remaining - spent);
+                if (Stall != Stall.None || roomThrottled)
+                {
+                    oreBlocked = true;
+                    if (_working == null) _preferOthers = true;
+                }
+                else if (_working == null)
+                {
+                    _preferOthers = true;
+                    otherBlocked = false;
+                }
+                else if (spent > 1e-9)
+                {
+                    _preferOthers = false;
+                }
+                else
+                {
+                    oreBlocked = true;
+                }
             }
         }
         return true;
@@ -204,7 +199,7 @@ public class Facility : Behavior
         _rocked = false;
         _into = 0;
         Tooled();
-        Advance(seconds, offScreen: true, out _);
+        Advance(seconds, offScreen: true, singleCycle: false, out _);
     }
 
     // The run list for the unit's tooling and zone now.
@@ -225,8 +220,9 @@ public class Facility : Behavior
     // (so rocks take turns), and for the recipe's Cycle seconds wears it by what OutputCount units of it owe (what FireControl.Extract
     // pays for the damage it absorbs); a rock that breaks gives way to the next. Extract pays that ore only, into the output bays, by dice
     // of its own stream. Barren with no ore the ground holds or no whole rock of it; Room, with nothing worn, when the ore has no landing.
-    private double Work(double dt)
+    private double Work(double dt, int sliceIndex, out bool roomThrottled)
     {
+        roomThrottled = false;
         if (!(dt > 0.0)) return 0.0;
         _hold ??= new EntityHold(Entity);
         var catalog = ItemManager.ItemData;
@@ -270,14 +266,21 @@ public class Facility : Behavior
         var maxUnits = Math.Min(room, physicalRoom);
         if (maxUnits < 1) { Stall = Stall.Room; return 0.0; }
 
+        var cycleRem = Math.Max(0.0, _working.Cycle - _into);
+        var cappedDt = cycleRem > 0.0 ? Math.Min(dt, cycleRem) : dt;
         var ratePerSecond = _working.OutputCount / (double) _working.Cycle;
         var maxOwed = Math.Max(0.0, maxUnits - Math.Max(1e-3, maxUnits * 1e-4));
-        var workDt = ratePerSecond > 0.0 && ratePerSecond * dt > maxOwed ? maxOwed / ratePerSecond : dt;
+        var workDt = cappedDt;
+        if (ratePerSecond > 0.0 && ratePerSecond * cappedDt > maxOwed)
+        {
+            workDt = maxOwed / ratePerSecond;
+            roomThrottled = true;
+        }
 
         var size = ((AsteroidBeltData) zone.Planets[_rock.Field]).Asteroids[_rock.Index].Size;
         var damage = (float) (ratePerSecond * workDt / settings.AsteroidYield.Evaluate(size) * settings.AsteroidHitpoints.Evaluate(size));
         var place = Entity.Equipment.IndexOf(Item);
-        var ordinal = SimulationDice.Mix(unchecked((uint) (long) Math.Floor(zone.ExactTime * 1000))) ^ (uint) place;
+        var ordinal = SimulationDice.Mix(unchecked((uint) (long) Math.Floor(zone.ExactTime * 1000))) ^ (uint) place ^ (uint) (sliceIndex * 2654435761u);
         var beforeOre = CountStoredCommodity(outputBays, ore);
         FireControl.Extract(zone, _rock, zone.Wear(_rock, damage), Entity, SimulationDice.For(zone.DropSeed, SimulationDice.RigStream, ordinal),
             ore, outputBays);
@@ -285,7 +288,7 @@ public class Facility : Behavior
         if (afterOre > beforeOre) Entity.RecordProducedCommodityUnits(afterOre - beforeOre);
         Stall = Stall.None;
         _into += workDt;
-        if (_into >= _working.Cycle) { _worked++; _working = null; _rocked = false; }
+        if (_into >= _working.Cycle - 1e-9) { _worked++; _working = null; _rocked = false; }
         return workDt;
     }
 
@@ -367,7 +370,7 @@ public class Facility : Behavior
         return total;
     }
 
-    private void Advance(double seconds, bool offScreen, out double unspent)
+    private void Advance(double seconds, bool offScreen, bool singleCycle, out double unspent)
     {
         var list = offScreen ? _runList : _others;
         if (list.Count == 0 && _rawBook && (Item.EquippableItem.Run == null || Item.EquippableItem.Run.Progress <= 0)) { Stall = Stall.Barren; unspent = Math.Max(0.0, seconds); return; }
@@ -382,7 +385,7 @@ public class Facility : Behavior
             SetRunList();
             list = offScreen ? _runList : _others;
         }
-        var (run, stall, remainder) = Production.AdvanceWithRemainder(ItemManager.ItemData, list, Item.EquippableItem.Run, seconds, _hold, Item.EquippableItem.Lot);
+        var (run, stall, remainder) = Production.AdvanceWithRemainder(ItemManager.ItemData, list, Item.EquippableItem.Run, seconds, _hold, Item.EquippableItem.Lot, singleCycle);
         Item.EquippableItem.Run = run;
         Stall = stall;
         unspent = remainder;

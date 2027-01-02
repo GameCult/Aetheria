@@ -108,15 +108,17 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, IReadOnlyCollection<Zone> warmZones) =>
         zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
-    // The entity's installed plant and populations run `seconds`, gated by the same operational rules as on-screen
-    // (enabled, intact, thermal online and within live thermal bounds, powered) and accruing steady-state thermal wear
-    // when operating outside the thermal plateau. Units run in Equipment order, Facility and Habitation in order.
+    // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and priority-tier
+    // power supply (draining bus capacitors when running on battery) and accruing steady-state thermal wear when
+    // operating outside the thermal plateau. Units run in Equipment order, Facility and Habitation in order.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
+        var powerSnapshot = entity.ComputeLivePowerSnapshot();
+        var maxCapDrained = 0.0;
+
         foreach (var unit in entity.Equipment)
         {
-            if (!entity.IsUnitOperational(unit)) continue;
             var hasInstalledWork = false;
             for (var i = 0; i < unit.Behaviors.Length; i++)
             {
@@ -128,13 +130,22 @@ public static class RegionClock
             }
             if (!hasInstalledWork) continue;
 
+            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, out var capDrainForWindow);
+            if (!(poweredSeconds > 0)) continue;
+
             // Use steady-state thermal wear only; never read unit.Wear, which freezes the last on-screen tick's
             // transient deltaTemp cooling shock and would destroy optimal-temperature rim facilities off-screen.
             var wearRate = unit.SteadyThermalWearRate();
-            var activeSeconds = seconds;
+            var activeSeconds = poweredSeconds;
             if (wearRate > 0f && unit.Data.Durability > 0f)
-                activeSeconds = Math.Min(seconds, unit.EquippableItem.Durability / wearRate);
+                activeSeconds = Math.Min(poweredSeconds, unit.EquippableItem.Durability / wearRate);
             if (!(activeSeconds > 0)) continue;
+
+            if (capDrainForWindow > 0.0 && poweredSeconds > 0.0)
+            {
+                var usedCap = capDrainForWindow * (activeSeconds / poweredSeconds);
+                if (usedCap > maxCapDrained) maxCapDrained = usedCap;
+            }
 
             foreach (var behavior in unit.Behaviors)
             {
@@ -149,5 +160,8 @@ public static class RegionClock
                 unit.DurabilityOnline.Value = !unit.EquippableItem.IsDestroyed;
             }
         }
+
+        if (maxCapDrained > 0.0)
+            Entity.DrainCapacitorsEvenly(powerSnapshot.Capacitors, (float) maxCapDrained);
     }
 }

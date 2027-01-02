@@ -150,22 +150,24 @@ public static class WorkshopCommands
         var replacements = new Dictionary<string, RoleFill>(StringComparer.Ordinal);
         var replacedRoles = new List<string>();
         var sourceLots = new List<int> { target.Lot, donor.Lot };
-        var skippedForCount = false;
+        var sawInsufficientCount = false;
+        var sawImprovingInsufficientCount = false;
 
         foreach (var declared in targetData.Roles ?? new List<ItemRole>())
         {
             if (declared == null || string.IsNullOrEmpty(declared.Name)) continue;
             if (!TryFindRoleFill(donorLot, declared.Name, out var donorFill)) continue;
-            var targetRaw = RawQualityForRole(oldLot, declared.Name);
-            if (donorFill.Quality <= targetRaw) continue;
             var donorRole = donorData?.Roles?.FirstOrDefault(r => r != null && r.Name == declared.Name);
             var requiredCount = Math.Max(1, declared.Count);
             var donorCount = donorRole != null ? Math.Max(1, donorRole.Count) : 1;
+            var targetRaw = RawQualityForRole(oldLot, declared.Name);
             if (donorCount < requiredCount)
             {
-                skippedForCount = true;
+                sawInsufficientCount = true;
+                if (donorFill.Quality > targetRaw) sawImprovingInsufficientCount = true;
                 continue;
             }
+            if (donorFill.Quality <= targetRaw) continue;
             var sourceLot = donorFill.InputLot != 0 ? donorFill.InputLot : donor.Lot;
             replacements[declared.Name] = new RoleFill { Role = declared.Name, Quality = donorFill.Quality, InputLot = sourceLot, Id = "" };
             replacedRoles.Add(declared.Name);
@@ -173,12 +175,14 @@ public static class WorkshopCommands
         }
 
         if (replacedRoles.Count == 0)
-            return skippedForCount
-                ? WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts, "Donor does not supply enough units for any higher-quality matching role on target.")
+            return sawInsufficientCount
+                ? WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts, "Donor does not supply enough units for matching role(s) on target.")
                 : WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Donor has no matching role with strictly higher raw quality.");
 
         if (!MeetsEffectiveImprovement(oldLot, targetData, replacements, workshop.AssemblyQuality))
-            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");
+            return sawImprovingInsufficientCount
+                ? WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts, "Donor lacks enough units for a higher-quality bottleneck role needed to improve effective quality.")
+                : WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");
 
         donorBay.Remove(donor);
         return CommitLotSwap(station, workshop, target, equippedTarget, targetData, replacements,
