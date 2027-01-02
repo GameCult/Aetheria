@@ -4417,6 +4417,389 @@ fn lower_commit_delta(kernel: &WorldKernel, commit: &WorldCommit) -> CommitDelta
     }
 }
 
+fn place_container_depth(
+    entity_id: EntityId,
+    entities: &BTreeMap<EntityId, &crate::EntityRecord>,
+) -> usize {
+    let mut depth = 0usize;
+    let mut cursor = entities.get(&entity_id).and_then(|e| e.container);
+    while let Some(parent) = cursor {
+        depth += 1;
+        if depth > entities.len() {
+            break;
+        }
+        cursor = entities.get(&parent).and_then(|e| e.container);
+    }
+    depth
+}
+
+fn lower_checkpoint_world_created(
+    cp: &crate::journal::JournalCheckpoint,
+    revision: u64,
+) -> CommitDeltaDto {
+    let entities_by_id: BTreeMap<EntityId, &crate::EntityRecord> =
+        cp.entities.iter().map(|(id, rec)| (*id, rec)).collect();
+    let positions_by_id: BTreeMap<SubjectId, crate::Position> =
+        cp.positions.iter().copied().collect();
+    let grants_by_id: BTreeMap<SubjectId, BTreeSet<AffordanceId>> = cp
+        .affordance_grants
+        .iter()
+        .map(|(s, list)| (*s, list.iter().copied().collect()))
+        .collect();
+    let active_commitment_keys: BTreeSet<(SubjectId, CommitmentKey)> = cp
+        .active_commitment_acts
+        .iter()
+        .map(|(k, _)| *k)
+        .collect();
+
+    let mut non_fact_entities: Vec<(usize, EntityId, &crate::EntityRecord)> = cp
+        .entities
+        .iter()
+        .filter(|(_, rec)| matches!(rec.kind, EntityKind::Place | EntityKind::Resource))
+        .map(|(id, rec)| {
+            let depth = if rec.kind == EntityKind::Place {
+                place_container_depth(*id, &entities_by_id)
+            } else {
+                usize::MAX
+            };
+            (depth, *id, rec)
+        })
+        .collect();
+    non_fact_entities.sort_by_key(|(depth, id, _)| (*depth, *id));
+
+    let entities: Vec<ResolvedEntityDto> = non_fact_entities
+        .into_iter()
+        .map(|(_, id, rec)| ResolvedEntityDto {
+            entity_id: id,
+            label: rec.label.clone(),
+            kind: rec.kind,
+            container: rec.container,
+            import_key: rec.import_key.clone(),
+        })
+        .collect();
+
+    let subjects: Vec<ResolvedSubjectDto> = cp
+        .subjects
+        .iter()
+        .map(|(id, subj)| ResolvedSubjectDto {
+            subject_id: *id,
+            label: subj.label.clone(),
+            kind: subj.kind,
+            import_key: subj.import_key.clone(),
+            affordances: grants_by_id.get(id).cloned().unwrap_or_default(),
+            position: positions_by_id.get(id).map(|p| p.place),
+        })
+        .collect();
+
+    let routes: Vec<ResolvedRouteDto> = cp
+        .edges
+        .iter()
+        .map(|(id, edge)| {
+            let (from, to) = edge.endpoints();
+            ResolvedRouteDto {
+                edge_id: *id,
+                label: edge.label().to_owned(),
+                from,
+                to,
+                access: edge.access().into(),
+                cost: edge.cost(),
+                open: edge.is_open(),
+            }
+        })
+        .collect();
+
+    let affordances: Vec<ResolvedAffordanceDto> = cp
+        .affordance_catalog
+        .iter()
+        .map(|(id, aff)| ResolvedAffordanceDto {
+            affordance_id: *id,
+            kind: aff.kind.clone(),
+            carries_speech: aff.carries_speech,
+            carries_order: aff.carries_order,
+        })
+        .collect();
+
+    let facts: Vec<ResolvedFactDto> = cp
+        .facts
+        .iter()
+        .filter_map(|(id, fact)| {
+            let ent = entities_by_id.get(id)?;
+            Some(ResolvedFactDto {
+                entity_id: *id,
+                label: ent.label.clone(),
+                import_key: ent.import_key.clone(),
+                statement: fact.statement.clone(),
+                standing: match &fact.standing {
+                    FactStanding::Canonical { .. } => FactStandingViewDto::Canonical,
+                    FactStanding::Claimed { by } => FactStandingViewDto::Claimed { by: *by },
+                    FactStanding::Ruled => FactStandingViewDto::Ruled,
+                },
+            })
+        })
+        .collect();
+
+    let channels: Vec<ResolvedChannelDto> = cp
+        .channels
+        .iter()
+        .filter_map(|(id, chan)| {
+            let ent = entities_by_id.get(id)?;
+            Some(ResolvedChannelDto {
+                entity_id: *id,
+                label: ent.label.clone(),
+                reach: chan.reach.clone().into(),
+                controller: chan.controller,
+            })
+        })
+        .collect();
+
+    let mut operations = Vec::new();
+    for (inst, offices) in &cp.selection {
+        for (office_name, office) in offices {
+            operations.push(ResolvedOpDto::OpenOffice {
+                institution: *inst,
+                office: office_name.clone(),
+                delegated: office.delegated.clone(),
+            });
+            if let Some(incumbent) = office.incumbent {
+                operations.push(ResolvedOpDto::InstallIncumbent {
+                    institution: *inst,
+                    office: office_name.clone(),
+                    incumbent,
+                });
+            }
+        }
+    }
+    for (holder, grants) in &cp.authority {
+        for grant in grants {
+            operations.push(ResolvedOpDto::GrantAuthority {
+                holder: *holder,
+                grant: grant.into(),
+            });
+        }
+    }
+    for (grievance, forum) in &cp.redress {
+        operations.push(ResolvedOpDto::OpenForum {
+            grievance: grievance.clone(),
+            forum: forum.forum,
+            standing: forum.standing.into(),
+        });
+    }
+    for (subject, targets) in &cp.dependencies {
+        for target in targets {
+            operations.push(ResolvedOpDto::Bind {
+                subject: *subject,
+                target: (*target).into(),
+            });
+        }
+    }
+    for ((subject, fact), held) in &cp.knowledge {
+        operations.push(ResolvedOpDto::AcquireKnowledge {
+            subject: *subject,
+            fact: *fact,
+            source: AuthoredSource::Evidenced.into(),
+            confidence: held.confidence,
+        });
+    }
+    for (target, rows) in &cp.pressures {
+        for (source, mag) in rows {
+            operations.push(ResolvedOpDto::AdvancePressure {
+                source: (*source).into(),
+                target: *target,
+                by: *mag,
+            });
+        }
+    }
+    for (subject, commitments) in &cp.commitments {
+        for (key, commitment) in commitments {
+            if active_commitment_keys.contains(&(*subject, *key)) {
+                continue;
+            }
+            operations.push(ResolvedOpDto::CreateCommitment {
+                subject: *subject,
+                key: *key,
+                kind: commitment.kind,
+                counterparty: commitment.counterparty,
+                due: commitment.due,
+                period: commitment.period,
+                statement: commitment.statement.clone(),
+            });
+        }
+    }
+    for (subject_id, subject) in &cp.subjects {
+        if subject.retired {
+            operations.push(ResolvedOpDto::Retire {
+                subject: *subject_id,
+            });
+        }
+    }
+
+    CommitDeltaDto {
+        revision,
+        world_id: cp.header.world_id,
+        state_digest: cp.state_digest.clone(),
+        commit_digest: cp.last_commit_digest.clone().unwrap_or_default(),
+        effect: CommitEffectDto::WorldCreated {
+            owner: cp.header.owner.clone(),
+            title: cp.header.title.clone(),
+            resolved: ResolvedPatchDto {
+                subjects,
+                entities,
+                routes,
+                affordances,
+                facts,
+                channels,
+                operations,
+            },
+        },
+    }
+}
+
+fn lower_retained_act(
+    kernel: &WorldKernel,
+    cp: &crate::journal::JournalCheckpoint,
+    act: &crate::journal::RetainedAct,
+    revision: u64,
+) -> CommitDeltaDto {
+    let affordance_kind = kernel
+        .state
+        .affordance_catalog
+        .get(&act.event.affordance)
+        .map(|entry| entry.kind.clone());
+    CommitDeltaDto {
+        revision,
+        world_id: cp.header.world_id,
+        state_digest: act.state_digest.clone(),
+        commit_digest: act.commit_digest.clone(),
+        effect: CommitEffectDto::Acted {
+            actor: act.event.actor,
+            affordance: act.event.affordance,
+            affordance_kind,
+            event_id: act.event.id,
+            band: act.event.band,
+            speech: act.event.speech,
+            display: act.event.display,
+            order_payload_digest: act.event.order_payload_digest.clone(),
+            invocation: InvocationViewDto {
+                affordance: act.invocation.affordance,
+                bindings: act
+                    .invocation
+                    .bindings
+                    .iter()
+                    .map(RoleBindingDto::from)
+                    .collect(),
+                proposed: act
+                    .invocation
+                    .proposed
+                    .iter()
+                    .map(ProposedEffectDto::from)
+                    .collect(),
+                speech: act.invocation.speech.clone(),
+                display: act.invocation.display.clone(),
+                order_payload: act.invocation.order_payload.clone(),
+            },
+            // Component side-effects are already folded into the baseline WorldCreated delta.
+            effects: Vec::new(),
+        },
+    }
+}
+
+fn lower_checkpoint_commitment_patch(
+    cp: &crate::journal::JournalCheckpoint,
+    subject: SubjectId,
+    key: CommitmentKey,
+    revision: u64,
+) -> CommitDeltaDto {
+    let mut operations = Vec::new();
+    if let Some((_, list)) = cp.commitments.iter().find(|(s, _)| *s == subject)
+        && let Some((_, commitment)) = list.iter().find(|(k, _)| *k == key)
+    {
+        operations.push(ResolvedOpDto::CreateCommitment {
+            subject,
+            key,
+            kind: commitment.kind,
+            counterparty: commitment.counterparty,
+            due: commitment.due,
+            period: commitment.period,
+            statement: commitment.statement.clone(),
+        });
+    }
+    CommitDeltaDto {
+        revision,
+        world_id: cp.header.world_id,
+        state_digest: cp.state_digest.clone(),
+        commit_digest: cp.last_commit_digest.clone().unwrap_or_default(),
+        effect: CommitEffectDto::PatchAdmitted {
+            resolved: ResolvedPatchDto {
+                subjects: Vec::new(),
+                entities: Vec::new(),
+                routes: Vec::new(),
+                affordances: Vec::new(),
+                facts: Vec::new(),
+                channels: Vec::new(),
+                operations,
+            },
+        },
+    }
+}
+
+fn pull_deltas_for_checkpoint(
+    kernel: &WorldKernel,
+    cp: &crate::journal::JournalCheckpoint,
+    from_revision: u64,
+    max_usize: usize,
+) -> DeltaBatchDto {
+    let tail = kernel.journal.tail_commits();
+    let total = kernel.journal.commit_count_u64();
+    if from_revision == total {
+        return DeltaBatchDto {
+            commits: Vec::new(),
+            next_revision: total,
+            has_more: false,
+        };
+    }
+
+    let preamble_len = cp.preamble_len() as u64;
+    let start_rev = cp.revision.saturating_add(1).saturating_sub(preamble_len);
+    let effective_from = from_revision.max(start_rev);
+    let end_rev = effective_from
+        .saturating_add(max_usize as u64)
+        .min(total);
+    let act_pairs_len = 2 * cp.active_commitment_acts.len();
+
+    let mut commits = Vec::with_capacity((end_rev - effective_from) as usize);
+    for rev in effective_from..end_rev {
+        if rev == start_rev {
+            commits.push(lower_checkpoint_world_created(cp, rev));
+        } else if rev <= cp.revision {
+            let offset = (rev - start_rev - 1) as usize;
+            if offset < act_pairs_len {
+                let pair_idx = offset / 2;
+                let ((subject, key), retained) = &cp.active_commitment_acts[pair_idx];
+                if offset % 2 == 0 {
+                    commits.push(lower_retained_act(kernel, cp, retained, rev));
+                } else {
+                    commits.push(lower_checkpoint_commitment_patch(cp, *subject, *key, rev));
+                }
+            } else {
+                let extra_idx = offset - act_pairs_len;
+                let retained = &cp.current_tick_order_acts[extra_idx];
+                commits.push(lower_retained_act(kernel, cp, retained, rev));
+            }
+        } else {
+            let tail_idx = (rev - cp.revision - 1) as usize;
+            commits.push(lower_commit_delta(kernel, &tail[tail_idx]));
+        }
+    }
+
+    let next_revision = effective_from + commits.len() as u64;
+    let has_more = next_revision < total;
+    DeltaBatchDto {
+        commits,
+        next_revision,
+        has_more,
+    }
+}
+
 fn head_dto(kernel: &WorldKernel) -> HeadDto {
     HeadDto {
         world_id: kernel.state.header.world_id,
@@ -4602,6 +4985,10 @@ fn handle_query(kernel: &WorldKernel, req: QueryRequest) -> Result<Vec<u8>, AbiE
                     AlStatus::BadInput,
                     format!("from_revision {from_revision} exceeds journal length {total}"),
                 ));
+            }
+            if let Some(cp) = kernel.journal.base_checkpoint() {
+                let batch = pull_deltas_for_checkpoint(kernel, cp, from_revision, max_usize);
+                return encode_response(&batch);
             }
             let (slice, has_more) = kernel.journal.commits_since(from_revision, max_usize);
             let commits: Vec<CommitDeltaDto> = slice
@@ -4982,7 +5369,17 @@ pub unsafe extern "C" fn al_export(
         };
     }
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, AbiError> {
-        world_ref.kernel.export().map_err(AbiError::from)
+        let exported = world_ref.kernel.export().map_err(AbiError::from)?;
+        if exported.len() > MAX_JOURNAL_BYTES {
+            return Err(AbiError::new(
+                AlStatus::InternalInvariant,
+                format!(
+                    "exported journal length {} exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})",
+                    exported.len()
+                ),
+            ));
+        }
+        Ok(exported)
     }));
     match result {
         Ok(Ok(buf)) => {

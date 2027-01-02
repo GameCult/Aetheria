@@ -66,7 +66,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             _patterns = copy;
             Options = options ?? new SifterOptions();
-            _projection = new SiftProjection();
+            _projection = new SiftProjection(Options.MaxRetainedFacts);
             _context = new SiftPatternContext(
                 _projection,
                 Options,
@@ -143,6 +143,10 @@ namespace Aetheria.Aetherlight.Sifter
             if (!_worldId.HasValue)
             {
                 _worldId = delta.WorldId;
+                if (delta.Effect is CommitEffect.WorldCreatedEffect)
+                {
+                    _nextRevision = delta.Revision;
+                }
             }
             else if (_worldId.Value != delta.WorldId)
             {
@@ -161,7 +165,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             try
             {
-                if (delta.Revision >= 1UL)
+                if (delta.Revision >= 1UL && !(delta.Effect is CommitEffect.WorldCreatedEffect))
                 {
                     for (int i = 0; i < _patterns.Length; i++)
                     {

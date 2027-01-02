@@ -171,8 +171,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq, P: Projection<V>> Docs<K, V, P> {
         Counted(self.map.range(range))
     }
 
-    /// The plain map, for a test that compares a decoded partition to it.
-    #[cfg(test)]
+    /// The plain map, for checkpoint serialization and tests comparing a decoded partition.
     pub(crate) fn as_map(&self) -> &BTreeMap<K, V> {
         &self.map
     }

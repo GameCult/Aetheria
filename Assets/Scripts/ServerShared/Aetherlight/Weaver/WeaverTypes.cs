@@ -706,6 +706,110 @@ namespace Aetheria.Aetherlight.Weaver
         }
     }
 
+    internal sealed class LayeredReadOnlyDictionary<TKey, TValue> : IReadOnlyDictionary<TKey, TValue>
+    {
+        private readonly IReadOnlyDictionary<TKey, TValue> _fallback;
+        private readonly IReadOnlyDictionary<TKey, TValue> _overrides;
+
+        public LayeredReadOnlyDictionary(
+            IReadOnlyDictionary<TKey, TValue> fallback,
+            IReadOnlyDictionary<TKey, TValue> overrides)
+        {
+            _fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+            _overrides = overrides ?? throw new ArgumentNullException(nameof(overrides));
+        }
+
+        public TValue this[TKey key]
+        {
+            get
+            {
+                if (TryGetValue(key, out TValue value))
+                {
+                    return value;
+                }
+
+                throw new KeyNotFoundException($"Key '{key}' was not found.");
+            }
+        }
+
+        public IEnumerable<TKey> Keys
+        {
+            get
+            {
+                foreach (KeyValuePair<TKey, TValue> kv in _overrides)
+                {
+                    yield return kv.Key;
+                }
+
+                foreach (KeyValuePair<TKey, TValue> kv in _fallback)
+                {
+                    if (!_overrides.ContainsKey(kv.Key))
+                    {
+                        yield return kv.Key;
+                    }
+                }
+            }
+        }
+
+        public IEnumerable<TValue> Values
+        {
+            get
+            {
+                foreach (KeyValuePair<TKey, TValue> kv in this)
+                {
+                    yield return kv.Value;
+                }
+            }
+        }
+
+        public int Count
+        {
+            get
+            {
+                int count = _fallback.Count;
+                foreach (KeyValuePair<TKey, TValue> kv in _overrides)
+                {
+                    if (!_fallback.ContainsKey(kv.Key))
+                    {
+                        count++;
+                    }
+                }
+
+                return count;
+            }
+        }
+
+        public bool ContainsKey(TKey key) => _overrides.ContainsKey(key) || _fallback.ContainsKey(key);
+
+        public bool TryGetValue(TKey key, out TValue value)
+        {
+            if (_overrides.TryGetValue(key, out value))
+            {
+                return true;
+            }
+
+            return _fallback.TryGetValue(key, out value);
+        }
+
+        public IEnumerator<KeyValuePair<TKey, TValue>> GetEnumerator()
+        {
+            foreach (KeyValuePair<TKey, TValue> kv in _overrides)
+            {
+                yield return kv;
+            }
+
+            foreach (KeyValuePair<TKey, TValue> kv in _fallback)
+            {
+                if (!_overrides.ContainsKey(kv.Key))
+                {
+                    yield return kv;
+                }
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     public sealed class WeaverContext
     {
         private static readonly IReadOnlyDictionary<ImportKey, FactionVoiceTag> EmptyImportKeyVoices =
@@ -756,6 +860,51 @@ namespace Aetheria.Aetherlight.Weaver
                 : EmptyEntityDisplayNames;
             MinConfidence = minConfidence;
             MaxBeats = maxBeats;
+        }
+
+        private WeaverContext(
+            FactionVoiceTag? voiceOverride,
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> importKeyVoices,
+            IReadOnlyDictionary<SubjectId, string> subjectDisplayNames,
+            IReadOnlyDictionary<EntityId, string> entityDisplayNames,
+            Confidence minConfidence,
+            int maxBeats,
+            bool owned)
+        {
+            if (voiceOverride.HasValue && !Enum.IsDefined(typeof(FactionVoiceTag), voiceOverride.Value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(voiceOverride));
+            }
+
+            if (!Enum.IsDefined(typeof(Confidence), minConfidence))
+            {
+                throw new ArgumentOutOfRangeException(nameof(minConfidence));
+            }
+
+            VoiceOverride = voiceOverride;
+            ImportKeyVoices = importKeyVoices ?? EmptyImportKeyVoices;
+            SubjectDisplayNames = subjectDisplayNames ?? EmptySubjectDisplayNames;
+            EntityDisplayNames = entityDisplayNames ?? EmptyEntityDisplayNames;
+            MinConfidence = minConfidence;
+            MaxBeats = maxBeats;
+        }
+
+        internal static WeaverContext CreateOwned(
+            FactionVoiceTag? voiceOverride,
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> importKeyVoices,
+            IReadOnlyDictionary<SubjectId, string> subjectDisplayNames,
+            IReadOnlyDictionary<EntityId, string> entityDisplayNames,
+            Confidence minConfidence,
+            int maxBeats)
+        {
+            return new WeaverContext(
+                voiceOverride,
+                importKeyVoices,
+                subjectDisplayNames,
+                entityDisplayNames,
+                minConfidence,
+                maxBeats,
+                owned: true);
         }
     }
 }

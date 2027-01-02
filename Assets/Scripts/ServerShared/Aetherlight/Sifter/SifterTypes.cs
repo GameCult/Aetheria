@@ -1220,6 +1220,7 @@ namespace Aetheria.Aetherlight.Sifter
         public int MaxEmittedKeys { get; }
         public int MaxSignatureCounts { get; }
         public int MaxPatternCounts { get; }
+        public int MaxRetainedFacts { get; }
 
         public SifterOptions(
             int maxPoolSize = 512,
@@ -1229,7 +1230,8 @@ namespace Aetheria.Aetherlight.Sifter
             uint squeezePressureThreshold = 2,
             int maxEmittedKeys = 4096,
             int maxSignatureCounts = 4096,
-            int maxPatternCounts = 1024)
+            int maxPatternCounts = 1024,
+            int maxRetainedFacts = 8192)
         {
             if (maxPoolSize <= 0) throw new ArgumentOutOfRangeException(nameof(maxPoolSize));
             if (maxIdleCommits < 0) throw new ArgumentOutOfRangeException(nameof(maxIdleCommits));
@@ -1239,6 +1241,7 @@ namespace Aetheria.Aetherlight.Sifter
             if (maxEmittedKeys <= 0) throw new ArgumentOutOfRangeException(nameof(maxEmittedKeys));
             if (maxSignatureCounts <= 0) throw new ArgumentOutOfRangeException(nameof(maxSignatureCounts));
             if (maxPatternCounts <= 0) throw new ArgumentOutOfRangeException(nameof(maxPatternCounts));
+            if (maxRetainedFacts <= 0) throw new ArgumentOutOfRangeException(nameof(maxRetainedFacts));
 
             MaxPoolSize = maxPoolSize;
             MaxIdleCommits = maxIdleCommits;
@@ -1248,6 +1251,7 @@ namespace Aetheria.Aetherlight.Sifter
             MaxEmittedKeys = maxEmittedKeys;
             MaxSignatureCounts = maxSignatureCounts;
             MaxPatternCounts = maxPatternCounts;
+            MaxRetainedFacts = maxRetainedFacts;
         }
     }
 

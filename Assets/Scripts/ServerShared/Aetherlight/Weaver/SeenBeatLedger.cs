@@ -184,14 +184,26 @@ namespace Aetheria.Aetherlight.Weaver
             }
         }
 
+        public const int DefaultMaxEntries = 4096;
+
         private readonly Dictionary<SeenBeatKey, SeenBeatRecord> _entries =
             new Dictionary<SeenBeatKey, SeenBeatRecord>();
 
-        private readonly HashSet<ThreadSurfaceKey> _deliveredThreadSurfaces =
-            new HashSet<ThreadSurfaceKey>();
+        private readonly Dictionary<ThreadSurfaceKey, int> _deliveredThreadSurfaceCounts =
+            new Dictionary<ThreadSurfaceKey, int>();
 
         private readonly Dictionary<AnchorSlotKey, FictionalMinutes> _maxFiredAtByAnchor =
             new Dictionary<AnchorSlotKey, FictionalMinutes>();
+
+        private readonly int _maxEntries;
+
+        public SeenBeatLedger(int maxEntries = DefaultMaxEntries)
+        {
+            if (maxEntries <= 0) throw new ArgumentOutOfRangeException(nameof(maxEntries));
+            _maxEntries = maxEntries;
+        }
+
+        public int MaxEntries => _maxEntries;
 
         public int Count => _entries.Count;
 
@@ -221,7 +233,7 @@ namespace Aetheria.Aetherlight.Weaver
             }
 
             if (repeatability == StoryletRepeatability.OncePerThread
-                && _deliveredThreadSurfaces.Contains(new ThreadSurfaceKey(observer, threadId, surface)))
+                && _deliveredThreadSurfaceCounts.ContainsKey(new ThreadSurfaceKey(observer, threadId, surface)))
             {
                 return false;
             }
@@ -260,11 +272,13 @@ namespace Aetheria.Aetherlight.Weaver
             return cooldownMinutes == 0UL || (now.Value - lastFiredAt.Value) >= cooldownMinutes;
         }
 
-        private void IndexEntry(SeenBeatRecord record)
+        private void IndexEntry(SeenBeatRecord record, bool isNewEntry)
         {
-            if (record.Repeatability == StoryletRepeatability.OncePerThread)
+            if (isNewEntry && record.Repeatability == StoryletRepeatability.OncePerThread)
             {
-                _deliveredThreadSurfaces.Add(new ThreadSurfaceKey(record.Observer, record.ThreadId, record.Surface));
+                var tsKey = new ThreadSurfaceKey(record.Observer, record.ThreadId, record.Surface);
+                _deliveredThreadSurfaceCounts.TryGetValue(tsKey, out int count);
+                _deliveredThreadSurfaceCounts[tsKey] = count + 1;
             }
 
             var anchorKey = new AnchorSlotKey(record.Observer, record.StoryletId, record.AnchorSubject);
@@ -273,6 +287,61 @@ namespace Aetheria.Aetherlight.Weaver
             {
                 _maxFiredAtByAnchor[anchorKey] = record.LastFiredAt;
             }
+        }
+
+        private void EvictIfOverCap()
+        {
+            while (_entries.Count > _maxEntries)
+            {
+                bool hasVictim = false;
+                SeenBeatKey victimKey = default;
+                SeenBeatRecord victimRecord = null;
+
+                foreach (KeyValuePair<SeenBeatKey, SeenBeatRecord> kvp in _entries)
+                {
+                    if (!hasVictim || CompareEvictionOrder(kvp.Key, kvp.Value, victimKey, victimRecord) < 0)
+                    {
+                        hasVictim = true;
+                        victimKey = kvp.Key;
+                        victimRecord = kvp.Value;
+                    }
+                }
+
+                if (!hasVictim)
+                {
+                    break;
+                }
+
+                _entries.Remove(victimKey);
+                if (victimRecord.Repeatability == StoryletRepeatability.OncePerThread)
+                {
+                    var tsKey = new ThreadSurfaceKey(victimRecord.Observer, victimRecord.ThreadId, victimRecord.Surface);
+                    if (_deliveredThreadSurfaceCounts.TryGetValue(tsKey, out int count))
+                    {
+                        if (count <= 1)
+                        {
+                            _deliveredThreadSurfaceCounts.Remove(tsKey);
+                        }
+                        else
+                        {
+                            _deliveredThreadSurfaceCounts[tsKey] = count - 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static int CompareEvictionOrder(
+            SeenBeatKey keyA,
+            SeenBeatRecord a,
+            SeenBeatKey keyB,
+            SeenBeatRecord b)
+        {
+            int cmp = a.LastFiredRevision.CompareTo(b.LastFiredRevision);
+            if (cmp != 0) return cmp;
+            cmp = a.LastFiredAt.Value.CompareTo(b.LastFiredAt.Value);
+            if (cmp != 0) return cmp;
+            return keyA.CompareTo(keyB);
         }
 
         public void MarkDelivered(WovenBeat beat, FictionalMinutes firedAt, ulong firedRevision)
@@ -337,7 +406,7 @@ namespace Aetheria.Aetherlight.Weaver
                     nextRevision,
                     nextFireCount);
                 _entries[key] = nextRecord;
-                IndexEntry(nextRecord);
+                IndexEntry(nextRecord, isNewEntry: false);
             }
             else
             {
@@ -352,7 +421,8 @@ namespace Aetheria.Aetherlight.Weaver
                     firedRevision,
                     1u);
                 _entries.Add(key, nextRecord);
-                IndexEntry(nextRecord);
+                IndexEntry(nextRecord, isNewEntry: true);
+                EvictIfOverCap();
             }
         }
 
@@ -393,11 +463,11 @@ namespace Aetheria.Aetherlight.Weaver
             return list;
         }
 
-        public static SeenBeatLedger FromRecords(IEnumerable<SeenBeatRecord> entries)
+        public static SeenBeatLedger FromRecords(IEnumerable<SeenBeatRecord> entries, int maxEntries = DefaultMaxEntries)
         {
             if (entries == null) throw new ArgumentNullException(nameof(entries));
 
-            var ledger = new SeenBeatLedger();
+            var ledger = new SeenBeatLedger(maxEntries);
             foreach (SeenBeatRecord item in entries)
             {
                 if (item == null)
@@ -449,9 +519,10 @@ namespace Aetheria.Aetherlight.Weaver
                 }
 
                 ledger._entries.Add(key, item);
-                ledger.IndexEntry(item);
+                ledger.IndexEntry(item, isNewEntry: true);
             }
 
+            ledger.EvictIfOverCap();
             return ledger;
         }
     }

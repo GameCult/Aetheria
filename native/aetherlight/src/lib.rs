@@ -443,7 +443,7 @@ pub(crate) struct DecisionEvent {
 
 /// The world's own fields: the one document that is not a map row. Tracked like
 /// a partition key, so a tick that advances the clock is one changed document.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct WorldHeader {
     world_id: WorldId,
     owner: PrincipalId,
@@ -451,7 +451,7 @@ struct WorldHeader {
     /// Bound by genesis and never written again; absent from a world with no
     /// grammar, so such a world's state and digests are what they were before
     /// grammars existed.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     grammar: Option<GrammarBinding>,
     /// Minutes since genesis. The world's only clock, advanced by exactly one
     /// command body and read by no wall clock. It is world truth, and it is
@@ -1203,7 +1203,7 @@ impl WorldKernel {
     }
 
     fn export(&self) -> Result<Vec<u8>, KernelError> {
-        self.journal.export()
+        self.journal.export(&self.state)
     }
 
     #[cfg(test)]
@@ -3589,17 +3589,14 @@ pub(crate) fn subject_snapshot(
     let Some(subject) = state.subjects.get(&subject_id) else {
         return Ok(None);
     };
-    let mut minted_at = BTreeMap::new();
-    let mut last_acted_at: Option<u64> = None;
-    for event in journal.acted_events() {
-        for fact in event.speech.into_iter().chain(event.display) {
-            minted_at.insert(fact, event.revision);
-        }
-        if event.actor == subject_id {
-            last_acted_at = Some(last_acted_at.map_or(event.revision, |prev| prev.max(event.revision)));
-        }
-    }
-    subject_snapshot_with_history(state, subject_id, subject, &minted_at, last_acted_at).map(Some)
+    subject_snapshot_with_history(
+        state,
+        subject_id,
+        subject,
+        journal.minted_at(),
+        journal.last_acted_at(subject_id),
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -3607,31 +3604,8 @@ fn snapshot(
     state: &WorldState,
     journal: &journal::WorldJournal,
 ) -> Result<WorldSnapshot, KernelError> {
-    // One pass over the causal record so each subject's own knowledge map can be
-    // stamped with the revision that minted each claim it holds.
-    let minted_at: BTreeMap<EntityId, u64> = journal
-        .acted_events()
-        .flat_map(|event| {
-            event
-                .speech
-                .into_iter()
-                .chain(event.display)
-                .map(move |fact| (fact, event.revision))
-        })
-        .collect();
-    // One pass over the causal record so each subject can be stamped with the
-    // revision of its own last exercised decision. `None` for a subject that
-    // never acted.
-    let last_acted_at: BTreeMap<SubjectId, u64> =
-        journal
-            .acted_events()
-            .fold(BTreeMap::new(), |mut acc, event| {
-                let entry = acc.entry(event.actor).or_insert(event.revision);
-                if event.revision > *entry {
-                    *entry = event.revision;
-                }
-                acc
-            });
+    let minted_at = journal.minted_at();
+    let last_acted_at = journal.last_acted_at_map();
     let subjects = state
         .subjects
         .iter()
@@ -3640,7 +3614,7 @@ fn snapshot(
                 state,
                 *subject_id,
                 subject,
-                &minted_at,
+                minted_at,
                 last_acted_at.get(subject_id).copied(),
             )
         })

@@ -813,7 +813,7 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
             Assert.Equal("narrative_act:missing_expected_revision", lzState.GetProperty("last_action_result").GetString());
         }
 
-        // Disambiguate and execute the second favor thread cleanly.
+        // Disambiguate and execute the second favor thread cleanly (action + flushed capability outcome).
         ulong revBeforeFavor = narrativeHost.HeadRevision;
         using (JsonDocument okFavorDoc = RunSessionCommand(hamrHost, session, step++, CustomOpCmd(new
         {
@@ -824,8 +824,9 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
         })))
         {
             lzState = ExtractSingleLivingZoneState(okFavorDoc);
-            Assert.StartsWith("narrative_act:ok:rev=", lzState.GetProperty("last_action_result").GetString(), StringComparison.Ordinal);
-            Assert.Equal(revBeforeFavor + 1UL, narrativeHost.HeadRevision);
+            Assert.Equal($"narrative_act:ok:rev={revBeforeFavor + 1UL}", lzState.GetProperty("last_action_result").GetString());
+            Assert.Equal(revBeforeFavor + 2UL, narrativeHost.HeadRevision);
+            Assert.NotEmpty(narrativeHost.CaptureRunState().JournalBytes);
         }
 
         // Order action rejects missing and malformed Base64 payloads, then accepts valid Base64 payload.
@@ -891,8 +892,9 @@ public sealed class AetherlightLivingZoneHamrTests : IClassFixture<ArenaAssetsFi
         })))
         {
             lzState = ExtractSingleLivingZoneState(okOrderDoc);
-            Assert.StartsWith("narrative_act:ok:rev=", lzState.GetProperty("last_action_result").GetString(), StringComparison.Ordinal);
-            Assert.Equal(revBeforeOrder + 1UL, narrativeHost.HeadRevision);
+            Assert.Equal($"narrative_act:ok:rev={revBeforeOrder + 1UL}", lzState.GetProperty("last_action_result").GetString());
+            Assert.Equal(revBeforeOrder + 2UL, narrativeHost.HeadRevision);
+            Assert.NotEmpty(narrativeHost.CaptureRunState().JournalBytes);
         }
     }
 

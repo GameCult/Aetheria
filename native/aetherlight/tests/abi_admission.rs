@@ -2495,3 +2495,166 @@ fn null_empty_oversize_and_free_buffer_safety() {
     assert_eq!(status, AlStatus::BadInput as i32);
     take_slot(&mut out_err);
 }
+
+#[test]
+fn compacted_export_stays_under_max_journal_bytes_and_round_trips_pull_deltas() {
+    let (world, ids) = standard_world();
+    let mut rev = 0u64;
+
+    // Create an active commitment paired with an order-bearing Act so we verify retained-act preamble.
+    let order_bytes = b"contract-order-envelope-v1".to_vec();
+    let r_act = ffi_submit(
+        &world,
+        rev,
+        Msg::tagged(
+            "act",
+            Msg::map(vec![
+                ("actor", Msg::s(&ids["subj_a"])),
+                ("affordance", Msg::s(&ids["aff_issue_order"])),
+                ("order_payload", Msg::Bin(order_bytes.clone())),
+            ]),
+        ),
+    )
+    .unwrap();
+    rev = r_act.get("resulting_revision").unwrap().as_u64().unwrap();
+
+    let r_cc = ffi_submit(
+        &world,
+        rev,
+        Msg::tagged(
+            "create_commitment",
+            Msg::map(vec![
+                ("subject", Msg::s(&ids["subj_a"])),
+                ("counterparty", Msg::s(&ids["subj_b"])),
+                ("kind", Msg::s("obligation")),
+                ("due", Msg::Uint(50_000)),
+                ("checks", Msg::Array(vec![])),
+                ("statement", Msg::s("commitment:compacted-active")),
+            ]),
+        ),
+    )
+    .unwrap();
+    rev = r_cc.get("resulting_revision").unwrap().as_u64().unwrap();
+
+    // Push past the 16 MiB v1 compaction trigger with ~2,200 4 KiB order commits (~19+ MiB raw v1).
+    let mut big_payload = vec![0u8; 4096];
+    for i in 0..2_200u32 {
+        big_payload[0..4].copy_from_slice(&i.to_le_bytes());
+        let r = ffi_submit(
+            &world,
+            rev,
+            Msg::tagged(
+                "act",
+                Msg::map(vec![
+                    ("actor", Msg::s(&ids["subj_a"])),
+                    ("affordance", Msg::s(&ids["aff_issue_order"])),
+                    ("order_payload", Msg::Bin(big_payload.clone())),
+                ]),
+            ),
+        )
+        .unwrap();
+        rev = r.get("resulting_revision").unwrap().as_u64().unwrap();
+        if i % 250 == 249 {
+            let rt = ffi_submit(
+                &world,
+                rev,
+                Msg::tagged("advance_time", Msg::map(vec![("minutes", Msg::Uint(1))])),
+            )
+            .unwrap();
+            rev = rt.get("resulting_revision").unwrap().as_u64().unwrap();
+        }
+    }
+
+    let compacted = ffi_export(&world).expect("compacted export succeeds");
+    assert!(
+        compacted.len() < 1_048_576,
+        "compacted export should shrink >19 MiB v1 journal well under 1 MiB, got {} bytes",
+        compacted.len()
+    );
+    let (full_rev, full_digest) = query_head(&world);
+    assert_eq!(full_rev, rev);
+
+    let expected_meta = Msg::map(vec![(
+        "expected_head",
+        Msg::map(vec![
+            ("revision", Msg::Uint(full_rev)),
+            ("state_digest", Msg::s(&full_digest)),
+        ]),
+    )]);
+    let (reopened, head) = ffi_open(&compacted, &expected_meta).expect("compacted journal opens");
+    assert_eq!(head.get("revision").unwrap().as_u64(), Some(full_rev));
+    assert_eq!(
+        head.get("state_digest").unwrap().as_str(),
+        Some(full_digest.as_str())
+    );
+
+    // PullDeltas paginates cleanly with max_commits=1 from rev 0 through head + 1.
+    let mut cursor = 0u64;
+    let mut saw_world_created = false;
+    let mut saw_retained_act = false;
+    let mut pulled_count = 0usize;
+    let mut last_rev = None;
+    loop {
+        let batch = ffi_query(
+            &reopened,
+            Msg::tagged(
+                "system",
+                Msg::tagged(
+                    "pull_deltas",
+                    Msg::map(vec![
+                        ("from_revision", Msg::Uint(cursor)),
+                        ("max_commits", Msg::Uint(1)),
+                    ]),
+                ),
+            ),
+        )
+        .unwrap();
+        let commits = batch.get("commits").unwrap().as_array().unwrap();
+        assert_eq!(commits.len(), 1);
+        let c_rev = commits[0].get("revision").unwrap().as_u64().unwrap();
+        if let Some(prev) = last_rev {
+            assert_eq!(c_rev, prev + 1, "preamble revisions must be strictly contiguous");
+        }
+        last_rev = Some(c_rev);
+        let eff_type = commits[0]
+            .get("effect")
+            .unwrap()
+            .get("type")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        if pulled_count == 0 {
+            assert_eq!(eff_type, "world_created");
+            saw_world_created = true;
+        } else if eff_type == "acted" {
+            saw_retained_act = true;
+        }
+        pulled_count += 1;
+        cursor = batch.get("next_revision").unwrap().as_u64().unwrap();
+        if !batch.get("has_more").unwrap().as_bool().unwrap() {
+            break;
+        }
+    }
+    assert!(saw_world_created);
+    assert!(saw_retained_act);
+    assert_eq!(cursor, full_rev + 1);
+
+    // Submitting a new commit after reopening compacted journal matches original state digest.
+    let r_orig = ffi_submit(
+        &world,
+        full_rev,
+        Msg::tagged("advance_time", Msg::map(vec![("minutes", Msg::Uint(5))])),
+    )
+    .unwrap();
+    let r_reop = ffi_submit(
+        &reopened,
+        full_rev,
+        Msg::tagged("advance_time", Msg::map(vec![("minutes", Msg::Uint(5))])),
+    )
+    .unwrap();
+    assert_eq!(
+        r_orig.get("resulting_state_digest"),
+        r_reop.get("resulting_state_digest")
+    );
+    assert_eq!(r_orig.get("commit_digest"), r_reop.get("commit_digest"));
+}

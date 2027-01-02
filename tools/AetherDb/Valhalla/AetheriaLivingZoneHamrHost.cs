@@ -762,6 +762,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         string targetThreadId = threadIdRaw.Trim();
         string targetActionId = actionId.Trim();
         IReadOnlyList<WovenBeat> beats = seat.Narrative.QueryBeats(surface);
+        WovenBeat matchedBeat = null;
         ProposedWeaverAction matched = null;
         int matchCount = 0;
 
@@ -776,6 +777,7 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
                 ProposedWeaverAction candidate = beat.ProposedActions[j];
                 if (string.Equals(candidate.ActionId, targetActionId, StringComparison.Ordinal))
                 {
+                    matchedBeat = beat;
                     matched = candidate;
                     matchCount++;
                 }
@@ -802,6 +804,11 @@ public sealed class AetheriaLivingZoneHamrHost : IHamrHost, IDisposable
         try
         {
             SubmitReceipt receipt = seat.Narrative.ExecuteAction(matched, expectedRevision, effectivePayload);
+            if (_narrativeHost != null)
+            {
+                _narrativeHost.MarkBeatDelivered(matchedBeat);
+                _narrativeHost.FlushPendingNarrativeOutcomes();
+            }
             return $"narrative_act:ok:rev={receipt.ResultingRevision}";
         }
         catch (AetherlightException ex) when (ex.Status == AlStatus.RevisionMismatch)

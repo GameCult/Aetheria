@@ -410,7 +410,24 @@ namespace Aetheria.Aetherlight.Sifter
             new Dictionary<(SubjectId, ReputationAspect), List<ReputationEventEntry>>();
         private readonly Dictionary<(SubjectId Subject, ReputationAspect Aspect), HashSet<string>> _reputationEventRefs =
             new Dictionary<(SubjectId, ReputationAspect), HashSet<string>>();
+        private readonly Dictionary<EntityId, int> _factKnowledgeHolders =
+            new Dictionary<EntityId, int>();
+        private readonly Queue<EntityId> _forgottenFactOrder = new Queue<EntityId>();
+        private readonly int _maxRetainedFacts;
+        private Action<EntityId> _onFactEvicted;
 
+        public SiftProjection(int maxRetainedFacts = 8192)
+        {
+            if (maxRetainedFacts <= 0) throw new ArgumentOutOfRangeException(nameof(maxRetainedFacts));
+            _maxRetainedFacts = maxRetainedFacts;
+        }
+
+        internal void SetFactEvictedCallback(Action<EntityId> callback)
+        {
+            _onFactEvicted = callback;
+        }
+
+        public ulong BaselineRevision { get; private set; }
         public IReadOnlyDictionary<SubjectId, SubjectEntry> Subjects => _subjects;
         public IReadOnlyDictionary<SubjectId, EntityId> SubjectPositions => _subjectPositions;
         public IReadOnlyDictionary<EntityId, EntityEntry> Entities => _entities;
@@ -449,6 +466,9 @@ namespace Aetheria.Aetherlight.Sifter
             _genesisPressureByTarget.Clear();
             _reputationEvents.Clear();
             _reputationEventRefs.Clear();
+            _factKnowledgeHolders.Clear();
+            _forgottenFactOrder.Clear();
+            BaselineRevision = 0UL;
         }
 
         public bool IsRetired(SubjectId subjectId)
@@ -797,6 +817,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             if (delta.Effect is CommitEffect.WorldCreatedEffect created)
             {
+                BaselineRevision = delta.Revision;
                 ApplyResolvedPatch(created.Resolved, delta.Revision, transitions);
             }
             else if (delta.Effect is CommitEffect.PatchAdmittedEffect admitted)
@@ -1218,18 +1239,26 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void RecordSubjectKnowledge(SubjectId subject, EntityId fact, Confidence confidence, ulong revision)
         {
-            _knowledge[(subject, fact)] = new KnowledgeEntry(confidence, revision);
+            var key = (subject, fact);
+            bool added = !_knowledge.ContainsKey(key);
+            _knowledge[key] = new KnowledgeEntry(confidence, revision);
             if (!_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> known))
             {
                 known = new HashSet<EntityId>();
                 _subjectKnownFacts[subject] = known;
             }
             known.Add(fact);
+
+            if (added)
+            {
+                _factKnowledgeHolders.TryGetValue(fact, out int count);
+                _factKnowledgeHolders[fact] = count + 1;
+            }
         }
 
         private void RemoveSubjectKnowledge(SubjectId subject, EntityId fact)
         {
-            _knowledge.Remove((subject, fact));
+            bool removed = _knowledge.Remove((subject, fact));
             if (_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> known))
             {
                 known.Remove(fact);
@@ -1237,6 +1266,63 @@ namespace Aetheria.Aetherlight.Sifter
                 {
                     _subjectKnownFacts.Remove(subject);
                 }
+            }
+
+            if (removed && _factKnowledgeHolders.TryGetValue(fact, out int count))
+            {
+                int next = count - 1;
+                if (next <= 0)
+                {
+                    _factKnowledgeHolders.Remove(fact);
+                    _forgottenFactOrder.Enqueue(fact);
+                    PruneForgottenFactsIfOverCap();
+                }
+                else
+                {
+                    _factKnowledgeHolders[fact] = next;
+                }
+            }
+        }
+
+        private void PruneForgottenFactsIfOverCap()
+        {
+            while (_facts.Count > _maxRetainedFacts && _forgottenFactOrder.Count > 0)
+            {
+                EntityId candidate = _forgottenFactOrder.Dequeue();
+                if (_factKnowledgeHolders.TryGetValue(candidate, out int holders) && holders > 0)
+                {
+                    continue;
+                }
+
+                if (!_facts.TryGetValue(candidate, out FactEntry entry))
+                {
+                    continue;
+                }
+
+                if (entry.Key is ParsedFactKey.ReputationKey)
+                {
+                    continue;
+                }
+
+                _facts.Remove(candidate);
+                _entities.Remove(candidate);
+                _actedLinkedFactSubjects.Remove(candidate);
+                if (_linkedFactSubjects.Remove(candidate, out HashSet<SubjectId> linkedSubjects))
+                {
+                    foreach (SubjectId subj in linkedSubjects)
+                    {
+                        if (_subjectLinkedFacts.TryGetValue(subj, out HashSet<EntityId> subjFacts))
+                        {
+                            subjFacts.Remove(candidate);
+                            if (subjFacts.Count == 0)
+                            {
+                                _subjectLinkedFacts.Remove(subj);
+                            }
+                        }
+                    }
+                }
+
+                _onFactEvicted?.Invoke(candidate);
             }
         }
 

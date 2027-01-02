@@ -585,10 +585,11 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void SeedGenesisCommitments(SiftPatternContext context)
         {
+            ulong baselineRev = context.Projection.BaselineRevision;
             var seeded = new List<CommitmentEntry>();
             foreach (CommitmentEntry entry in context.Projection.Commitments.Values)
             {
-                if (entry.CreatedAtRevision == 0UL
+                if (entry.CreatedAtRevision == baselineRev
                     && entry.Kind == CommitmentKind.Obligation
                     && entry.Counterparty.HasValue
                     && entry.Counterparty.Value != entry.Subject
@@ -1686,6 +1687,13 @@ namespace Aetheria.Aetherlight.Sifter
 
                 IReadOnlyList<ReputationEventEntry> events = context.Projection.GetReputationEvents(rep.Subject, rep.Aspect);
                 if (events.Count < threshold)
+                {
+                    continue;
+                }
+
+                // Only fire on the exact commit that crosses the streak threshold so evicted
+                // streak threads can never resurrect as zombies when MaxCompletedThreads < MaxEmittedKeys.
+                if (events[threshold - 1].DeclaredAtRevision != commit.Revision)
                 {
                     continue;
                 }

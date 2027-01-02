@@ -138,6 +138,7 @@ namespace Aetheria.Aetherlight
         private readonly Dictionary<Zone, ZoneAttachment> _attachedZones = new Dictionary<Zone, ZoneAttachment>();
         private readonly List<PendingContractCapOutcome> _pendingContractCapOutcomes = new List<PendingContractCapOutcome>();
         private readonly List<PendingExposedIntel> _pendingExposedIntel = new List<PendingExposedIntel>();
+        private readonly WeaverContext _defaultEffectiveContext;
 
         private ulong _indexedRevision;
         private CommitDelta _lastIndexedCommit;
@@ -151,6 +152,7 @@ namespace Aetheria.Aetherlight
             public IDisposable UndockedSub;
             public IDisposable IncomingHitSub;
             public Entity LastAttacker;
+            public bool Dying;
 
             public void DisposeDockWatches()
             {
@@ -167,6 +169,7 @@ namespace Aetheria.Aetherlight
                 DeathSub = null;
                 IncomingHitSub?.Dispose();
                 IncomingHitSub = null;
+                Dying = false;
                 DisposeDockWatches();
             }
         }
@@ -195,6 +198,14 @@ namespace Aetheria.Aetherlight
             _defaultImportKeyVoices = defaultImportKeyVoices != null
                 ? new Dictionary<ImportKey, FactionVoiceTag>(defaultImportKeyVoices)
                 : new Dictionary<ImportKey, FactionVoiceTag>();
+            _defaultEffectiveContext = WeaverContext.CreateOwned(
+                voiceOverride: null,
+                importKeyVoices: _defaultImportKeyVoices,
+                subjectDisplayNames: _subjectDisplayNames,
+                entityDisplayNames: _entityDisplayNames,
+                minConfidence: Confidence.Believed,
+                maxBeats: 8);
+            _sifter.Projection.SetFactEvictedCallback(factId => _entityDisplayNames.Remove(factId));
 
             ReindexAllFromZero();
         }
@@ -865,10 +876,23 @@ namespace Aetheria.Aetherlight
             if (subject.IsEmpty) throw new ArgumentException("SubjectId cannot be empty.", nameof(subject));
 
             _entityToSubject[entity] = subject;
-            if (entity.Zone != null && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment))
+            if (entity.Zone != null
+                && _attachedZones.TryGetValue(entity.Zone, out ZoneAttachment attachment)
+                && !(entity is Ship dockedShip && dockedShip.Parent != null))
             {
                 EnsureEntityWatched(entity.Zone, attachment, entity);
             }
+        }
+
+        internal int GetWatchedEntityCount(Zone zone)
+        {
+            ThrowIfDisposed();
+            if (zone == null || !_attachedZones.TryGetValue(zone, out ZoneAttachment attachment))
+            {
+                return 0;
+            }
+
+            return attachment.EntityWatches.Count;
         }
 
         public void Attach(Zone zone)
@@ -895,6 +919,14 @@ namespace Aetheria.Aetherlight
             attachment.ZoneSubscriptions.Add(zone.CargoTransferred.Subscribe(tx =>
                 OnCargoTransferred(tx.giver, tx.receiver, tx.design, tx.moved, tx.endReason)));
 
+            attachment.ZoneSubscriptions.Add(zone.EntityDying.Subscribe(entity =>
+            {
+                if (entity != null && attachment.EntityWatches.TryGetValue(entity, out EntityWatchState watch))
+                {
+                    watch.Dying = true;
+                }
+            }));
+
             attachment.ZoneSubscriptions.Add(zone.Entities.ObserveAdd().Subscribe(ev =>
                 EnsureEntityWatched(zone, attachment, ev.Value)));
 
@@ -908,7 +940,8 @@ namespace Aetheria.Aetherlight
 
             foreach (Entity boundEntity in _entityToSubject.Keys)
             {
-                if (ReferenceEquals(boundEntity.Zone, zone))
+                if (ReferenceEquals(boundEntity.Zone, zone)
+                    && !(boundEntity is Ship dockedShip && dockedShip.Parent != null))
                 {
                     EnsureEntityWatched(zone, attachment, boundEntity);
                 }
@@ -2456,40 +2489,39 @@ namespace Aetheria.Aetherlight
 
         private WeaverContext BuildEffectiveContext(WeaverContext callerContext)
         {
-            var effectiveVoices = new Dictionary<ImportKey, FactionVoiceTag>(_defaultImportKeyVoices);
-            if (callerContext?.ImportKeyVoices != null)
+            if (callerContext == null)
             {
-                foreach (KeyValuePair<ImportKey, FactionVoiceTag> kv in callerContext.ImportKeyVoices)
-                {
-                    effectiveVoices[kv.Key] = kv.Value;
-                }
+                return _defaultEffectiveContext;
             }
 
-            var effectiveSubjectNames = new Dictionary<SubjectId, string>(_subjectDisplayNames);
-            if (callerContext?.SubjectDisplayNames != null)
-            {
-                foreach (KeyValuePair<SubjectId, string> kv in callerContext.SubjectDisplayNames)
-                {
-                    effectiveSubjectNames[kv.Key] = kv.Value;
-                }
-            }
+            IReadOnlyDictionary<ImportKey, FactionVoiceTag> effectiveVoices =
+                callerContext.ImportKeyVoices != null && callerContext.ImportKeyVoices.Count > 0
+                    ? (IReadOnlyDictionary<ImportKey, FactionVoiceTag>)new LayeredReadOnlyDictionary<ImportKey, FactionVoiceTag>(
+                        _defaultImportKeyVoices,
+                        callerContext.ImportKeyVoices)
+                    : _defaultImportKeyVoices;
 
-            var effectiveEntityNames = new Dictionary<EntityId, string>(_entityDisplayNames);
-            if (callerContext?.EntityDisplayNames != null)
-            {
-                foreach (KeyValuePair<EntityId, string> kv in callerContext.EntityDisplayNames)
-                {
-                    effectiveEntityNames[kv.Key] = kv.Value;
-                }
-            }
+            IReadOnlyDictionary<SubjectId, string> effectiveSubjectNames =
+                callerContext.SubjectDisplayNames != null && callerContext.SubjectDisplayNames.Count > 0
+                    ? (IReadOnlyDictionary<SubjectId, string>)new LayeredReadOnlyDictionary<SubjectId, string>(
+                        _subjectDisplayNames,
+                        callerContext.SubjectDisplayNames)
+                    : _subjectDisplayNames;
 
-            return new WeaverContext(
-                voiceOverride: callerContext?.VoiceOverride,
+            IReadOnlyDictionary<EntityId, string> effectiveEntityNames =
+                callerContext.EntityDisplayNames != null && callerContext.EntityDisplayNames.Count > 0
+                    ? (IReadOnlyDictionary<EntityId, string>)new LayeredReadOnlyDictionary<EntityId, string>(
+                        _entityDisplayNames,
+                        callerContext.EntityDisplayNames)
+                    : _entityDisplayNames;
+
+            return WeaverContext.CreateOwned(
+                voiceOverride: callerContext.VoiceOverride,
                 importKeyVoices: effectiveVoices,
                 subjectDisplayNames: effectiveSubjectNames,
                 entityDisplayNames: effectiveEntityNames,
-                minConfidence: callerContext?.MinConfidence ?? Confidence.Believed,
-                maxBeats: callerContext?.MaxBeats ?? 8);
+                minConfidence: callerContext.MinConfidence,
+                maxBeats: callerContext.MaxBeats);
         }
 
         private void EnsureEntityWatched(Zone zone, ZoneAttachment attachment, Entity entity)
@@ -2505,6 +2537,8 @@ namespace Aetheria.Aetherlight
                 watch = new EntityWatchState();
                 attachment.EntityWatches[entity] = watch;
             }
+
+            watch.Dying = false;
 
             if (watch.IncomingHitSub == null)
             {
@@ -2522,10 +2556,12 @@ namespace Aetheria.Aetherlight
                 watch.DeathSub = entity.Death.Subscribe(cause =>
                 {
                     OnEntityDeath(entity, cause);
+                    attachment.WatchedEntities.Remove(entity);
                     if (attachment.EntityWatches.Remove(entity, out EntityWatchState completedWatch))
                     {
                         completedWatch.DisposeAll();
                     }
+                    _entityToSubject.Remove(entity);
                 });
             }
 
@@ -2538,7 +2574,15 @@ namespace Aetheria.Aetherlight
                         OnShipDocked(ship, station);
                         if (!zone.Entities.Contains(ship))
                         {
-                            watch.DisposeDockWatches();
+                            attachment.WatchedEntities.Remove(ship);
+                            if (attachment.EntityWatches.Remove(ship, out EntityWatchState dockedWatch))
+                            {
+                                dockedWatch.DisposeAll();
+                            }
+                            else
+                            {
+                                watch.DisposeAll();
+                            }
                         }
                     });
                 }
@@ -2563,6 +2607,16 @@ namespace Aetheria.Aetherlight
             if (entity is Ship ship && ship.Parent != null)
             {
                 // TryDock calls SetParent then Zone.Remove before Ship.Docked fires.
+                return;
+            }
+
+            if (attachment.EntityWatches.TryGetValue(entity, out EntityWatchState existingWatch)
+                && existingWatch.Dying
+                && existingWatch.DeathSub != null)
+            {
+                // Zone._deathWatches fired Remove(entity) before our DeathSub (pre-existing/reloaded ship).
+                // Preserve watch + LastAttacker until DeathSub immediately runs OnEntityDeath and disposes it.
+                attachment.WatchedEntities.Remove(entity);
                 return;
             }
 
