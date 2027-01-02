@@ -166,7 +166,7 @@ public sealed class AetherlightStoryletWeaverTests
             WovenBeat beat = Assert.Single(hails);
             Assert.Equal("bc_dispossess_hail_default", beat.StoryletId.Value);
             Assert.Equal(6, beat.CriterionSpecificity);
-            Assert.Contains("apartment", beat.FormattedText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("apartment", beat.FormattedText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Dockside 4B", beat.FormattedText, StringComparison.Ordinal);
             Assert.Contains("clearance code leaked", beat.FormattedText, StringComparison.Ordinal);
 

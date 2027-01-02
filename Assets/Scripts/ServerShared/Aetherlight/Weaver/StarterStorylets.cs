@@ -135,35 +135,35 @@ namespace Aetheria.Aetherlight.Weaver
                 "bc_dispossess_hail_default",
                 FactionVoiceTag.Default,
                 "Career ruined, asset seized: {victim}",
-                "{leaker} ruined {victim}'s career at {employer} ({office}) and {victim} lost the apartment at {lost_target}: {fact_statement}.");
+                "{leaker} ruined {victim}'s career at {employer} ({office}) and cost {victim} {lost_target}: {fact_statement}.");
 
             AddBlownCoverDispossession(
                 list,
                 "bc_dispossess_hail_commercial",
                 FactionVoiceTag.CommercialSyndicate,
                 "Syndicate liquidation: {victim}",
-                "Syndicate audit by {leaker} ruined {victim}'s career at {employer} ({office}) and foreclosed the apartment at {lost_target}: {fact_statement}.");
+                "Syndicate audit by {leaker} ruined {victim}'s career at {employer} ({office}) and seized {lost_target}: {fact_statement}.");
 
             AddBlownCoverDispossession(
                 list,
                 "bc_dispossess_hail_industrial",
                 FactionVoiceTag.IndustrialMilitant,
                 "Union purge: {victim}",
-                "{leaker} burned {victim}'s career out of {employer} ({office}); crew locked the apartment at {lost_target}: {fact_statement}.");
+                "{leaker} burned {victim}'s career out of {employer} ({office}); crew locked down {lost_target}: {fact_statement}.");
 
             AddBlownCoverDispossession(
                 list,
                 "bc_dispossess_hail_artisanal",
                 FactionVoiceTag.ArtisanalHouse,
                 "House disgrace: {victim}",
-                "{leaker} ruined {victim}'s standing with {employer} ({office}) and stripped the apartment at {lost_target}: {fact_statement}.");
+                "{leaker} ruined {victim}'s standing with {employer} ({office}) and stripped {lost_target}: {fact_statement}.");
 
             AddBlownCoverDispossession(
                 list,
                 "bc_dispossess_hail_freelance",
                 FactionVoiceTag.FreelanceUnaffiliated,
-                "Airlock eviction: {victim}",
-                "Word is {leaker} ruined {victim}'s career at {employer} ({office}) and cost {victim} the apartment at {lost_target}: {fact_statement}.");
+                "Asset seizure: {victim}",
+                "Word is {leaker} ruined {victim}'s career at {employer} ({office}) and cost {victim} {lost_target}: {fact_statement}.");
         }
 
         private static void AddBlownCoverDispossession(

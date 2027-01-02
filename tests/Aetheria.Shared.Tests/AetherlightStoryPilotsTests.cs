@@ -417,7 +417,7 @@ public sealed class AetherlightStoryPilotsTests : IDisposable
             Assert.Contains("Kael", beat.FormattedText, StringComparison.Ordinal);
             Assert.Contains("Vex", beat.FormattedText, StringComparison.Ordinal);
             Assert.Contains("Dockside 4B", beat.FormattedText, StringComparison.Ordinal);
-            Assert.Contains("apartment", beat.FormattedText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("apartment", beat.FormattedText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("lease ledger forged", beat.FormattedText, StringComparison.Ordinal);
             Assert.Contains(beat.FormattedText, vexShip2.Messages.Keys);
             Assert.Equal(0, hailedCount); // Entity.SetMessage never emits Zone.PilotHailed!

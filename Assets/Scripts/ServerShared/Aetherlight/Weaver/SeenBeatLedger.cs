@@ -262,7 +262,10 @@ namespace Aetheria.Aetherlight.Weaver
 
         private void IndexEntry(SeenBeatRecord record)
         {
-            _deliveredThreadSurfaces.Add(new ThreadSurfaceKey(record.Observer, record.ThreadId, record.Surface));
+            if (record.Repeatability == StoryletRepeatability.OncePerThread)
+            {
+                _deliveredThreadSurfaces.Add(new ThreadSurfaceKey(record.Observer, record.ThreadId, record.Surface));
+            }
 
             var anchorKey = new AnchorSlotKey(record.Observer, record.StoryletId, record.AnchorSubject);
             if (!_maxFiredAtByAnchor.TryGetValue(anchorKey, out FictionalMinutes existing)

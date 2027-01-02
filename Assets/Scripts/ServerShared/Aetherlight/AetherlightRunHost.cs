@@ -70,6 +70,7 @@ namespace Aetheria.Aetherlight
             "dock:",
             "undock:",
             "scandal:",
+            "bounty:",
         };
 
         private readonly struct PendingContractCapOutcome
@@ -91,13 +92,25 @@ namespace Aetheria.Aetherlight
             public SubjectId Reporter { get; }
             public EntityId FactId { get; }
             public SubjectId Employer { get; }
+            public Confidence ReportedConfidence { get; }
+            public bool DependencyReleased { get; }
 
-            public PendingExposedIntel(SubjectId reporter, EntityId factId, SubjectId employer)
+            public PendingExposedIntel(
+                SubjectId reporter,
+                EntityId factId,
+                SubjectId employer,
+                Confidence reportedConfidence,
+                bool dependencyReleased = false)
             {
                 Reporter = reporter;
                 FactId = factId;
                 Employer = employer;
+                ReportedConfidence = reportedConfidence;
+                DependencyReleased = dependencyReleased;
             }
+
+            public PendingExposedIntel WithDependencyReleased() =>
+                new PendingExposedIntel(Reporter, FactId, Employer, ReportedConfidence, dependencyReleased: true);
         }
 
         private readonly CultCache _cache;
@@ -114,6 +127,7 @@ namespace Aetheria.Aetherlight
         private readonly Dictionary<(EntityId From, EntityId To), EdgeId> _routesByEndpoints = new Dictionary<(EntityId, EntityId), EdgeId>();
         private readonly Dictionary<EdgeId, bool> _routeOpenById = new Dictionary<EdgeId, bool>();
         private readonly Dictionary<EntityId, EntityId> _channelsByPlace = new Dictionary<EntityId, EntityId>();
+        private readonly Dictionary<EntityId, string> _channelLabels = new Dictionary<EntityId, string>();
         private readonly Dictionary<(SubjectId A, SubjectId B), EntityId> _diplomaticChannels = new Dictionary<(SubjectId, SubjectId), EntityId>();
         private EntityId? _broadcastDiplomaticChannel;
         private readonly Dictionary<string, AffordanceId> _affordancesByKind = new Dictionary<string, AffordanceId>(StringComparer.Ordinal);
@@ -124,6 +138,7 @@ namespace Aetheria.Aetherlight
         private readonly List<PendingExposedIntel> _pendingExposedIntel = new List<PendingExposedIntel>();
 
         private ulong _indexedRevision;
+        private CommitDelta _lastIndexedCommit;
         private bool _externalClockOwned;
         private bool _disposed;
 
@@ -250,7 +265,7 @@ namespace Aetheria.Aetherlight
             get
             {
                 ThrowIfDisposed();
-                return _bridge.Observer.GetHead().Revision;
+                return _indexedRevision > 0UL ? _indexedRevision - 1UL : _bridge.Observer.GetHead().Revision;
             }
         }
 
@@ -618,7 +633,6 @@ namespace Aetheria.Aetherlight
             AetherlightRunHost host = null;
             try
             {
-                sifter.Drain(bridge);
                 host = new AetherlightRunHost(
                     cache,
                     bridge,
@@ -734,7 +748,6 @@ namespace Aetheria.Aetherlight
             try
             {
                 var sifter = new AetherlightDeltaSifter(patterns ?? StarterPatterns.CreateAll());
-                sifter.Rebuild(bridge);
                 StoryletCatalog effectiveStorylets = storylets ?? StarterStorylets.CreateDefault();
 
                 return new AetherlightRunHost(
@@ -951,8 +964,7 @@ namespace Aetheria.Aetherlight
 
             ulong rev = expectedRevision ?? HeadRevision;
             SubmitReceipt receipt = _bridge.Submit(rev, command);
-            _sifter.Drain(_bridge);
-            IndexNewDeltas();
+            DrainAndIndexDeltas();
             return receipt;
         }
 
@@ -971,8 +983,7 @@ namespace Aetheria.Aetherlight
 
             ulong rev = expectedRevision ?? HeadRevision;
             SubmitReceipt receipt = _bridge.Submit(rev, NarrativeCommand.AdvanceTime(minutes));
-            _sifter.Drain(_bridge);
-            IndexNewDeltas();
+            DrainAndIndexDeltas();
             return receipt;
         }
 
@@ -1149,6 +1160,42 @@ namespace Aetheria.Aetherlight
             ThrowIfDisposed();
             if (pilot.IsEmpty) throw new ArgumentException("Pilot SubjectId cannot be empty.", nameof(pilot));
             SubmitPlay(NarrativeCommand.RetireSubject(pilot));
+
+            if (_broadcastDiplomaticChannel.HasValue
+                && _sifter.Projection.Channels.TryGetValue(_broadcastDiplomaticChannel.Value, out ChannelEntry broadcast)
+                && broadcast.Controller == null
+                && broadcast.Reach is ChannelReach.SubjectsReach sr)
+            {
+                bool containedRetired = false;
+                var remaining = new SortedSet<SubjectId>();
+                for (int i = 0; i < sr.Members.Count; i++)
+                {
+                    SubjectId member = sr.Members[i];
+                    if (member == pilot || _sifter.Projection.IsRetired(member))
+                    {
+                        containedRetired = true;
+                        continue;
+                    }
+
+                    remaining.Add(member);
+                }
+
+                if (containedRetired)
+                {
+                    if (remaining.Count > 0)
+                    {
+                        var liveList = new SubjectId[remaining.Count];
+                        remaining.CopyTo(liveList, 0);
+                        SubmitPlay(NarrativeCommand.SetChannelReach(
+                            _broadcastDiplomaticChannel.Value,
+                            ChannelReach.Subjects(liveList)));
+                    }
+                    else
+                    {
+                        _broadcastDiplomaticChannel = null;
+                    }
+                }
+            }
         }
 
         public EntityId DeclareClaimedReputation(
@@ -1332,6 +1379,13 @@ namespace Aetheria.Aetherlight
                 affordance: speakAffordance,
                 speech: new Statement(trimmed)));
 
+            if (_lastIndexedCommit != null
+                && _lastIndexedCommit.Revision == receipt.ResultingRevision
+                && _lastIndexedCommit.Effect is CommitEffect.ActedEffect cachedActed)
+            {
+                return cachedActed.Speech;
+            }
+
             DeltaBatch batch = _bridge.PullDeltas(receipt.ResultingRevision, 1u);
             if (batch.Commits.Count == 1 && batch.Commits[0].Effect is CommitEffect.ActedEffect acted)
             {
@@ -1339,6 +1393,15 @@ namespace Aetheria.Aetherlight
             }
 
             return null;
+        }
+
+        public bool IsActionCurrentlyOffered(
+            SubjectId actor,
+            ProposedWeaverAction action,
+            WeaverContext context = null)
+        {
+            ThrowIfDisposed();
+            return _weaver.IsActionOffered(_bridge.Observer, actor, action, BuildEffectiveContext(context));
         }
 
         public IReadOnlyList<WovenBeat> WeaveFor(
@@ -1402,11 +1465,27 @@ namespace Aetheria.Aetherlight
             ThrowIfDisposed();
             if (a.IsEmpty) throw new ArgumentException("SubjectId A cannot be empty.", nameof(a));
             if (b.IsEmpty) throw new ArgumentException("SubjectId B cannot be empty.", nameof(b));
+            if (a == b) throw new ArgumentException("Diplomatic pair channel requires two distinct subjects.", nameof(b));
+
+            if (_sifter.Projection.IsRetired(a))
+            {
+                throw new InvalidOperationException($"Cannot ensure diplomatic pair channel for retired subject {a}.");
+            }
+
+            if (_sifter.Projection.IsRetired(b))
+            {
+                throw new InvalidOperationException($"Cannot ensure diplomatic pair channel for retired subject {b}.");
+            }
 
             (SubjectId first, SubjectId second) = a.Value.CompareTo(b.Value) <= 0 ? (a, b) : (b, a);
             if (_diplomaticChannels.TryGetValue((first, second), out EntityId existing))
             {
-                return existing;
+                if (IsValidDiplomaticPairChannel(existing, first, second))
+                {
+                    return existing;
+                }
+
+                _diplomaticChannels.Remove((first, second));
             }
 
             string label = $"dip:{first.Value:N}:{second.Value:N}";
@@ -1424,21 +1503,59 @@ namespace Aetheria.Aetherlight
         public EntityId EnsureDiplomaticBroadcastChannel(IReadOnlyList<SubjectId> allFactions)
         {
             ThrowIfDisposed();
-            if (_broadcastDiplomaticChannel.HasValue)
-            {
-                return _broadcastDiplomaticChannel.Value;
-            }
-
             if (allFactions == null || allFactions.Count == 0)
             {
                 throw new ArgumentException("At least one faction SubjectId is required.", nameof(allFactions));
+            }
+
+            var liveSet = new SortedSet<SubjectId>();
+            for (int i = 0; i < allFactions.Count; i++)
+            {
+                SubjectId member = allFactions[i];
+                if (member.IsEmpty)
+                {
+                    throw new ArgumentException("Faction SubjectId cannot be empty.", nameof(allFactions));
+                }
+
+                if (!_sifter.Projection.IsRetired(member))
+                {
+                    liveSet.Add(member);
+                }
+            }
+
+            if (liveSet.Count == 0)
+            {
+                throw new InvalidOperationException("At least one live (non-retired) faction SubjectId is required.");
+            }
+
+            var liveMembers = new SubjectId[liveSet.Count];
+            liveSet.CopyTo(liveMembers, 0);
+
+            if (_broadcastDiplomaticChannel.HasValue)
+            {
+                EntityId existingId = _broadcastDiplomaticChannel.Value;
+                if (_sifter.Projection.Channels.TryGetValue(existingId, out ChannelEntry existingEntry)
+                    && existingEntry.Controller == null
+                    && existingEntry.Reach is ChannelReach.SubjectsReach currentReach)
+                {
+                    if (!ReachMembersExactlyEqual(currentReach.Members, liveSet))
+                    {
+                        SubmitPlay(NarrativeCommand.SetChannelReach(
+                            existingId,
+                            ChannelReach.Subjects(liveMembers)));
+                    }
+
+                    return existingId;
+                }
+
+                _broadcastDiplomaticChannel = null;
             }
 
             const string label = "dip:broadcast";
             SubmitReceipt receipt = SubmitPlay(NarrativeCommand.DeclareChannel(
                 new DraftHandle(label),
                 label,
-                ChannelReach.Subjects(allFactions),
+                ChannelReach.Subjects(liveMembers),
                 controller: null));
 
             EntityId channelId = ResolveSingleDeclaredChannelId(receipt.ResultingRevision);
@@ -1454,21 +1571,33 @@ namespace Aetheria.Aetherlight
                 return false;
             }
 
+            if (!_sifter.Projection.Subjects.TryGetValue(sender, out SubjectEntry senderEntry) || senderEntry.Retired)
+            {
+                return false;
+            }
+
+            if (!_sifter.Projection.Subjects.TryGetValue(recipient, out SubjectEntry recipientEntry) || recipientEntry.Retired)
+            {
+                return false;
+            }
+
             if (!_sifter.Projection.HasKnowledge(sender, factId))
             {
                 return false;
             }
 
-            EntityId channel = EnsureDiplomaticPairChannel(sender, recipient);
             SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(factId);
-            if (implicated.HasValue && implicated.Value != sender)
+            bool shouldEscalate = implicated.HasValue
+                && implicated.Value != sender
+                && implicated.Value != recipient
+                && recipientEntry.Kind == SubjectKind.Institution
+                && IsVerifiedOrRuledStanding(factId);
+
+            EntityId channel = EnsureDiplomaticPairChannel(sender, recipient);
+            if (shouldEscalate)
             {
-                ObserverSnapshot recipientSnap = _bridge.Observer.GetKnowledge(recipient);
-                if (!recipientSnap.Retired && recipientSnap.Kind == SubjectKind.Institution)
-                {
-                    ReportExposedIntel(sender, factId, recipient, channel);
-                    return true;
-                }
+                ReportExposedIntel(sender, factId, recipient, channel);
+                return true;
             }
 
             SubmitPlay(NarrativeCommand.CommunicateFact(sender, factId, Audience.Channel(channel)));
@@ -1487,10 +1616,21 @@ namespace Aetheria.Aetherlight
             if (issuer.IsEmpty) throw new ArgumentException("Issuer SubjectId cannot be empty.", nameof(issuer));
             if (target.IsEmpty) throw new ArgumentException("Target SubjectId cannot be empty.", nameof(target));
             if (string.IsNullOrWhiteSpace(commitmentTag))
+            {
                 throw new ArgumentException("CommitmentTag cannot be empty.", nameof(commitmentTag));
+            }
+
+            string trimmedTag = commitmentTag.Trim();
+            int tagBytes = Encoding.UTF8.GetByteCount(trimmedTag);
+            if (tagBytes < 1 || tagBytes > ParsedFactKey.MaxBountyShortRefBytes)
+            {
+                throw new ArgumentException(
+                    $"Bounty commitmentTag UTF-8 byte length must be 1..{ParsedFactKey.MaxBountyShortRefBytes}, got {tagBytes}.",
+                    nameof(commitmentTag));
+            }
 
             string safeNote = string.IsNullOrWhiteSpace(note) ? "bounty" : note.Trim();
-            string recordKey = $"bounty:{commitmentTag.Trim()}:about:{target.Value:D}";
+            string recordKey = $"bounty:{trimmedTag}:about:{target.Value:D}";
             IReadOnlyList<SubjectId> effectiveDeliverTo = (deliverTo != null && deliverTo.Count > 0)
                 ? deliverTo
                 : new[] { issuer };
@@ -1513,9 +1653,22 @@ namespace Aetheria.Aetherlight
             EntityId factId,
             out SubjectId? author,
             out Confidence? confidence,
+            out string recordKey,
+            SubjectId? observer = null)
+        {
+            return TryGetFactStanding(factId, observer, out _, out author, out confidence, out recordKey);
+        }
+
+        public bool TryGetFactStanding(
+            EntityId factId,
+            SubjectId? observer,
+            out FactStandingView standing,
+            out SubjectId? author,
+            out Confidence? confidence,
             out string recordKey)
         {
             ThrowIfDisposed();
+            standing = null;
             author = null;
             confidence = null;
             recordKey = null;
@@ -1525,6 +1678,7 @@ namespace Aetheria.Aetherlight
                 return false;
             }
 
+            standing = entry.Standing;
             if (entry.Standing is FactStandingView.ClaimedStanding claimed)
             {
                 author = claimed.By;
@@ -1535,17 +1689,22 @@ namespace Aetheria.Aetherlight
                 recordKey = econ.RecordId;
             }
 
-            if (author.HasValue)
+            if (observer.HasValue)
             {
-                ObserverSnapshot snap = _bridge.Observer.GetKnowledge(author.Value);
-                for (int i = 0; i < snap.Knowledge.Count; i++)
+                if (_sifter.Projection.TryGetKnowledge(observer.Value, factId, out KnowledgeEntry obsKnowledge))
                 {
-                    if (snap.Knowledge[i].Fact == factId)
-                    {
-                        confidence = snap.Knowledge[i].Confidence;
-                        break;
-                    }
+                    confidence = obsKnowledge.Confidence;
                 }
+            }
+            else if (entry.Standing is FactStandingView.CanonicalStanding
+                || entry.Standing is FactStandingView.RuledStanding)
+            {
+                confidence = Confidence.Certain;
+            }
+            else if (author.HasValue
+                && _sifter.Projection.TryGetKnowledge(author.Value, factId, out KnowledgeEntry authorKnowledge))
+            {
+                confidence = authorKnowledge.Confidence;
             }
 
             return true;
@@ -1572,7 +1731,7 @@ namespace Aetheria.Aetherlight
                 throw new InvalidOperationException($"Reporter {reporter} is retired.");
             }
 
-            if (!_sifter.Projection.HasKnowledge(reporter, factId))
+            if (!_sifter.Projection.TryGetKnowledge(reporter, factId, out KnowledgeEntry reporterKnowledge))
             {
                 throw new InvalidOperationException($"Reporter {reporter} does not hold fact {factId}.");
             }
@@ -1625,12 +1784,21 @@ namespace Aetheria.Aetherlight
                 throw new ArgumentException("Reporter cannot expose intel implicating themselves.", nameof(factId));
             }
 
+            if (implicated.Value == employer)
+            {
+                throw new ArgumentException("Employer cannot equal the implicated subject.", nameof(employer));
+            }
+
             bool employerAlreadyHeld = _sifter.Projection.HasKnowledge(employer, factId);
             SubmitPlay(NarrativeCommand.CommunicateFact(reporter, factId, audience));
 
-            if (!employerAlreadyHeld)
+            if (!employerAlreadyHeld && CanExecuteExposedIntelPunishment(factId, reporterKnowledge.Confidence))
             {
-                _pendingExposedIntel.Add(new PendingExposedIntel(reporter, factId, employer));
+                _pendingExposedIntel.Add(new PendingExposedIntel(
+                    reporter,
+                    factId,
+                    employer,
+                    reporterKnowledge.Confidence));
             }
         }
 
@@ -1638,18 +1806,11 @@ namespace Aetheria.Aetherlight
         {
             ThrowIfDisposed();
 
-            if (_pendingContractCapOutcomes.Count > 0)
+            while (_pendingContractCapOutcomes.Count > 0)
             {
-                var outcomes = new List<PendingContractCapOutcome>(_pendingContractCapOutcomes);
-                _pendingContractCapOutcomes.Clear();
-                for (int i = 0; i < outcomes.Count; i++)
+                PendingContractCapOutcome outcome = _pendingContractCapOutcomes[0];
+                if (!_sifter.Projection.IsRetired(outcome.Actor))
                 {
-                    PendingContractCapOutcome outcome = outcomes[i];
-                    if (_sifter.Projection.IsRetired(outcome.Actor))
-                    {
-                        continue;
-                    }
-
                     DeclareClaimedReputation(
                         outcome.Actor,
                         ReputationAspect.Capability,
@@ -1658,28 +1819,35 @@ namespace Aetheria.Aetherlight
                         new Statement($"Completed {outcome.AffordanceKind}."),
                         deliverTo: new[] { outcome.Actor });
                 }
+
+                _pendingContractCapOutcomes.RemoveAt(0);
             }
 
-            if (_pendingExposedIntel.Count > 0)
+            while (_pendingExposedIntel.Count > 0)
             {
-                var exposed = new List<PendingExposedIntel>(_pendingExposedIntel);
-                _pendingExposedIntel.Clear();
-                for (int i = 0; i < exposed.Count; i++)
+                PendingExposedIntel item = _pendingExposedIntel[0];
+                SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(item.FactId);
+                if (!implicated.HasValue
+                    || implicated.Value == item.Reporter
+                    || implicated.Value == item.Employer
+                    || _sifter.Projection.IsRetired(implicated.Value)
+                    || _sifter.Projection.IsRetired(item.Employer)
+                    || !CanExecuteExposedIntelPunishment(item.FactId, item.ReportedConfidence))
                 {
-                    PendingExposedIntel item = exposed[i];
-                    SubjectId? implicated = ResolveImplicatedSubjectForExposedIntel(item.FactId);
-                    if (!implicated.HasValue || implicated.Value == item.Reporter || _sifter.Projection.IsRetired(implicated.Value))
-                    {
-                        continue;
-                    }
+                    _pendingExposedIntel.RemoveAt(0);
+                    continue;
+                }
 
-                    SubjectId victim = implicated.Value;
-                    ObserverSnapshot victimSnap = _bridge.Observer.GetKnowledge(victim);
-                    if (victimSnap.Retired)
-                    {
-                        continue;
-                    }
+                SubjectId victim = implicated.Value;
+                ObserverSnapshot victimSnap = _bridge.Observer.GetKnowledge(victim);
+                if (victimSnap.Retired)
+                {
+                    _pendingExposedIntel.RemoveAt(0);
+                    continue;
+                }
 
+                if (!item.DependencyReleased)
+                {
                     for (int d = 0; d < victimSnap.Dependencies.Count; d++)
                     {
                         if (victimSnap.Dependencies[d] is DependencyTarget.ResourceTarget resTarget)
@@ -1689,35 +1857,64 @@ namespace Aetheria.Aetherlight
                         }
                     }
 
-                    for (int o = 0; o < victimSnap.OfficesHeld.Count; o++)
-                    {
-                        OfficeView ov = victimSnap.OfficesHeld[o];
-                        if (ov.Institution != item.Employer)
-                        {
-                            continue;
-                        }
-
-                        ObserverSnapshot instSnap = _bridge.Observer.GetKnowledge(ov.Institution);
-                        if (instSnap.ImportKey.HasValue
-                            && string.Equals(instSnap.ImportKey.Value.Schema, OfficeInstitutionSchema, StringComparison.Ordinal))
-                        {
-                            continue;
-                        }
-
-                        SubmitPlay(NarrativeCommand.VacateOffice(ov.Institution, ov.Office));
-                    }
-
-                    uint curPressure = _sifter.Projection.GetPressure(victim, PressureSourceKey.FromWire(PressureSource.Subject(item.Reporter)));
-                    if (curPressure < 4u)
-                    {
-                        uint delta = Math.Min(2u, 4u - curPressure);
-                        SubmitPlay(NarrativeCommand.AdvancePressure(
-                            PressureSource.Subject(item.Reporter),
-                            victim,
-                            delta));
-                    }
+                    item = item.WithDependencyReleased();
+                    _pendingExposedIntel[0] = item;
                 }
+
+                for (int o = 0; o < victimSnap.OfficesHeld.Count; o++)
+                {
+                    OfficeView ov = victimSnap.OfficesHeld[o];
+                    if (ov.Institution != item.Employer)
+                    {
+                        continue;
+                    }
+
+                    if (_sifter.Projection.Subjects.TryGetValue(ov.Institution, out SubjectEntry instEntry)
+                        && instEntry.ImportKey.HasValue
+                        && string.Equals(instEntry.ImportKey.Value.Schema, OfficeInstitutionSchema, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    SubmitPlay(NarrativeCommand.VacateOffice(ov.Institution, ov.Office));
+                }
+
+                uint curPressure = _sifter.Projection.GetPressure(victim, PressureSourceKey.FromWire(PressureSource.Subject(item.Reporter)));
+                if (curPressure < uint.MaxValue)
+                {
+                    uint delta = curPressure > uint.MaxValue - 2u ? uint.MaxValue - curPressure : 2u;
+                    SubmitPlay(NarrativeCommand.AdvancePressure(
+                        PressureSource.Subject(item.Reporter),
+                        victim,
+                        delta));
+                }
+
+                _pendingExposedIntel.RemoveAt(0);
             }
+        }
+
+        private bool IsVerifiedOrRuledStanding(EntityId factId)
+        {
+            return _sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry)
+                && (entry.Standing is FactStandingView.CanonicalStanding
+                    || entry.Standing is FactStandingView.RuledStanding);
+        }
+
+        private bool CanExecuteExposedIntelPunishment(EntityId factId, Confidence reporterConfidence)
+        {
+            if (!_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry))
+            {
+                return false;
+            }
+
+            if (entry.Standing is FactStandingView.CanonicalStanding
+                || entry.Standing is FactStandingView.RuledStanding)
+            {
+                return true;
+            }
+
+            return entry.Standing is FactStandingView.ClaimedStanding
+                && reporterConfidence >= Confidence.Believed;
         }
 
         private SubjectId? ResolveImplicatedSubjectForExposedIntel(EntityId factId)
@@ -1725,7 +1922,6 @@ namespace Aetheria.Aetherlight
             if (_sifter.Projection.Facts.TryGetValue(factId, out FactEntry entry)
                 && entry.Key is ParsedFactKey.EconomyRecordKey econ
                 && econ.RecordId != null
-                && econ.RecordId.StartsWith("scandal:", StringComparison.Ordinal)
                 && ParsedFactKey.TryParseAboutSubject(econ.RecordId, out SubjectId aboutSubject))
             {
                 return aboutSubject;
@@ -1841,18 +2037,20 @@ namespace Aetheria.Aetherlight
             _routesByEndpoints.Clear();
             _routeOpenById.Clear();
             _channelsByPlace.Clear();
+            _channelLabels.Clear();
             _diplomaticChannels.Clear();
             _broadcastDiplomaticChannel = null;
             _affordancesByKind.Clear();
             _indexedRevision = 0UL;
-            IndexNewDeltas();
+            _lastIndexedCommit = null;
+            DrainAndIndexDeltas();
         }
 
-        private void IndexNewDeltas()
+        private void DrainAndIndexDeltas(uint maxCommits = 256u)
         {
             while (true)
             {
-                DeltaBatch batch = _bridge.PullDeltas(_indexedRevision, 256u);
+                DeltaBatch batch = _bridge.PullDeltas(_indexedRevision, maxCommits);
                 if (batch.Commits.Count == 0)
                 {
                     break;
@@ -1861,18 +2059,13 @@ namespace Aetheria.Aetherlight
                 for (int i = 0; i < batch.Commits.Count; i++)
                 {
                     CommitDelta commit = batch.Commits[i];
-                    if (commit.Effect is CommitEffect.WorldCreatedEffect created)
+                    if (commit.Revision >= _sifter.NextRevision)
                     {
-                        IndexPatch(created.Resolved);
+                        _sifter.Fold(commit);
                     }
-                    else if (commit.Effect is CommitEffect.PatchAdmittedEffect admitted)
-                    {
-                        IndexPatch(admitted.Resolved);
-                    }
-                    else if (commit.Effect is CommitEffect.ActedEffect acted)
-                    {
-                        IndexOps(acted.Effects);
-                    }
+
+                    IndexCommit(commit);
+                    _lastIndexedCommit = commit;
                 }
 
                 _indexedRevision = batch.NextRevision;
@@ -1880,6 +2073,22 @@ namespace Aetheria.Aetherlight
                 {
                     break;
                 }
+            }
+        }
+
+        private void IndexCommit(CommitDelta commit)
+        {
+            if (commit.Effect is CommitEffect.WorldCreatedEffect created)
+            {
+                IndexPatch(created.Resolved);
+            }
+            else if (commit.Effect is CommitEffect.PatchAdmittedEffect admitted)
+            {
+                IndexPatch(admitted.Resolved);
+            }
+            else if (commit.Effect is CommitEffect.ActedEffect acted)
+            {
+                IndexOps(acted.Effects);
             }
         }
 
@@ -1922,18 +2131,8 @@ namespace Aetheria.Aetherlight
             {
                 ResolvedChannel chan = resolved.Channels[i];
                 _entityDisplayNames[chan.EntityId] = chan.Label;
-                if (chan.Reach is ChannelReach.PlaceReach placeReach)
-                {
-                    _channelsByPlace[placeReach.PlaceId] = chan.EntityId;
-                }
-                else if (string.Equals(chan.Label, "dip:broadcast", StringComparison.Ordinal))
-                {
-                    _broadcastDiplomaticChannel = chan.EntityId;
-                }
-                else if (TryParseDiplomaticPairLabel(chan.Label, out SubjectId first, out SubjectId second))
-                {
-                    _diplomaticChannels[(first, second)] = chan.EntityId;
-                }
+                _channelLabels[chan.EntityId] = chan.Label;
+                IndexChannelFromDeclaration(chan);
             }
 
             for (int i = 0; i < resolved.Routes.Count; i++)
@@ -1944,6 +2143,185 @@ namespace Aetheria.Aetherlight
             }
 
             IndexOps(resolved.Operations);
+        }
+
+        private void IndexChannelFromDeclaration(ResolvedChannel chan)
+        {
+            if (chan.Reach is ChannelReach.PlaceReach placeReach)
+            {
+                _channelsByPlace[placeReach.PlaceId] = chan.EntityId;
+                return;
+            }
+
+            if (chan.Controller.HasValue || !(chan.Reach is ChannelReach.SubjectsReach sr))
+            {
+                return;
+            }
+
+            if (string.Equals(chan.Label, "dip:broadcast", StringComparison.Ordinal))
+            {
+                if (!_broadcastDiplomaticChannel.HasValue && HasAnyLiveMember(sr.Members))
+                {
+                    _broadcastDiplomaticChannel = chan.EntityId;
+                }
+            }
+            else if (TryParseDiplomaticPairLabel(chan.Label, out SubjectId first, out SubjectId second)
+                && !_sifter.Projection.IsRetired(first)
+                && !_sifter.Projection.IsRetired(second)
+                && IsExactPairMembers(sr.Members, first, second)
+                && !_diplomaticChannels.ContainsKey((first, second)))
+            {
+                _diplomaticChannels[(first, second)] = chan.EntityId;
+            }
+        }
+
+        private void ReindexChannelAfterMutation(EntityId channelId)
+        {
+            EntityId? vacatedPlace = null;
+            foreach (KeyValuePair<EntityId, EntityId> kv in _channelsByPlace)
+            {
+                if (kv.Value == channelId)
+                {
+                    vacatedPlace = kv.Key;
+                    break;
+                }
+            }
+
+            if (vacatedPlace.HasValue)
+            {
+                _channelsByPlace.Remove(vacatedPlace.Value);
+            }
+
+            (SubjectId A, SubjectId B)? vacatedPair = null;
+            foreach (KeyValuePair<(SubjectId A, SubjectId B), EntityId> kv in _diplomaticChannels)
+            {
+                if (kv.Value == channelId)
+                {
+                    vacatedPair = kv.Key;
+                    break;
+                }
+            }
+
+            if (vacatedPair.HasValue)
+            {
+                _diplomaticChannels.Remove(vacatedPair.Value);
+            }
+
+            if (_broadcastDiplomaticChannel.HasValue && _broadcastDiplomaticChannel.Value == channelId)
+            {
+                _broadcastDiplomaticChannel = null;
+            }
+
+            if (_sifter.Projection.Channels.TryGetValue(channelId, out ChannelEntry entry))
+            {
+                if (entry.Reach is ChannelReach.PlaceReach pr)
+                {
+                    _channelsByPlace[pr.PlaceId] = channelId;
+                }
+                else if (!entry.Controller.HasValue
+                    && entry.Reach is ChannelReach.SubjectsReach sr
+                    && _channelLabels.TryGetValue(channelId, out string label))
+                {
+                    if (string.Equals(label, "dip:broadcast", StringComparison.Ordinal))
+                    {
+                        if (!_broadcastDiplomaticChannel.HasValue && HasAnyLiveMember(sr.Members))
+                        {
+                            _broadcastDiplomaticChannel = channelId;
+                        }
+                    }
+                    else if (TryParseDiplomaticPairLabel(label, out SubjectId first, out SubjectId second)
+                        && !_sifter.Projection.IsRetired(first)
+                        && !_sifter.Projection.IsRetired(second)
+                        && IsExactPairMembers(sr.Members, first, second)
+                        && !_diplomaticChannels.ContainsKey((first, second)))
+                    {
+                        _diplomaticChannels[(first, second)] = channelId;
+                    }
+                }
+            }
+
+            if (vacatedPlace.HasValue && !_channelsByPlace.ContainsKey(vacatedPlace.Value))
+            {
+                foreach (KeyValuePair<EntityId, ChannelEntry> kv in _sifter.Projection.Channels)
+                {
+                    if (kv.Value.Reach is ChannelReach.PlaceReach pr && pr.PlaceId == vacatedPlace.Value)
+                    {
+                        _channelsByPlace[vacatedPlace.Value] = kv.Key;
+                        break;
+                    }
+                }
+            }
+        }
+
+        private bool IsValidDiplomaticPairChannel(EntityId channelId, SubjectId first, SubjectId second)
+        {
+            return _sifter.Projection.Channels.TryGetValue(channelId, out ChannelEntry entry)
+                && !entry.Controller.HasValue
+                && entry.Reach is ChannelReach.SubjectsReach sr
+                && IsExactPairMembers(sr.Members, first, second);
+        }
+
+        private bool HasAnyLiveMember(IReadOnlyList<SubjectId> members)
+        {
+            for (int i = 0; i < members.Count; i++)
+            {
+                if (!_sifter.Projection.IsRetired(members[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsExactPairMembers(IReadOnlyList<SubjectId> members, SubjectId first, SubjectId second)
+        {
+            if (members == null || members.Count < 2 || first == second)
+            {
+                return false;
+            }
+
+            bool sawFirst = false;
+            bool sawSecond = false;
+            for (int i = 0; i < members.Count; i++)
+            {
+                SubjectId m = members[i];
+                if (m == first)
+                {
+                    sawFirst = true;
+                }
+                else if (m == second)
+                {
+                    sawSecond = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            return sawFirst && sawSecond;
+        }
+
+        private static bool ReachMembersExactlyEqual(IReadOnlyList<SubjectId> currentMembers, SortedSet<SubjectId> expected)
+        {
+            if (currentMembers == null)
+            {
+                return false;
+            }
+
+            var actual = new HashSet<SubjectId>();
+            for (int i = 0; i < currentMembers.Count; i++)
+            {
+                if (!expected.Contains(currentMembers[i]))
+                {
+                    return false;
+                }
+
+                actual.Add(currentMembers[i]);
+            }
+
+            return actual.Count == expected.Count;
         }
 
         private static bool TryParseDiplomaticPairLabel(string label, out SubjectId first, out SubjectId second)
@@ -1960,7 +2338,8 @@ namespace Aetheria.Aetherlight
             }
 
             if (!Guid.TryParseExact(label.Substring(4, 32), "N", out Guid a) ||
-                !Guid.TryParseExact(label.Substring(37, 32), "N", out Guid b))
+                !Guid.TryParseExact(label.Substring(37, 32), "N", out Guid b) ||
+                a == b)
             {
                 return false;
             }
@@ -1988,13 +2367,50 @@ namespace Aetheria.Aetherlight
 
             for (int i = 0; i < ops.Count; i++)
             {
-                if (ops[i] is ResolvedOp.OpenRouteOp opened)
+                ResolvedOp op = ops[i];
+                if (op is ResolvedOp.OpenRouteOp opened)
                 {
                     _routeOpenById[opened.EdgeId] = true;
                 }
-                else if (ops[i] is ResolvedOp.CloseRouteOp closed)
+                else if (op is ResolvedOp.CloseRouteOp closed)
                 {
                     _routeOpenById[closed.EdgeId] = false;
+                }
+                else if (op is ResolvedOp.SetReachOp setReach)
+                {
+                    ReindexChannelAfterMutation(setReach.Channel);
+                }
+                else if (op is ResolvedOp.SetControllerOp setController)
+                {
+                    ReindexChannelAfterMutation(setController.Channel);
+                }
+                else if (op is ResolvedOp.RetireOp retired)
+                {
+                    List<(SubjectId A, SubjectId B)> stalePairs = null;
+                    foreach ((SubjectId A, SubjectId B) pair in _diplomaticChannels.Keys)
+                    {
+                        if (pair.A == retired.Subject || pair.B == retired.Subject)
+                        {
+                            stalePairs ??= new List<(SubjectId, SubjectId)>();
+                            stalePairs.Add(pair);
+                        }
+                    }
+
+                    if (stalePairs != null)
+                    {
+                        for (int s = 0; s < stalePairs.Count; s++)
+                        {
+                            _diplomaticChannels.Remove(stalePairs[s]);
+                        }
+                    }
+
+                    if (_broadcastDiplomaticChannel.HasValue
+                        && _sifter.Projection.Channels.TryGetValue(_broadcastDiplomaticChannel.Value, out ChannelEntry bc)
+                        && bc.Reach is ChannelReach.SubjectsReach sr
+                        && !HasAnyLiveMember(sr.Members))
+                    {
+                        _broadcastDiplomaticChannel = null;
+                    }
                 }
             }
         }
@@ -2642,6 +3058,14 @@ namespace Aetheria.Aetherlight
 
         private EntityId ResolveSingleDeclaredFactId(ulong commitRevision)
         {
+            if (_lastIndexedCommit != null
+                && _lastIndexedCommit.Revision == commitRevision
+                && _lastIndexedCommit.Effect is CommitEffect.PatchAdmittedEffect cachedAdmitted
+                && cachedAdmitted.Resolved.Facts.Count > 0)
+            {
+                return cachedAdmitted.Resolved.Facts[0].EntityId;
+            }
+
             DeltaBatch batch = _bridge.PullDeltas(commitRevision, 1u);
             if (batch.Commits.Count == 1
                 && batch.Commits[0].Effect is CommitEffect.PatchAdmittedEffect admitted
@@ -2655,6 +3079,14 @@ namespace Aetheria.Aetherlight
 
         private EntityId ResolveSingleDeclaredChannelId(ulong commitRevision)
         {
+            if (_lastIndexedCommit != null
+                && _lastIndexedCommit.Revision == commitRevision
+                && _lastIndexedCommit.Effect is CommitEffect.PatchAdmittedEffect cachedAdmitted
+                && cachedAdmitted.Resolved.Channels.Count > 0)
+            {
+                return cachedAdmitted.Resolved.Channels[0].EntityId;
+            }
+
             DeltaBatch batch = _bridge.PullDeltas(commitRevision, 1u);
             if (batch.Commits.Count == 1
                 && batch.Commits[0].Effect is CommitEffect.PatchAdmittedEffect admitted

@@ -237,26 +237,33 @@ namespace Aetheria.Aetherlight.Sifter
             uint bonusScore,
             string dedupKey);
 
-        private readonly List<PartialEntry> _partials = new List<PartialEntry>();
-        private readonly SortedSet<string> _emittedKeys;
+        private readonly Dictionary<PatternId, Dictionary<string, PartialEntry>> _partialsByPattern =
+            new Dictionary<PatternId, Dictionary<string, PartialEntry>>();
+        private readonly Dictionary<(PatternId PatternId, SiftRole Role, SubjectId Subject), List<PartialEntry>> _partialsBySubjectRole =
+            new Dictionary<(PatternId, SiftRole, SubjectId), List<PartialEntry>>();
+        private readonly Func<string, bool> _hasEmitted;
+        private readonly Action<string> _markEmitted;
         private readonly CompleteThreadCallback _completeCallback;
         private IReadOnlyList<CommitOpTransition> _currentTransitions = Array.Empty<CommitOpTransition>();
+        private int _partialCount;
 
         public SiftProjection Projection { get; }
         public SifterOptions Options { get; }
         public long EvictedPartials { get; private set; }
         public long ExpiredPartials { get; private set; }
-        public int LivePartials => _partials.Count;
+        public int LivePartials => _partialCount;
 
         internal SiftPatternContext(
             SiftProjection projection,
             SifterOptions options,
-            SortedSet<string> emittedKeys,
+            Func<string, bool> hasEmitted,
+            Action<string> markEmitted,
             CompleteThreadCallback completeCallback)
         {
             Projection = projection ?? throw new ArgumentNullException(nameof(projection));
             Options = options ?? throw new ArgumentNullException(nameof(options));
-            _emittedKeys = emittedKeys ?? throw new ArgumentNullException(nameof(emittedKeys));
+            _hasEmitted = hasEmitted ?? throw new ArgumentNullException(nameof(hasEmitted));
+            _markEmitted = markEmitted ?? throw new ArgumentNullException(nameof(markEmitted));
             _completeCallback = completeCallback ?? throw new ArgumentNullException(nameof(completeCallback));
         }
 
@@ -267,7 +274,9 @@ namespace Aetheria.Aetherlight.Sifter
 
         internal void Reset()
         {
-            _partials.Clear();
+            _partialsByPattern.Clear();
+            _partialsBySubjectRole.Clear();
+            _partialCount = 0;
             _currentTransitions = Array.Empty<CommitOpTransition>();
             EvictedPartials = 0;
             ExpiredPartials = 0;
@@ -318,7 +327,7 @@ namespace Aetheria.Aetherlight.Sifter
         public bool HasEmitted(string dedupKey)
         {
             if (string.IsNullOrEmpty(dedupKey)) return false;
-            return _emittedKeys.Contains(dedupKey);
+            return _hasEmitted(dedupKey);
         }
 
         public void MarkEmitted(string dedupKey)
@@ -328,33 +337,60 @@ namespace Aetheria.Aetherlight.Sifter
                 throw new ArgumentException("Dedup key cannot be null or empty.", nameof(dedupKey));
             }
 
-            _emittedKeys.Add(dedupKey);
+            _markEmitted(dedupKey);
         }
 
         public IReadOnlyList<PartialEntry> GetPartials(PatternId patternId)
         {
-            var result = new List<PartialEntry>();
-            for (int i = 0; i < _partials.Count; i++)
+            if (!_partialsByPattern.TryGetValue(patternId, out Dictionary<string, PartialEntry> bucket)
+                || bucket.Count == 0)
             {
-                if (_partials[i].PatternId == patternId)
-                {
-                    result.Add(_partials[i]);
-                }
+                return Array.Empty<PartialEntry>();
             }
+
+            var result = new PartialEntry[bucket.Count];
+            int idx = 0;
+            foreach (PartialEntry entry in bucket.Values)
+            {
+                result[idx++] = entry;
+            }
+
+            if (result.Length > 1)
+            {
+                Array.Sort(result, static (a, b) => StringComparer.Ordinal.Compare(a.PartialKey, b.PartialKey));
+            }
+
             return result;
+        }
+
+        public IReadOnlyList<PartialEntry> GetPartialsBySubject(
+            PatternId patternId,
+            SiftRole role,
+            SubjectId subject)
+        {
+            if (!_partialsBySubjectRole.TryGetValue((patternId, role, subject), out List<PartialEntry> bucket)
+                || bucket.Count == 0)
+            {
+                return Array.Empty<PartialEntry>();
+            }
+
+            var snapshot = new PartialEntry[bucket.Count];
+            bucket.CopyTo(snapshot, 0);
+            if (snapshot.Length > 1)
+            {
+                Array.Sort(snapshot, static (a, b) => StringComparer.Ordinal.Compare(a.PartialKey, b.PartialKey));
+            }
+
+            return snapshot;
         }
 
         public bool TryGetPartial(PatternId patternId, string partialKey, out PartialEntry entry)
         {
-            for (int i = 0; i < _partials.Count; i++)
+            if (partialKey != null
+                && _partialsByPattern.TryGetValue(patternId, out Dictionary<string, PartialEntry> bucket)
+                && bucket.TryGetValue(partialKey, out entry))
             {
-                PartialEntry current = _partials[i];
-                if (current.PatternId == patternId
-                    && string.Equals(current.PartialKey, partialKey, StringComparison.Ordinal))
-                {
-                    entry = current;
-                    return true;
-                }
+                return true;
             }
 
             entry = null;
@@ -365,41 +401,40 @@ namespace Aetheria.Aetherlight.Sifter
         {
             if (entry == null) throw new ArgumentNullException(nameof(entry));
 
-            for (int i = 0; i < _partials.Count; i++)
+            if (!_partialsByPattern.TryGetValue(entry.PatternId, out Dictionary<string, PartialEntry> bucket))
             {
-                PartialEntry current = _partials[i];
-                if (current.PatternId == entry.PatternId
-                    && string.Equals(current.PartialKey, entry.PartialKey, StringComparison.Ordinal))
-                {
-                    _partials[i] = entry;
-                    return;
-                }
+                bucket = new Dictionary<string, PartialEntry>(StringComparer.Ordinal);
+                _partialsByPattern[entry.PatternId] = bucket;
             }
 
-            while (_partials.Count >= Options.MaxPoolSize)
+            if (bucket.TryGetValue(entry.PartialKey, out PartialEntry existing))
             {
-                int victimIndex = FindEvictionVictimIndex();
-                _partials.RemoveAt(victimIndex);
+                UnindexSubjectRoles(existing);
+                bucket[entry.PartialKey] = entry;
+                IndexSubjectRoles(entry);
+                return;
+            }
+
+            while (_partialCount >= Options.MaxPoolSize)
+            {
+                PartialEntry victim = FindEvictionVictim();
+                if (victim == null)
+                {
+                    break;
+                }
+
+                RemovePartialInternal(victim.PatternId, victim.PartialKey);
                 EvictedPartials++;
             }
 
-            _partials.Add(entry);
+            bucket[entry.PartialKey] = entry;
+            IndexSubjectRoles(entry);
+            _partialCount++;
         }
 
         public bool RemovePartial(PatternId patternId, string partialKey)
         {
-            for (int i = 0; i < _partials.Count; i++)
-            {
-                PartialEntry current = _partials[i];
-                if (current.PatternId == patternId
-                    && string.Equals(current.PartialKey, partialKey, StringComparison.Ordinal))
-                {
-                    _partials.RemoveAt(i);
-                    return true;
-                }
-            }
-
-            return false;
+            return RemovePartialInternal(patternId, partialKey);
         }
 
         public DetectedArc CompleteThread(
@@ -431,38 +466,122 @@ namespace Aetheria.Aetherlight.Sifter
 
         public int PruneExpired(ulong currentRevision)
         {
-            int removed = 0;
-            ulong maxIdle = (ulong)Options.MaxIdleCommits;
-            for (int i = _partials.Count - 1; i >= 0; i--)
+            if (_partialCount == 0)
             {
-                PartialEntry entry = _partials[i];
-                if (currentRevision > entry.LastAdvancedRevision
-                    && (currentRevision - entry.LastAdvancedRevision) > maxIdle)
+                return 0;
+            }
+
+            ulong maxIdle = (ulong)Options.MaxIdleCommits;
+            List<(PatternId PatternId, string PartialKey)> toRemove = null;
+
+            foreach (KeyValuePair<PatternId, Dictionary<string, PartialEntry>> patKvp in _partialsByPattern)
+            {
+                foreach (PartialEntry entry in patKvp.Value.Values)
                 {
-                    _partials.RemoveAt(i);
-                    removed++;
+                    if (currentRevision > entry.LastAdvancedRevision
+                        && (currentRevision - entry.LastAdvancedRevision) > maxIdle)
+                    {
+                        toRemove ??= new List<(PatternId, string)>();
+                        toRemove.Add((entry.PatternId, entry.PartialKey));
+                    }
                 }
             }
 
-            ExpiredPartials += removed;
-            return removed;
+            if (toRemove == null)
+            {
+                return 0;
+            }
+
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                RemovePartialInternal(toRemove[i].PatternId, toRemove[i].PartialKey);
+            }
+
+            ExpiredPartials += toRemove.Count;
+            return toRemove.Count;
         }
 
-        private int FindEvictionVictimIndex()
+        private bool RemovePartialInternal(PatternId patternId, string partialKey)
         {
-            int bestIndex = 0;
-            PartialEntry best = _partials[0];
-            for (int i = 1; i < _partials.Count; i++)
+            if (partialKey == null
+                || !_partialsByPattern.TryGetValue(patternId, out Dictionary<string, PartialEntry> bucket)
+                || !bucket.TryGetValue(partialKey, out PartialEntry existing))
             {
-                PartialEntry candidate = _partials[i];
-                if (CompareEvictionOrder(candidate, best) < 0)
+                return false;
+            }
+
+            bucket.Remove(partialKey);
+            if (bucket.Count == 0)
+            {
+                _partialsByPattern.Remove(patternId);
+            }
+
+            UnindexSubjectRoles(existing);
+            _partialCount--;
+            return true;
+        }
+
+        private void IndexSubjectRoles(PartialEntry entry)
+        {
+            IReadOnlyList<ThreadBindingEntry> entries = entry.Bindings.Entries;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].Value.TryGetSubject(out SubjectId subject))
                 {
-                    best = candidate;
-                    bestIndex = i;
+                    (PatternId, SiftRole, SubjectId) key = (entry.PatternId, entries[i].Role, subject);
+                    if (!_partialsBySubjectRole.TryGetValue(key, out List<PartialEntry> list))
+                    {
+                        list = new List<PartialEntry>(2);
+                        _partialsBySubjectRole[key] = list;
+                    }
+                    list.Add(entry);
+                }
+            }
+        }
+
+        private void UnindexSubjectRoles(PartialEntry entry)
+        {
+            IReadOnlyList<ThreadBindingEntry> entries = entry.Bindings.Entries;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].Value.TryGetSubject(out SubjectId subject))
+                {
+                    (PatternId, SiftRole, SubjectId) key = (entry.PatternId, entries[i].Role, subject);
+                    if (_partialsBySubjectRole.TryGetValue(key, out List<PartialEntry> list))
+                    {
+                        for (int j = list.Count - 1; j >= 0; j--)
+                        {
+                            if (ReferenceEquals(list[j], entry))
+                            {
+                                list.RemoveAt(j);
+                                break;
+                            }
+                        }
+
+                        if (list.Count == 0)
+                        {
+                            _partialsBySubjectRole.Remove(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        private PartialEntry FindEvictionVictim()
+        {
+            PartialEntry best = null;
+            foreach (Dictionary<string, PartialEntry> bucket in _partialsByPattern.Values)
+            {
+                foreach (PartialEntry candidate in bucket.Values)
+                {
+                    if (best == null || CompareEvictionOrder(candidate, best) < 0)
+                    {
+                        best = candidate;
+                    }
                 }
             }
 
-            return bestIndex;
+            return best;
         }
 
         private static int CompareEvictionOrder(PartialEntry a, PartialEntry b)

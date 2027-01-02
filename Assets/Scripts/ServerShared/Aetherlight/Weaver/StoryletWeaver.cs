@@ -7,6 +7,14 @@ namespace Aetheria.Aetherlight.Weaver
 {
     public sealed class StoryletWeaver
     {
+        private static readonly DeliverySurface[] AllSurfaces =
+        {
+            DeliverySurface.ContractBoard,
+            DeliverySurface.ZoneRadio,
+            DeliverySurface.DockDialogue,
+            DeliverySurface.InterceptHail,
+        };
+
         private readonly AetherlightDeltaSifter _sifter;
         private readonly StoryletCatalog _catalog;
         private readonly SeenBeatLedger _seenLedger;
@@ -19,6 +27,85 @@ namespace Aetheria.Aetherlight.Weaver
             _sifter = sifter ?? throw new ArgumentNullException(nameof(sifter));
             _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
             _seenLedger = seenLedger ?? throw new ArgumentNullException(nameof(seenLedger));
+        }
+
+        public bool IsActionOffered(
+            AetherlightObserverView observerView,
+            SubjectId actor,
+            ProposedWeaverAction requested,
+            WeaverContext context = null)
+        {
+            if (observerView == null) throw new ArgumentNullException(nameof(observerView));
+            if (actor.IsEmpty) throw new ArgumentException("Actor SubjectId cannot be empty.", nameof(actor));
+            if (requested == null) throw new ArgumentNullException(nameof(requested));
+
+            if (requested.Observer != actor)
+            {
+                return false;
+            }
+
+            ObserverSnapshot snap = observerView.GetKnowledge(actor);
+            return IsActionOffered(snap, requested, context);
+        }
+
+        public bool IsActionOffered(
+            ObserverSnapshot snap,
+            ProposedWeaverAction requested,
+            WeaverContext context = null)
+        {
+            if (snap == null) throw new ArgumentNullException(nameof(snap));
+            if (requested == null) throw new ArgumentNullException(nameof(requested));
+
+            if (snap.Retired || requested.Observer != snap.SubjectId)
+            {
+                return false;
+            }
+
+            WeaverContext effectiveCtx = context ?? WeaverContext.Default;
+            IReadOnlyList<DetectedArc> arcs = _sifter.GetObservableThreads(snap, effectiveCtx.MinConfidence);
+            if (arcs.Count == 0)
+            {
+                return false;
+            }
+
+            FactionVoiceTag resolvedVoice = ResolveVoice(snap, effectiveCtx);
+
+            for (int s = 0; s < AllSurfaces.Length; s++)
+            {
+                DeliverySurface surface = AllSurfaces[s];
+                for (int a = 0; a < arcs.Count; a++)
+                {
+                    DetectedArc arc = arcs[a];
+                    CompiledStorylet[] candidates = _catalog.GetCompiledByPatternAndSurface(arc.PatternId, surface);
+                    if (candidates.Length == 0 || !CandidatesDeclareMatchingAction(candidates, requested))
+                    {
+                        continue;
+                    }
+
+                    WovenBeat bestForArc = SelectBestBeatForArc(
+                        arc,
+                        candidates,
+                        surface,
+                        snap,
+                        effectiveCtx,
+                        resolvedVoice);
+                    if (bestForArc == null)
+                    {
+                        continue;
+                    }
+
+                    IReadOnlyList<ProposedWeaverAction> actions = bestForArc.ProposedActions;
+                    for (int i = 0; i < actions.Count; i++)
+                    {
+                        if (ActionMatches(actions[i], requested))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
         }
 
         public IReadOnlyList<WovenBeat> WeaveFor(
@@ -78,124 +165,13 @@ namespace Aetheria.Aetherlight.Weaver
                     continue;
                 }
 
-                WovenBeat bestForArc = null;
-                int bestPriority = 0;
-                CausalReceipt sharedReceipt = null;
-
-                for (int c = 0; c < candidates.Length; c++)
-                {
-                    CompiledStorylet compiled = candidates[c];
-                    StoryletDefinition def = compiled.Definition;
-
-                    // Pre-ranking voice eligibility filter: only resolvedVoice or Default may compete.
-                    if (def.Voice != resolvedVoice && def.Voice != FactionVoiceTag.Default)
-                    {
-                        continue;
-                    }
-
-                    if (!MatchesCriteria(def, arc.Bindings, out SubjectId anchorSubject))
-                    {
-                        continue;
-                    }
-
-                    if (!_seenLedger.IsEligible(
-                        snap.SubjectId,
-                        def.Id,
-                        arc.ThreadId,
-                        anchorSubject,
-                        surface,
-                        def.Repeatability,
-                        def.CooldownMinutes,
-                        snap.Now))
-                    {
-                        continue;
-                    }
-
-                    if (!StoryletTemplateFormatter.TryRender(
-                        compiled.TitleTemplate,
-                        arc.Bindings,
-                        snap,
-                        effectiveCtx,
-                        out string title) || string.IsNullOrWhiteSpace(title))
-                    {
-                        continue;
-                    }
-
-                    if (!StoryletTemplateFormatter.TryRender(
-                        compiled.BodyTemplate,
-                        arc.Bindings,
-                        snap,
-                        effectiveCtx,
-                        out string body) || string.IsNullOrWhiteSpace(body))
-                    {
-                        continue;
-                    }
-
-                    CommitmentKey? commitmentKey = arc.Bindings.TryGetCommitment(SiftRole.Commitment, out CommitmentKey ck)
-                        ? ck
-                        : (CommitmentKey?)null;
-
-                    List<ProposedWeaverAction> actions = null;
-                    for (int actIdx = 0; actIdx < compiled.Actions.Length; actIdx++)
-                    {
-                        if (TryBuildAction(
-                            compiled.Actions[actIdx],
-                            arc.Bindings,
-                            snap,
-                            effectiveCtx,
-                            commitmentKey,
-                            out ProposedWeaverAction builtAction))
-                        {
-                            actions ??= new List<ProposedWeaverAction>(compiled.Actions.Length);
-                            actions.Add(builtAction);
-                        }
-                    }
-
-                    if (def.RequireAvailableAction && (actions == null || actions.Count == 0))
-                    {
-                        continue;
-                    }
-
-                    bool exactVoiceMatch = def.Voice == resolvedVoice;
-                    int criterionSpecificity = def.CriterionSpecificity;
-
-                    if (bestForArc != null && !IsBetterForSameArc(
-                        criterionSpecificity,
-                        exactVoiceMatch,
-                        def.Priority,
-                        def.Id,
-                        bestForArc.CriterionSpecificity,
-                        bestForArc.ExactVoiceMatch,
-                        bestPriority,
-                        bestForArc.StoryletId))
-                    {
-                        continue;
-                    }
-
-                    sharedReceipt ??= CausalReceipt.FromArc(arc);
-                    ProposedWeaverAction firstAction = actions != null && actions.Count > 0 ? actions[0] : null;
-                    WovenContractOffer contractOffer = surface == DeliverySurface.ContractBoard
-                        ? BuildContractOffer(snap, commitmentKey, firstAction)
-                        : null;
-
-                    bestForArc = new WovenBeat(
-                        snap.SubjectId,
-                        def.Id,
-                        def.Version,
-                        surface,
-                        def.Repeatability,
-                        def.Voice,
-                        anchorSubject,
-                        sharedReceipt,
-                        title,
-                        body,
-                        actions,
-                        contractOffer,
-                        criterionSpecificity,
-                        exactVoiceMatch);
-                    bestPriority = def.Priority;
-                }
-
+                WovenBeat bestForArc = SelectBestBeatForArc(
+                    arc,
+                    candidates,
+                    surface,
+                    snap,
+                    effectiveCtx,
+                    resolvedVoice);
                 if (bestForArc != null)
                 {
                     winners.Add(bestForArc);
@@ -215,6 +191,267 @@ namespace Aetheria.Aetherlight.Weaver
             }
 
             return winners;
+        }
+
+        private WovenBeat SelectBestBeatForArc(
+            DetectedArc arc,
+            CompiledStorylet[] candidates,
+            DeliverySurface surface,
+            ObserverSnapshot snap,
+            WeaverContext effectiveCtx,
+            FactionVoiceTag resolvedVoice)
+        {
+            WovenBeat bestForArc = null;
+            int bestPriority = 0;
+            CausalReceipt sharedReceipt = null;
+
+            for (int c = 0; c < candidates.Length; c++)
+            {
+                CompiledStorylet compiled = candidates[c];
+                StoryletDefinition def = compiled.Definition;
+
+                // Pre-ranking voice eligibility filter: only resolvedVoice or Default may compete.
+                if (def.Voice != resolvedVoice && def.Voice != FactionVoiceTag.Default)
+                {
+                    continue;
+                }
+
+                if (!MatchesCriteria(def, arc.Bindings, out SubjectId anchorSubject))
+                {
+                    continue;
+                }
+
+                if (!_seenLedger.IsEligible(
+                    snap.SubjectId,
+                    def.Id,
+                    arc.ThreadId,
+                    anchorSubject,
+                    surface,
+                    def.Repeatability,
+                    def.CooldownMinutes,
+                    snap.Now))
+                {
+                    continue;
+                }
+
+                if (!StoryletTemplateFormatter.TryRender(
+                    compiled.TitleTemplate,
+                    arc.Bindings,
+                    snap,
+                    effectiveCtx,
+                    out string title) || string.IsNullOrWhiteSpace(title))
+                {
+                    continue;
+                }
+
+                if (!StoryletTemplateFormatter.TryRender(
+                    compiled.BodyTemplate,
+                    arc.Bindings,
+                    snap,
+                    effectiveCtx,
+                    out string body) || string.IsNullOrWhiteSpace(body))
+                {
+                    continue;
+                }
+
+                CommitmentKey? commitmentKey = arc.Bindings.TryGetCommitment(SiftRole.Commitment, out CommitmentKey ck)
+                    ? ck
+                    : (CommitmentKey?)null;
+
+                List<ProposedWeaverAction> actions = null;
+                for (int actIdx = 0; actIdx < compiled.Actions.Length; actIdx++)
+                {
+                    if (TryBuildAction(
+                        compiled.Actions[actIdx],
+                        arc.Bindings,
+                        snap,
+                        effectiveCtx,
+                        commitmentKey,
+                        out ProposedWeaverAction builtAction))
+                    {
+                        actions ??= new List<ProposedWeaverAction>(compiled.Actions.Length);
+                        actions.Add(builtAction);
+                    }
+                }
+
+                if (def.RequireAvailableAction && (actions == null || actions.Count == 0))
+                {
+                    continue;
+                }
+
+                bool exactVoiceMatch = def.Voice == resolvedVoice;
+                int criterionSpecificity = def.CriterionSpecificity;
+
+                if (bestForArc != null && !IsBetterForSameArc(
+                    criterionSpecificity,
+                    exactVoiceMatch,
+                    def.Priority,
+                    def.Id,
+                    bestForArc.CriterionSpecificity,
+                    bestForArc.ExactVoiceMatch,
+                    bestPriority,
+                    bestForArc.StoryletId))
+                {
+                    continue;
+                }
+
+                sharedReceipt ??= CausalReceipt.FromArc(arc);
+                ProposedWeaverAction firstAction = actions != null && actions.Count > 0 ? actions[0] : null;
+                WovenContractOffer contractOffer = surface == DeliverySurface.ContractBoard
+                    ? BuildContractOffer(snap, commitmentKey, firstAction)
+                    : null;
+
+                bestForArc = new WovenBeat(
+                    snap.SubjectId,
+                    def.Id,
+                    def.Version,
+                    surface,
+                    def.Repeatability,
+                    def.Voice,
+                    anchorSubject,
+                    sharedReceipt,
+                    title,
+                    body,
+                    actions,
+                    contractOffer,
+                    criterionSpecificity,
+                    exactVoiceMatch);
+                bestPriority = def.Priority;
+            }
+
+            return bestForArc;
+        }
+
+        private static bool CandidatesDeclareMatchingAction(
+            CompiledStorylet[] candidates,
+            ProposedWeaverAction requested)
+        {
+            for (int c = 0; c < candidates.Length; c++)
+            {
+                CompiledActionSpec[] actions = candidates[c].Actions;
+                for (int a = 0; a < actions.Length; a++)
+                {
+                    StoryletActionSpec spec = actions[a].Spec;
+                    if (spec.AffordanceKindName == requested.AffordanceKind
+                        && string.Equals(spec.ActionId, requested.ActionId, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ActionMatches(ProposedWeaverAction offered, ProposedWeaverAction requested)
+        {
+            if (ReferenceEquals(offered, requested))
+            {
+                return true;
+            }
+
+            if (offered == null || requested == null)
+            {
+                return false;
+            }
+
+            return offered.Observer == requested.Observer
+                && string.Equals(offered.ActionId, requested.ActionId, StringComparison.Ordinal)
+                && string.Equals(offered.Label, requested.Label, StringComparison.Ordinal)
+                && offered.AffordanceId == requested.AffordanceId
+                && offered.AffordanceKind == requested.AffordanceKind
+                && offered.RequiresOrderPayload == requested.RequiresOrderPayload
+                && Nullable.Equals(offered.Commitment, requested.Commitment)
+                && Nullable.Equals(offered.Speech, requested.Speech)
+                && Nullable.Equals(offered.RenderPath, requested.RenderPath)
+                && BindingsEqual(offered.Bindings, requested.Bindings)
+                && EffectsEqual(offered.ProposedEffects, requested.ProposedEffects);
+        }
+
+        private static bool BindingsEqual(IReadOnlyList<RoleBinding> left, IReadOnlyList<RoleBinding> right)
+        {
+            if (left.Count != right.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (left[i].Role != right[i].Role || !TargetsEqual(left[i].Target, right[i].Target))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool TargetsEqual(Target left, Target right)
+        {
+            if (ReferenceEquals(left, right))
+            {
+                return true;
+            }
+
+            if (left is Target.SubjectTarget ls && right is Target.SubjectTarget rs)
+            {
+                return ls.Id == rs.Id;
+            }
+
+            if (left is Target.EntityTarget le && right is Target.EntityTarget re)
+            {
+                return le.Id == re.Id;
+            }
+
+            if (left is Target.EdgeTarget led && right is Target.EdgeTarget red)
+            {
+                return led.Id == red.Id;
+            }
+
+            return false;
+        }
+
+        private static bool EffectsEqual(IReadOnlyList<ProposedEffect> left, IReadOnlyList<ProposedEffect> right)
+        {
+            if (left.Count != right.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (left[i].Slot != right[i].Slot || !MagnitudesEqual(left[i].Magnitude, right[i].Magnitude))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool MagnitudesEqual(Magnitude left, Magnitude right)
+        {
+            if (ReferenceEquals(left, right))
+            {
+                return true;
+            }
+
+            if (left is Magnitude.NoneMagnitude && right is Magnitude.NoneMagnitude)
+            {
+                return true;
+            }
+
+            if (left is Magnitude.QuantityMagnitude lq && right is Magnitude.QuantityMagnitude rq)
+            {
+                return lq.Value == rq.Value;
+            }
+
+            if (left is Magnitude.CostMagnitude lc && right is Magnitude.CostMagnitude rc)
+            {
+                return lc.Value == rc.Value;
+            }
+
+            return false;
         }
 
         private static FactionVoiceTag ResolveVoice(ObserverSnapshot snap, WeaverContext context)

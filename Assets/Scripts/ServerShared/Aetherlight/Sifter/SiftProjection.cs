@@ -416,6 +416,7 @@ namespace Aetheria.Aetherlight.Sifter
         public IReadOnlyDictionary<EdgeId, RouteEntry> Routes => _routes;
         public IReadOnlyDictionary<EntityId, ChannelEntry> Channels => _channels;
         public IReadOnlyDictionary<EntityId, FactEntry> Facts => _facts;
+        public IReadOnlyDictionary<(SubjectId Subject, EntityId Fact), KnowledgeEntry> Knowledge => _knowledge;
         public IReadOnlyDictionary<OfficeSeat, SubjectId> CurrentIncumbents => _currentIncumbents;
         public IReadOnlyDictionary<(SubjectId Subject, CommitmentKey Key), CommitmentEntry> Commitments => _commitments;
         public IReadOnlyDictionary<(SubjectId Target, PressureSourceKey Source), uint> PressureTotals => _pressureTotals;
@@ -465,6 +466,24 @@ namespace Aetheria.Aetherlight.Sifter
             }
 
             seats = Array.Empty<OfficeSeat>();
+            return false;
+        }
+
+        public bool HasLiveOfficeHeld(SubjectId incumbent)
+        {
+            if (!_officeByIncumbent.TryGetValue(incumbent, out SortedSet<OfficeSeat> set) || set.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (OfficeSeat seat in set)
+            {
+                if (!IsRetired(seat.Institution))
+                {
+                    return true;
+                }
+            }
+
             return false;
         }
 
@@ -553,6 +572,11 @@ namespace Aetheria.Aetherlight.Sifter
             return _knowledge.ContainsKey((subject, fact));
         }
 
+        public bool TryGetKnowledge(SubjectId subject, EntityId fact, out KnowledgeEntry entry)
+        {
+            return _knowledge.TryGetValue((subject, fact), out entry);
+        }
+
         public bool TryGetKnownFacts(SubjectId subject, out IReadOnlyCollection<EntityId> facts)
         {
             if (_subjectKnownFacts.TryGetValue(subject, out HashSet<EntityId> set) && set.Count > 0)
@@ -577,10 +601,21 @@ namespace Aetheria.Aetherlight.Sifter
 
         public bool TryResolveInstallation(EntityId place, out EntityId installation)
         {
-            var visited = new HashSet<EntityId>();
             EntityId current = place;
-            while (visited.Add(current))
+            HashSet<EntityId> visited = null;
+            int depth = 0;
+
+            while (true)
             {
+                if (depth > 8)
+                {
+                    visited ??= new HashSet<EntityId>();
+                    if (!visited.Add(current))
+                    {
+                        break;
+                    }
+                }
+
                 if (_entities.TryGetValue(current, out EntityEntry entry)
                     && entry.ImportKey.HasValue
                     && string.Equals(entry.ImportKey.Value.Schema, "aetheria.installation", StringComparison.Ordinal))
@@ -589,12 +624,13 @@ namespace Aetheria.Aetherlight.Sifter
                     return true;
                 }
 
-                if (!_placeContainers.TryGetValue(current, out EntityId parent))
+                if (!_placeContainers.TryGetValue(current, out EntityId parent) || parent == current)
                 {
                     break;
                 }
 
                 current = parent;
+                depth++;
             }
 
             installation = default;
@@ -603,21 +639,33 @@ namespace Aetheria.Aetherlight.Sifter
 
         public bool CoversPlace(EntityId root, EntityId candidate)
         {
-            var visited = new HashSet<EntityId>();
             EntityId current = candidate;
-            while (visited.Add(current))
+            HashSet<EntityId> visited = null;
+            int depth = 0;
+
+            while (true)
             {
                 if (current == root)
                 {
                     return true;
                 }
 
-                if (!_placeContainers.TryGetValue(current, out EntityId parent))
+                if (depth > 8)
+                {
+                    visited ??= new HashSet<EntityId>();
+                    if (!visited.Add(current))
+                    {
+                        break;
+                    }
+                }
+
+                if (!_placeContainers.TryGetValue(current, out EntityId parent) || parent == current)
                 {
                     break;
                 }
 
                 current = parent;
+                depth++;
             }
 
             return false;
