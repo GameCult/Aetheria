@@ -154,15 +154,17 @@ public sealed class SaltyWave1Tests
     public void HasRenderableHullGeometry_DistinguishesMountOnlyFromAuthoredHulls()
     {
         var dataRoot = FindAetheriaRoot();
+        var barnacleLeech = Path.Combine(dataRoot, "GameData", "Mods", "aetheria.barnacle-leech", "ship.glb");
         var nagaVayu = Path.Combine(dataRoot, "GameData", "Mods", "aetheria.naga-vayu", "ship.glb");
         var nakovalnya = Path.Combine(dataRoot, "GameData", "Mods", "aetheria.nakovalnya", "ship.glb");
         var arsenal = Path.Combine(dataRoot, "GameData", "Mods", "aetheria.arsenal-depot", "ship.glb");
         var refinery = Path.Combine(dataRoot, "GameData", "Mods", "aetheria.seized-refinery", "ship.glb");
 
-        if (IsLfsPointer(nagaVayu) || IsLfsPointer(nakovalnya))
+        if (IsLfsPointer(barnacleLeech) || IsLfsPointer(nagaVayu) || IsLfsPointer(nakovalnya))
             return;
 
-        Assert.False(AetheriaAssetCache.HasRenderableHullGeometry(nagaVayu));
+        Assert.False(AetheriaAssetCache.HasRenderableHullGeometry(barnacleLeech));
+        Assert.True(AetheriaAssetCache.HasRenderableHullGeometry(nagaVayu));
         Assert.True(AetheriaAssetCache.HasRenderableHullGeometry(nakovalnya));
         Assert.True(AetheriaAssetCache.HasRenderableHullGeometry(arsenal));
         Assert.True(AetheriaAssetCache.HasRenderableHullGeometry(refinery));
