@@ -108,15 +108,41 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, IReadOnlyCollection<Zone> warmZones) =>
         zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
+    private const double DestroyedDurabilityThreshold = 0.01d;
+
+    private sealed class PlantState
+    {
+        public readonly EquippedItem Unit;
+        public readonly double WearRate;
+        public readonly double[] TierDemand;
+        public readonly double TotalDemand;
+        public readonly int LowestPriorityTier;
+        public double RemainingDurability;
+        public double PoweredSeconds;
+        public bool Alive;
+        public bool DiedByWear;
+
+        public PlantState(EquippedItem unit, double wearRate, double[] tierDemand, double totalDemand, int lowestPriorityTier)
+        {
+            Unit = unit;
+            WearRate = wearRate;
+            TierDemand = tierDemand;
+            TotalDemand = totalDemand;
+            LowestPriorityTier = lowestPriorityTier;
+            RemainingDurability = unit.EquippableItem.Durability;
+            Alive = true;
+        }
+    }
+
     // The entity's installed plant and populations run `seconds`, gated by live thermal bounds and sustained
-    // priority-tier power supply (draining bus capacitors once per station across plant wear-death breakpoints in
-    // double precision) and accruing steady-state thermal wear when operating outside the thermal plateau.
-    // Entities without active installed plant (e.g., cold-zone ships) exit untouched without draining capacitors.
+    // priority-tier power supply integrated piecewise across powered wear-death (EquippableItem.IsDestroyed < 0.01f)
+    // and battery-exhaustion events in double precision. Entities without active installed plant (e.g., cold-zone
+    // ships) exit untouched without draining capacitors.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
         if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
 
-        var plantUnits = new List<(EquippedItem unit, float wearRate, double wearLimit, double demandRate)>();
+        var plantUnits = new List<PlantState>();
         foreach (var unit in entity.Equipment)
         {
             var hasInstalledWork = false;
@@ -132,86 +158,168 @@ public static class RegionClock
 
             // Use steady-state thermal wear only; never read unit.Wear, which freezes the last on-screen tick's
             // transient deltaTemp cooling shock and would destroy optimal-temperature rim facilities off-screen.
-            var wearRate = unit.SteadyThermalWearRate();
-            var wearLimit = wearRate > 0f && unit.Data.Durability > 0f
-                ? Math.Min(seconds, unit.EquippableItem.Durability / (double) wearRate)
-                : seconds;
-            var demandRate = entity.GetUnitLiveDemandRate(unit, includeTransientBuffers: false);
-            plantUnits.Add((unit, wearRate, wearLimit, demandRate));
+            var wearRate = unit.Data.Durability > 0f ? (double) unit.SteadyThermalWearRate() : 0.0;
+            var tierDemand = new double[PowerTiers.Count];
+            var (totalDemand, lowestTier) = entity.FillUnitTierDemand(unit, tierDemand, includeTransientBuffers: false);
+            plantUnits.Add(new PlantState(unit, wearRate, tierDemand, totalDemand, lowestTier));
         }
         if (plantUnits.Count == 0) return;
 
         var powerSnapshot = entity.ComputeLivePowerSnapshot(includeTransientBuffers: false);
-        var totalPlantDemand = 0.0;
-        for (var i = 0; i < plantUnits.Count; i++) totalPlantDemand += plantUnits[i].demandRate;
-        var nonPlantDemand = Math.Max(0.0, powerSnapshot.TotalDemandRate - totalPlantDemand);
-
-        var capSeconds = 0.0;
-        var capDrainTotal = 0.0;
-        if (powerSnapshot.TotalCapCharge > 1e-4d)
+        var nonPlantTierDemand = new double[PowerTiers.Count];
+        for (var tier = 0; tier < PowerTiers.Count; tier++)
         {
-            var breakpoints = new List<double> { seconds };
-            for (var i = 0; i < plantUnits.Count; i++)
+            var plantTierSum = 0.0;
+            for (var p = 0; p < plantUnits.Count; p++) plantTierSum += plantUnits[p].TierDemand[tier];
+            nonPlantTierDemand[tier] = Math.Max(0.0, powerSnapshot.TierDemand[tier] - plantTierSum);
+        }
+
+        var capRemaining = powerSnapshot.TotalCapCharge > 1e-4d ? powerSnapshot.TotalCapCharge : 0.0;
+        var capInitial = capRemaining;
+        var genRate = powerSnapshot.TotalGenRate;
+        var tickDt = (double) SimClock.GameStep;
+        var busTierDemand = new double[PowerTiers.Count];
+        var tierFunded = new bool[PowerTiers.Count];
+        var powered = new bool[plantUnits.Count];
+
+        var t = 0.0;
+        var maxSteps = plantUnits.Count * 2 + 8;
+        for (var step = 0; step < maxSteps && t < seconds - 1e-12; step++)
+        {
+            // 1. Live bus tier demand from non-plant sustained loads + all currently alive plant units.
+            for (var tier = 0; tier < PowerTiers.Count; tier++)
             {
-                var w = plantUnits[i].wearLimit;
-                if (w > 1e-12 && w < seconds - 1e-12) breakpoints.Add(w);
+                var sum = nonPlantTierDemand[tier];
+                for (var p = 0; p < plantUnits.Count; p++)
+                    if (plantUnits[p].Alive) sum += plantUnits[p].TierDemand[tier];
+                busTierDemand[tier] = sum;
             }
-            breakpoints.Sort();
 
-            var capRemaining = powerSnapshot.TotalCapCharge;
-            capSeconds = seconds;
-            var tPrev = 0.0;
-            for (var b = 0; b < breakpoints.Count; b++)
+            // 2. Evaluate tier funding against current live tier demands (grant ratio > 1e-4f matching PowerBus/EnergyDraw).
+            var hasBattery = capRemaining > 1e-4d;
+            for (var tier = 0; tier < PowerTiers.Count; tier++)
             {
-                var tNext = breakpoints[b];
-                var dt = tNext - tPrev;
-                if (dt <= 1e-12) continue;
+                var steady = Entity.TierGrantRatio(genRate, busTierDemand, tier) > 1e-4d;
+                var battery = hasBattery && Entity.TierGrantRatio(genRate * tickDt + capRemaining, busTierDemand, tier, tickDt) > 1e-4d;
+                tierFunded[tier] = steady || battery;
+            }
 
-                var activeDemand = nonPlantDemand;
-                for (var i = 0; i < plantUnits.Count; i++)
-                    if (plantUnits[i].wearLimit > tPrev + 1e-12)
-                        activeDemand += plantUnits[i].demandRate;
+            var anyPowered = false;
+            var billedDemand = 0.0;
+            for (var tier = 0; tier < PowerTiers.Count; tier++)
+                if (tierFunded[tier]) billedDemand += nonPlantTierDemand[tier];
 
-                var deficit = activeDemand - powerSnapshot.TotalGenRate;
-                if (deficit > 0.0)
+            for (var p = 0; p < plantUnits.Count; p++)
+            {
+                var st = plantUnits[p];
+                var isOn = st.Alive && (st.LowestPriorityTier < 0 || tierFunded[st.LowestPriorityTier]);
+                powered[p] = isOn;
+                if (isOn)
                 {
-                    var need = deficit * dt;
-                    if (need >= capRemaining)
-                    {
-                        capSeconds = tPrev + capRemaining / deficit;
-                        capRemaining = 0.0;
-                        break;
-                    }
-                    capRemaining -= need;
+                    anyPowered = true;
+                    billedDemand += st.TotalDemand;
                 }
-                tPrev = tNext;
             }
-            capDrainTotal = powerSnapshot.TotalCapCharge - capRemaining;
+
+            var deficit = billedDemand - genRate;
+            var draining = hasBattery && deficit > 0.0;
+            if (!anyPowered && !draining) break;
+
+            // 3. Step to the earliest regime-changing event: span end, battery exhaustion, or next wear-death among
+            //    currently powered plant units crossing IsDestroyed (< 0.01f).
+            var dt = seconds - t;
+            var exhaustsBattery = false;
+            if (draining)
+            {
+                var dtExhaust = capRemaining / deficit;
+                if (dtExhaust <= dt + 1e-12)
+                {
+                    dt = Math.Max(0.0, Math.Min(dt, dtExhaust));
+                    exhaustsBattery = true;
+                }
+            }
+
+            for (var p = 0; p < plantUnits.Count; p++)
+            {
+                if (!powered[p]) continue;
+                var st = plantUnits[p];
+                if (!(st.WearRate > 0.0)) continue;
+                var dtWear = Math.Max(0.0, (st.RemainingDurability - DestroyedDurabilityThreshold) / st.WearRate);
+                if (dtWear < dt - 1e-12)
+                {
+                    dt = dtWear;
+                    exhaustsBattery = false;
+                }
+            }
+
+            // 4. Credit powered time, apply wear-deaths, and drain bus capacitors across `dt`.
+            if (dt > 0.0)
+            {
+                for (var p = 0; p < plantUnits.Count; p++)
+                {
+                    if (!powered[p]) continue;
+                    var st = plantUnits[p];
+                    st.PoweredSeconds += dt;
+                    if (st.WearRate > 0.0)
+                    {
+                        st.RemainingDurability -= st.WearRate * dt;
+                        if (st.RemainingDurability <= DestroyedDurabilityThreshold + 1e-12)
+                        {
+                            st.Alive = false;
+                            st.DiedByWear = true;
+                        }
+                    }
+                }
+
+                if (draining)
+                    capRemaining = exhaustsBattery ? 0.0 : Math.Max(0.0, capRemaining - deficit * dt);
+                t += dt;
+            }
+            else
+            {
+                var progressed = false;
+                for (var p = 0; p < plantUnits.Count; p++)
+                {
+                    if (!powered[p]) continue;
+                    var st = plantUnits[p];
+                    if (st.WearRate > 0.0 && st.RemainingDurability <= DestroyedDurabilityThreshold + 1e-12)
+                    {
+                        st.Alive = false;
+                        st.DiedByWear = true;
+                        progressed = true;
+                    }
+                }
+                if (exhaustsBattery && capRemaining > 0.0)
+                {
+                    capRemaining = 0.0;
+                    progressed = true;
+                }
+                if (!progressed) break;
+            }
         }
 
         for (var p = 0; p < plantUnits.Count; p++)
         {
-            var (unit, wearRate, wearLimit, _) = plantUnits[p];
-            var poweredSeconds = entity.ComputeOffScreenPoweredSeconds(unit, seconds, in powerSnapshot, capSeconds);
-            if (!(poweredSeconds > 0.0)) continue;
-
-            var activeSeconds = Math.Min(poweredSeconds, wearLimit);
-            if (!(activeSeconds > 0.0)) continue;
-
-            foreach (var behavior in unit.Behaviors)
+            var st = plantUnits[p];
+            if (st.PoweredSeconds > 0.0)
             {
-                if (behavior is Facility facility) facility.Span(activeSeconds);
-                else if (behavior is Habitation) behavior.Execute((float) activeSeconds);
+                foreach (var behavior in st.Unit.Behaviors)
+                {
+                    if (behavior is Facility facility) facility.Span(st.PoweredSeconds);
+                    else if (behavior is Habitation) behavior.Execute((float) st.PoweredSeconds);
+                }
             }
 
-            if (wearRate > 0f && unit.Data.Durability > 0f)
+            if (st.WearRate > 0.0 && (st.PoweredSeconds > 0.0 || st.DiedByWear))
             {
-                var damage = (float) (wearRate * activeSeconds);
-                unit.EquippableItem.Durability = Math.Max(0f, unit.EquippableItem.Durability - damage);
-                unit.DurabilityOnline.Value = !unit.EquippableItem.IsDestroyed;
+                var nextDur = Math.Max(0f, (float) (st.Unit.EquippableItem.Durability - st.WearRate * st.PoweredSeconds));
+                if (st.DiedByWear && nextDur >= 0.01f) nextDur = 0.0099f;
+                st.Unit.EquippableItem.Durability = nextDur;
+                st.Unit.DurabilityOnline.Value = !st.Unit.EquippableItem.IsDestroyed;
             }
         }
 
+        var capDrainTotal = capInitial - capRemaining;
         if (capDrainTotal > 0.0)
             Entity.DrainCapacitorsEvenly(powerSnapshot.Capacitors, (float) capDrainTotal);
     }

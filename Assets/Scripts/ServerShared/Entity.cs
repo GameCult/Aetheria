@@ -2852,11 +2852,9 @@ public abstract class Entity
                 var cd = iwData.Automatic ? rawCd : max(InstantWeaponData.ShortestSemiAutoCooldown, rawCd);
                 rate = cd > 0f ? perShot / cd : perShot;
             }
-            if (repeating)
-            {
-                var stepMissing = perShot + rate * SimClock.GameStep - charge;
-                return stepMissing <= 1e-5f ? 0f : min(rate, stepMissing / SimClock.GameStep);
-            }
+            // InputCapacitor.UpdateStats clamps Charge to [0, perShot] before RequestedStepFill(dt), so a repeating
+            // AutoWeapon always requests its full sustained fill rate (`min(rate*dt, rate*dt + perShot - charge)/dt == rate`).
+            if (repeating) return rate;
             var missing = perShot - charge;
             if (missing <= 1e-5f) return 0f;
             return min(rate, missing / SimClock.GameStep);
@@ -2925,21 +2923,41 @@ public abstract class Entity
         return mask;
     }
 
-    internal double GetUnitLiveDemandRate(EquippedItem unit, bool includeTransientBuffers)
+    internal (double totalDemand, int lowestPriorityTier) FillUnitTierDemand(EquippedItem unit, double[] tierDemand, bool includeTransientBuffers)
     {
         var total = 0.0;
+        var lowestPriorityTier = -1;
         for (var i = 0; i < unit.Behaviors.Length; i++)
         {
             var behavior = unit.Behaviors[i];
             if (!(behavior is IPowerConsumer consumer) || IsClosedByThermostat(unit, behavior)) continue;
             var req = LiveConsumerRate(unit, behavior, consumer, includeTransientBuffers);
-            if (req > 0f) total += req;
+            if (req > 0f)
+            {
+                var tier = ResolveConsumerTier(unit, consumer);
+                tierDemand[tier] += req;
+                total += req;
+                if (tier > lowestPriorityTier) lowestPriorityTier = tier;
+            }
         }
-        return total;
+        return (total, lowestPriorityTier);
+    }
+
+    // Mirrors PowerBus.AllocateTiers in double precision: grant ratio [0, 1] for `tier` given available power/energy
+    // and per-tier demand rates scaled by `scale` (1.0 for steady W, SimClock.GameStep for single-tick J).
+    internal static double TierGrantRatio(double available, double[] tierDemand, int tier, double scale = 1.0)
+    {
+        var remaining = available;
+        for (var t = 0; t < tier; t++)
+            remaining = Math.Max(0.0, remaining - tierDemand[t] * scale);
+        var demand = tierDemand[tier] * scale;
+        if (demand <= 0.0) return 1.0;
+        return Math.Max(0.0, Math.Min(1.0, remaining / demand));
     }
 
     // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation):
-    // requires live host hull, enabled/intact unit, live thermal bounds, and live priority-tier power supply.
+    // requires live host hull, enabled/intact unit, live thermal bounds, and grant ratio > 1e-4f
+    // (matching PowerBus.AllocateTiers + EnergyDraw.Execute).
     internal bool IsUnitOperational(EquippedItem unit)
     {
         if (Hull != null && Hull.IsDestroyed) return false;
@@ -2953,46 +2971,15 @@ public abstract class Entity
         for (var t = 0; t < PowerTiers.Count; t++)
             if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
 
-        var higherTierDemand = 0.0;
-        for (var t = 0; t < lowestPriorityTier; t++) higherTierDemand += snapshot.TierDemand[t];
+        if (TierGrantRatio(snapshot.TotalGenRate, snapshot.TierDemand, lowestPriorityTier) > 1e-4d)
+            return true;
 
-        // Live reactors sustainably cover higher tiers with surplus left for this unit's tier (W > W),
-        // or stored bus capacitor energy + single-tick reactor generation exceeds higher-tier single-tick demand (J > J).
-        if (snapshot.TotalGenRate > higherTierDemand + 1e-6d) return true;
+        var tickDt = (double) SimClock.GameStep;
         if (snapshot.TotalCapCharge > 1e-4d &&
-            snapshot.TotalGenRate * SimClock.GameStep + snapshot.TotalCapCharge > higherTierDemand * SimClock.GameStep + 1e-6d)
+            TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > 1e-4d)
             return true;
 
         return false;
-    }
-
-    // Off-screen powered duration for `unit` over `seconds` given a host-wide sustained live power snapshot and
-    // station-wide battery endurance `capSeconds`. During [0, capSeconds] capacitors bridge the bus deficit for
-    // tiers that receive a positive single-tick allocation; after capSeconds only tiers funded by live reactor
-    // generation (`TotalGenRate > higherTierDemand`) continue for the remaining span.
-    internal double ComputeOffScreenPoweredSeconds(EquippedItem unit, double seconds, in LivePowerSnapshot snapshot, double capSeconds)
-    {
-        if (!(seconds > 0.0) || (Hull != null && Hull.IsDestroyed) || !IsItemThermallyOnline(unit))
-            return 0.0;
-
-        var tierMask = GetUnitLiveDemandTierMask(unit, includeTransientBuffers: false);
-        if (tierMask == 0) return seconds;
-
-        var lowestPriorityTier = 0;
-        for (var t = 0; t < PowerTiers.Count; t++)
-            if ((tierMask & (1u << t)) != 0) lowestPriorityTier = t;
-
-        var higherTierDemand = 0.0;
-        for (var t = 0; t < lowestPriorityTier; t++) higherTierDemand += snapshot.TierDemand[t];
-
-        if (snapshot.TotalGenRate > higherTierDemand + 1e-6d)
-            return seconds;
-
-        if (snapshot.TotalCapCharge > 1e-4d &&
-            snapshot.TotalGenRate * SimClock.GameStep + snapshot.TotalCapCharge > higherTierDemand * SimClock.GameStep + 1e-6d)
-            return Math.Min(seconds, capSeconds);
-
-        return 0.0;
     }
 
     internal static void DrainCapacitorsEvenly(List<Capacitor> capacitors, float amount)
