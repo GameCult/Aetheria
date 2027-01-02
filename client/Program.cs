@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Aetheria.Client.Input;
 using Aetheria.Client.Rendering;
 using Aetheria.Client.Session;
@@ -17,6 +18,7 @@ public static class Program
 {
     public const uint DefaultWidth = 1280;
     public const uint DefaultHeight = 720;
+    public const string DefaultHullName = "Naga-Vayu";
 
     public static int Main(string[] args)
     {
@@ -25,6 +27,7 @@ public static class Program
         var frames = 8;
         string capturePath = null;
         string dataRoot = null;
+        string hullName = DefaultHullName;
         uint? seed = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -40,20 +43,22 @@ public static class Program
                 capturePath = args[++i];
             else if (arg.StartsWith("--data-root=", StringComparison.OrdinalIgnoreCase))
                 dataRoot = arg.Substring("--data-root=".Length).Trim('"');
+            else if (arg.StartsWith("--hull=", StringComparison.OrdinalIgnoreCase))
+                hullName = arg.Substring("--hull=".Length).Trim('"');
             else if (arg.StartsWith("--seed=", StringComparison.OrdinalIgnoreCase) && uint.TryParse(arg.Substring("--seed=".Length), out var s) && s != 0u)
                 seed = s;
         }
 
         if (headless)
-            return RunHeadless(dataRoot, seed, frames, capturePath, enableGbv);
+            return RunHeadless(dataRoot, seed, frames, capturePath, enableGbv, hullName);
 
-        return RunInteractive(dataRoot, seed);
+        return RunInteractive(dataRoot, seed, hullName);
     }
 
-    private static int RunHeadless(string dataRoot, uint? seed, int frames, string capturePath, bool enableGbv)
+    private static int RunHeadless(string dataRoot, uint? seed, int frames, string capturePath, bool enableGbv, string hullName)
     {
-        Console.WriteLine($"[Aetheria] Headless Fensalir v2 boot (frames={frames}, gbv={enableGbv})...");
-        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed);
+        Console.WriteLine($"[Aetheria] Headless Fensalir v2 boot (frames={frames}, gbv={enableGbv}, hull='{hullName}')...");
+        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed, hullNameOverride: hullName);
         using var device = FensalirDevice.CreateHeadless(
             DefaultWidth,
             DefaultHeight,
@@ -68,6 +73,9 @@ public static class Program
 
         const float fixedDt = 1f / 30f;
         ulong ticks = 0;
+        var wallClock = Stopwatch.StartNew();
+        var lastSec = wallClock.Elapsed.TotalSeconds;
+        var fpsSmoothed = 0f;
         for (var i = 0; i < frames; i++)
         {
             pilot.FeedCommand();
@@ -82,15 +90,26 @@ public static class Program
                 ticks += (ulong)ran;
             }
 
+            var nowSec = wallClock.Elapsed.TotalSeconds;
+            var frameWallDt = nowSec - lastSec;
+            lastSec = nowSec;
+            if (frameWallDt > 1e-4)
+            {
+                var instFps = (float)(1.0 / frameWallDt);
+                fpsSmoothed = fpsSmoothed <= 0f ? instFps : fpsSmoothed * 0.8f + instFps * 0.2f;
+            }
+
             var isLast = i == frames - 1;
             renderer.RenderFrame(
                 session,
                 session.Clock.Lead,
                 ticks,
-                fps: 60f,
+                fps: fpsSmoothed,
                 paused: false,
                 captureReadback: isLast && !string.IsNullOrWhiteSpace(capturePath),
-                presentSwapchain: false);
+                presentSwapchain: false,
+                dpiScale: 1.0f,
+                wallTimeMs: wallClock.ElapsedMilliseconds);
         }
 
         device.WaitForIdle();
@@ -121,10 +140,10 @@ public static class Program
         return 0;
     }
 
-    private static int RunInteractive(string dataRoot, uint? seed)
+    private static int RunInteractive(string dataRoot, uint? seed, string hullName)
     {
-        Console.WriteLine("[Aetheria] Booting DemoTerminus on Fensalir v2...");
-        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed);
+        Console.WriteLine($"[Aetheria] Booting DemoTerminus on Fensalir v2 (hull='{hullName}')...");
+        using var session = AetheriaSession.BootDemoTerminus(dataRoot, seed, hullNameOverride: hullName);
 
         var input = new InputState();
         using var window = Win32Window.Create("Aetheria // Fensalir v2", (int)DefaultWidth, (int)DefaultHeight, input);
@@ -138,6 +157,10 @@ public static class Program
         var lastSeconds = clock.Elapsed.TotalSeconds;
         var fpsSmoothed = 60f;
         ulong ticks = 0;
+        var pendingW = (int)renderer.Width;
+        var pendingH = (int)renderer.Height;
+        var lastResizeChangeSec = 0.0;
+        const double ResizeDebounceSeconds = 0.12;
 
         while (window.PumpMessages())
         {
@@ -147,32 +170,46 @@ public static class Program
             if (dt > 1e-4f)
                 fpsSmoothed = fpsSmoothed * 0.90f + (1f / dt) * 0.10f;
 
+            // Win32Window clamps ClientWidth/Height to >= 1, so check IsMinimized and actual Win32 iconic/client rect state
+            // BEFORE feeding input or advancing the sim clock so minimized windows release controls and pause cleanly.
+            if (window.IsMinimized || IsWindowMinimizedOrEmpty(window.Handle))
+            {
+                pilot.ReleaseControls();
+                input.BeginFrame();
+                Thread.Sleep(16);
+                continue;
+            }
+
             pilot.FeedCommand(input);
             if (pilot.QuitRequested) break;
 
             if (MathF.Abs(pilot.ZoomDelta) > 0.01f)
                 renderer.CameraDistance = Math.Clamp(renderer.CameraDistance - pilot.ZoomDelta * 3.0f, 14f, 160f);
 
-            var lead = 0f;
+            // Preserve session.Clock.Lead while paused so ships/orbits never snap backward on pause or forward on resume.
             if (!pilot.Paused)
             {
                 var ran = session.Clock.Advance(dt, stepDt => session.Zone.Update(stepDt));
                 ticks += (ulong)ran;
-                lead = session.Clock.Lead;
             }
+            var lead = session.Clock.Lead;
 
-            if (window.ClientWidth <= 0 || window.ClientHeight <= 0)
+            // Debounce interactive border-drag resize so dragging doesn't tear down & recompile all 6 passes per pixel.
+            var clientW = window.ClientWidth;
+            var clientH = window.ClientHeight;
+            if (clientW != pendingW || clientH != pendingH)
             {
-                input.BeginFrame();
-                Thread.Sleep(16);
-                continue;
+                pendingW = clientW;
+                pendingH = clientH;
+                lastResizeChangeSec = now;
             }
-
-            if ((uint)window.ClientWidth != renderer.Width || (uint)window.ClientHeight != renderer.Height)
+            else if (((uint)pendingW != renderer.Width || (uint)pendingH != renderer.Height) &&
+                     (now - lastResizeChangeSec) >= ResizeDebounceSeconds)
             {
-                renderer.Resize(window.ClientWidth, window.ClientHeight);
+                renderer.Resize(pendingW, pendingH);
             }
 
+            var dpiScale = QueryWindowDpiScale(window.Handle);
             renderer.RenderFrame(
                 session,
                 lead,
@@ -180,7 +217,9 @@ public static class Program
                 fpsSmoothed,
                 pilot.Paused,
                 captureReadback: false,
-                presentSwapchain: true);
+                presentSwapchain: true,
+                dpiScale: dpiScale,
+                wallTimeMs: clock.ElapsedMilliseconds);
 
             input.BeginFrame();
         }
@@ -188,4 +227,45 @@ public static class Program
         device.WaitForIdle();
         return 0;
     }
+
+    internal static bool IsWindowMinimizedOrEmpty(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        if (IsIconic(hwnd)) return true;
+        return GetClientRect(hwnd, out var rect) && ((rect.Right - rect.Left) <= 0 || (rect.Bottom - rect.Top) <= 0);
+    }
+
+    internal static float QueryWindowDpiScale(nint hwnd)
+    {
+        if (hwnd == 0) return 1.0f;
+        try
+        {
+            var dpi = GetDpiForWindow(hwnd);
+            if (dpi > 0)
+                return Math.Clamp(dpi / 96.0f, 0.5f, 4.0f);
+        }
+        catch
+        {
+            // Fallback to 1.0f on older hosts lacking GetDpiForWindow.
+        }
+        return 1.0f;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(nint hWnd, out Win32Rect lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hWnd);
 }

@@ -17,11 +17,69 @@ public static class AetheriaHudBuilder
 
     public static IReadOnlyList<(string Name, ThingRgba Color)> DefaultThemeColors { get; } =
     [
-        ("hud.panel", new ThingRgba(12, 16, 28, 212)),
         ("hud.border", new ThingRgba(150, 178, 255, 232)),
         ("hud.text", new ThingRgba(238, 244, 255, 255)),
         ("hud.accent", new ThingRgba(255, 198, 96, 255)),
     ];
+
+    public readonly record struct HudCardRect(double Left, double Top, double Width, double Height);
+
+    public readonly record struct HudLayout(
+        HudCardRect Top,
+        HudCardRect Vitals,
+        HudCardRect Target,
+        bool Stacked);
+
+    public static HudLayout ComputeHudLayout(double viewportWidth, double viewportHeight)
+    {
+        var w = double.IsFinite(viewportWidth) && viewportWidth > 0.0 ? viewportWidth : 1.0;
+        var h = double.IsFinite(viewportHeight) && viewportHeight > 0.0 ? viewportHeight : 1.0;
+        var margin = Math.Min(16.0, Math.Max(0.0, Math.Min(w, h) * 0.04));
+        var gap = Math.Min(12.0, Math.Max(0.0, Math.Min(w, h) * 0.025));
+
+        // Collapse margin/gap cleanly on ultra-tiny viewports so 3 cards strictly partition [0, w] x [0, h].
+        if (h <= 18.0 || w <= 12.0)
+        {
+            var third = h / 3.0;
+            return new HudLayout(
+                new HudCardRect(0.0, 0.0, w, third),
+                new HudCardRect(0.0, third, w, third),
+                new HudCardRect(0.0, third * 2.0, w, third),
+                Stacked: true);
+        }
+
+        var innerW = Math.Max(1.0, w - margin * 2.0);
+        var innerH = Math.Max(1.0, h - margin * 2.0);
+
+        // Stack bottom cards vertically on narrow viewports so cards never overlap or clip off-screen.
+        var stacked = innerW < 920.0;
+        var minCardCount = stacked ? 3 : 2;
+        var maxCardHeight = Math.Max(1.0, (innerH - gap * (minCardCount - 1)) / minCardCount);
+        var cardHeight = Math.Min(stacked ? 78.0 : 88.0, maxCardHeight);
+
+        var topWidth = Math.Min(620.0, innerW);
+        var topRect = new HudCardRect(margin, margin, topWidth, cardHeight);
+
+        if (stacked)
+        {
+            var targetTop = h - margin - cardHeight;
+            var vitalsTop = targetTop - gap - cardHeight;
+            var vitalsRect = new HudCardRect(margin, vitalsTop, innerW, cardHeight);
+            var targetRect = new HudCardRect(margin, targetTop, innerW, cardHeight);
+            return new HudLayout(topRect, vitalsRect, targetRect, Stacked: true);
+        }
+
+        var availableBottom = Math.Max(1.0, innerW - gap);
+        var vitalsWidth = Math.Min(500.0, availableBottom * 0.48);
+        var targetWidth = Math.Min(560.0, availableBottom - vitalsWidth);
+        var bottomTop = h - margin - cardHeight;
+        var targetLeft = w - margin - targetWidth;
+        return new HudLayout(
+            topRect,
+            new HudCardRect(margin, bottomTop, vitalsWidth, cardHeight),
+            new HudCardRect(targetLeft, bottomTop, targetWidth, cardHeight),
+            Stacked: false);
+    }
 
     public static byte[] BuildHudSurface(
         AetheriaSession session,
@@ -55,15 +113,18 @@ public static class AetheriaHudBuilder
         }
 
         var pauseTag = paused ? " [PAUSED]" : "";
+        var fpsText = fps > 0f && float.IsFinite(fps) ? $"{fps:0} FPS" : "-- FPS";
         var topLine1 = $"AETHERIA // FENSALIR{pauseTag}";
-        var topLine2 = $"{zoneName}  |  {session.Credits:N0} CR  |  {entityCount} ENT  |  T{tickCount}  {fps:0} FPS";
+        var topLine2 = $"{zoneName}  |  {session.Credits:N0} CR  |  {entityCount} ENT  |  T{tickCount}  {fpsText}";
 
         var vitalsLine1 = $"{hullName.ToUpperInvariant()}  |  HDG {headingDeg:000} DEG  |  {speed:0.0} m/s";
         var vitalsLine2 = $"ARMOR {armorPct:0.0}% ({armorNow:0}/{armorMax:0})  |  SHD {shieldText}  |  CAP {capNow:0}/{capMax:0}";
 
         var targetEntity = ship?.Target.Value.Entity;
         string targetLine1;
-        const string targetLine2 = "WASD THRUST | Q/E TURN | SPACE FIRE | TAB TGT | ESC QUIT";
+        var targetLine2 = paused
+            ? "PAUSED | P/ESC RESUME | SHIFT+ESC QUIT"
+            : "WASD/ARROWS MOVE | Q/E TURN | SPACE/LMB FIRE | WHEEL ZOOM | TAB/T TGT | G SHD | H SINK | P/ESC PAUSE | SHIFT+ESC QUIT";
         if (targetEntity != null)
         {
             var dx = targetEntity.Position.x - ship.Position.x;
@@ -76,51 +137,45 @@ public static class AetheriaHudBuilder
             targetLine1 = "TGT: NONE";
         }
 
-        const double margin = 16.0;
-        const double cardHeight = 68.0;
-        const double topWidth = 600.0;
-        const double vitalsWidth = 500.0;
-        const double targetWidth = 490.0;
-        var bottomTop = Math.Max(margin + cardHeight + 8.0, viewportHeight - margin - cardHeight);
-        var targetLeft = Math.Max(margin, viewportWidth - margin - targetWidth);
+        var layout = ComputeHudLayout(viewportWidth, viewportHeight);
 
         var root = new BoxSpec
         {
             Id = "hud-root",
             HitMode = HitMode.Ignore,
             Display = Display.Block,
-            Width = viewportWidth,
-            Height = viewportHeight,
+            Width = Math.Max(1.0, viewportWidth),
+            Height = Math.Max(1.0, viewportHeight),
             Role = Role.Region,
         };
 
         root.Children.Add(PlaceAbsolute(
             "hud-top-anchor",
-            margin,
-            margin,
-            topWidth,
-            cardHeight,
-            CreateCard("hud-top", topWidth, cardHeight,
+            layout.Top.Left,
+            layout.Top.Top,
+            layout.Top.Width,
+            layout.Top.Height,
+            CreateCard("hud-top", layout.Top.Width, layout.Top.Height,
                 ("hud-title", topLine1),
                 ("hud-meta", topLine2))));
 
         root.Children.Add(PlaceAbsolute(
             "hud-vitals-anchor",
-            margin,
-            bottomTop,
-            vitalsWidth,
-            cardHeight,
-            CreateCard("hud-vitals", vitalsWidth, cardHeight,
+            layout.Vitals.Left,
+            layout.Vitals.Top,
+            layout.Vitals.Width,
+            layout.Vitals.Height,
+            CreateCard("hud-vitals", layout.Vitals.Width, layout.Vitals.Height,
                 ("hud-ship", vitalsLine1),
                 ("hud-stats", vitalsLine2))));
 
         root.Children.Add(PlaceAbsolute(
             "hud-target-anchor",
-            targetLeft,
-            bottomTop,
-            targetWidth,
-            cardHeight,
-            CreateCard("hud-target-card", targetWidth, cardHeight,
+            layout.Target.Left,
+            layout.Target.Top,
+            layout.Target.Width,
+            layout.Target.Height,
+            CreateCard("hud-target-card", layout.Target.Width, layout.Target.Height,
                 ("hud-target", targetLine1),
                 ("hud-controls", targetLine2))));
 
@@ -136,7 +191,7 @@ public static class AetheriaHudBuilder
             Display = Display.Flex,
             Direction = Direction.Column,
             Gap = 4.0,
-            Padding = Edges.Uniform(12.0),
+            Padding = Edges.Uniform(10.0),
             Background = FillPaint.LinearGradient(
                 0.0, 0.0, gradW, gradH,
                 new GradientStop(0.0, ColorRef.FromRgba(12, 16, 30, 218)),
@@ -153,6 +208,7 @@ public static class AetheriaHudBuilder
                 Id = lineId,
                 Text = text,
                 StyleToken = "body",
+                Wrap = true,
             });
         }
 

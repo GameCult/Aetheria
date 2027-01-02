@@ -27,36 +27,38 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     public const uint FogTintMipLevels = 10; // 512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1
 
     // Authored material defaults from Assets/Materials/Brushes/Sector Tint.mat and Fog Tint.mat.
-    private static readonly Vector3 SectorAmbientColor = new(0.28f, 0.36f, 0.92f);
-    private const float SectorAmbientDepth = 0.32f;
-    private const float SectorAmbientEdgeBrightness = 0.12f;
-    private static readonly Vector3 MauveNebulaBaseColor = new(0.68f, 0.20f, 0.56f);
+    private static readonly Vector3 SectorAmbientColor = new(0.16f, 0.14f, 0.54f);
+    private const float SectorAmbientDepth = 0.42f;
+    private const float SectorAmbientEdgeBrightness = 0.08f;
+    private static readonly Vector3 VioletNebulaBaseColor = new(0.36f, 0.06f, 0.62f);
+    private static readonly Vector3 MagentaWispColor = new(0.76f, 0.14f, 0.58f);
+    private static readonly Vector3 EmeraldCoreAccent = new(0.08f, 0.78f, 0.62f);
 
     private readonly BindlessHeap _bindless;
-    private readonly FensalirDevice _fensalirDevice;
     private readonly ID3D12Device _device;
     private readonly ID3D12PipelineState _mipDownsamplePso;
+    private readonly int _frameCount;
 
     private D3D12TrackedResource _surfaceHeightTex;
     private BindlessSrv _surfaceHeightSrv = BindlessSrv.Invalid;
-    private ID3D12Resource _surfaceHeightUpload;
+    private readonly ID3D12Resource[] _surfaceHeightUploads;
     private PlacedSubresourceFootPrint _surfaceHeightFootprint;
 
     private D3D12TrackedResource _patchTex;
     private BindlessSrv _patchSrv = BindlessSrv.Invalid;
-    private ID3D12Resource _patchUpload;
+    private readonly ID3D12Resource[] _patchUploads;
     private PlacedSubresourceFootPrint _patchFootprint;
 
     private D3D12TrackedResource _patchHeightTex;
     private BindlessSrv _patchHeightSrv = BindlessSrv.Invalid;
-    private ID3D12Resource _patchHeightUpload;
+    private readonly ID3D12Resource[] _patchHeightUploads;
     private PlacedSubresourceFootPrint _patchHeightFootprint;
 
     private D3D12TrackedResource _fogTintTex;
     private BindlessSrv _fogTintSrv = BindlessSrv.Invalid;
     private readonly BindlessSrv[] _fogTintMipSrvs = new BindlessSrv[FogTintMipLevels];
     private readonly BindlessUav[] _fogTintMipUavs = new BindlessUav[FogTintMipLevels];
-    private ID3D12Resource _fogTintUpload;
+    private readonly ID3D12Resource[] _fogTintUploads;
     private PlacedSubresourceFootPrint _fogTintFootprint;
 
     private Zone _bakedZone;
@@ -74,14 +76,23 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
     public BindlessSrv PatchHeightSrv => _patchHeightSrv;
     public BindlessSrv FogTintSrv => _fogTintSrv;
 
+    /// <summary>Single vertical datum (RH world Y) shared by SurfaceHeightTex, PatchHeightTex, and HeightFog.BaseY.</summary>
+    public float ReferenceWorldY { get; private set; }
+
     /// <summary>Maps RH world XZ -> [0,1] UV: uv = worldPos.xz * xy + zw.</summary>
     public Vector4 GridTransform { get; private set; } = new(1f / 1000f, 1f / 1000f, 0.5f, 0.5f);
 
+    /// <summary>RH XZ center of the baked zone maps.</summary>
+    public Vector2 MapCenterRh => _mapCenterRh;
+
+    /// <summary>Half-extent (meters) of the square baked zone maps.</summary>
+    public float MapHalfExtent => _mapHalfExtent;
+
     /// <summary>Dominant zone nebula hue sampled from additive ambient + suns.</summary>
-    public Vector3 DominantTintColor { get; private set; } = new(0.62f, 0.52f, 0.88f);
+    public Vector3 DominantTintColor { get; private set; } = new(0.62f, 0.34f, 0.86f);
 
     /// <summary>Secondary sun/nebula accent hue for sky wisps and multi-sun gradients.</summary>
-    public Vector3 SecondaryTintColor { get; private set; } = new(0.84f, 0.46f, 0.72f);
+    public Vector3 SecondaryTintColor { get; private set; } = new(0.84f, 0.32f, 0.68f);
 
     public float SurfaceHeightMin { get; private set; }
     public float SurfaceHeightMax { get; private set; }
@@ -89,12 +100,17 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
 
     public bool IsBaked => _bakedZone != null;
 
-    public ZoneEnvironmentMaps(FensalirDevice fensalirDevice, BindlessHeap bindless)
+    public ZoneEnvironmentMaps(FensalirDevice fensalirDevice, BindlessHeap bindless, int frameCount = FrameRing.DefaultFrameCount)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         _bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
-        _fensalirDevice = fensalirDevice;
+        ArgumentOutOfRangeException.ThrowIfLessThan(frameCount, 1);
         _device = fensalirDevice.Device;
+        _frameCount = frameCount;
+        _surfaceHeightUploads = new ID3D12Resource[frameCount];
+        _patchUploads = new ID3D12Resource[frameCount];
+        _patchHeightUploads = new ID3D12Resource[frameCount];
+        _fogTintUploads = new ID3D12Resource[frameCount];
         Array.Fill(_fogTintMipSrvs, BindlessSrv.Invalid);
         Array.Fill(_fogTintMipUavs, BindlessUav.Invalid);
 
@@ -110,14 +126,14 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             });
             _mipDownsamplePso.Name = "Aetheria.FogTintMipDownsamplePso";
 
-            (_surfaceHeightTex, _surfaceHeightSrv, _surfaceHeightUpload, _surfaceHeightFootprint) =
-                CreateUploadableTex2D(Format.R32_Float, HeightMapSize, HeightMapSize, "Aetheria.FogSurfaceHeight");
+            (_surfaceHeightTex, _surfaceHeightSrv, _surfaceHeightFootprint) =
+                CreateUploadableTex2D(Format.R32_Float, HeightMapSize, HeightMapSize, "Aetheria.FogSurfaceHeight", _surfaceHeightUploads);
 
-            (_patchTex, _patchSrv, _patchUpload, _patchFootprint) =
-                CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatch");
+            (_patchTex, _patchSrv, _patchFootprint) =
+                CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatch", _patchUploads);
 
-            (_patchHeightTex, _patchHeightSrv, _patchHeightUpload, _patchHeightFootprint) =
-                CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatchHeight");
+            (_patchHeightTex, _patchHeightSrv, _patchHeightFootprint) =
+                CreateUploadableTex2D(Format.R16_Float, HeightMapSize, HeightMapSize, "Aetheria.FogPatchHeight", _patchHeightUploads);
 
             // 512x512 linear HDR FogTint with full 10-level mip chain (GPU-downsampled).
             var fogDesc = ResourceDescription.Texture2D(
@@ -176,11 +192,15 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 Footprint = new SubresourceFootPrint(Format.R16G16B16A16_Float, FogTintSize, FogTintSize, 1, fogRowPitch),
             };
             var fogUploadBytes = (ulong)fogRowPitch * FogTintSize;
-            _fogTintUpload = _device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(fogUploadBytes),
-                ResourceStates.GenericRead);
-            _fogTintUpload.Name = "Aetheria.FogTint.Upload";
+            for (var s = 0; s < _frameCount; s++)
+            {
+                var upload = _device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(fogUploadBytes),
+                    ResourceStates.GenericRead);
+                upload.Name = $"Aetheria.FogTint.Upload[{s}]";
+                _fogTintUploads[s] = upload;
+            }
         }
         catch
         {
@@ -189,8 +209,8 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         }
     }
 
-    private (D3D12TrackedResource Tex, BindlessSrv Srv, ID3D12Resource Upload, PlacedSubresourceFootPrint Footprint)
-        CreateUploadableTex2D(Format format, uint width, uint height, string name)
+    private (D3D12TrackedResource Tex, BindlessSrv Srv, PlacedSubresourceFootPrint Footprint)
+        CreateUploadableTex2D(Format format, uint width, uint height, string name, ID3D12Resource[] uploadSlots)
     {
         var desc = ResourceDescription.Texture2D(format, width, height, arraySize: 1, mipLevels: 1);
         var res = _device.CreateCommittedResource(HeapType.Default, desc, ResourceStates.Common);
@@ -217,30 +237,33 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             Footprint = new SubresourceFootPrint(format, width, height, 1, rowPitch),
         };
         var uploadBytes = (ulong)rowPitch * height;
-        var upload = _device.CreateCommittedResource(
-            HeapType.Upload,
-            ResourceDescription.Buffer(uploadBytes),
-            ResourceStates.GenericRead);
-        upload.Name = name + ".Upload";
-        return (tracked, srv, upload, fp);
+        for (var s = 0; s < uploadSlots.Length; s++)
+        {
+            var upload = _device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(uploadBytes),
+                ResourceStates.GenericRead);
+            upload.Name = $"{name}.Upload[{s}]";
+            uploadSlots[s] = upload;
+        }
+        return (tracked, srv, fp);
     }
 
     /// <summary>
     /// Bakes all 4 zone maps and generates the 10-level GPU mip chain for <see cref="FogTintTex"/> when the zone changes.
+    /// Uses per-frame-slot upload staging buffers so zone swaps never call WaitForIdle().
     /// Leaves all 4 textures in <see cref="ResourceStates.Common"/> for cross-queue safety.
     /// </summary>
-    public bool BakeIfDirty(ID3D12GraphicsCommandList commandList, AetheriaSession session, float lead, bool force = false)
+    public bool BakeIfDirty(ID3D12GraphicsCommandList commandList, int frameSlotIndex, AetheriaSession session, float lead, bool force = false)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(session);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, _frameCount);
 
         var zone = session.Zone;
         if (zone == null) return false;
         if (!force && ReferenceEquals(_bakedZone, zone)) return false;
-
-        // Wait for in-flight frames before overwriting shared staging upload buffers on a re-bake.
-        if (_bakedZone != null)
-            _fensalirDevice.WaitForIdle();
 
         _bakedZone = zone;
 
@@ -303,41 +326,43 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             suns.Add(new SunStamp(FiniteOr(pos2.x, 0f), FiniteOr(pos2.y, 0f), radius, tintColor));
         }
 
-        // Compute dominant/secondary tints from zone suns + authored mauve/periwinkle ambient.
+        // Compute dominant/secondary tints from zone suns + rich violet-magenta nebula base.
         if (suns.Count > 0)
         {
             var sum = Vector3.Zero;
             for (var i = 0; i < suns.Count; i++) sum += suns[i].Color;
             DominantTintColor = Vector3.Clamp(
-                Vector3.Lerp(MauveNebulaBaseColor, sum / suns.Count, 0.55f),
-                new Vector3(0.25f),
-                new Vector3(1.8f));
+                Vector3.Lerp(VioletNebulaBaseColor, MagentaWispColor, 0.45f) * 0.65f + (sum / suns.Count) * 0.35f,
+                new Vector3(0.20f),
+                new Vector3(1.4f));
             SecondaryTintColor = suns.Count > 1
-                ? Vector3.Clamp(suns[1].Color, new Vector3(0.25f), new Vector3(1.8f))
-                : Vector3.Clamp(Vector3.Lerp(SectorAmbientColor, new Vector3(0.85f, 0.42f, 0.78f), 0.55f), new Vector3(0.25f), new Vector3(1.8f));
+                ? Vector3.Clamp(suns[1].Color, new Vector3(0.25f), new Vector3(1.5f))
+                : Vector3.Clamp(Vector3.Lerp(EmeraldCoreAccent, MagentaWispColor, 0.55f), new Vector3(0.20f), new Vector3(1.4f));
         }
         else
         {
-            DominantTintColor = new Vector3(0.68f, 0.48f, 0.82f);
-            SecondaryTintColor = new Vector3(0.86f, 0.44f, 0.72f);
+            DominantTintColor = new Vector3(0.56f, 0.22f, 0.78f);
+            SecondaryTintColor = new Vector3(0.84f, 0.28f, 0.68f);
         }
 
         // Bake 1..3: SurfaceHeight (R32F), Patch (R16F), PatchHeight (R16F).
         var playerRh = session.PlayerShip != null ? SimCoord.ToVector3(DrawAhead.Position(session.PlayerShip, lead)) : Vector3.Zero;
-        FillHeightAndPatchMaps(wellTerms, exaggeration, populatedRadius, playerRh);
+        ReferenceWorldY = float.IsFinite(playerRh.Y) ? playerRh.Y : 0f;
+        FillHeightAndPatchMaps(frameSlotIndex, wellTerms, exaggeration, populatedRadius, ReferenceWorldY, playerRh);
         Console.WriteLine(
             $"[ZoneEnvMaps] Baked {zone.GalaxyZone?.Name ?? "?"}: wells={wellCount}, suns={suns.Count}, " +
-            $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (player={PlayerSurfaceHeight:F1}), " +
-            $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), halfExtent={_mapHalfExtent:F0}");
+            $"surfH=[{SurfaceHeightMin:F1}..{SurfaceHeightMax:F1}] (refY={ReferenceWorldY:F1}), " +
+            $"tint=({DominantTintColor.X:F2},{DominantTintColor.Y:F2},{DominantTintColor.Z:F2}), " +
+            $"sun0={(suns.Count > 0 ? $"({suns[0].Color.X:F2},{suns[0].Color.Y:F2},{suns[0].Color.Z:F2})@{suns[0].Radius:F0}" : "none")}, halfExtent={_mapHalfExtent:F0}");
 
-        // Bake 4: FogTint mip 0 (512x512 RGBA16F) painted additively from AmbientBrush + mauve base + SunData.FogTintColor.
-        FillFogTintMip0(suns, populatedRadius);
+        // Bake 4: FogTint mip 0 (512x512 RGBA16F) painted additively from deep violet/magenta wisps + crisp emerald/warm sun cores.
+        FillFogTintMip0(frameSlotIndex, suns, populatedRadius, new Vector2(centreX, centreY));
 
-        // Upload all 4 maps via staging buffers.
-        UploadTex2D(commandList, _surfaceHeightTex, _surfaceHeightUpload, _surfaceHeightFootprint);
-        UploadTex2D(commandList, _patchTex, _patchUpload, _patchFootprint);
-        UploadTex2D(commandList, _patchHeightTex, _patchHeightUpload, _patchHeightFootprint);
-        UploadTex2DSubresource(commandList, _fogTintTex, 0, _fogTintUpload, _fogTintFootprint);
+        // Upload all 4 maps via per-frame-slot staging buffers (zero WaitForIdle stalls).
+        UploadTex2D(commandList, _surfaceHeightTex, _surfaceHeightUploads[frameSlotIndex], _surfaceHeightFootprint);
+        UploadTex2D(commandList, _patchTex, _patchUploads[frameSlotIndex], _patchFootprint);
+        UploadTex2D(commandList, _patchHeightTex, _patchHeightUploads[frameSlotIndex], _patchHeightFootprint);
+        UploadTex2DSubresource(commandList, _fogTintTex, 0, _fogTintUploads[frameSlotIndex], _fogTintFootprint);
 
         // Generate FogTint GPU mip chain (mips 1..9) cleanly with explicit per-subresource barriers.
         _fogTintTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -384,21 +409,25 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         return true;
     }
 
-    private void FillHeightAndPatchMaps(WellTermSnapshot[] terms, float exaggeration, float populatedRadius, Vector3 playerRh)
+    private void FillHeightAndPatchMaps(int slotIndex, WellTermSnapshot[] terms, float exaggeration, float populatedRadius, float refY, Vector3 playerRh)
     {
+        var surfUpload = _surfaceHeightUploads[slotIndex];
+        var patchUpload = _patchUploads[slotIndex];
+        var patchHUpload = _patchHeightUploads[slotIndex];
+
         void* surfPtr = null;
         void* patchPtr = null;
         void* patchHPtr = null;
-        _surfaceHeightUpload.Map(0, null, &surfPtr);
-        _patchUpload.Map(0, null, &patchPtr);
-        _patchHeightUpload.Map(0, null, &patchHPtr);
+        surfUpload.Map(0, null, &surfPtr);
+        patchUpload.Map(0, null, &patchPtr);
+        patchHUpload.Map(0, null, &patchHPtr);
 
         var surfBytes = (byte*)surfPtr;
         var patchBytes = (byte*)patchPtr;
         var patchHBytes = (byte*)patchHPtr;
 
         // Compute the reference potential at the player position so the visual nebula sea sits cleanly
-        // relative to the ship deck plane while preserving exact analytical gravity well topology.
+        // below the ship deck plane while preserving exact analytical gravity well topology.
         var playerSimX = -playerRh.X;
         var playerSimY = playerRh.Z;
         var rawPlayerH = 0f;
@@ -415,7 +444,6 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             }
         }
         var playerSurfaceRaw = float.IsFinite(rawPlayerH / exaggeration) ? rawPlayerH / exaggeration : 0f;
-        var playerY = float.IsFinite(playerRh.Y) ? playerRh.Y : 0f;
         PlayerSurfaceHeight = 0f;
 
         var span = _mapHalfExtent * 2f;
@@ -453,45 +481,50 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                         if (float.IsFinite(termH)) h += termH;
                     }
                 }
-                // Compress extreme well-wall rise relative to player datum so distant gravity rims form
-                // rolling nebula waves along the horizon instead of an opaque wall enveloping the camera.
+                // Compress extreme well-wall rise relative to refY so distant gravity rims roll beneath the horizon.
                 var deltaH = h / exaggeration - playerSurfaceRaw;
-                var surfaceH = float.IsFinite(deltaH) ? Math.Clamp(deltaH * 0.14f, -45f, 10f) : 0f;
-                surfRow[x] = surfaceH;
-                if (surfaceH < minH) minH = surfaceH;
-                if (surfaceH > maxH) maxH = surfaceH;
+                var surfaceH = float.IsFinite(deltaH) ? Math.Clamp(deltaH * 0.14f, -34f, 8f) : 0f;
+                // Anchor SurfaceHeightTex 92m below ReferenceWorldY so even peak negative flow displacement (~-77m)
+                // sculpts dramatic cloud ridges & deep valleys strictly BELOW ship and camera clearance.
+                var worldSurfaceH = float.IsFinite(refY - 92f + surfaceH) ? refY - 92f + surfaceH : refY - 92f;
+                surfRow[x] = worldSurfaceH;
+                if (worldSurfaceH < minH) minH = worldSurfaceH;
+                if (worldSurfaceH > maxH) maxH = worldSurfaceH;
 
-                // Low-frequency layered banks matching Aetheria's Sector Patch Depth layers.
-                var nx = simX * envScale * 2.1f;
-                var ny = simY * envScale * 2.1f;
+                // Multi-octave nebula banks with dark abyss troughs between bright billowing wisps.
+                var nx = simX * envScale * 2.4f;
+                var ny = simY * envScale * 2.4f;
                 var n1 = ValueNoise2(nx, ny);
                 var n2 = ValueNoise2(nx * 2.15f + 7.3f, ny * 2.15f - 4.1f);
-                var n3 = ValueNoise2(nx * 4.4f - 2.9f, ny * 4.4f + 5.7f);
-                var fbm = n1 * 0.55f + n2 * 0.30f + n3 * 0.15f;
+                var n3 = ValueNoise2(nx * 4.5f - 2.9f, ny * 4.5f + 5.7f);
+                var fbm = n1 * 0.52f + n2 * 0.30f + n3 * 0.18f;
 
                 var distNorm = MathF.Sqrt(simX * simX + simY * simY) * envScale;
-                var rimLift = Math.Clamp((distNorm - 0.25f) * 0.7f, 0f, 0.65f);
-                var patchDensity = Math.Clamp(0.28f + fbm * 0.72f + rimLift, 0.08f, 1.0f);
-                var rawPatchHeight = playerY - 4f + surfaceH + fbm * 12f;
-                var patchHeight = float.IsFinite(rawPatchHeight) ? Math.Clamp(rawPatchHeight, -65000f, 65000f) : 0f;
+                var rimLift = Math.Clamp((distNorm - 0.35f) * 0.45f, 0f, 0.35f);
+                // High-contrast mask creates wispy tendrils and dark violet canyons rather than a uniform opaque sheet.
+                var ridge = MathF.Max(0f, fbm - 0.16f) / 0.84f;
+                var patchDensity = Math.Clamp(ridge * ridge * 1.18f + rimLift * 0.38f, 0.0f, 1.0f);
+                var rawPatchHeight = refY - 14f + surfaceH * 0.5f + fbm * 10f;
+                var patchHeight = float.IsFinite(rawPatchHeight) ? Math.Clamp(rawPatchHeight, -65000f, 65000f) : refY - 14f;
 
                 patchRow[x] = (Half)patchDensity;
                 patchHRow[x] = (Half)patchHeight;
             }
         }
 
-        SurfaceHeightMin = terms.Length > 0 ? minH : 0f;
-        SurfaceHeightMax = terms.Length > 0 ? maxH : 0f;
+        SurfaceHeightMin = minH;
+        SurfaceHeightMax = maxH;
 
-        _surfaceHeightUpload.Unmap(0);
-        _patchUpload.Unmap(0);
-        _patchHeightUpload.Unmap(0);
+        surfUpload.Unmap(0);
+        patchUpload.Unmap(0);
+        patchHUpload.Unmap(0);
     }
 
-    private void FillFogTintMip0(List<SunStamp> suns, float populatedRadius)
+    private void FillFogTintMip0(int slotIndex, List<SunStamp> suns, float populatedRadius, Vector2 wellCentreSim)
     {
+        var fogUpload = _fogTintUploads[slotIndex];
         void* ptr = null;
-        _fogTintUpload.Map(0, null, &ptr);
+        fogUpload.Map(0, null, &ptr);
         var bytes = (byte*)ptr;
 
         var span = _mapHalfExtent * 2f;
@@ -512,25 +545,43 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
                 var worldX = _mapCenterRh.X + (u - 0.5f) * span;
                 var simX = -worldX;
 
-                // 1. AmbientBrush Gaussian (Sector Tint.mat periwinkle/indigo base).
-                var rNorm = MathF.Sqrt(simX * simX + simY * simY) * invPopRadius;
+                // 1. Deep cosmic indigo base centered on zone.Wells.Centre.
+                var ambDx = simX - wellCentreSim.X;
+                var ambDy = simY - wellCentreSim.Y;
+                var rNorm = MathF.Sqrt(ambDx * ambDx + ambDy * ambDy) * invPopRadius;
                 var gauss = MathF.Exp(-rNorm * rNorm * kAmbient);
-                var color = SectorAmbientColor * (SectorAmbientDepth * (0.28f + 0.92f * gauss));
+                var color = SectorAmbientColor * (SectorAmbientDepth * (0.28f + 0.90f * gauss));
 
-                // 2. Subtle mauve/magenta nebula cloud wash (Fog Tint.mat).
-                var swirl = ValueNoise2(simX * invPopRadius * 3.2f + 3.1f, simY * invPopRadius * 3.2f - 1.9f);
-                color += MauveNebulaBaseColor * (0.12f + 0.42f * swirl * swirl);
+                // 2. Deep violet-magenta wispy tendril layers (read prominently in high-mip outer cloud edges).
+                var sx = simX * invPopRadius * 4.2f;
+                var sy = simY * invPopRadius * 4.2f;
+                var swirlA = ValueNoise2(sx + 3.1f, sy - 1.9f);
+                var swirlB = ValueNoise2(sx * 2.3f - 5.4f, sy * 2.3f + 2.7f);
+                var tendril = MathF.Pow(Math.Clamp(swirlA * 0.65f + swirlB * 0.35f, 0f, 1f), 1.6f);
+                color += VioletNebulaBaseColor * (0.22f + 0.72f * (1f - tendril) * swirlA);
+                color += MagentaWispColor * (tendril * 0.95f);
 
-                // 3. Additive SunObject.FogTint stamps (Blend One One).
+                // Subtle emerald ionized filaments weaving between magenta banks (visible in crisp low-mip cores).
+                var veinNoise = ValueNoise2(sx * 3.1f + 11.2f, sy * 3.1f - 8.4f);
+                var veinMask = MathF.Max(0f, 1f - MathF.Abs(veinNoise - 0.52f) * 6.5f);
+                color += EmeraldCoreAccent * (veinMask * veinMask * 0.58f);
+
+                // 3. Localized SunObject.FogTint cores: keep effective radius tight so giant LightRadius
+                //    values (e.g. 3700m vs 1488m halfExtent) carve crisp emerald/warm cores instead of
+                //    washing the whole sector into flat beige mud.
                 for (var s = 0; s < suns.Count; s++)
                 {
                     var sun = suns[s];
                     var dx = simX - sun.X;
                     var dy = simY - sun.Y;
                     var d2 = dx * dx + dy * dy;
-                    var r2 = sun.Radius * sun.Radius;
-                    var falloff = MathF.Exp(-d2 / MathF.Max(r2 * 0.42f, 1f));
-                    color += sun.Color * (falloff * 1.15f);
+                    var coreR = Math.Clamp(populatedRadius * 0.22f, 160f, 360f);
+                    var effectiveR = MathF.Min(sun.Radius, coreR);
+                    var r2 = effectiveR * effectiveR;
+                    var coreFalloff = MathF.Exp(-d2 / MathF.Max(r2 * 0.28f, 1f));
+                    var haloRing = MathF.Exp(-MathF.Pow(MathF.Sqrt(d2) / MathF.Max(effectiveR * 1.15f, 1f) - 0.85f, 2f) * 8.0f);
+                    color += sun.Color * (coreFalloff * 1.45f);
+                    color += Vector3.Lerp(EmeraldCoreAccent, sun.Color, 0.25f) * (haloRing * 0.52f);
                 }
 
                 // Clamp cleanly inside finite half-float HDR range.
@@ -542,7 +593,7 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
             }
         }
 
-        _fogTintUpload.Unmap(0);
+        fogUpload.Unmap(0);
     }
 
     private static void UploadTex2D(
@@ -598,10 +649,13 @@ public sealed unsafe class ZoneEnvironmentMaps : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        _fogTintUpload?.Dispose();
-        _patchHeightUpload?.Dispose();
-        _patchUpload?.Dispose();
-        _surfaceHeightUpload?.Dispose();
+        for (var s = 0; s < _frameCount; s++)
+        {
+            _fogTintUploads[s]?.Dispose(); _fogTintUploads[s] = null;
+            _patchHeightUploads[s]?.Dispose(); _patchHeightUploads[s] = null;
+            _patchUploads[s]?.Dispose(); _patchUploads[s] = null;
+            _surfaceHeightUploads[s]?.Dispose(); _surfaceHeightUploads[s] = null;
+        }
 
         for (var m = 0; m < FogTintMipLevels; m++)
         {

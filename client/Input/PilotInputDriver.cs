@@ -8,28 +8,11 @@ using Fensalir.Contracts.Input;
 
 namespace Aetheria.Client.Input;
 
-// Translates Win32 / Fensalir InputState keyboard input into Ship.Command (PilotCommand).
+// Single-owner input translator: consumes Fensalir InputState buffered events and held keys into Ship.Command.
+// Focus-gated before wheel zoom, never drops fast taps via GetAsyncKeyState, and preserves ship commands while paused.
 // Supports scripted input for headless capture & automated verification.
 public sealed class PilotInputDriver
 {
-    private const int VK_ESCAPE = 0x1B;
-    private const int VK_TAB = 0x09;
-    private const int VK_SPACE = 0x20;
-    private const int VK_LEFT = 0x25;
-    private const int VK_UP = 0x26;
-    private const int VK_RIGHT = 0x27;
-    private const int VK_DOWN = 0x28;
-    private const int VK_A = 0x41;
-    private const int VK_D = 0x44;
-    private const int VK_E = 0x45;
-    private const int VK_G = 0x47;
-    private const int VK_H = 0x48;
-    private const int VK_P = 0x50;
-    private const int VK_Q = 0x51;
-    private const int VK_S = 0x53;
-    private const int VK_T = 0x54;
-    private const int VK_W = 0x57;
-
     private readonly nint _windowHandle;
     private Ship _ship;
     private bool _firing;
@@ -37,12 +20,6 @@ public sealed class PilotInputDriver
     private float2 _scriptedMove;
     private float _scriptedTurn;
     private bool _scriptedFire;
-
-    private bool _prevTab;
-    private bool _prevT;
-    private bool _prevG;
-    private bool _prevH;
-    private bool _prevP;
 
     public PilotInputDriver(nint windowHandle = 0)
     {
@@ -56,8 +33,18 @@ public sealed class PilotInputDriver
     public void Bind(Ship ship)
     {
         if (!ReferenceEquals(_ship, ship))
+        {
+            if (_ship != null && _firing)
+                ReleaseWeapons(_ship, _ship.Command);
             _firing = false;
+        }
         _ship = ship;
+    }
+
+    public void ReleaseControls()
+    {
+        if (_ship == null) return;
+        ReleaseHeldControls(_ship.Command);
     }
 
     public void SetScriptedInput(float2 move, float turn, bool fire)
@@ -78,7 +65,7 @@ public sealed class PilotInputDriver
 
     public void FeedCommand(InputState inputState = null)
     {
-        ZoomDelta = inputState?.WheelDelta ?? 0f;
+        ZoomDelta = 0f;
         if (_ship == null) return;
         var cmd = _ship.Command;
 
@@ -90,63 +77,74 @@ public sealed class PilotInputDriver
             return;
         }
 
-        // Gate global Win32 key polling on foreground window focus so typing in another app
-        // never drives the ship or quits the client with Esc.
-        if (_windowHandle != 0 && GetForegroundWindow() != _windowHandle)
+        if (inputState == null)
         {
-            _prevTab = false;
-            _prevT = false;
-            _prevG = false;
-            _prevH = false;
-            _prevP = false;
-            cmd.Movement = float2.zero;
-            cmd.Turn = TurnCommand.OfRate(0f);
-            ApplyFire(false, cmd);
+            ReleaseHeldControls(cmd);
             return;
         }
 
-        if (IsVkDown(VK_ESCAPE))
+        // Focus gate precedes WheelDelta and all key handling so unfocused scroll/keys never leak into the client.
+        // Release held controls immediately so thrust/turn/fire never remain latched while unfocused.
+        if (!inputState.IsFocused || (_windowHandle != 0 && GetForegroundWindow() != _windowHandle))
         {
-            QuitRequested = true;
+            ReleaseHeldControls(cmd);
             return;
         }
 
-        var pDown = IsVkDown(VK_P);
-        if (pDown && !_prevP) Paused = !Paused;
-        _prevP = pDown;
+        ZoomDelta = inputState.WheelDelta;
 
-        var tabDown = IsVkDown(VK_TAB);
-        var tDown = IsVkDown(VK_T);
-        var gDown = IsVkDown(VK_G);
-        var hDown = IsVkDown(VK_H);
-        var prevTab = _prevTab;
-        var prevT = _prevT;
-        var prevG = _prevG;
-        var prevH = _prevH;
-        _prevTab = tabDown;
-        _prevT = tDown;
-        _prevG = gDown;
-        _prevH = hDown;
+        // Drain discrete press edges in arrival order so fast taps during frame hitches are never dropped
+        // or collapsed, and keys pressed while paused do not leak into the unpaused state.
+        var targetTaps = 0;
+        var shieldTaps = 0;
+        var heatsinkTaps = 0;
+        var events = inputState.PendingEvents;
+        for (var i = 0; i < events.Count; i++)
+        {
+            var ev = events[i];
+            if (ev.Kind != InputEventKind.KeyDown || ev.Repeat) continue;
 
+            switch (ev.KeyCode)
+            {
+                case KeyCode.Escape:
+                    if ((ev.Modifiers & KeyModifiers.Shift) != 0)
+                    {
+                        QuitRequested = true;
+                        return;
+                    }
+                    // Escape toggles pause cleanly (never hard-quits on an accidental single tap).
+                    Paused = !Paused;
+                    break;
+                case KeyCode.P:
+                    Paused = !Paused;
+                    break;
+                case KeyCode.Tab:
+                case KeyCode.T:
+                    if (!Paused) targetTaps++;
+                    break;
+                case KeyCode.G:
+                    if (!Paused) shieldTaps++;
+                    break;
+                case KeyCode.H:
+                    if (!Paused) heatsinkTaps++;
+                    break;
+            }
+        }
+
+        // While paused, leave Ship.Command (Movement, Turn, held triggers) untouched so unpausing resumes cleanly.
         if (Paused)
-        {
-            cmd.Movement = float2.zero;
-            cmd.Turn = TurnCommand.OfRate(0f);
-            ApplyFire(false, cmd);
             return;
-        }
 
-        if ((tabDown && !prevTab) || (tDown && !prevT))
-            cmd.Verb(TargetVerb.Next);
-        if (gDown && !prevG) cmd.ToggleShield();
-        if (hDown && !prevH) cmd.ToggleHeatsinks();
+        for (var i = 0; i < targetTaps; i++) cmd.Verb(TargetVerb.Next);
+        for (var i = 0; i < shieldTaps; i++) cmd.ToggleShield();
+        for (var i = 0; i < heatsinkTaps; i++) cmd.ToggleHeatsinks();
 
         var moveX = 0f;
         var moveY = 0f;
-        if (IsVkDown(VK_W) || IsVkDown(VK_UP) || (inputState?.IsKeyDown(KeyCode.W) ?? false)) moveY += 1f;
-        if (IsVkDown(VK_S) || IsVkDown(VK_DOWN) || (inputState?.IsKeyDown(KeyCode.S) ?? false)) moveY -= 1f;
-        if (IsVkDown(VK_D) || IsVkDown(VK_RIGHT) || (inputState?.IsKeyDown(KeyCode.D) ?? false)) moveX += 1f;
-        if (IsVkDown(VK_A) || IsVkDown(VK_LEFT) || (inputState?.IsKeyDown(KeyCode.A) ?? false)) moveX -= 1f;
+        if (inputState.IsKeyDown(KeyCode.W) || inputState.IsKeyDown(KeyCode.UpArrow)) moveY += 1f;
+        if (inputState.IsKeyDown(KeyCode.S) || inputState.IsKeyDown(KeyCode.DownArrow)) moveY -= 1f;
+        if (inputState.IsKeyDown(KeyCode.D) || inputState.IsKeyDown(KeyCode.RightArrow)) moveX += 1f;
+        if (inputState.IsKeyDown(KeyCode.A) || inputState.IsKeyDown(KeyCode.LeftArrow)) moveX -= 1f;
 
         var lenSq = moveX * moveX + moveY * moveY;
         if (lenSq > 1f)
@@ -158,12 +156,19 @@ public sealed class PilotInputDriver
         cmd.Movement = new float2(moveX, moveY);
 
         var turnRate = 0f;
-        if (IsVkDown(VK_Q)) turnRate -= 1f;
-        if (IsVkDown(VK_E)) turnRate += 1f;
+        if (inputState.IsKeyDown(KeyCode.Q)) turnRate -= 1f;
+        if (inputState.IsKeyDown(KeyCode.E)) turnRate += 1f;
         cmd.Turn = TurnCommand.OfRate(turnRate);
 
-        var wantsFire = IsVkDown(VK_SPACE) || (inputState?.LeftMouseDown ?? false);
+        var wantsFire = inputState.IsKeyDown(KeyCode.Space) || inputState.LeftMouseDown;
         ApplyFire(wantsFire, cmd);
+    }
+
+    private void ReleaseHeldControls(PilotCommand cmd)
+    {
+        cmd.Movement = float2.zero;
+        cmd.Turn = TurnCommand.OfRate(0f);
+        ApplyFire(false, cmd);
     }
 
     private void ApplyFire(bool wantsFire, PilotCommand cmd)
@@ -177,10 +182,11 @@ public sealed class PilotInputDriver
         }
     }
 
-    private static bool IsVkDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
+    private static void ReleaseWeapons(Ship ship, PilotCommand cmd)
+    {
+        foreach (var weapon in ship.Weapons)
+            cmd.Release(weapon);
+    }
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
