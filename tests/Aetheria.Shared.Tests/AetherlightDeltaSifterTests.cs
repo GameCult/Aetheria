@@ -719,8 +719,7 @@ public sealed class AetherlightDeltaSifterTests
         Assert.Equal(0UL, sifter.Projection.GetTotalPressure(target));
         Assert.Equal(partialsWithSqueeze - 1, sifter.Diagnostics.LivePartials);
 
-        // 3. ResolvePressure kills partial so subsequent shift does NOT fire even if another pressure source >= threshold remains!
-        var secondAggKey = new ImportKey("aetheria.npc", "sq-aggressor-2");
+        // 3. ResolvePressure keeps partial alive while remaining total pressure >= threshold, and removes it once total drops below threshold.
         // Use bystander as second SubjectSource pressure source alongside aggressor.
         bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(aggressor), target, 2));
         bridge.Submit(rev++, NarrativeCommand.AdvancePressure(PressureSource.Subject(bystander), target, 2));
@@ -728,8 +727,12 @@ public sealed class AetherlightDeltaSifterTests
         Assert.Equal(partialsWithSqueeze, sifter.Diagnostics.LivePartials);
         bridge.Submit(rev++, NarrativeCommand.ResolvePressure(PressureSource.Subject(aggressor), target));
         sifter.Drain(bridge);
-        Assert.Equal(partialsWithSqueeze - 1, sifter.Diagnostics.LivePartials);
+        Assert.Equal(partialsWithSqueeze, sifter.Diagnostics.LivePartials);
         Assert.Equal(2UL, sifter.Projection.GetTotalPressure(target)); // bystander pressure still >= threshold!
+        bridge.Submit(rev++, NarrativeCommand.ResolvePressure(PressureSource.Subject(bystander), target));
+        sifter.Drain(bridge);
+        Assert.Equal(partialsWithSqueeze - 1, sifter.Diagnostics.LivePartials);
+        Assert.Equal(0UL, sifter.Projection.GetTotalPressure(target));
         // Subsequent Stage 3 shift MUST NOT bypass the removed partial!
         bridge.Submit(rev++, NarrativeCommand.SetRouteOpen(depRoute, open: false));
         sifter.Drain(bridge);

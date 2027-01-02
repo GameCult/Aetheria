@@ -10,9 +10,19 @@ namespace Aetheria.Aetherlight.Sifter
         private readonly SiftProjection _projection;
         private readonly SiftPatternContext _context;
         private readonly Dictionary<PatternId, uint> _patternCounts = new Dictionary<PatternId, uint>();
+        private readonly LinkedList<PatternId> _patternCountOrder = new LinkedList<PatternId>();
+        private readonly Dictionary<PatternId, LinkedListNode<PatternId>> _patternCountNodes =
+            new Dictionary<PatternId, LinkedListNode<PatternId>>();
         private readonly Dictionary<string, uint> _signatureCounts = new Dictionary<string, uint>(StringComparer.Ordinal);
-        private readonly SortedSet<string> _emittedKeys = new SortedSet<string>(StringComparer.Ordinal);
+        private readonly LinkedList<string> _signatureCountOrder = new LinkedList<string>();
+        private readonly Dictionary<string, LinkedListNode<string>> _signatureCountNodes =
+            new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
+        private readonly HashSet<string> _emittedKeys = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Queue<string> _emittedKeyOrder = new Queue<string>();
         private readonly List<DetectedArc> _completedThreads = new List<DetectedArc>();
+        private readonly HashSet<ThreadId> _completedThreadIds = new HashSet<ThreadId>();
+        private IReadOnlyList<DetectedArc> _rankedCache = Array.Empty<DetectedArc>();
+        private bool _rankedDirty;
 
         private WorldId? _worldId;
         private ulong _nextRevision;
@@ -27,6 +37,7 @@ namespace Aetheria.Aetherlight.Sifter
         public ulong NextRevision => _nextRevision;
         public IReadOnlyDictionary<PatternId, uint> PatternCounts => _patternCounts;
         public IReadOnlyDictionary<string, uint> SignatureCounts => _signatureCounts;
+        internal int EmittedKeyCount => _emittedKeys.Count;
 
         public SifterDiagnostics Diagnostics => new SifterDiagnostics(
             _context.LivePartials,
@@ -56,7 +67,12 @@ namespace Aetheria.Aetherlight.Sifter
             _patterns = copy;
             Options = options ?? new SifterOptions();
             _projection = new SiftProjection();
-            _context = new SiftPatternContext(_projection, Options, _emittedKeys, CompleteThreadInternal);
+            _context = new SiftPatternContext(
+                _projection,
+                Options,
+                HasEmittedInternal,
+                MarkEmittedInternal,
+                CompleteThreadInternal);
         }
 
         public void Reset()
@@ -69,9 +85,17 @@ namespace Aetheria.Aetherlight.Sifter
             _projection.Clear();
             _context.Reset();
             _patternCounts.Clear();
+            _patternCountOrder.Clear();
+            _patternCountNodes.Clear();
             _signatureCounts.Clear();
+            _signatureCountOrder.Clear();
+            _signatureCountNodes.Clear();
             _emittedKeys.Clear();
+            _emittedKeyOrder.Clear();
             _completedThreads.Clear();
+            _completedThreadIds.Clear();
+            _rankedCache = Array.Empty<DetectedArc>();
+            _rankedDirty = false;
         }
 
         public void Drain(AetherlightSystemBridge bridge, uint maxCommits = 256)
@@ -163,9 +187,16 @@ namespace Aetheria.Aetherlight.Sifter
                 return Array.Empty<DetectedArc>();
             }
 
-            var ranked = new List<DetectedArc>(_completedThreads);
-            ranked.Sort(CompareRankedOrder);
-            return ranked;
+            if (_rankedDirty)
+            {
+                var ranked = new DetectedArc[_completedThreads.Count];
+                _completedThreads.CopyTo(ranked, 0);
+                Array.Sort(ranked, CompareRankedOrder);
+                _rankedCache = Array.AsReadOnly(ranked);
+                _rankedDirty = false;
+            }
+
+            return _rankedCache;
         }
 
         public IReadOnlyList<DetectedArc> GetObservableThreads(
@@ -181,11 +212,12 @@ namespace Aetheria.Aetherlight.Sifter
             }
 
             IReadOnlyList<DetectedArc> ranked = GetRankedThreads();
-            if (ranked.Count == 0)
+            if (ranked.Count == 0 || snap.Retired)
             {
                 return Array.Empty<DetectedArc>();
             }
 
+            var index = new ObserverSnapshotIndex(snap);
             var visible = new List<DetectedArc>(ranked.Count);
             for (int i = 0; i < ranked.Count; i++)
             {
@@ -195,7 +227,7 @@ namespace Aetheria.Aetherlight.Sifter
                     continue;
                 }
 
-                if (arc.IsObservableBy(snap, minConfidence))
+                if (arc.IsObservableBy(snap, index, minConfidence))
                 {
                     visible.Add(arc);
                 }
@@ -247,6 +279,80 @@ namespace Aetheria.Aetherlight.Sifter
             return sb.ToString();
         }
 
+        private bool HasEmittedInternal(string dedupKey)
+        {
+            return _emittedKeys.Contains(dedupKey);
+        }
+
+        private void MarkEmittedInternal(string dedupKey)
+        {
+            if (_emittedKeys.Add(dedupKey))
+            {
+                _emittedKeyOrder.Enqueue(dedupKey);
+                while (_emittedKeys.Count > Options.MaxEmittedKeys && _emittedKeyOrder.Count > 0)
+                {
+                    string oldest = _emittedKeyOrder.Dequeue();
+                    _emittedKeys.Remove(oldest);
+                }
+            }
+        }
+
+        private uint IncrementPatternCount(PatternId patternId)
+        {
+            uint next = _patternCounts.TryGetValue(patternId, out uint prev)
+                ? (prev == uint.MaxValue ? uint.MaxValue : prev + 1u)
+                : 1u;
+            _patternCounts[patternId] = next;
+
+            if (_patternCountNodes.TryGetValue(patternId, out LinkedListNode<PatternId> existingNode))
+            {
+                _patternCountOrder.Remove(existingNode);
+                _patternCountOrder.AddLast(existingNode);
+            }
+            else
+            {
+                LinkedListNode<PatternId> node = _patternCountOrder.AddLast(patternId);
+                _patternCountNodes[patternId] = node;
+                while (_patternCounts.Count > Options.MaxPatternCounts && _patternCountOrder.First != null)
+                {
+                    PatternId oldest = _patternCountOrder.First.Value;
+                    _patternCountOrder.RemoveFirst();
+                    _patternCountNodes.Remove(oldest);
+                    _patternCounts.Remove(oldest);
+                }
+            }
+
+            return next;
+        }
+
+        private uint IncrementSignatureCount(string sigKey)
+        {
+            uint next = _signatureCounts.TryGetValue(sigKey, out uint prev)
+                ? (prev == uint.MaxValue ? uint.MaxValue : prev + 1u)
+                : 1u;
+            _signatureCounts[sigKey] = next;
+
+            if (_signatureCountNodes.TryGetValue(sigKey, out LinkedListNode<string> existingNode))
+            {
+                _signatureCountOrder.Remove(existingNode);
+                _signatureCountOrder.AddLast(existingNode);
+            }
+            else
+            {
+                LinkedListNode<string> node = _signatureCountOrder.AddLast(sigKey);
+                _signatureCountNodes[sigKey] = node;
+                while (_signatureCounts.Count > Options.MaxSignatureCounts && _signatureCountOrder.First != null)
+                {
+                    string oldest = _signatureCountOrder.First.Value;
+                    _signatureCountOrder.RemoveFirst();
+                    _signatureCountNodes.Remove(oldest);
+                    _signatureCounts.Remove(oldest);
+                }
+            }
+
+            return next;
+        }
+
         private DetectedArc CompleteThreadInternal(
             PatternId patternId,
             uint patternVersion,
@@ -270,18 +376,21 @@ namespace Aetheria.Aetherlight.Sifter
                 return null;
             }
 
-            _emittedKeys.Add(dedupKey);
+            ThreadBindings effectiveBindings = bindings ?? ThreadBindings.Empty;
+            ThreadId threadId = ThreadIdHasher.Compute(patternId, patternVersion, effectiveBindings, anchorRevision);
+            if (_completedThreadIds.Contains(threadId))
+            {
+                MarkEmittedInternal(dedupKey);
+                return null;
+            }
+
+            MarkEmittedInternal(dedupKey);
 
             // Increment occurrence counts BEFORE dividing so the 1st occurrence gets full weight / 1.
-            uint prevPatCount = _patternCounts.TryGetValue(patternId, out uint pc) ? pc : 0u;
-            uint patCount = prevPatCount + 1u;
-            _patternCounts[patternId] = patCount;
+            uint patCount = IncrementPatternCount(patternId);
 
-            ThreadBindings effectiveBindings = bindings ?? ThreadBindings.Empty;
             string sigKey = BuildSignatureKey(patternId, effectiveBindings);
-            uint prevSigCount = _signatureCounts.TryGetValue(sigKey, out uint sc) ? sc : 0u;
-            uint sigCount = prevSigCount + 1u;
-            _signatureCounts[sigKey] = sigCount;
+            uint sigCount = IncrementSignatureCount(sigKey);
 
             uint patternTerm = baseWeight / patCount;
             uint sigTerm = 500u / sigCount;
@@ -302,7 +411,6 @@ namespace Aetheria.Aetherlight.Sifter
             var sortedRevs = new ulong[revSet.Count];
             revSet.CopyTo(sortedRevs, 0);
 
-            ThreadId threadId = ThreadIdHasher.Compute(patternId, patternVersion, effectiveBindings, anchorRevision);
             var arc = new DetectedArc(
                 WorldId,
                 threadId,
@@ -317,12 +425,16 @@ namespace Aetheria.Aetherlight.Sifter
                 observableRequirements);
 
             _completedThreads.Add(arc);
+            _completedThreadIds.Add(threadId);
             _completedTotal++;
+            _rankedDirty = true;
 
             while (_completedThreads.Count > Options.MaxCompletedThreads)
             {
                 int victimIndex = FindEvictionVictimIndex();
+                ThreadId evictedId = _completedThreads[victimIndex].ThreadId;
                 _completedThreads.RemoveAt(victimIndex);
+                _completedThreadIds.Remove(evictedId);
                 _evictedThreads++;
             }
 

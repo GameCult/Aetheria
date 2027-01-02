@@ -97,7 +97,7 @@ namespace Aetheria.Aetherlight.Sifter
                 if (op is ResolvedOp.VacateOfficeOp vac
                     && context.TryGetVacatedIncumbent(opIndex, out SubjectId vacated))
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Victim, vacated);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -126,7 +126,7 @@ namespace Aetheria.Aetherlight.Sifter
                 if (op is ResolvedOp.AdvancePressureOp adv
                     && adv.Source is PressureSource.SubjectSource advSource)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Victim, adv.Target);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -169,7 +169,7 @@ namespace Aetheria.Aetherlight.Sifter
                 // Unless killers.
                 if (op is ResolvedOp.InstallIncumbentOp inst)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Employer, inst.Institution);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -189,7 +189,7 @@ namespace Aetheria.Aetherlight.Sifter
                 else if (op is ResolvedOp.ResolvePressureOp res
                     && res.Source is PressureSource.SubjectSource resSource)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Victim, res.Target);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -202,7 +202,7 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.RetireOp ret)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Victim, ret.Subject);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         if (partials[p].Bindings.GetSubject(SiftRole.Victim) == ret.Subject)
@@ -350,50 +350,57 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void ApplyOptionalLostTarget(ulong commitRevision, ResolvedOp op, SiftPatternContext context)
         {
-            IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+            SubjectId victim;
+            RoleValue? lost = null;
+
+            if (op is ResolvedOp.RevokeAuthorityOp ra)
+            {
+                victim = ra.Holder;
+                if (ra.Grant.Over is AuthorityTarget.SubjectTarget st)
+                {
+                    lost = RoleValue.Subject(st.Id);
+                }
+                else if (ra.Grant.Over is AuthorityTarget.PlaceSubtreeTarget pst)
+                {
+                    lost = RoleValue.Entity(pst.Id);
+                }
+            }
+            else if (op is ResolvedOp.TransferOp tr)
+            {
+                victim = tr.From;
+                lost = RoleValue.Entity(tr.Resource);
+            }
+            else if (op is ResolvedOp.ReleaseOp rel)
+            {
+                victim = rel.Subject;
+                if (rel.Target is DependencyTarget.ResourceTarget rt)
+                {
+                    lost = RoleValue.Entity(rt.Id);
+                }
+                else if (rel.Target is DependencyTarget.RouteTarget rrt)
+                {
+                    lost = RoleValue.Edge(rrt.Id);
+                }
+                else if (rel.Target is DependencyTarget.SubjectTarget st)
+                {
+                    lost = RoleValue.Subject(st.Id);
+                }
+            }
+            else
+            {
+                return;
+            }
+
+            if (!lost.HasValue)
+            {
+                return;
+            }
+
+            IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Victim, victim);
             for (int p = 0; p < partials.Count; p++)
             {
                 PartialEntry partial = partials[p];
                 if (partial.MatchedStages < 2 || partial.HasOptionalSeen(LostTargetOptionalTag))
-                {
-                    continue;
-                }
-
-                SubjectId victim = partial.Bindings.GetSubject(SiftRole.Victim);
-                RoleValue? lost = null;
-
-                if (op is ResolvedOp.RevokeAuthorityOp ra && ra.Holder == victim)
-                {
-                    if (ra.Grant.Over is AuthorityTarget.SubjectTarget st)
-                    {
-                        lost = RoleValue.Subject(st.Id);
-                    }
-                    else if (ra.Grant.Over is AuthorityTarget.PlaceSubtreeTarget pst)
-                    {
-                        lost = RoleValue.Entity(pst.Id);
-                    }
-                }
-                else if (op is ResolvedOp.TransferOp tr && tr.From == victim)
-                {
-                    lost = RoleValue.Entity(tr.Resource);
-                }
-                else if (op is ResolvedOp.ReleaseOp rel && rel.Subject == victim)
-                {
-                    if (rel.Target is DependencyTarget.ResourceTarget rt)
-                    {
-                        lost = RoleValue.Entity(rt.Id);
-                    }
-                    else if (rel.Target is DependencyTarget.RouteTarget rrt)
-                    {
-                        lost = RoleValue.Edge(rrt.Id);
-                    }
-                    else if (rel.Target is DependencyTarget.SubjectTarget st)
-                    {
-                        lost = RoleValue.Subject(st.Id);
-                    }
-                }
-
-                if (!lost.HasValue)
                 {
                     continue;
                 }
@@ -497,15 +504,16 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.RetireOp ret)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
-                    for (int p = 0; p < partials.Count; p++)
+                    IReadOnlyList<PartialEntry> byCreditor = context.GetPartialsBySubject(Id, SiftRole.Creditor, ret.Subject);
+                    for (int p = 0; p < byCreditor.Count; p++)
                     {
-                        PartialEntry partial = partials[p];
-                        if (partial.Bindings.GetSubject(SiftRole.Creditor) == ret.Subject
-                            || partial.Bindings.GetSubject(SiftRole.Debtor) == ret.Subject)
-                        {
-                            context.RemovePartial(Id, partial.PartialKey);
-                        }
+                        context.RemovePartial(Id, byCreditor[p].PartialKey);
+                    }
+
+                    IReadOnlyList<PartialEntry> byDebtor = context.GetPartialsBySubject(Id, SiftRole.Debtor, ret.Subject);
+                    for (int p = 0; p < byDebtor.Count; p++)
+                    {
+                        context.RemovePartial(Id, byDebtor[p].PartialKey);
                     }
                 }
             }
@@ -795,6 +803,11 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            if (commit.Revision == 1UL)
+            {
+                SeedGenesisLeverage(commit.Revision, context);
+            }
+
             IReadOnlyList<ResolvedOp> ops = StarterPatterns.GetOperations(commit);
             for (int opIndex = 0; opIndex < ops.Count; opIndex++)
             {
@@ -831,7 +844,8 @@ namespace Aetheria.Aetherlight.Sifter
 
                         foreach (SubjectId holder in sortedRecipients)
                         {
-                            if (context.Projection.IsRetired(holder))
+                            if (context.Projection.IsRetired(holder)
+                                || !context.Projection.HasKnowledge(holder, fact))
                             {
                                 continue;
                             }
@@ -849,7 +863,7 @@ namespace Aetheria.Aetherlight.Sifter
                                     continue;
                                 }
 
-                                if (context.Projection.TryGetOfficesHeld(implicated, out _))
+                                if (context.Projection.HasLiveOfficeHeld(implicated))
                                 {
                                     EmitLeverage(
                                         holder,
@@ -884,7 +898,12 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.InstallIncumbentOp inst)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    if (context.Projection.IsRetired(inst.Institution))
+                    {
+                        continue;
+                    }
+
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Implicated, inst.Incumbent);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -895,7 +914,8 @@ namespace Aetheria.Aetherlight.Sifter
                         if (implicated == inst.Incumbent
                             && !context.Projection.IsRetired(holder)
                             && !context.Projection.IsRetired(implicated)
-                            && context.Projection.TryGetOfficesHeld(implicated, out _)
+                            && context.Projection.HasKnowledge(holder, fact)
+                            && context.Projection.HasLiveOfficeHeld(implicated)
                             && context.Projection.Facts.TryGetValue(fact, out FactEntry factEntry))
                         {
                             context.RemovePartial(Id, partial.PartialKey);
@@ -913,7 +933,7 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.ForgetOp forget)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
+                    IReadOnlyList<PartialEntry> partials = context.GetPartialsBySubject(Id, SiftRole.Holder, forget.Subject);
                     for (int p = 0; p < partials.Count; p++)
                     {
                         PartialEntry partial = partials[p];
@@ -926,16 +946,107 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.RetireOp ret)
                 {
-                    IReadOnlyList<PartialEntry> partials = context.GetPartials(Id);
-                    for (int p = 0; p < partials.Count; p++)
+                    IReadOnlyList<PartialEntry> byHolder = context.GetPartialsBySubject(Id, SiftRole.Holder, ret.Subject);
+                    for (int p = 0; p < byHolder.Count; p++)
                     {
-                        PartialEntry partial = partials[p];
-                        if (partial.Bindings.GetSubject(SiftRole.Holder) == ret.Subject
-                            || partial.Bindings.GetSubject(SiftRole.Implicated) == ret.Subject)
-                        {
-                            context.RemovePartial(Id, partial.PartialKey);
-                        }
+                        context.RemovePartial(Id, byHolder[p].PartialKey);
                     }
+
+                    IReadOnlyList<PartialEntry> byImplicated = context.GetPartialsBySubject(Id, SiftRole.Implicated, ret.Subject);
+                    for (int p = 0; p < byImplicated.Count; p++)
+                    {
+                        context.RemovePartial(Id, byImplicated[p].PartialKey);
+                    }
+                }
+            }
+        }
+
+        private void SeedGenesisLeverage(ulong commitRevision, SiftPatternContext context)
+        {
+            var seeds = new List<(SubjectId Holder, SubjectId Implicated, FactEntry Fact)>();
+            foreach (KeyValuePair<(SubjectId Subject, EntityId Fact), KnowledgeEntry> kvp in context.Projection.Knowledge)
+            {
+                if (kvp.Value.AcquiredAtRevision != 0UL)
+                {
+                    continue;
+                }
+
+                SubjectId holder = kvp.Key.Subject;
+                EntityId factId = kvp.Key.Fact;
+                if (context.Projection.IsRetired(holder))
+                {
+                    continue;
+                }
+
+                if (!context.Projection.Facts.TryGetValue(factId, out FactEntry factEntry)
+                    || factEntry.DeclaredAtRevision != 0UL
+                    || !context.Projection.TryGetLinkedSubjects(factId, out IReadOnlyCollection<SubjectId> linked))
+                {
+                    continue;
+                }
+
+                foreach (SubjectId implicated in linked)
+                {
+                    if (holder == implicated || context.Projection.IsRetired(implicated))
+                    {
+                        continue;
+                    }
+
+                    seeds.Add((holder, implicated, factEntry));
+                }
+            }
+
+            if (seeds.Count == 0)
+            {
+                return;
+            }
+
+            seeds.Sort(static (a, b) =>
+            {
+                int cmp = a.Holder.CompareTo(b.Holder);
+                if (cmp != 0) return cmp;
+                cmp = a.Implicated.CompareTo(b.Implicated);
+                if (cmp != 0) return cmp;
+                return a.Fact.Id.CompareTo(b.Fact.Id);
+            });
+
+            for (int i = 0; i < seeds.Count; i++)
+            {
+                (SubjectId holder, SubjectId implicated, FactEntry factEntry) = seeds[i];
+                string dedupKey = MakeKey(holder, implicated, factEntry.Id);
+                if (context.HasEmitted(dedupKey) || context.TryGetPartial(Id, dedupKey, out _))
+                {
+                    continue;
+                }
+
+                if (context.Projection.HasLiveOfficeHeld(implicated))
+                {
+                    EmitLeverage(
+                        holder,
+                        implicated,
+                        factEntry,
+                        new[] { 0UL, commitRevision },
+                        commitRevision,
+                        dedupKey,
+                        context);
+                }
+                else
+                {
+                    var bindings = ThreadBindings.Create(
+                        new ThreadBindingEntry(SiftRole.Holder, RoleValue.Subject(holder)),
+                        new ThreadBindingEntry(SiftRole.Implicated, RoleValue.Subject(implicated)),
+                        new ThreadBindingEntry(SiftRole.Fact, RoleValue.Entity(factEntry.Id)));
+
+                    context.UpsertPartial(new PartialEntry(
+                        Id,
+                        dedupKey,
+                        anchorRevision: 0UL,
+                        lastAdvancedRevision: 0UL,
+                        matchedStages: 1,
+                        specificity: 2,
+                        bonusScore: 0u,
+                        bindings,
+                        new[] { 0UL }));
                 }
             }
         }
@@ -949,7 +1060,8 @@ namespace Aetheria.Aetherlight.Sifter
             string dedupKey,
             SiftPatternContext context)
         {
-            if (context.HasEmitted(dedupKey))
+            if (context.HasEmitted(dedupKey)
+                || !context.Projection.HasKnowledge(holder, factEntry.Id))
             {
                 return;
             }
@@ -1013,6 +1125,46 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
+            // Order-independent squeeze arming: if economy facts arrive after pressure already crossed threshold, arm now.
+            if (commit.Effect is CommitEffect.PatchAdmittedEffect admitted && admitted.Resolved.Facts.Count > 0)
+            {
+                SortedSet<SubjectId> factTargets = null;
+                IReadOnlyList<ResolvedFact> facts = admitted.Resolved.Facts;
+                for (int f = 0; f < facts.Count; f++)
+                {
+                    EntityId factId = facts[f].EntityId;
+                    if (!context.Projection.Facts.TryGetValue(factId, out FactEntry fe)
+                        || !(fe.Key is ParsedFactKey.EconomyRecordKey))
+                    {
+                        continue;
+                    }
+
+                    if (context.Projection.TryGetLinkedSubjects(factId, out IReadOnlyCollection<SubjectId> linked))
+                    {
+                        foreach (SubjectId s in linked)
+                        {
+                            factTargets ??= new SortedSet<SubjectId>();
+                            factTargets.Add(s);
+                        }
+                    }
+
+                    if ((fe.Standing is FactStandingView.CanonicalStanding || fe.Standing is FactStandingView.RuledStanding)
+                        && ParsedFactKey.TryParseEconomyTargetTag(fe.Label, out SubjectId tagged))
+                    {
+                        factTargets ??= new SortedSet<SubjectId>();
+                        factTargets.Add(tagged);
+                    }
+                }
+
+                if (factTargets != null)
+                {
+                    foreach (SubjectId t in factTargets)
+                    {
+                        TryUpsertArmedPartial(commit.Revision, t, context);
+                    }
+                }
+            }
+
             for (int opIndex = 0; opIndex < ops.Count; opIndex++)
             {
                 ResolvedOp op = ops[opIndex];
@@ -1020,6 +1172,34 @@ namespace Aetheria.Aetherlight.Sifter
                 if (op is ResolvedOp.AdvancePressureOp adv)
                 {
                     TryUpsertArmedPartial(commit.Revision, adv.Target, context);
+                }
+                else if (op is ResolvedOp.AcquireKnowledgeOp
+                    || op is ResolvedOp.WitnessOp
+                    || op is ResolvedOp.CommunicateOp
+                    || op is ResolvedOp.DisplayOp)
+                {
+                    EntityId learnedFactId = op is ResolvedOp.AcquireKnowledgeOp acqOp ? acqOp.Fact
+                        : op is ResolvedOp.WitnessOp witOp ? witOp.Fact
+                        : op is ResolvedOp.CommunicateOp commOp ? commOp.Fact
+                        : ((ResolvedOp.DisplayOp)op).Fact;
+
+                    if (context.Projection.Facts.TryGetValue(learnedFactId, out FactEntry fe)
+                        && fe.Key is ParsedFactKey.EconomyRecordKey)
+                    {
+                        IReadOnlyList<SubjectId> recipients = context.GetKnowledgeRecipients(opIndex);
+                        if (recipients.Count == 1)
+                        {
+                            TryUpsertArmedPartial(commit.Revision, recipients[0], context);
+                        }
+                        else if (recipients.Count > 1)
+                        {
+                            var sortedRecipients = new SortedSet<SubjectId>(recipients);
+                            foreach (SubjectId recipient in sortedRecipients)
+                            {
+                                TryUpsertArmedPartial(commit.Revision, recipient, context);
+                            }
+                        }
+                    }
                 }
                 else if (op is ResolvedOp.ReducePressureOp red)
                 {
@@ -1044,7 +1224,10 @@ namespace Aetheria.Aetherlight.Sifter
                 }
                 else if (op is ResolvedOp.ResolvePressureOp res)
                 {
-                    context.RemovePartial(Id, res.Target.Value.ToString("D"));
+                    if (context.Projection.GetTotalPressure(res.Target) < context.Options.SqueezePressureThreshold)
+                    {
+                        context.RemovePartial(Id, res.Target.Value.ToString("D"));
+                    }
                 }
                 else if (op is ResolvedOp.RetireOp ret)
                 {
@@ -1089,17 +1272,34 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void SeedGenesisArmedPartials(SiftPatternContext context)
         {
-            var targets = new SortedSet<SubjectId>(context.Projection.SubjectPositions.Keys);
+            if (context.Projection.GenesisPressureByTarget.Count == 0)
+            {
+                return;
+            }
+
+            var targets = new SortedSet<SubjectId>();
+            foreach (KeyValuePair<SubjectId, ulong> kvp in context.Projection.GenesisPressureByTarget)
+            {
+                if (kvp.Value >= context.Options.SqueezePressureThreshold)
+                {
+                    targets.Add(kvp.Key);
+                }
+            }
+
             foreach (SubjectId target in targets)
             {
                 if (context.Projection.GetTotalPressure(target) >= context.Options.SqueezePressureThreshold)
                 {
-                    TryUpsertArmedPartial(0UL, target, context);
+                    TryUpsertArmedPartial(0UL, target, context, maxDeclaredRevision: 0UL);
                 }
             }
         }
 
-        private void TryUpsertArmedPartial(ulong commitRevision, SubjectId target, SiftPatternContext context)
+        private void TryUpsertArmedPartial(
+            ulong commitRevision,
+            SubjectId target,
+            SiftPatternContext context,
+            ulong? maxDeclaredRevision = null)
         {
             if (context.Projection.IsRetired(target))
             {
@@ -1116,7 +1316,7 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
-            FactEntry recordFact = FindLinkedEconomyRecordFact(target, context);
+            FactEntry recordFact = FindLinkedEconomyRecordFact(target, context, maxDeclaredRevision);
             if (recordFact == null)
             {
                 return;
@@ -1167,9 +1367,16 @@ namespace Aetheria.Aetherlight.Sifter
             bool includeHolderAsAggressor,
             SiftPatternContext context)
         {
-            var targets = new SortedSet<SubjectId>(context.Projection.SubjectPositions.Keys);
-            foreach (SubjectId target in targets)
+            IReadOnlyList<PartialEntry> armed = context.GetPartials(Id);
+            if (armed.Count == 0)
             {
+                return;
+            }
+
+            bool hasSubInst = context.Projection.TryResolveInstallation(placeSubtreeRoot, out EntityId subInst);
+            for (int i = 0; i < armed.Count; i++)
+            {
+                SubjectId target = armed[i].Bindings.GetSubject(SiftRole.Target);
                 if (!TryFindInstallation(target, context, out EntityId installation))
                 {
                     continue;
@@ -1177,7 +1384,7 @@ namespace Aetheria.Aetherlight.Sifter
 
                 bool matchesInstallation = installation == placeSubtreeRoot
                     || context.Projection.CoversPlace(placeSubtreeRoot, installation)
-                    || (context.Projection.TryResolveInstallation(placeSubtreeRoot, out EntityId subInst) && subInst == installation)
+                    || (hasSubInst && subInst == installation)
                     || (context.Projection.CoversPlace(installation, placeSubtreeRoot)
                         && !includeHolderAsAggressor
                         && TargetHoldsOfficeAt(target, actor, context));
@@ -1193,6 +1400,12 @@ namespace Aetheria.Aetherlight.Sifter
 
         private void TryEmitShiftForRoute(ulong commitRevision, RouteEntry route, SiftPatternContext context)
         {
+            IReadOnlyList<PartialEntry> armed = context.GetPartials(Id);
+            if (armed.Count == 0)
+            {
+                return;
+            }
+
             bool hasFromInst = context.Projection.TryResolveInstallation(route.From, out EntityId fromInst);
             bool hasToInst = context.Projection.TryResolveInstallation(route.To, out EntityId toInst);
             if (!hasFromInst && !hasToInst)
@@ -1200,9 +1413,9 @@ namespace Aetheria.Aetherlight.Sifter
                 return;
             }
 
-            var targets = new SortedSet<SubjectId>(context.Projection.SubjectPositions.Keys);
-            foreach (SubjectId target in targets)
+            for (int i = 0; i < armed.Count; i++)
             {
+                SubjectId target = armed[i].Bindings.GetSubject(SiftRole.Target);
                 if (!TryFindInstallation(target, context, out EntityId installation))
                 {
                     continue;
@@ -1314,7 +1527,8 @@ namespace Aetheria.Aetherlight.Sifter
 
         private static bool TargetHoldsOfficeAt(SubjectId target, SubjectId institution, SiftPatternContext context)
         {
-            if (!context.Projection.TryGetOfficesHeld(target, out IReadOnlyCollection<OfficeSeat> seats))
+            if (context.Projection.IsRetired(institution)
+                || !context.Projection.TryGetOfficesHeld(target, out IReadOnlyCollection<OfficeSeat> seats))
             {
                 return false;
             }
@@ -1330,7 +1544,10 @@ namespace Aetheria.Aetherlight.Sifter
             return false;
         }
 
-        private static FactEntry FindLinkedEconomyRecordFact(SubjectId target, SiftPatternContext context)
+        private static FactEntry FindLinkedEconomyRecordFact(
+            SubjectId target,
+            SiftPatternContext context,
+            ulong? maxDeclaredRevision = null)
         {
             FactEntry best = null;
             if (context.Projection.TryGetLinkedFacts(target, out IReadOnlyCollection<EntityId> facts))
@@ -1338,7 +1555,8 @@ namespace Aetheria.Aetherlight.Sifter
                 foreach (EntityId factId in facts)
                 {
                     if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
-                        || !(entry.Key is ParsedFactKey.EconomyRecordKey))
+                        || !(entry.Key is ParsedFactKey.EconomyRecordKey)
+                        || (maxDeclaredRevision.HasValue && entry.DeclaredAtRevision > maxDeclaredRevision.Value))
                     {
                         continue;
                     }
@@ -1360,13 +1578,14 @@ namespace Aetheria.Aetherlight.Sifter
                 return null;
             }
 
-            string expectedShortageTag = $"econ-Shortage:{target.Value:D}";
             foreach (EntityId factId in knownFacts)
             {
                 if (!context.Projection.Facts.TryGetValue(factId, out FactEntry entry)
                     || !(entry.Key is ParsedFactKey.EconomyRecordKey)
-                    || !(entry.Standing is FactStandingView.CanonicalStanding)
-                    || !string.Equals(entry.Label, expectedShortageTag, StringComparison.Ordinal))
+                    || (maxDeclaredRevision.HasValue && entry.DeclaredAtRevision > maxDeclaredRevision.Value)
+                    || !(entry.Standing is FactStandingView.CanonicalStanding || entry.Standing is FactStandingView.RuledStanding)
+                    || !ParsedFactKey.TryParseEconomyTargetTag(entry.Label, out SubjectId tagged)
+                    || tagged != target)
                 {
                     continue;
                 }

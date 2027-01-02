@@ -564,6 +564,11 @@ namespace Aetheria.Aetherlight.Sifter
     {
         public const int MaxReputationEventRefBytes = 159;
         public const int MaxScandalShortRefBytes = 149;
+        public const int MaxBountyShortRefBytes = 150;
+        public const int MaxEconomyRecordKeyBytes = 200;
+
+        private const string AboutMarker = ":about:";
+        private const int CanonicalGuidLength = 36;
 
         private ParsedFactKey() { }
 
@@ -672,39 +677,97 @@ namespace Aetheria.Aetherlight.Sifter
 
         public static bool TryParseAboutSubject(string recordId, out SubjectId subject)
         {
-            const string Prefix = "scandal:";
-            const string Marker = ":about:";
-            const int GuidLength = 36;
+            return TryParseAboutSubject(recordId, out _, out subject);
+        }
+
+        public static bool TryParseAboutSubject(string recordId, out string recordKind, out SubjectId subject)
+        {
+            recordKind = null;
+            subject = default;
 
             if (string.IsNullOrEmpty(recordId)
-                || !recordId.StartsWith(Prefix, StringComparison.Ordinal)
-                || Encoding.UTF8.GetByteCount(recordId) > 200)
+                || Encoding.UTF8.GetByteCount(recordId) > MaxEconomyRecordKeyBytes)
             {
-                subject = default;
                 return false;
             }
 
-            int markerIndex = recordId.Length - Marker.Length - GuidLength;
-            if (markerIndex <= Prefix.Length
-                || string.CompareOrdinal(recordId, markerIndex, Marker, 0, Marker.Length) != 0)
+            string prefix;
+            int maxShortRefBytes;
+            if (recordId.StartsWith("scandal:", StringComparison.Ordinal))
             {
-                subject = default;
+                prefix = "scandal:";
+                recordKind = "scandal";
+                maxShortRefBytes = MaxScandalShortRefBytes;
+            }
+            else if (recordId.StartsWith("bounty:", StringComparison.Ordinal))
+            {
+                prefix = "bounty:";
+                recordKind = "bounty";
+                maxShortRefBytes = MaxBountyShortRefBytes;
+            }
+            else
+            {
                 return false;
             }
 
-            string shortRef = recordId.Substring(Prefix.Length, markerIndex - Prefix.Length);
+            int markerIndex = recordId.Length - AboutMarker.Length - CanonicalGuidLength;
+            if (markerIndex <= prefix.Length
+                || string.CompareOrdinal(recordId, markerIndex, AboutMarker, 0, AboutMarker.Length) != 0)
+            {
+                recordKind = null;
+                return false;
+            }
+
+            string shortRef = recordId.Substring(prefix.Length, markerIndex - prefix.Length);
             int shortRefBytes = Encoding.UTF8.GetByteCount(shortRef);
-            if (shortRefBytes < 1 || shortRefBytes > MaxScandalShortRefBytes || string.IsNullOrWhiteSpace(shortRef))
+            if (shortRefBytes < 1 || shortRefBytes > maxShortRefBytes || string.IsNullOrWhiteSpace(shortRef))
             {
-                subject = default;
+                recordKind = null;
                 return false;
             }
 
-            string guidText = recordId.Substring(markerIndex + Marker.Length);
+            string guidText = recordId.Substring(markerIndex + AboutMarker.Length);
             if (!Guid.TryParseExact(guidText, "D", out Guid guid)
+                || guid == Guid.Empty
                 || !string.Equals(guidText, guid.ToString("D"), StringComparison.Ordinal))
             {
-                subject = default;
+                recordKind = null;
+                return false;
+            }
+
+            subject = new SubjectId(guid);
+            return true;
+        }
+
+        public static bool TryParseEconomyTargetTag(string label, out SubjectId subject)
+        {
+            const string Prefix = "econ-";
+            subject = default;
+
+            if (string.IsNullOrEmpty(label)
+                || !label.StartsWith(Prefix, StringComparison.Ordinal)
+                || label.Length <= Prefix.Length + 1 + CanonicalGuidLength)
+            {
+                return false;
+            }
+
+            int colonIndex = label.Length - 1 - CanonicalGuidLength;
+            if (colonIndex <= Prefix.Length || label[colonIndex] != ':')
+            {
+                return false;
+            }
+
+            string kindTag = label.Substring(Prefix.Length, colonIndex - Prefix.Length);
+            if (string.IsNullOrWhiteSpace(kindTag) || kindTag.IndexOf(':') >= 0)
+            {
+                return false;
+            }
+
+            string guidText = label.Substring(colonIndex + 1);
+            if (!Guid.TryParseExact(guidText, "D", out Guid guid)
+                || guid == Guid.Empty
+                || !string.Equals(guidText, guid.ToString("D"), StringComparison.Ordinal))
+            {
                 return false;
             }
 
@@ -755,6 +818,88 @@ namespace Aetheria.Aetherlight.Sifter
         }
     }
 
+    internal sealed class ObserverSnapshotIndex
+    {
+        private readonly Dictionary<EntityId, KnowledgeView> _knowledgeByFact;
+        private readonly Dictionary<CommitmentKey, bool> _commitmentPastDue;
+        private readonly HashSet<SubjectId> _activeSubjectPressures;
+
+        public ObserverSnapshotIndex(ObserverSnapshot snap)
+        {
+            IReadOnlyList<KnowledgeView> known = snap.Knowledge;
+            if (known.Count > 0)
+            {
+                _knowledgeByFact = new Dictionary<EntityId, KnowledgeView>(known.Count);
+                for (int i = 0; i < known.Count; i++)
+                {
+                    _knowledgeByFact[known[i].Fact] = known[i];
+                }
+            }
+
+            int totalCommitments = snap.CommitmentsOwedBySelf.Count + snap.FavorsOwedToSelf.Count;
+            if (totalCommitments > 0)
+            {
+                _commitmentPastDue = new Dictionary<CommitmentKey, bool>(totalCommitments);
+                IReadOnlyList<CommitmentView> owed = snap.CommitmentsOwedBySelf;
+                for (int i = 0; i < owed.Count; i++)
+                {
+                    CommitmentView c = owed[i];
+                    if (!_commitmentPastDue.TryGetValue(c.Key, out bool existing) || (!existing && c.PastDue))
+                    {
+                        _commitmentPastDue[c.Key] = c.PastDue;
+                    }
+                }
+
+                IReadOnlyList<FavorView> favors = snap.FavorsOwedToSelf;
+                for (int i = 0; i < favors.Count; i++)
+                {
+                    FavorView f = favors[i];
+                    if (!_commitmentPastDue.TryGetValue(f.Key, out bool existing) || (!existing && f.PastDue))
+                    {
+                        _commitmentPastDue[f.Key] = f.PastDue;
+                    }
+                }
+            }
+
+            IReadOnlyList<PressureView> pressures = snap.Pressures;
+            if (pressures.Count > 0)
+            {
+                for (int i = 0; i < pressures.Count; i++)
+                {
+                    PressureView p = pressures[i];
+                    if (p.Magnitude.Value > 0u && p.Source is PressureSource.SubjectSource ss)
+                    {
+                        _activeSubjectPressures ??= new HashSet<SubjectId>();
+                        _activeSubjectPressures.Add(ss.Id);
+                    }
+                }
+            }
+        }
+
+        public bool TryGetKnowledge(EntityId fact, out KnowledgeView entry)
+        {
+            if (_knowledgeByFact != null)
+            {
+                return _knowledgeByFact.TryGetValue(fact, out entry);
+            }
+
+            entry = null;
+            return false;
+        }
+
+        public bool HasCommitment(CommitmentKey key, bool requirePastDue)
+        {
+            return _commitmentPastDue != null
+                && _commitmentPastDue.TryGetValue(key, out bool pastDue)
+                && (!requirePastDue || pastDue);
+        }
+
+        public bool HasSubjectPressure(SubjectId source)
+        {
+            return _activeSubjectPressures != null && _activeSubjectPressures.Contains(source);
+        }
+    }
+
     public abstract class ObservableClause : IEquatable<ObservableClause>
     {
         private ObservableClause() { }
@@ -777,6 +922,8 @@ namespace Aetheria.Aetherlight.Sifter
             new PressureOrProvenanceForVictimOrEmployerClause(victim, employer, attributedActor, fact);
 
         internal abstract bool IsSatisfiedBy(ObserverSnapshot snap, Confidence minConfidence);
+        internal virtual bool IsSatisfiedBy(ObserverSnapshot snap, ObserverSnapshotIndex index, Confidence minConfidence) =>
+            IsSatisfiedBy(snap, minConfidence);
         public abstract bool Equals(ObservableClause other);
         public override bool Equals(object obj) => Equals(obj as ObservableClause);
         public abstract override int GetHashCode();
@@ -802,6 +949,13 @@ namespace Aetheria.Aetherlight.Sifter
                 }
 
                 return false;
+            }
+
+            internal override bool IsSatisfiedBy(ObserverSnapshot snap, ObserverSnapshotIndex index, Confidence minConfidence)
+            {
+                return index != null
+                    ? index.TryGetKnowledge(Fact, out KnowledgeView k) && k.Confidence >= minConfidence
+                    : IsSatisfiedBy(snap, minConfidence);
             }
 
             public override bool Equals(ObservableClause other) =>
@@ -842,6 +996,13 @@ namespace Aetheria.Aetherlight.Sifter
                 }
 
                 return false;
+            }
+
+            internal override bool IsSatisfiedBy(ObserverSnapshot snap, ObserverSnapshotIndex index, Confidence minConfidence)
+            {
+                return index != null
+                    ? index.HasCommitment(Key, RequirePastDue)
+                    : IsSatisfiedBy(snap, minConfidence);
             }
 
             public override bool Equals(ObservableClause other) =>
@@ -999,6 +1160,44 @@ namespace Aetheria.Aetherlight.Sifter
                 return false;
             }
 
+            internal override bool IsSatisfiedBy(ObserverSnapshot snap, ObserverSnapshotIndex index, Confidence minConfidence)
+            {
+                if (index == null)
+                {
+                    return IsSatisfiedBy(snap, minConfidence);
+                }
+
+                if (snap.SubjectId == Employer)
+                {
+                    return true;
+                }
+
+                if (snap.SubjectId != Victim)
+                {
+                    return false;
+                }
+
+                if (index.HasSubjectPressure(AttributedActor))
+                {
+                    return true;
+                }
+
+                if (index.TryGetKnowledge(Fact, out KnowledgeView k) && k.Confidence >= minConfidence)
+                {
+                    if (k.Standing is FactStandingView.ClaimedStanding cs && cs.By == AttributedActor)
+                    {
+                        return true;
+                    }
+
+                    if (k.Source is KnowledgeSourceView.ToldSource ts && ts.By == AttributedActor)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
             public override bool Equals(ObservableClause other) =>
                 other is PressureOrProvenanceForVictimOrEmployerClause c
                 && Victim == c.Victim
@@ -1018,25 +1217,37 @@ namespace Aetheria.Aetherlight.Sifter
         public int MaxCompletedThreads { get; }
         public int ReputationStreakThreshold { get; }
         public uint SqueezePressureThreshold { get; }
+        public int MaxEmittedKeys { get; }
+        public int MaxSignatureCounts { get; }
+        public int MaxPatternCounts { get; }
 
         public SifterOptions(
             int maxPoolSize = 512,
             int maxIdleCommits = 250,
             int maxCompletedThreads = 512,
             int reputationStreakThreshold = 3,
-            uint squeezePressureThreshold = 2)
+            uint squeezePressureThreshold = 2,
+            int maxEmittedKeys = 4096,
+            int maxSignatureCounts = 4096,
+            int maxPatternCounts = 1024)
         {
             if (maxPoolSize <= 0) throw new ArgumentOutOfRangeException(nameof(maxPoolSize));
             if (maxIdleCommits < 0) throw new ArgumentOutOfRangeException(nameof(maxIdleCommits));
             if (maxCompletedThreads <= 0) throw new ArgumentOutOfRangeException(nameof(maxCompletedThreads));
             if (reputationStreakThreshold <= 0) throw new ArgumentOutOfRangeException(nameof(reputationStreakThreshold));
             if (squeezePressureThreshold == 0) throw new ArgumentOutOfRangeException(nameof(squeezePressureThreshold));
+            if (maxEmittedKeys <= 0) throw new ArgumentOutOfRangeException(nameof(maxEmittedKeys));
+            if (maxSignatureCounts <= 0) throw new ArgumentOutOfRangeException(nameof(maxSignatureCounts));
+            if (maxPatternCounts <= 0) throw new ArgumentOutOfRangeException(nameof(maxPatternCounts));
 
             MaxPoolSize = maxPoolSize;
             MaxIdleCommits = maxIdleCommits;
             MaxCompletedThreads = maxCompletedThreads;
             ReputationStreakThreshold = reputationStreakThreshold;
             SqueezePressureThreshold = squeezePressureThreshold;
+            MaxEmittedKeys = maxEmittedKeys;
+            MaxSignatureCounts = maxSignatureCounts;
+            MaxPatternCounts = maxPatternCounts;
         }
     }
 
@@ -1141,6 +1352,14 @@ namespace Aetheria.Aetherlight.Sifter
 
         public bool IsObservableBy(ObserverSnapshot snap, Confidence minConfidence = Confidence.Believed)
         {
+            return IsObservableBy(snap, index: null, minConfidence);
+        }
+
+        internal bool IsObservableBy(
+            ObserverSnapshot snap,
+            ObserverSnapshotIndex index,
+            Confidence minConfidence)
+        {
             if (snap == null) return false;
             if (snap.WorldId != WorldId) return false;
             if (snap.Revision < CompletedAtRevision) return false;
@@ -1149,7 +1368,7 @@ namespace Aetheria.Aetherlight.Sifter
 
             for (int i = 0; i < _observableRequirements.Length; i++)
             {
-                if (!_observableRequirements[i].IsSatisfiedBy(snap, minConfidence))
+                if (!_observableRequirements[i].IsSatisfiedBy(snap, index, minConfidence))
                 {
                     return false;
                 }
