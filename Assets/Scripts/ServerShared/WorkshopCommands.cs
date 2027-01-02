@@ -20,7 +20,8 @@ public enum WorkshopRefusal
     PartCannotFillRole,
     NoFillerDesign,
     NoCargoRoom,
-    NoImprovement
+    NoImprovement,
+    InsufficientParts
 }
 
 public readonly struct WorkshopResult
@@ -64,17 +65,17 @@ public static class WorkshopCommands
     public static bool IsDockedAt(Entity station, Ship ship) =>
         station != null && ship != null && station.DockingBays.Any(bay => ReferenceEquals(bay.DockedShip, ship));
 
-    // Highest AssemblyQuality among enabled, non-destroyed, lot-bearing IsWorkshop equipment on `station`, ties broken by index.
+    // Highest AssemblyQuality among operational, lot-bearing IsWorkshop equipment on an active `station`, ties broken by index.
     public static Workshop FindWorkshop(Entity station)
     {
-        if (station == null) return null;
+        if (station == null || !station.Active) return null;
         var itemManager = station.ItemManager;
         if (itemManager == null) return null;
         Workshop best = null;
         foreach (var equipped in station.Equipment)
         {
             if (equipped?.EquippableItem == null) continue;
-            if (!equipped.Enabled.Value || equipped.EquippableItem.IsDestroyed || equipped.EquippableItem.Lot <= 0) continue;
+            if (equipped.EquippableItem.Lot <= 0 || !station.IsUnitOperational(equipped)) continue;
             if (!StationKinds.IsWorkshop(itemManager.GetData(equipped.EquippableItem))) continue;
             var workshop = equipped.GetBehavior<Workshop>();
             if (workshop == null) continue;
@@ -104,15 +105,22 @@ public static class WorkshopCommands
             return WorkshopResult.Refuse(WorkshopRefusal.RoleNotOnTarget, $"Target '{targetData.Name}' has no role '{roleName}'.");
 
         var lots = station.ItemManager.Lots;
+        var oldLot = lots[target.Lot];
         var donorLot = lots[donor.Lot];
         if (!TryFindRoleFill(donorLot, roleName, out var donorFill))
             return WorkshopResult.Refuse(WorkshopRefusal.RoleNotOnDonor, $"Donor lot lacks role '{roleName}'.");
+
+        if (donorFill.Quality <= RawQualityForRole(oldLot, roleName))
+            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, $"Donor role '{roleName}' does not exceed the target's current raw role quality.");
 
         var sourceLot = donorFill.InputLot != 0 ? donorFill.InputLot : donor.Lot;
         var replacement = new Dictionary<string, RoleFill>(StringComparer.Ordinal)
         {
             [roleName] = new RoleFill { Role = roleName, Quality = donorFill.Quality, InputLot = sourceLot, Id = "" }
         };
+        if (!MeetsEffectiveImprovement(oldLot, targetData, replacement, workshop.AssemblyQuality))
+            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");
+
         var inputs = CollectDistinctPositive(target.Lot, donor.Lot, sourceLot);
         donorBay.Remove(donor);
         return CommitLotSwap(station, workshop, target, equippedTarget, targetData, replacement, inputs, new[] { roleName });
@@ -146,16 +154,7 @@ public static class WorkshopCommands
         if (replacedRoles.Count == 0)
             return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Donor has no matching role with strictly higher raw quality.");
 
-        var candidateRoles = BuildMergedRoles(oldLot, targetData, replacements);
-        var candidatePreview = new Lot
-        {
-            Design = oldLot.Design,
-            Origin = oldLot.Origin,
-            Quality = workshop.AssemblyQuality,
-            Roles = candidateRoles,
-            Product = oldLot.Product
-        };
-        if (candidatePreview.EffectiveQuality() <= oldLot.EffectiveQuality())
+        if (!MeetsEffectiveImprovement(oldLot, targetData, replacements, workshop.AssemblyQuality))
             return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");
 
         donorBay.Remove(donor);
@@ -244,20 +243,59 @@ public static class WorkshopCommands
         if (partBay == null)
             return WorkshopResult.Refuse(WorkshopRefusal.PartNotOwned, "Part is not in the docked ship's cargo.");
 
-        if (string.IsNullOrEmpty(roleName) || targetData.Roles == null || !targetData.Roles.Any(r => r.Name == roleName))
+        var declaredRole = !string.IsNullOrEmpty(roleName)
+            ? targetData.Roles?.FirstOrDefault(r => r != null && r.Name == roleName)
+            : null;
+        if (declaredRole == null)
             return WorkshopResult.Refuse(WorkshopRefusal.RoleNotOnTarget, $"Target '{targetData.Name}' has no role '{roleName}'.");
 
         var catalog = station.ItemManager.ItemData;
         if (!(partItem is CompoundCommodity part) || part.Lot <= 0 || !Recipes.Fillers(catalog, roleName).Contains(part.Data.Key))
             return WorkshopResult.Refuse(WorkshopRefusal.PartCannotFillRole, $"Part cannot fill role '{roleName}' per Recipes.Fillers.");
 
-        var partLot = station.ItemManager.Lots[part.Lot];
+        var requiredCount = Math.Max(1, declaredRole.Count);
+        var matchingStacks = new List<(EquippedCargoBay bay, CompoundCommodity stack)> { (partBay, part) };
+        var availableCount = part.Quantity;
+        if (availableCount < requiredCount)
+        {
+            foreach (var bay in ship.CargoBays)
+            {
+                foreach (var held in bay.Cargo.Keys)
+                {
+                    if (held is CompoundCommodity other && !ReferenceEquals(other, part) && other.Lot == part.Lot && other.Data.Key.Equals(part.Data.Key))
+                    {
+                        matchingStacks.Add((bay, other));
+                        availableCount += other.Quantity;
+                    }
+                }
+            }
+        }
+        if (availableCount < requiredCount)
+            return WorkshopResult.Refuse(WorkshopRefusal.InsufficientParts, $"Role '{roleName}' requires {requiredCount} units of matching lot {part.Lot}, but cargo holds only {availableCount}.");
+
+        var lots = station.ItemManager.Lots;
+        var oldLot = lots[target.Lot];
+        var partLot = lots[part.Lot];
+        var partQuality = partLot.EffectiveQuality();
+        if (partQuality <= RawQualityForRole(oldLot, roleName))
+            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, $"Part quality does not exceed the target's current raw quality for role '{roleName}'.");
+
         var replacement = new Dictionary<string, RoleFill>(StringComparer.Ordinal)
         {
-            [roleName] = new RoleFill { Role = roleName, Quality = partLot.EffectiveQuality(), InputLot = part.Lot, Id = "" }
+            [roleName] = new RoleFill { Role = roleName, Quality = partQuality, InputLot = part.Lot, Id = "" }
         };
+        if (!MeetsEffectiveImprovement(oldLot, targetData, replacement, workshop.AssemblyQuality))
+            return WorkshopResult.Refuse(WorkshopRefusal.NoImprovement, "Merged effective quality at this workshop does not exceed the target's current effective quality.");
+
         var inputs = CollectDistinctPositive(target.Lot, part.Lot);
-        partBay.Remove(part, 1);
+        var remaining = requiredCount;
+        foreach (var (bay, stack) in matchingStacks)
+        {
+            if (remaining <= 0) break;
+            var take = Math.Min(remaining, stack.Quantity);
+            bay.Remove(stack, take);
+            remaining -= take;
+        }
         return CommitLotSwap(station, workshop, target, equippedTarget, targetData, replacement, inputs, new[] { roleName });
     }
 
@@ -281,15 +319,15 @@ public static class WorkshopCommands
             refusal = WorkshopResult.Refuse(WorkshopRefusal.NotDocked, "Ship is not docked at this station.");
             return false;
         }
+        if (station.Hull == null || station.Hull.IsDestroyed || ship.Hull == null || ship.Hull.IsDestroyed)
+        {
+            refusal = WorkshopResult.Refuse(WorkshopRefusal.DestroyedItem, "Station or ship hull is destroyed.");
+            return false;
+        }
         workshop = FindWorkshop(station);
         if (workshop == null)
         {
             refusal = WorkshopResult.Refuse(WorkshopRefusal.NoWorkshop, "Station has no operational workshop.");
-            return false;
-        }
-        if (station.Hull == null || station.Hull.IsDestroyed || ship.Hull == null || ship.Hull.IsDestroyed)
-        {
-            refusal = WorkshopResult.Refuse(WorkshopRefusal.DestroyedItem, "Station or ship hull is destroyed.");
             return false;
         }
         if (!ReferenceEquals(station.ItemManager.Lots, ship.ItemManager.Lots))
@@ -314,7 +352,9 @@ public static class WorkshopCommands
             refusal = WorkshopResult.Refuse(WorkshopRefusal.TargetNotOwned, "Target item is not owned by the docked ship.");
             return false;
         }
-        equippedTarget = ship.Equipment.FirstOrDefault(e => ReferenceEquals(e.EquippableItem, equippable));
+        equippedTarget = ship.Equipment.FirstOrDefault(e => ReferenceEquals(e.EquippableItem, equippable))
+            ?? (EquippedItem) ship.CargoBays.FirstOrDefault(b => ReferenceEquals(b.EquippableItem, equippable))
+            ?? ship.DockingBays.FirstOrDefault(b => ReferenceEquals(b.EquippableItem, equippable));
         var cargoBay = equippedTarget == null ? FindCargoBayHolding(ship, equippable) : null;
         if (equippedTarget == null && cargoBay == null)
         {
@@ -396,6 +436,20 @@ public static class WorkshopCommands
         target.Lot = newLotId;
         equippedTarget?.RefreshLot();
         return WorkshopResult.Ok(newLotId, workshop.AssemblyQuality, replacedRoles);
+    }
+
+    private static bool MeetsEffectiveImprovement(Lot oldLot, CraftedItemData targetData,
+        IReadOnlyDictionary<string, RoleFill> replacements, float workshopAssemblyQuality)
+    {
+        var candidatePreview = new Lot
+        {
+            Design = oldLot.Design,
+            Origin = oldLot.Origin,
+            Quality = workshopAssemblyQuality,
+            Roles = BuildMergedRoles(oldLot, targetData, replacements),
+            Product = oldLot.Product
+        };
+        return candidatePreview.EffectiveQuality() > oldLot.EffectiveQuality();
     }
 
     private static List<RoleFill> BuildMergedRoles(Lot oldLot, CraftedItemData targetData, IReadOnlyDictionary<string, RoleFill> replacements)

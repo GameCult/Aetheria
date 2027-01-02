@@ -651,6 +651,11 @@ public abstract class Entity
         _active = true;
         Heatstroke = 0;
 
+        // Refresh boolean thermal/durability online flags from current hull temperatures and durabilities so
+        // freshly activated or restored entities immediately expose real operational state without perturbing
+        // unticked ThermalPerformance/DurabilityPerformance readings before tick 1.
+        foreach (var item in _orderedEquipment) item.RefreshOnlineState();
+
         PresencePermitted?.Dispose();
         // The entity's presence is permitted when its faction owns the zone, or the current security level at its location is low enough
         PresencePermitted = new ReadOnlyReactiveProperty<bool>(CurrentSecurityLevel.Select(security =>
@@ -2032,7 +2037,7 @@ public abstract class Entity
     public EquippableItem TryUnequip(EquippedItem item)
     {
         // Don't allow unequipping when the entity is active
-        if (_active) return null;
+        if (_active || item == null) return null;
         
         if (item.EquippableItem == null)
         {
@@ -2040,8 +2045,15 @@ public abstract class Entity
             return null;
         }
 
+        if (item == EquippedHull)
+        {
+            ItemManager.Log("Attempted to unequip the entity's hull!");
+            return null;
+        }
+
         if (item is EquippedDockingBay dockingBay)
         {
+            if (!DockingBays.Contains(dockingBay)) return null;
             if (dockingBay.DockedShip != null)
             {
                 ItemManager.Log("Attempted to remove docking bay that has a docked ship!");
@@ -2058,6 +2070,7 @@ public abstract class Entity
         }
         else if (item is EquippedCargoBay cargoBay)
         {
+            if (!CargoBays.Contains(cargoBay)) return null;
             if(cargoBay.Cargo.Count > 0)
             {
                 ItemManager.Log("Attempted to remove cargo bay that is not empty! Please check first before doing this!");
@@ -2067,9 +2080,11 @@ public abstract class Entity
             CargoBays.Remove(cargoBay);
             CargoChanged();
         }
-        
-        Equipment.Remove(item);
-        _orderedEquipment = Equipment.ToArray();
+        else
+        {
+            if (!Equipment.Remove(item)) return null;
+            _orderedEquipment = Equipment.ToArray();
+        }
         
         var part = Parts[item.PartIndex];
         var itemData = ItemManager.GetData(item.EquippableItem);
@@ -2089,11 +2104,11 @@ public abstract class Entity
             }
             if (b is Radiator heatsink)
                 _heatsinks.Remove(heatsink);
-            if (b is Shield)
+            if (b is Shield shield && ReferenceEquals(Shield, shield))
                 Shield = null;
-            if (b is Cockpit)
+            if (b is Cockpit cockpit && ReferenceEquals(Cockpit, cockpit))
                 Cockpit = null;
-            if (b is Sensor)
+            if (b is Sensor sensor && ReferenceEquals(Sensor, sensor))
                 Sensor = null;
         }
 
@@ -2631,15 +2646,38 @@ public abstract class Entity
                     totalTemp += tempGrid[v.x, v.y + 1] * conductivity;
                 }
 
-                newTempGrid[v.x, v.y] = totalTemp / totalConductivity;
+                var cellTemp = totalTemp / totalConductivity;
+                if (!float.IsFinite(cellTemp) || cellTemp < 0f) cellTemp = 0f;
+                newTempGrid[v.x, v.y] = cellTemp;
 
                 var r = 0f;
-                if (Parent == null && !interior[v])
+                if (Parent == null && !interior[v] && cellTemp > 0f)
                 {
-                    var rad = pow(newTempGrid[v.x, v.y], ItemManager.GameplaySettings.HeatRadiationExponent) *
-                              ItemManager.GameplaySettings.HeatRadiationMultiplier;
-                    newTempGrid[v.x, v.y] -= rad * delta;
-                    r += rad;
+                    var mult = ItemManager.GameplaySettings.HeatRadiationMultiplier;
+                    if (mult > 0f)
+                    {
+                        var rad = pow(cellTemp, ItemManager.GameplaySettings.HeatRadiationExponent) * mult;
+                        if (delta > 0f)
+                        {
+                            var loss = rad * delta;
+                            if (float.IsFinite(loss) && loss >= 0f && loss <= cellTemp)
+                            {
+                                newTempGrid[v.x, v.y] = cellTemp - loss;
+                                r = rad;
+                            }
+                            else
+                            {
+                                // Clamp explicit Euler cooling to absolute zero so high temperatures or steep
+                                // radiation exponents cannot overshoot negative and diverge to +/-Inf or NaN.
+                                newTempGrid[v.x, v.y] = 0f;
+                                r = cellTemp / delta;
+                            }
+                        }
+                        else if (float.IsFinite(rad) && rad > 0f)
+                        {
+                            r = rad;
+                        }
+                    }
                 }
 
                 radiation += r;
@@ -2664,6 +2702,59 @@ public abstract class Entity
     public void SetMessage(string message)
     {
         Messages[message] = ItemManager.GameplaySettings.MessageDuration;
+    }
+
+    // Shared operational gate for installed plant (Workshops on-screen, Facilities and Habitation off-screen):
+    // requires live host hull, enabled/intact unit, thermal online state matching live temperature, and power supply.
+    internal bool IsUnitOperational(EquippedItem unit)
+    {
+        if (unit?.EquippableItem == null || !ReferenceEquals(unit.Entity, this)) return false;
+        if (Hull != null && Hull.IsDestroyed) return false;
+        if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) return false;
+        if (!unit.ThermalOnline.Value || !unit.Active.Value) return false;
+
+        var thermalPerformance = unit.Data.Performance(unit.Temperature);
+        if (!(thermalPerformance > Settings.ShutdownPerformance || (OverrideShutdown && unit.EquippableItem.OverrideShutdown)))
+            return false;
+
+        if (unit.PowerSupply <= 1e-4f) return false;
+
+        // If this unit draws power and PowerBus has not yet stepped on this host (e.g. off-screen or before tick 1),
+        // require at least one active reactor or charged capacitor so unpowered stations cannot bypass power checks.
+        var hasConsumer = false;
+        for (var i = 0; i < unit.Behaviors.Length; i++)
+        {
+            if (unit.Behaviors[i] is IPowerConsumer consumer && consumer.PowerRequest(1f) > 0f)
+            {
+                hasConsumer = true;
+                break;
+            }
+        }
+        if (hasConsumer && PowerBus.TotalDemand <= 0f && PowerBus.TotalGeneration <= 0f)
+        {
+            var hasSupply = false;
+            for (var i = 0; i < Equipment.Count && !hasSupply; i++)
+            {
+                var other = Equipment[i];
+                if (other == null) continue;
+                for (var j = 0; j < other.Behaviors.Length; j++)
+                {
+                    if (other.Behaviors[j] is Reactor reactor && other.Active.Value && other.ThermalOnline.Value && reactor.Generation(1f) > 0f)
+                    {
+                        hasSupply = true;
+                        break;
+                    }
+                    if (other.Behaviors[j] is Capacitor cap && cap.Charge > 1e-4f)
+                    {
+                        hasSupply = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasSupply) return false;
+        }
+
+        return true;
     }
 }
 
@@ -2878,7 +2969,12 @@ public class EquippedItem : IStatContext
             ? entity.Parts[partIndex].Shape
             : itemManager.GetData(entity.Hull).Shape;
         InsetShape = partShape.Inset(Data.Shape, position, item.Rotation);
-        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null) oldTemperature = Temperature;
+        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null)
+        {
+            oldTemperature = Temperature;
+            ThermalOnline.Value = Data.Performance(oldTemperature) > Entity.Settings.ShutdownPerformance || Entity.OverrideShutdown && EquippableItem.OverrideShutdown;
+        }
+        DurabilityOnline.Value = !EquippableItem.IsDestroyed;
 
         Online = new ReadOnlyReactiveProperty<bool>(ThermalOnline
             .CombineLatest(DurabilityOnline, (thermal, durability) => thermal && durability).DistinctUntilChanged());
@@ -3055,6 +3151,27 @@ public class EquippedItem : IStatContext
     {
         foreach(var hullCoord in InsetShape.Coordinates)
             Entity.AddHeat(PartIndex, hullCoord, heat / InsetShape.Coordinates.Length, ignoreThermalMass);
+    }
+
+    internal void RefreshOnlineState()
+    {
+        if (Entity.Parts != null && Entity.Parts[PartIndex].Temperature != null)
+        {
+            var temp = Temperature;
+            ThermalOnline.Value = Data.Performance(temp) > Entity.Settings.ShutdownPerformance || Entity.OverrideShutdown && EquippableItem.OverrideShutdown;
+        }
+        DurabilityOnline.Value = !EquippableItem.IsDestroyed;
+    }
+
+    // Steady-state thermal wear rate at this unit's current temperature (zero across the thermal plateau).
+    internal float SteadyThermalWearRate()
+    {
+        if (Data.Durability <= 0f || Data.ThermalResilience <= 0f) return 0f;
+        var perf = Data.Performance(Temperature);
+        if (perf >= 1f) return 0f;
+        return (1f - pow(max(0f, perf),
+            (1f - pow(Lot.EffectiveQuality(), ItemManager.GameplaySettings.QualityWearExponent)) *
+            ItemManager.GameplaySettings.ThermalWearExponent)) * Data.Durability / Data.ThermalResilience;
     }
 
     public void UpdatePerformance()
@@ -3261,6 +3378,7 @@ public class EquippedCargoBay : EquippedItem
     // the bay as it was, so no caller, loot, pickup or restore has to check for it.
     private bool TryStoreStack(ItemInstance item, int2 cargoCoord)
     {
+        if (item == null || Cargo.ContainsKey(item)) return false;
         var stack = (ICommodityStack) item;
         var itemData = ItemManager.GetData(item);
         var maxStack = ItemManager.MaxStack(item);
@@ -3279,7 +3397,7 @@ public class EquippedCargoBay : EquippedItem
                 ItemsOfType[item.Data.Key] = new List<ItemInstance>();
             ItemsOfType[item.Data.Key].Add(item);
         }
-        else if (Occupancy[cargoCoord.x, cargoCoord.y] is ICommodityStack held && stack.StacksWith(Occupancy[cargoCoord.x, cargoCoord.y]))
+        else if (Data.InteriorShape[cargoCoord] && Occupancy[cargoCoord.x, cargoCoord.y] is ICommodityStack held && stack.StacksWith(Occupancy[cargoCoord.x, cargoCoord.y]))
         {
             Entity.CargoChanged();
             if (held.Quantity + stack.Quantity <= maxStack)
@@ -3305,12 +3423,12 @@ public class EquippedCargoBay : EquippedItem
     }
 
     // Try to store the given item anywhere it will fit, returns true when the item was successfully stored
-    private bool TryStoreUnit(CraftedItemInstance item) => TryFindUnitSpace(item, out var position) && TryStoreUnit(item, position);
+    private bool TryStoreUnit(CraftedItemInstance item) => item != null && !Cargo.ContainsKey(item) && TryFindUnitSpace(item, out var position) && TryStoreUnit(item, position);
 
     // Try to store the given item at the given position, returns true when the item was successfully stored
     private bool TryStoreUnit(CraftedItemInstance item, int2 cargoCoord)
     {
-        if (!ItemFits(item, cargoCoord)) return false;
+        if (item == null || Cargo.ContainsKey(item) || !ItemFits(item, cargoCoord)) return false;
 
         var itemData = ItemManager.GetData(item);
         foreach (var p in itemData.Shape.Coordinates)
@@ -3418,7 +3536,7 @@ public class EquippedCargoBay : EquippedItem
     // behind; whole or nothing: a refusal puts the part back where it came from.
     public bool TryTransferItem(EquippedCargoBay target, ItemInstance item, int quantity)
     {
-        if (quantity < 1) return false;
+        if (target == null || ReferenceEquals(target, this) || item == null || quantity < 1) return false;
         if (!Cargo.ContainsKey(item))
         {
             ItemManager.Log("Attempted to remove item from a cargo bay that it wasn't even in! Something went wrong here!");

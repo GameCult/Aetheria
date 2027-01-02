@@ -108,18 +108,43 @@ public static class RegionClock
     public static ZonePack Seen(GalaxyZone zone, IReadOnlyCollection<Zone> warmZones) =>
         zone.Contents != null && warmZones != null && warmZones.Contains(zone.Contents) ? zone.Contents.PackZone() : zone.LastSeen;
 
-    // The entity's installed plant and populations run `seconds`, as EquippedItem.Update runs them each step: a unit that is enabled
-    // and not destroyed (Active also needs ThermalOnline, which only a stepped entity sets, so it is not the off-screen gate). The
-    // units in Equipment order, each unit's Facility and Habitation behaviours in order.
+    // The entity's installed plant and populations run `seconds`, gated by the same operational rules as on-screen
+    // (enabled, intact, thermal online and within live thermal bounds, powered) and accruing steady-state thermal wear
+    // when operating outside the thermal plateau. Units run in Equipment order, Facility and Habitation in order.
     public static void AdvanceInstalled(Entity entity, double seconds)
     {
+        if (entity == null || !(seconds > 0) || (entity.Hull != null && entity.Hull.IsDestroyed)) return;
         foreach (var unit in entity.Equipment)
         {
-            if (!unit.Enabled.Value || unit.EquippableItem.IsDestroyed) continue;
+            if (!entity.IsUnitOperational(unit)) continue;
+            var hasInstalledWork = false;
+            for (var i = 0; i < unit.Behaviors.Length; i++)
+            {
+                if (unit.Behaviors[i] is Facility || unit.Behaviors[i] is Habitation)
+                {
+                    hasInstalledWork = true;
+                    break;
+                }
+            }
+            if (!hasInstalledWork) continue;
+
+            var wearRate = Math.Max(unit.Wear, unit.SteadyThermalWearRate());
+            var activeSeconds = seconds;
+            if (wearRate > 0f && unit.Data.Durability > 0f)
+                activeSeconds = Math.Min(seconds, unit.EquippableItem.Durability / wearRate);
+            if (!(activeSeconds > 0)) continue;
+
             foreach (var behavior in unit.Behaviors)
             {
-                if (behavior is Facility facility) facility.Span(seconds);
-                else if (behavior is Habitation) behavior.Execute((float) seconds);
+                if (behavior is Facility facility) facility.Span(activeSeconds);
+                else if (behavior is Habitation) behavior.Execute((float) activeSeconds);
+            }
+
+            if (wearRate > 0f && unit.Data.Durability > 0f)
+            {
+                var damage = (float) (wearRate * activeSeconds);
+                unit.EquippableItem.Durability = Math.Max(0f, unit.EquippableItem.Durability - damage);
+                unit.DurabilityOnline.Value = !unit.EquippableItem.IsDestroyed;
             }
         }
     }

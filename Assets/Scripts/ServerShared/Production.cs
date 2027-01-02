@@ -70,6 +70,10 @@ public interface IGradedProductionHold : IProductionHold
 // the strategic tick calls it with a longer span. It reads no random, no clock and no crew.
 public static class Production
 {
+    // Authored baseline quality for a design role filled by a lotless simple commodity (matching ProductRole.Mean):
+    // fungible bulk never escalates for free to a high-grade facility's assembly quality.
+    public const float SimpleCommodityRoleQuality = 0.5f;
+
     // A recipe a facility can run: simple commodities (raw or processed) and crafted items other than Station and Turret hulls.
     public static bool Runs(CultCache catalog, RecipeData recipe)
     {
@@ -213,27 +217,37 @@ public static class Production
                         if (!gradedHold.TryTakeGraded(slots, out var consumed)) continue;
                         var facilityQuality = gradedHold.ItemManager.Lots[facilityLot].EffectiveQuality();
                         var assemblyQuality = facilityQuality;
+                        var isRoleRecipe = Recipes.IsRoleRecipe(catalog, candidate);
                         foreach (var (role, _, lot, _) in consumed)
-                            if (role == null && lot > 0)
+                            if (lot > 0 && (role == null || !isRoleRecipe))
                                 assemblyQuality = Math.Min(assemblyQuality, gradedHold.ItemManager.Lots[lot].EffectiveQuality());
                         startedInputLots = consumed.Where(entry => entry.lot > 0).Select(entry => entry.lot).Distinct().ToArray();
                         startedRoleFills = new List<RoleFill>();
-                        foreach (var roleInput in Recipes.RoleInputsOf(catalog, candidate))
+                        if (isRoleRecipe)
                         {
-                            var minQuality = float.MaxValue;
-                            var minLot = 0;
-                            foreach (var (role, _, lot, _) in consumed)
+                            var lotlessBaseline = Math.Min(SimpleCommodityRoleQuality, facilityQuality);
+                            foreach (var roleInput in Recipes.RoleInputsOf(catalog, candidate))
                             {
-                                if (role != roleInput.Name || lot <= 0) continue;
-                                var q = gradedHold.ItemManager.Lots[lot].EffectiveQuality();
-                                if (q < minQuality) { minQuality = q; minLot = lot; }
+                                var minQuality = float.MaxValue;
+                                var minLot = 0;
+                                var sawLotless = false;
+                                foreach (var (role, _, lot, _) in consumed)
+                                {
+                                    if (role != roleInput.Name) continue;
+                                    if (lot <= 0) { sawLotless = true; continue; }
+                                    var q = gradedHold.ItemManager.Lots[lot].EffectiveQuality();
+                                    if (q < minQuality) { minQuality = q; minLot = lot; }
+                                }
+                                var roleQuality = minLot > 0
+                                    ? (sawLotless ? Math.Min(minQuality, lotlessBaseline) : minQuality)
+                                    : lotlessBaseline;
+                                startedRoleFills.Add(new RoleFill
+                                {
+                                    Role = roleInput.Name,
+                                    Quality = roleQuality,
+                                    InputLot = minLot
+                                });
                             }
-                            startedRoleFills.Add(new RoleFill
-                            {
-                                Role = roleInput.Name,
-                                Quality = minLot > 0 ? minQuality : facilityQuality,
-                                InputLot = minLot
-                            });
                         }
                         startedAssemblyQuality = assemblyQuality;
                         start = candidate;

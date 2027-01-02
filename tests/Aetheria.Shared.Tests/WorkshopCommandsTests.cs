@@ -97,6 +97,7 @@ public sealed class WorkshopCommandsTests : IDisposable
         h.WorkshopDesign = new GearData
         {
             Name = "Precision Workshop", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 10,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
             Behaviors = { new WorkshopData { MaxQuality = 1f } }
         };
         h.Cache.Upsert(h.WorkshopDesign);
@@ -104,6 +105,7 @@ public sealed class WorkshopCommandsTests : IDisposable
         h.BackwaterWorkshopDesign = new GearData
         {
             Name = "Backwater Workshop", Hardpoint = HardpointType.Facility, Shape = Solid(1, 1), Durability = 10,
+            MinimumTemperature = -1f, OptimalTemperature = 280f, MaximumTemperature = 1000f, PlateauWidth = 560f,
             Behaviors = { new WorkshopData { MaxQuality = 0.60f } }
         };
         h.Cache.Upsert(h.BackwaterWorkshopDesign);

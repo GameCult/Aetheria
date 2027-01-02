@@ -88,9 +88,9 @@ public static class StationWants
         RoleBays(station, IsCommodityOutput(station.ItemManager.ItemData, good) ? BayRole.Products : BayRole.Stock);
 
     // The units of a good the station may hold in its output bays: Products cells partitioned evenly across commodity Makes + Ordered
-    // (each share worth that many stacks); Stock cells partitioned evenly across non-commodity crafted Makes divided by footprint.
-    // Null (no bound) when no recipe facility makes a good in that partition; 0 when it makes goods there and has no matching bay.
-    // Derived on every call, stored nowhere.
+    // (each share worth at least one stack when the bay fits one); Stock cells partitioned evenly across non-commodity crafted Makes
+    // divided by footprint (at least one unit when Stock bays have enough cells for one). Null (no bound) when nothing occupies that
+    // partition; 0 when the matching bays cannot fit even one unit. Derived on every call, stored nowhere.
     public static int? Allocation(Entity station, CultRecordKey good)
     {
         var catalog = station.ItemManager.ItemData;
@@ -98,16 +98,20 @@ public static class StationWants
         if (IsCommodityOutput(catalog, good))
         {
             var commodityOutputs = outputs.Where(output => IsCommodityOutput(catalog, output)).ToArray();
-            if (commodityOutputs.Length == 0) return null;
-            var slots = commodityOutputs.Concat(Ordered(station)).Distinct().Count();
+            var orderedCommodities = Ordered(station).Where(order => IsCommodityOutput(catalog, order)).ToArray();
+            var slots = commodityOutputs.Concat(orderedCommodities).Distinct().Count();
+            if (slots == 0) return null;
             var cells = RoleBays(station, BayRole.Products).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
-            return cells / slots * Stack(catalog, good);
+            var commodityFootprint = Math.Max(1, catalog.Get<ItemData>(good)?.Shape?.Coordinates.Length ?? 1);
+            if (cells < commodityFootprint) return 0;
+            return Math.Max(1, cells / slots) * Stack(catalog, good);
         }
         var stockOutputs = outputs.Where(output => !IsCommodityOutput(catalog, output)).ToArray();
         if (stockOutputs.Length == 0) return null;
         var stockCells = RoleBays(station, BayRole.Stock).Sum(bay => bay.Data.InteriorShape.Coordinates.Length);
         var footprint = Math.Max(1, catalog.Get<ItemData>(good)?.Shape?.Coordinates.Length ?? 1);
-        return stockCells / stockOutputs.Length / footprint;
+        if (stockCells < footprint) return 0;
+        return Math.Max(1, stockCells / stockOutputs.Length / footprint);
     }
 
     // The units of a good that may still be stored in the product bays: its share less what they hold, int.MaxValue with no bound.
