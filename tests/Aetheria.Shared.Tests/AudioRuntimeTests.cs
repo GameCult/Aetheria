@@ -563,7 +563,7 @@ public sealed class AudioRuntimeTests
         string manifestPath = WriteTempManifest(@"{
   ""version"": 1,
   ""cues"": {
-    ""UiClick"": { ""patch"": ""sfx/ui-click.aqua"", ""trim"": 0.5, ""durationSeconds"": 0.1, ""polyphony"": 1 }
+    ""UiClick"": { ""patch"": ""sfxr/blip.aqua"", ""trim"": 0.5, ""duration"": 0.1, ""polyphony"": 1 }
   },
   ""continuous"": {}
 }");
@@ -573,32 +573,36 @@ public sealed class AudioRuntimeTests
             using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
 
-            // NaN in ApplyAudioSettings and SetContinuous must clamp to 0 instead of poisoning smoothed gain.
-            engine.ApplyAudioSettings(float.NaN, 1f, float.NaN, 1f, 1f, muted: false);
+            // Verify manifest parsed "duration" cleanly instead of falling back to 0.45f.
+            var manifestCues = (Array)typeof(AquaSynthVoiceEngine).GetField("_manifestCues", flags)!.GetValue(engine)!;
+            object uiSpec = manifestCues.GetValue((int)SfxCue.UiClick)!;
+            Assert.Equal(0.1f, (float)uiSpec.GetType().GetField("DurationSeconds")!.GetValue(uiSpec)!, 4);
+
+            // NaN and Infinity in ApplyAudioSettings and SetContinuous must clamp to 0 instead of poisoning smoothed gain.
+            engine.ApplyAudioSettings(float.NaN, 1f, float.PositiveInfinity, float.NegativeInfinity, 1f, muted: false);
             var channelGains = (float[])typeof(AquaSynthVoiceEngine).GetField("_channelGains", flags)!.GetValue(engine)!;
             Assert.All(channelGains, g => Assert.Equal(0f, g));
 
-            engine.SetContinuous(new FlightSfxState(float.NaN, float.NaN, float.NaN, miningActive: false, tractorActive: false));
+            engine.SetContinuous(new FlightSfxState(float.NaN, float.PositiveInfinity, float.NegativeInfinity, miningActive: false, tractorActive: false));
             var continuousTargets = (float[])typeof(AquaSynthVoiceEngine).GetField("_continuousTargets", flags)!.GetValue(engine)!;
             Assert.All(continuousTargets, t => Assert.Equal(0f, t));
 
-            // Install an empty CompiledCueBank for UiClick so Trigger enqueues into the MPSC ring buffer without native libfaust.
+            // Install an empty CompiledCueBank for UiClick so Trigger enqueues into the MPSC slot pool without native libfaust.
             var bankType = typeof(AquaSynthVoiceEngine).GetNestedType("CompiledCueBank", BindingFlags.NonPublic)!;
             var emptyBank = Activator.CreateInstance(bankType, null, Array.Empty<AquaSynthStreamingPatch>(), 1f, 64)!;
             var cueBanks = (Array)typeof(AquaSynthVoiceEngine).GetField("_cueBanks", flags)!.GetValue(engine)!;
             cueBanks.SetValue(emptyBank, (int)SfxCue.UiClick);
 
-            // First trigger passes NaN intensity/pan; remaining 199 overflow the 128-slot ring buffer.
+            // First trigger passes NaN intensity/pan; remaining 199 overflow the 128-slot pool.
             engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, float.NaN, float.NaN);
             for (int i = 1; i < 200; i++)
             {
                 engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, 1.5f, 0.75f);
             }
 
-            var writeField = typeof(AquaSynthVoiceEngine).GetField("_queueWriteIndex", flags)!;
-            var readField = typeof(AquaSynthVoiceEngine).GetField("_queueReadIndex", flags)!;
-            Assert.Equal(128, (int)writeField.GetValue(engine)!);
-            Assert.Equal(0, (int)readField.GetValue(engine)!);
+            var pendingField = typeof(AquaSynthVoiceEngine).GetField("_pendingSlotCount", flags)!;
+            Assert.Equal(128, (int)pendingField.GetValue(engine)!);
+            Assert.Equal(72, engine.DroppedTriggerCount);
 
             // Slot 0 must still hold the first trigger's NaN-clamped values (0f, 0f), not trigger #128's (1.5f, 0.75f).
             var queue = (Array)typeof(AquaSynthVoiceEngine).GetField("_commandQueue", flags)!.GetValue(engine)!;
@@ -607,15 +611,453 @@ public sealed class AudioRuntimeTests
             Assert.Equal(0f, (float)cmdType.GetField("Intensity")!.GetValue(slot0)!);
             Assert.Equal(0f, (float)cmdType.GetField("Pan")!.GetValue(slot0)!);
 
-            // Draining via MixFrames advances _queueReadIndex cleanly to 128.
+            // Draining via MixFrames clears all 128 queued slots cleanly.
             var buf = new float[64 * 2];
             engine.MixFrames(buf, 2);
-            Assert.Equal(128, (int)readField.GetValue(engine)!);
+            Assert.Equal(0, (int)pendingField.GetValue(engine)!);
             Assert.All(buf, s => Assert.False(float.IsNaN(s)));
         }
         finally
         {
             if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public void SoftClipIsContinuousMonotonicAndBoundedAcrossUnitThreshold()
+    {
+        const float step = 0.0005f;
+        float prev = AquaSynthVoiceEngine.SoftClip(-5f);
+        for (float s = -5f + step; s <= 5f; s += step)
+        {
+            float y = AquaSynthVoiceEngine.SoftClip(s);
+            Assert.True(float.IsFinite(y), $"Non-finite SoftClip({s}) = {y}");
+            Assert.InRange(y, -1f, 1f);
+            Assert.True(y >= prev - 1e-6f, $"SoftClip not monotonic at s={s}: {prev} -> {y}");
+            Assert.True(Math.Abs(y - prev) <= step + 1e-5f, $"SoftClip step cliff at s={s}: {prev} -> {y} (delta={y - prev})");
+            Assert.Equal(-y, AquaSynthVoiceEngine.SoftClip(-s), 5);
+            prev = y;
+        }
+
+        // Explicitly pin continuity across +/-1.0 (the old Math.Tanh gate snapped by -0.2383 here).
+        float belowOne = AquaSynthVoiceEngine.SoftClip(0.9999f);
+        float aboveOne = AquaSynthVoiceEngine.SoftClip(1.0001f);
+        Assert.True(aboveOne > belowOne, $"Expected monotonic rise across +1.0: {belowOne} -> {aboveOne}");
+        Assert.True(aboveOne - belowOne < 0.001f, $"Discontinuity across +1.0: {belowOne} -> {aboveOne}");
+
+        // Non-finite and extreme finite inputs.
+        Assert.Equal(0f, AquaSynthVoiceEngine.SoftClip(float.NaN));
+        Assert.Equal(0f, AquaSynthVoiceEngine.SoftClip(float.PositiveInfinity));
+        Assert.Equal(0f, AquaSynthVoiceEngine.SoftClip(float.NegativeInfinity));
+        Assert.InRange(AquaSynthVoiceEngine.SoftClip(1e10f), 0.9999f, 1f);
+        Assert.InRange(AquaSynthVoiceEngine.SoftClip(-1e10f), -1f, -0.9999f);
+    }
+
+    [Fact]
+    public async Task LiveMixAboveUnityIsContinuousWithoutFoldingStepCliff()
+    {
+        var (_, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string tempDir = Path.Combine(Path.GetTempPath(), "aetheria-clip-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string sineDspPath = Path.Combine(tempDir, "sine.dsp");
+        File.WriteAllText(sineDspPath, "import(\"stdfaust.lib\");\nprocess = os.osc(110) * 1.4;\n");
+        string manifestPath = Path.Combine(tempDir, "manifest.json");
+        File.WriteAllText(manifestPath, @"{
+  ""version"": 1,
+  ""cues"": {},
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""sine.dsp"", ""trim"": 1.2 }
+  }
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, tempDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            engine.SetContinuous(new FlightSfxState(1f, 0f, 0f, false, false));
+            var warmup = new float[4096 * 2];
+            for (int i = 0; i < 4; i++) engine.MixFrames(warmup, 2);
+
+            var buf = new float[2048 * 2];
+            engine.MixFrames(buf, 2);
+            ComputeRms(buf);
+
+            float maxPeak = 0f;
+            float maxDelta = 0f;
+            for (int f = 1; f < 2048; f++)
+            {
+                float a = buf[(f - 1) * 2];
+                float b = buf[f * 2];
+                maxPeak = Math.Max(maxPeak, Math.Abs(b));
+                maxDelta = Math.Max(maxDelta, Math.Abs(b - a));
+            }
+
+            // Sine reaches well past the 0.75 knee and 1.0 raw threshold, yet sample-to-sample slew remains smooth (< 0.05; old tanh cliff was > 0.23).
+            Assert.True(maxPeak > 0.90f, $"Expected signal to drive limiter above knee, peak={maxPeak}");
+            Assert.True(maxDelta < 0.05f, $"Limiter injected step discontinuity: maxDelta={maxDelta}");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task NonFiniteVoiceOutputIsQuarantinedResetAndDoesNotPoisonHealthyVoices()
+    {
+        var (_, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string tempDir = Path.Combine(Path.GetTempPath(), "aetheria-nan-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "healthy.dsp"), "import(\"stdfaust.lib\");\nprocess = os.osc(440) * 0.4;\n");
+        // Runtime NaN generator: two independent controls defaulting to 0.0 prevent static Faust compile-time fold.
+        File.WriteAllText(Path.Combine(tempDir, "nan.dsp"), "x = hslider(\"x\", 0.0, 0.0, 1.0, 0.01);\ny = hslider(\"y\", 0.0, 0.0, 1.0, 0.01);\nprocess = x / y;\n");
+        File.WriteAllText(Path.Combine(tempDir, "ctrl.dsp"), "p = hslider(\"lvl\", 0.5, 0, 1, 0.01);\nprocess = 0.25 * (p * 0 + 1);\n");
+        string manifestPath = Path.Combine(tempDir, "manifest.json");
+        File.WriteAllText(manifestPath, @"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""healthy.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 },
+    ""ImpactBlast"": { ""patch"": ""nan.dsp"", ""trim"": 1.0, ""duration"": 0.4, ""polyphony"": 1 }
+  },
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""nan.dsp"", ""trim"": 1.0 },
+    ""Rcs"": { ""patch"": ""ctrl.dsp"", ""trim"": 1.0, ""controlPath"": ""/ctrl/lvl"", ""minControl"": -1e38, ""maxControl"": 1e38 }
+  }
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, tempDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            // Engage both the healthy one-shot, the NaN one-shot, the NaN continuous slot, and the overflow-control continuous slot.
+            engine.Trigger(SfxCue.UiClick, SfxChannel.Effects, 1f, 0f);
+            engine.Trigger(SfxCue.ImpactBlast, SfxChannel.Effects, 1f, 0f);
+            engine.SetContinuous(new FlightSfxState(1f, 1f, 0f, false, false));
+
+            var buf = new float[1024 * 2];
+            engine.MixFrames(buf, 2);
+            float rms = ComputeRms(buf);
+
+            // Healthy voice must survive completely unpoisoned while NaN voices are quarantined and counted.
+            Assert.True(engine.FaultedVoiceCount >= 2, $"Expected both one-shot and continuous NaN voices to fault, got {engine.FaultedVoiceCount}");
+            Assert.True(rms > 0.1f, $"NaN voice poisoned healthy mix bus: RMS={rms}");
+
+            // Subsequent mix must remain finite and audible (quarantined one-shot was released & reset).
+            engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.1f);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task PreemptedProducerSlotDoesNotHolBlockSubsequentReadyTriggers()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""sfxr/blip.aqua"", ""trim"": 0.8, ""duration"": 0.2, ""polyphony"": 2 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var queueField = typeof(AquaSynthVoiceEngine).GetField("_commandQueue", flags)!;
+            var writeHintField = typeof(AquaSynthVoiceEngine).GetField("_queueWriteHint", flags)!;
+            var pendingField = typeof(AquaSynthVoiceEngine).GetField("_pendingSlotCount", flags)!;
+
+            // Simulate Producer A claiming slot 0 (State = 1 Writing) and getting preempted before publishing State = 2 (Ready).
+            var queue = (Array)queueField.GetValue(engine)!;
+            object slot0 = queue.GetValue(0)!;
+            var cmdType = slot0.GetType();
+            cmdType.GetField("State")!.SetValue(slot0, 1); // SlotWriting
+            cmdType.GetField("CueIndex")!.SetValue(slot0, (int)SfxCue.UiClick);
+            cmdType.GetField("ChannelIndex")!.SetValue(slot0, (int)SfxChannel.Ui);
+            cmdType.GetField("Intensity")!.SetValue(slot0, 1f);
+            cmdType.GetField("Pan")!.SetValue(slot0, 0f);
+            queue.SetValue(slot0, 0);
+            writeHintField.SetValue(engine, 1);
+            pendingField.SetValue(engine, 1);
+
+            // Producer B enqueues trigger into slot 1 while slot 0 is stalled in Writing.
+            engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, 1f, 0f);
+
+            var buf = new float[1024 * 2];
+            engine.MixFrames(buf, 2);
+
+            // Producer B's trigger MUST drain and play immediately with zero HOL blocking!
+            Assert.True(ComputeRms(buf) > 0.005f, "Ready trigger behind preempted producer slot was HOL-blocked");
+            Assert.Equal(1, (int)pendingField.GetValue(engine)!); // Only slot 0 remains pending.
+
+            // Drain B's tail, then let Producer A finish publishing slot 0 and verify slot 0 drains cleanly too.
+            var drain = new float[4096 * 2];
+            for (int i = 0; i < 4; i++) engine.MixFrames(drain, 2);
+
+            slot0 = queue.GetValue(0)!;
+            cmdType.GetField("State")!.SetValue(slot0, 2); // SlotReady
+            queue.SetValue(slot0, 0);
+
+            engine.MixFrames(buf, 2);
+            Assert.True(ComputeRms(buf) > 0.005f, "Resumed Producer A slot failed to drain");
+            Assert.Equal(0, (int)pendingField.GetValue(engine)!);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task MultiThreadedTriggerContentionNeverDeadlocksOrSilentlyDrops()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""sfxr/blip.aqua"", ""trim"": 0.5, ""duration"": 0.1, ""polyphony"": 1 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+
+            // Install an empty CompiledCueBank so we hammer the lock-free MPSC queue at full CPU contention speed.
+            var bankType = typeof(AquaSynthVoiceEngine).GetNestedType("CompiledCueBank", BindingFlags.NonPublic)!;
+            var emptyBank = Activator.CreateInstance(bankType, null, Array.Empty<AquaSynthStreamingPatch>(), 1f, 64)!;
+            var cueBanks = (Array)typeof(AquaSynthVoiceEngine).GetField("_cueBanks", flags)!.GetValue(engine)!;
+            cueBanks.SetValue(emptyBank, (int)SfxCue.UiClick);
+
+            const int producerCount = 4;
+            const int triggersPerProducer = 2500;
+            int producersDone = 0;
+            Exception consumerEx = null;
+
+            var consumer = Task.Run(() =>
+            {
+                var buf = new float[64 * 2];
+                try
+                {
+                    while (Volatile.Read(ref producersDone) == 0)
+                    {
+                        engine.MixFrames(buf, 2);
+                    }
+                    // Final drain after all producers finish.
+                    for (int i = 0; i < 4; i++) engine.MixFrames(buf, 2);
+                }
+                catch (Exception ex)
+                {
+                    consumerEx = ex;
+                }
+            });
+
+            var producers = new Task[producerCount];
+            for (int p = 0; p < producerCount; p++)
+            {
+                int id = p;
+                producers[p] = Task.Run(() =>
+                {
+                    for (int i = 0; i < triggersPerProducer; i++)
+                    {
+                        engine.Trigger(SfxCue.UiClick, SfxChannel.Ui, 0.5f + (id * 0.1f), (i % 3) - 1f);
+                    }
+                });
+            }
+
+            await Task.WhenAll(producers);
+            Volatile.Write(ref producersDone, 1);
+            await consumer;
+
+            Assert.Null(consumerEx);
+            var pendingField = typeof(AquaSynthVoiceEngine).GetField("_pendingSlotCount", flags)!;
+            Assert.Equal(0, (int)pendingField.GetValue(engine)!);
+            Assert.InRange(engine.DroppedTriggerCount, 0, producerCount * triggersPerProducer);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task DisposeIsBoundedDuringBusyCompileAndGuardsReentrantMixAndSweepsRetiredBanks()
+    {
+        var (patchesDir, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string manifestPath = WriteTempManifest(@"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""sfxr/blip.aqua"", ""trim"": 0.7, ""duration"": 0.2, ""polyphony"": 1 }
+  },
+  ""continuous"": {}
+}");
+
+        try
+        {
+            // 1. Bounded Dispose() while compile worker is blocked inside a long task -> must not freeze caller thread.
+            var engine1 = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: false);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var enqueueMethod = typeof(AquaSynthVoiceEngine).GetMethod("EnqueueCompileWork", flags)!;
+            using var workerEntered = new ManualResetEventSlim(false);
+            using var releaseWorker = new ManualResetEventSlim(false);
+            enqueueMethod.Invoke(engine1, new object[]
+            {
+                (Action)(() =>
+                {
+                    workerEntered.Set();
+                    releaseWorker.Wait(TimeSpan.FromSeconds(5));
+                }),
+                (Action)(() => { })
+            });
+            Assert.True(workerEntered.Wait(TimeSpan.FromSeconds(2)));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            engine1.Dispose();
+            sw.Stop();
+            Assert.True(sw.ElapsedMilliseconds < 500, $"Dispose() hung on busy compile worker for {sw.ElapsedMilliseconds} ms");
+            Assert.False(engine1.IsCleanupFinalized); // Deferred until worker exits.
+
+            releaseWorker.Set();
+            for (int i = 0; i < 100 && !engine1.IsCleanupFinalized; i++) await Task.Delay(10);
+            Assert.True(engine1.IsCleanupFinalized, "Deferred native cleanup did not run after compile worker exited");
+
+            // 2. Non-reentrant MixFrames() guard + deterministic retired-bank sweep.
+            using var engine2 = new AquaSynthVoiceEngine(44100, patchesDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine2.InitialCompilationTask;
+            Assert.Equal(0, engine2.FailedCompileCount);
+
+            var mixActiveField = typeof(AquaSynthVoiceEngine).GetField("_mixActive", flags)!;
+            var genField = typeof(AquaSynthVoiceEngine).GetField("_audioGeneration", flags)!;
+            long genBefore = (long)genField.GetValue(engine2)!;
+            mixActiveField.SetValue(engine2, 1);
+            var reentrantBuf = new float[64 * 2];
+            Array.Fill(reentrantBuf, 0.9f);
+            engine2.MixFrames(reentrantBuf, 2);
+            mixActiveField.SetValue(engine2, 0);
+
+            Assert.Equal(1, engine2.ReentrantMixDropCount);
+            Assert.Equal(genBefore, (long)genField.GetValue(engine2)!);
+            Assert.All(reentrantBuf, s => Assert.Equal(0f, s));
+
+            // Reload patch and verify retired bank is swept deterministically after 2 audio generations.
+            string replacement = File.ReadAllText(Path.Combine(patchesDir, "sfxr", "hit.aqua"));
+            Assert.True(await engine2.ReloadPatchAsync(SfxCue.UiClick, replacement, trim: 0.7f, durationSeconds: 0.2f, polyphony: 1));
+            Assert.Equal(1, engine2.RetiredBankCount);
+
+            var buf = new float[128 * 2];
+            engine2.MixFrames(buf, 2);
+            engine2.MixFrames(buf, 2);
+            Assert.Equal(0, engine2.SweepRetiredBanks());
+            Assert.Equal(0, engine2.RetiredBankCount);
+        }
+        finally
+        {
+            if (File.Exists(manifestPath)) File.Delete(manifestPath);
+        }
+    }
+
+    [Fact]
+    public async Task PerSampleGainRampingSmoothMuteResetAndStealFadeOutEliminateClicks()
+    {
+        var (_, _, faustHome, faustLib) = ResolveRuntimePaths();
+        string tempDir = Path.Combine(Path.GetTempPath(), "aetheria-ramp-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "dc.dsp"), "process = 0.5;\n");
+        string manifestPath = Path.Combine(tempDir, "manifest.json");
+        File.WriteAllText(manifestPath, @"{
+  ""version"": 1,
+  ""cues"": {
+    ""UiClick"": { ""patch"": ""dc.dsp"", ""trim"": 1.0, ""duration"": 0.5, ""polyphony"": 1 }
+  },
+  ""continuous"": {
+    ""Thruster"": { ""patch"": ""dc.dsp"", ""trim"": 1.0 }
+  }
+}");
+
+        try
+        {
+            using var engine = new AquaSynthVoiceEngine(44100, tempDir, manifestPath, faustHome, faustLib, startBackgroundCompilation: true);
+            await engine.InitialCompilationTask;
+            Assert.Equal(0, engine.FailedCompileCount);
+
+            // 1. Per-sample continuous gain ramp inside a single 2048-frame chunk (no flat block quantization).
+            engine.SetContinuous(new FlightSfxState(1f, 0f, 0f, false, false));
+            var rampBuf = new float[2048 * 2];
+            engine.MixFrames(rampBuf, 2);
+            ComputeRms(rampBuf);
+
+            Assert.True(rampBuf[0] < 0.01f, $"Expected smooth ramp start near 0, got {rampBuf[0]}");
+            Assert.True(rampBuf[512 * 2] > rampBuf[0] + 0.05f, "Gain did not ramp smoothly across first quarter");
+            Assert.True(rampBuf[1536 * 2] > rampBuf[512 * 2] + 0.05f, "Gain did not ramp smoothly across third quarter");
+            for (int f = 1; f < 2048; f++)
+            {
+                float stepDelta = Math.Abs(rampBuf[f * 2] - rampBuf[(f - 1) * 2]);
+                Assert.True(stepDelta < 0.005f, $"Block zipper/step detected at frame {f}: delta={stepDelta}");
+            }
+
+            // Settle continuous slot near steady 0.5, then mute -> must ramp smoothly to 0 instead of snapping!
+            for (int i = 0; i < 6; i++) engine.MixFrames(rampBuf, 2);
+            float preMuteLevel = rampBuf[(2048 - 1) * 2];
+            Assert.True(preMuteLevel > 0.45f, $"Expected settled DC level > 0.45, got {preMuteLevel}");
+
+            engine.ApplyAudioSettings(new PlayerAudioSettings { MasterVolume = 1f, EffectsVolume = 1f, Muted = true });
+            var muteBuf = new float[2048 * 2];
+            engine.MixFrames(muteBuf, 2);
+            ComputeRms(muteBuf);
+
+            Assert.True(Math.Abs(muteBuf[0] - preMuteLevel) < 0.01f, $"Hard mute pop at sample 0: {preMuteLevel} -> {muteBuf[0]}");
+            Assert.True(muteBuf[(2048 - 1) * 2] < 0.01f, $"Muted signal failed to decay cleanly: end={muteBuf[(2048 - 1) * 2]}");
+            for (int f = 1; f < 2048; f++)
+            {
+                float stepDelta = Math.Abs(muteBuf[f * 2] - muteBuf[(f - 1) * 2]);
+                Assert.True(stepDelta < 0.01f, $"Mute ramp discontinuity at frame {f}: delta={stepDelta}");
+            }
+
+            // Finish gating off so continuous voice resets cleanly; then unmute and assert smooth ramp-up from 0.
+            for (int i = 0; i < 4; i++) engine.MixFrames(muteBuf, 2);
+            Assert.Equal(0f, ComputeRms(muteBuf));
+
+            engine.SetContinuous(default);
+            engine.ApplyAudioSettings(new PlayerAudioSettings { MasterVolume = 1f, EffectsVolume = 1f, Muted = false });
+
+            // 2. Voice stealing fade-out: trigger polyphony-1 DC cue hard-left, then steal hard-right -> left must fade smoothly!
+            engine.Trigger(SfxCue.UiClick, SfxChannel.Effects, 1f, -1f);
+            var stealBefore = new float[256 * 2];
+            engine.MixFrames(stealBefore, 2);
+            float leftBeforeSteal = stealBefore[(256 - 1) * 2];
+            Assert.True(leftBeforeSteal > 0.45f, $"Expected hard-left DC level > 0.45, got {leftBeforeSteal}");
+
+            engine.Trigger(SfxCue.UiClick, SfxChannel.Effects, 1f, 1f);
+            var stealAfter = new float[512 * 2];
+            engine.MixFrames(stealAfter, 2);
+            ComputeRms(stealAfter);
+
+            // Sample 0 of left channel continues from pre-steal level instead of snapping to 0, then decays smoothly to 0.
+            Assert.True(Math.Abs(stealAfter[0] - leftBeforeSteal) < 0.02f, $"Voice steal hard click on left channel: {leftBeforeSteal} -> {stealAfter[0]}");
+            Assert.Equal(0f, stealAfter[(512 - 1) * 2], 4);
+            for (int f = 1; f < 512; f++)
+            {
+                float leftDelta = Math.Abs(stealAfter[f * 2] - stealAfter[(f - 1) * 2]);
+                Assert.True(leftDelta < 0.02f, $"Voice steal fade discontinuity at frame {f}: delta={leftDelta}");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
         }
     }
 }

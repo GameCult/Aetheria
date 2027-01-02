@@ -40,6 +40,15 @@ public static class GravityField
     /// <summary>1 - S(t) as polynomial coefficients in t, lowest first: the band's profile B.</summary>
     public static readonly float[] OneMinusS = BuildOneMinusS();
 
+    private static readonly float[] Reciprocals = BuildReciprocals();
+
+    private static float[] BuildReciprocals()
+    {
+        var inv = new float[S.Length + SeriesTerms + 2];
+        for (var i = 1; i < inv.Length; i++) inv[i] = 1f / i;
+        return inv;
+    }
+
     private static float[] BuildS()
     {
         var c = new double[2 * Order];
@@ -90,6 +99,17 @@ public static class GravityField
         return r * Profile(inner, outer, s) / (s + softening * softening);
     }
 
+    internal static float PullCached(bool isGlobal, float e2, float a2, float b2, float span, float r)
+    {
+        var s = r * r;
+        if (isGlobal || s <= a2) return r / (s + e2);
+        if (s >= b2) return 0f;
+        var t = (s - a2) / span;
+        var acc = 0f;
+        for (var i = OneMinusS.Length - 1; i >= 0; i--) acc = acc * t + OneMinusS[i];
+        return r * acc / (s + e2);
+    }
+
     /// <summary>The potential at distance r, per unit strength: 0 at and beyond outer, the global log when outer is +inf.</summary>
     public static float Potential(float softening, float inner, float outer, float r)
     {
@@ -104,8 +124,17 @@ public static class GravityField
         return Band(tau, (s - a2) / (b2 - a2));
     }
 
+    internal static float PotentialCached(bool isGlobal, float e2, float a2, float b2, float a2PlusE2, float span, float tau, float bandAtZero, float r)
+    {
+        var s = r * r;
+        if (isGlobal) return .5f * log(s + e2);
+        if (s >= b2) return 0f;
+        if (s <= a2) return .5f * log((s + e2) / a2PlusE2) + bandAtZero;
+        return Band(tau, (s - a2) / span);
+    }
+
     // The band's potential at t in [0, 1], 0 at t = 1.
-    private static float Band(float tau, float t) => tau <= SeriesFrom ? BandClosed(tau, t) : BandSeries(tau, t);
+    internal static float Band(float tau, float t) => tau <= SeriesFrom ? BandClosed(tau, t) : BandSeries(tau, t);
 
     private static float BandClosed(float tau, float t)
     {
@@ -129,21 +158,28 @@ public static class GravityField
     {
         // With y = 1 - t, 1 - S(1 - y) = S(y) and 1 / (t + tau) = sum_k y^k / (1 + tau)^(k+1):
         // band = -1/2 sum_k (1 + tau)^-(k+1) sum_j S_j y^(j+k+1) / (j+k+1).
+        // Each k-term equals (1 + tau)^-(k+1) * integral_0^y S(u) u^k du > 0 and shrinks by at least y / (1 + tau) < 1 / 1.4,
+        // so early exit once delta <= 1e-8f * acc truncates below 0.25 float32 ULP with zero per-iteration divisions.
         var y = 1f - t;
-        Span<float> yj = stackalloc float[S.Length];
-        yj[0] = 1f;
-        for (var j = 1; j < yj.Length; j++) yj[j] = yj[j - 1] * y;
+        if (y <= 0f) return 0f;
+        var y2 = y * y;
+        var y4 = y2 * y2;
+        var s4 = S[4] * y4;
+        var s5 = S[5] * (y4 * y);
+        var s6 = S[6] * (y4 * y2);
+        var s7 = S[7] * (y4 * y2 * y);
         var w = 1f / (1f + tau);
-        var wk = w;
-        var yk = y;
+        var wy = w * y;
+        var factor = wy;
         var acc = 0f;
+        var inv = Reciprocals;
         for (var k = 0; k < SeriesTerms; k++)
         {
-            var inner = 0f;
-            for (var j = Order; j < S.Length; j++) inner += S[j] * yj[j] / (j + k + 1);
-            acc += wk * yk * inner;
-            wk *= w;
-            yk *= y;
+            var inner = s4 * inv[5 + k] + s5 * inv[6 + k] + s6 * inv[7 + k] + s7 * inv[8 + k];
+            var delta = factor * inner;
+            acc += delta;
+            if (delta <= 1e-8f * acc) break;
+            factor *= wy;
         }
         return -.5f * acc;
     }

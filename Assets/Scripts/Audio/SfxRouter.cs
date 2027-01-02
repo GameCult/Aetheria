@@ -224,7 +224,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
     // Unity audio thread callback: strictly zero allocations, zero locks, zero compilation.
     private void OnAudioFilterRead(float[] data, int channels)
     {
-        _engine?.MixFrames(data, channels);
+        Volatile.Read(ref _engine)?.MixFrames(data, channels);
     }
 
     private void OnDestroy()
@@ -236,7 +236,7 @@ public sealed class SfxRouter : MonoBehaviour, ISfxSink
             Instance = null;
         }
 
-        _engine?.Dispose();
-        _engine = null;
+        var engine = Interlocked.Exchange(ref _engine, null);
+        engine?.Dispose();
     }
 }

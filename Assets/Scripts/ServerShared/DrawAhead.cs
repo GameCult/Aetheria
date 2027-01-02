@@ -161,16 +161,16 @@ public static class DrawAhead
     // time damage lands: a burst's frozen point, else the impact cell on the target's drawn pose; and is held there after.
     public static float3 Round(in PendingShot shot, ShotOutcome known, float3 barrel, float blendTime, double drawnTime)
     {
-        var time = (float) drawnTime;
-        var drawn = Lifted(shot, Line(shot, known?.Result, time), barrel, blendTime, time);
+        var drawn = Lifted(in shot, Line(in shot, known?.Result, drawnTime), barrel, blendTime, drawnTime);
         if (known == null || known.Result == ShotResult.Miss) return drawn;
         var end = known.HasBurstPoint
             ? float3(known.BurstPoint.x, shot.FireOrigin.y, known.BurstPoint.y)
             : known.HasHitPoint3D
                 ? Impact3D(known.Target, known.HitPartIndex, known.HitPointLocal, (float) (drawnTime - known.Target.Zone.ExactTime))
                 : Impact(known.Target, known.Cell, (float) (drawnTime - known.Target.Zone.ExactTime));
-        var commit = shot.ArrivalTime - known.ArrivalIn;
-        var steer = shot.ArrivalTime > commit ? saturate((time - commit) / (shot.ArrivalTime - commit)) : 1f;
+        var commit = (double) shot.ArrivalTime - known.ArrivalIn;
+        var steerSpan = (double) shot.ArrivalTime - commit;
+        var steer = steerSpan > 0.0 ? saturate((float) ((drawnTime - commit) / steerSpan)) : 1f;
         return drawn + (end - drawn) * steer;
     }
 
@@ -201,32 +201,36 @@ public static class DrawAhead
 
     // Whether the drawn flight is over by time: only a published miss ends by the clock. A hit or burst ends on ShotResolved.
     public static bool RoundOver(in PendingShot shot, ShotOutcome known, double drawnTime) =>
-        known != null && known.Result == ShotResult.Miss && (float) drawnTime >= RoundEnd(shot, ShotResult.Miss);
+        known != null && known.Result == ShotResult.Miss && drawnTime >= RoundEndDouble(in shot, ShotResult.Miss);
 
     // The sim time a round's drawn line ends, for what is known of its outcome. A round that hit or burst (or whose outcome
     // is not yet published) ends at its ArrivalTime; a round the sim has published as a Miss flies on to the weapon's frozen
     // range and never ends short of its own arrival (a direct round's FireRange is measured to any target, in range or not).
     public static float RoundEnd(in PendingShot shot, ShotResult? known) =>
+        (float) RoundEndDouble(in shot, known);
+
+    private static double RoundEndDouble(in PendingShot shot, ShotResult? known) =>
         known == ShotResult.Miss
-            ? max(shot.ArrivalTime, shot.FireTime + (shot.Speed > .01f ? shot.MaxRange / shot.Speed : 0f))
-            : shot.ArrivalTime;
+            ? System.Math.Max((double) shot.ArrivalTime, (double) shot.FireTime + (shot.Speed > .01f ? (double) shot.MaxRange / shot.Speed : 0.0))
+            : (double) shot.ArrivalTime;
 
     // The frozen line a round follows until it steers: from its frozen origin along its frozen direction at its frozen
     // speed, held at RoundEnd once it has flown that far. With no outcome known the round is drawn no further than its
     // arrival point and waits there for the sim to publish one.
-    private static float2 Line(in PendingShot shot, ShotResult? known, float time)
+    private static float2 Line(in PendingShot shot, ShotResult? known, double drawnTime)
     {
         if (shot.Speed <= .01f) return shot.FireOrigin.xz;
-        var flown = clamp(time - shot.FireTime, 0f, RoundEnd(shot, known) - shot.FireTime);
+        var maxFlight = System.Math.Max(0.0, RoundEndDouble(in shot, known) - shot.FireTime);
+        var flown = (float) System.Math.Min(System.Math.Max(drawnTime - shot.FireTime, 0.0), maxFlight);
         return shot.FireOrigin.xz + shot.TravelDirection * (shot.Speed * flown);
     }
 
     private static float Turn(Entity entity, float lead) =>
         entity is Ship { WormholeAnimationInProgress: true } ? 0f : entity.TurnRate * lead;
 
-    private static float3 Lifted(in PendingShot shot, float2 planar, float3 barrel, float blendTime, float time)
+    private static float3 Lifted(in PendingShot shot, float2 planar, float3 barrel, float blendTime, double drawnTime)
     {
-        var blend = blendTime > 0 ? saturate(1 - (time - shot.FireTime) / blendTime) : 0f;
+        var blend = blendTime > 0f ? saturate(1f - (float) ((drawnTime - shot.FireTime) / blendTime)) : 0f;
         return float3(planar.x, shot.FireOrigin.y, planar.y) + (barrel - shot.FireOrigin) * blend;
     }
 }
