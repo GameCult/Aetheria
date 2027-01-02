@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using MessagePack;
@@ -61,8 +62,13 @@ public class TurretController : Behavior, IInitializableBehavior
             Weapon leadWeapon = null;
             foreach (var weapon in _weapons)
             {
-                if (weapon.Item != null && !weapon.Item.Active.Value) continue;
-                if (weapon.Velocity <= .01f && weapon.Evaluate(weapon.WeaponData.Velocity) > .01f)
+                if (weapon.Item != null &&
+                    (!weapon.Item.Enabled.Value ||
+                     weapon.Item.EquippableItem.IsDestroyed ||
+                     (weapon.Item.DurabilityOnline.Value && !weapon.Item.Active.Value)))
+                    continue;
+                var liveVel = weapon.Evaluate(weapon.WeaponData.Velocity);
+                if (float.IsFinite(liveVel) && abs(weapon.Velocity - liveVel) > 1e-4f)
                     weapon.Rate();
                 if (weapon.Velocity > .01f)
                     leadWeapon = weapon;

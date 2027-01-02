@@ -357,6 +357,7 @@ public sealed class AprFoundationTests : IDisposable
         cache.Upsert(typeof(WeaponItemData), new WeaponItemData
         {
             Name = "Turret Gun", Hardpoint = HardpointType.Sensors, Shape = new Shape(), Durability = 10,
+            MinimumTemperature = 0, MaximumTemperature = 1000, OptimalTemperature = 280, PlateauWidth = 400,
             Behaviors =
             {
                 new ConstantWeaponData

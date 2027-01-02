@@ -304,11 +304,13 @@ public sealed class MeshBvh
     public int TriangleCount => _triangles.Length;
     public ReadOnlySpan<Triangle> Triangles => _triangles;
     // Signed volume computed with the same cross(V1 - V0, V2 - V0) winding used by IntersectTriangle.
-    // HasClosedVolume requires BOTH topological edge closure (every undirected edge shared by >= 2 triangles)
-    // AND non-zero volume so open curved/bent plates are never misclassified as solid volumes.
+    // IsTopologicallyClosed verifies directed half-edge balance (every u->v matched by v->u) on the
+    // non-canceling triangle shell of a 3D bounding volume, rejecting open plates (including duplicated
+    // same-winding or double-sided zero-thickness open sheets) while accepting closed multi-lobe meshes
+    // that mix outward and mirrored inward lobes even when their signed volumes cancel to 0.
     public float SignedVolume { get; }
     public bool IsTopologicallyClosed { get; }
-    public bool HasClosedVolume => IsTopologicallyClosed && MathF.Abs(SignedVolume) > 1e-6f;
+    public bool HasClosedVolume => IsTopologicallyClosed;
     public bool OutwardFrontFace => SignedVolume > 0f;
 
     private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax, float signedVolume, bool isTopologicallyClosed)
@@ -362,6 +364,9 @@ public sealed class MeshBvh
     private static bool CheckTopologicallyClosed(Triangle[] tris, float3 bMin, float3 bMax)
     {
         if (tris.Length < 4) return false;
+        if (bMax.x - bMin.x <= 1e-6f || bMax.y - bMin.y <= 1e-6f || bMax.z - bMin.z <= 1e-6f)
+            return false;
+
         var extent = max(max(bMax.x - bMin.x, bMax.y - bMin.y), bMax.z - bMin.z);
         var invSnap = extent > 1e-6f ? 1e5d / extent : 1e5d;
 
@@ -378,35 +383,66 @@ public sealed class MeshBvh
             return c != 0 ? c : a.Z.CompareTo(b.Z);
         }
 
+        // Directed half-edge balance: on a closed oriented 2-manifold (even with non-manifold shared
+        // interior walls or disjoint outward + mirrored-inward lobes), every directed edge u->v is
+        // balanced by an opposite v->u (net balance == 0). Also track net oriented triangle multiplicity
+        // so double-sided zero-thickness open sheets (every triangle canceled by its exact opposite) leave
+        // fewer than 4 surviving triangles and are rejected alongside duplicated same-winding open plates.
         var edges = new Dictionary<((long, long, long), (long, long, long)), int>(tris.Length * 2);
+        var triBalance = new Dictionary<((long, long, long), (long, long, long), (long, long, long)), int>(tris.Length);
+
         void AddEdge((long, long, long) u, (long, long, long) v)
         {
-            var key = Compare(u, v) <= 0 ? (u, v) : (v, u);
-            edges.TryGetValue(key, out var count);
-            edges[key] = count + 1;
+            int dir;
+            ((long, long, long), (long, long, long)) key;
+            if (Compare(u, v) <= 0) { key = (u, v); dir = 1; }
+            else { key = (v, u); dir = -1; }
+            edges.TryGetValue(key, out var balance);
+            edges[key] = balance + dir;
         }
 
-        var nonDegenerate = 0;
+        void AddTriangle((long, long, long) a, (long, long, long) b, (long, long, long) c)
+        {
+            // Rotate so the smallest vertex is first (cyclic rotation preserves orientation).
+            if (Compare(b, a) < 0 && Compare(b, c) <= 0) (a, b, c) = (b, c, a);
+            else if (Compare(c, a) < 0 && Compare(c, b) < 0) (a, b, c) = (c, a, b);
+
+            int ori;
+            ((long, long, long), (long, long, long), (long, long, long)) key;
+            if (Compare(b, c) <= 0) { key = (a, b, c); ori = 1; }
+            else { key = (a, c, b); ori = -1; }
+            triBalance.TryGetValue(key, out var net);
+            triBalance[key] = net + ori;
+        }
+
         for (var i = 0; i < tris.Length; i++)
         {
             var a = Quantize(tris[i].V0);
             var b = Quantize(tris[i].V1);
             var c = Quantize(tris[i].V2);
             if (a.Equals(b) || b.Equals(c) || c.Equals(a)) continue;
-            nonDegenerate++;
+            AddTriangle(a, b, c);
             AddEdge(a, b);
             AddEdge(b, c);
             AddEdge(c, a);
         }
 
-        if (nonDegenerate < 4 || edges.Count == 0) return false;
+        if (edges.Count == 0) return false;
+        var survivingTriangles = 0;
+        foreach (var kv in triBalance)
+            if (kv.Value != 0) survivingTriangles++;
+        if (survivingTriangles < 4) return false;
+
         foreach (var kv in edges)
-            if (kv.Value < 2) return false;
+            if (kv.Value != 0) return false;
         return true;
     }
 
     // Exact Van Oosterom-Strackee solid-angle generalized winding number in double precision.
-    // Immune to ray-edge/vertex grazing and shared interior walls (coincident opposite walls cancel identically).
+    // Coplanar triangles subtend 0 solid angle and are skipped before Atan2 so the IEEE-754 signed-zero
+    // branch cut Atan2(±0.0, den < 0) = ±π can never flip shared-wall interiors or exterior faces.
+    // Uses |winding| > 0.55 so closed multi-lobe meshes mixing outward (+1) and mirrored inward (-1)
+    // lobes both classify as solid while hollow cavities (winding = 0) and exterior faces (±0.5) stay outside.
     public bool ContainsPoint(float3 p)
     {
         if (!HasClosedVolume) return false;
@@ -432,6 +468,8 @@ public sealed class MeshBvh
             if (la <= 1e-12 || lb <= 1e-12 || lc <= 1e-12) continue;
 
             var num = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            if (Math.Abs(num) <= 1e-12 * la * lb * lc) continue;
+
             var den = la * lb * lc
                 + (ax * bx + ay * by + az * bz) * lc
                 + (bx * cx + by * cy + bz * cz) * la
@@ -439,8 +477,7 @@ public sealed class MeshBvh
             sum += Math.Atan2(num, den);
         }
         var winding = sum / (2.0 * Math.PI);
-        var signedWinding = OutwardFrontFace ? winding : -winding;
-        return signedWinding > 0.55;
+        return Math.Abs(winding) > 0.55;
     }
 
     public static MeshBvh FromBox(float3 minCorner, float3 maxCorner)

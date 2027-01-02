@@ -327,14 +327,17 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
         return true;
     }
 
-    // An item that is disabled, destroyed, or thermally shut down (once UpdatePerformance has run and set
-    // DurabilityOnline) must never start firing or spend cargo on Activate(). Before the first Entity.Update runs,
-    // EquippedItem leaves both DurabilityOnline and ThermalOnline at their false defaults on healthy newly-equipped gear.
+    // An item that is disabled, destroyed, or thermally shut down must never start firing or spend cargo on
+    // Activate(). Before the first Entity.Update runs (when DurabilityOnline is still its false default), evaluate
+    // thermal shutdown directly against live Item.Temperature so newly-equipped or repaired beams on an overheated
+    // or frozen hull cannot bypass thermal shutdown before UpdatePerformance() runs.
     private bool ItemPermitsActivation =>
         Item == null ||
         (Item.Enabled.Value &&
          !Item.EquippableItem.IsDestroyed &&
-         (Item.Active.Value || !Item.DurabilityOnline.Value));
+         (Item.Active.Value || !Item.DurabilityOnline.Value) &&
+         (Item.Data.Performance(Item.Temperature) > Entity.Settings.ShutdownPerformance ||
+          (Entity.OverrideShutdown && Item.EquippableItem.OverrideShutdown)));
 
     internal override void Activate()
     {
