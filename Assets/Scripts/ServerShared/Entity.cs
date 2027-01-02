@@ -2892,7 +2892,7 @@ public abstract class Entity
                 else if (behavior is Capacitor cap && !item.EquippableItem.IsDestroyed)
                 {
                     capacitors.Add(cap);
-                    if (cap.Charge > 1e-6f) totalCapCharge += cap.Charge;
+                    if (cap.Charge > 0f) totalCapCharge += cap.Charge;
                 }
 
                 if (behavior is IPowerConsumer consumer && online && !IsClosedByThermostat(item, behavior))
@@ -2973,7 +2973,7 @@ public abstract class Entity
             return true;
 
         var tickDt = (double) SimClock.GameStep;
-        if (snapshot.TotalCapCharge > 1e-6d &&
+        if (snapshot.TotalCapCharge > 0.0 &&
             TierGrantRatio(snapshot.TotalGenRate * tickDt + snapshot.TotalCapCharge, snapshot.TierDemand, lowestPriorityTier, tickDt) > 1e-4d)
             return true;
 
@@ -2984,17 +2984,17 @@ public abstract class Entity
     {
         if (capacitors == null || capacitors.Count == 0 || !(amount > 0f)) return;
         var remaining = amount;
-        for (var pass = 0; pass < capacitors.Count + 1 && (pass == 0 || remaining > 1e-6f) && remaining > 0f; pass++)
+        for (var pass = 0; pass < capacitors.Count + 1 && remaining > 0f; pass++)
         {
             var chargedCount = 0;
             for (var i = 0; i < capacitors.Count; i++)
-                if (capacitors[i].Charge > 1e-6f) chargedCount++;
+                if (capacitors[i].Charge > 0f) chargedCount++;
             if (chargedCount == 0) break;
             var share = remaining / chargedCount;
             for (var i = 0; i < capacitors.Count; i++)
             {
                 var cap = capacitors[i];
-                if (cap.Charge <= 1e-6f) continue;
+                if (cap.Charge <= 0f) continue;
                 var drawn = min(share, cap.Charge);
                 cap.AddCharge(-drawn);
                 remaining -= drawn;
