@@ -27,6 +27,7 @@ public class TurretControllerData : BehaviorData
 public class TurretController : Behavior, IInitializableBehavior
 {
     private TurretControllerData _data;
+    private readonly List<Weapon> _weapons = new List<Weapon>();
 
     public TurretController(TurretControllerData data, EquippedItem item) : base(data, item)
     {
@@ -38,19 +39,27 @@ public class TurretController : Behavior, IInitializableBehavior
         _data = data;
     }
 
+    private void SyncWeapons()
+    {
+        _weapons.Clear();
+        if (Entity?.Weapons != null)
+            _weapons.AddRange(Entity.Weapons);
+    }
+
     public void Initialize()
     {
-        // Live Entity.Weapons is read directly in Execute so equip/unequip never leaves a stale weapon cache.
+        SyncWeapons();
     }
 
     public override bool Execute(float dt)
     {
+        SyncWeapons();
         // Mining Cut 3: a turret engages entities only; it never picks a chunk, and reads one as no target.
         var target = Entity.Target.Value.Entity;
         if (target != null)
         {
             Weapon leadWeapon = null;
-            foreach (var weapon in Entity.Weapons)
+            foreach (var weapon in _weapons)
             {
                 if (weapon.Item != null && !weapon.Item.Active.Value) continue;
                 if (weapon.Velocity <= .01f && weapon.Evaluate(weapon.WeaponData.Velocity) > .01f)
@@ -70,7 +79,7 @@ public class TurretController : Behavior, IInitializableBehavior
             if (aimLenSq > 1e-6f)
                 Entity.Aim = aimDir / sqrt(aimLenSq);
 
-            foreach (var x in Entity.Weapons)
+            foreach (var x in _weapons)
             {
                 // The same per-weapon decision Combat.cs makes; the range test is part of it (a shot out of range
                 // is not designated and prices at zero).
@@ -84,7 +93,7 @@ public class TurretController : Behavior, IInitializableBehavior
         }
         else
         {
-            foreach (var x in Entity.Weapons)
+            foreach (var x in _weapons)
             {
                 if (x.Firing)
                     x.Deactivate();

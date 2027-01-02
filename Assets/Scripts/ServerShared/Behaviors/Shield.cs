@@ -77,7 +77,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     public event Action OnRestored;
 
     private ShieldData _data;
-    private float _offlineRestoreElapsed;
+    private float _restoreProgress;
 
     // Operator ruling, 2026-09-19: reserve capacity is now an authored number (Capacity), independent of
     // EnergyUsage (which stays the per-damage-point cost multiplier applied in CanTakeHit/TakeHit below). Rate
@@ -153,29 +153,56 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
         // instance never reaches PowerBus.Step and so never accrues charge -- see CanTakeHit's own comment.
         if (Item == null) return;
         RefreshReserve();
+        var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
         if (Item.Active.Value)
         {
-            _offlineRestoreElapsed = 0f;
-            _reserve.AddCharge(_reserve.RequestedFill(dt) * Item.PowerSupply);
-            // Restored to full on the restore duration: back up.
-            if (Broken && _reserve.Charge >= _reserve.Capacity - .01f)
+            var fill = _reserve.RequestedFill(safeDt) * Item.PowerSupply;
+            _reserve.AddCharge(fill);
+            if (Broken)
             {
-                Broken = false;
-                OnRestored?.Invoke();
+                var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
+                var activeDelta = _reserve.Capacity > 0f
+                    ? fill / _reserve.Capacity
+                    : (restoreDuration > 0f && float.IsFinite(restoreDuration) ? safeDt * Item.PowerSupply / restoreDuration : 1f);
+                if (float.IsFinite(activeDelta) && activeDelta > 0f)
+                    _restoreProgress = saturate(_restoreProgress + activeDelta);
+                var chargeRatio = _reserve.Capacity > 0f ? saturate(_reserve.Charge / _reserve.Capacity) : 1f;
+                if (chargeRatio > _restoreProgress) _restoreProgress = chargeRatio;
+
+                // Restored to full on the restore duration: back up.
+                if (_reserve.Charge >= _reserve.Capacity - .01f || _restoreProgress >= 1f - 1e-4f)
+                {
+                    Broken = false;
+                    _restoreProgress = 0f;
+                    OnRestored?.Invoke();
+                }
             }
         }
-        else if (Broken)
+        else if (Broken && safeDt > 0f)
         {
             // PowerBus resets Item.PowerSupply = 0 for inactive items so the reserve never recharges for free.
-            // The broken punish lockout still runs down on its own clock (F4) so thermal/manual shutdown cannot
-            // trap the shield Broken permanently; when it clears, the reserve remains at 0 and must draw real
-            // power once active again.
+            // The broken punish lockout advances only at the rate spare ship generation could have powered it,
+            // never faster than staying enabled under blackout/brownout, and shares _restoreProgress so thermal
+            // flickering never wipes accumulated progress.
             var restoreDuration = EvaluateNominalPower(_data.RestoreDuration);
-            _offlineRestoreElapsed += dt > 0f && float.IsFinite(dt) ? dt : 0f;
-            if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration) || _offlineRestoreElapsed >= restoreDuration - 1e-4f)
+            var surplusGen = max(0f, Entity.PowerBus.TotalGeneration - Entity.PowerBus.TotalDemand);
+            if (!(restoreDuration > 0f) || !float.IsFinite(restoreDuration))
+            {
+                if (surplusGen > 0f)
+                {
+                    Broken = false;
+                    _restoreProgress = 0f;
+                    OnRestored?.Invoke();
+                }
+                return;
+            }
+            var restoreNeed = _reserve.Capacity > 0f ? (_reserve.Capacity / restoreDuration) * safeDt : 0f;
+            var powerFactor = restoreNeed > 0f ? saturate(surplusGen / restoreNeed) : (surplusGen > 0f ? 1f : 0f);
+            _restoreProgress = saturate(_restoreProgress + (safeDt / restoreDuration) * powerFactor);
+            if (_restoreProgress >= 1f - 1e-4f)
             {
                 Broken = false;
-                _offlineRestoreElapsed = 0f;
+                _restoreProgress = 0f;
                 OnRestored?.Invoke();
             }
         }
@@ -210,7 +237,7 @@ public class Shield : Behavior, IProgressBehavior, IPowerConsumer, IAlwaysUpdate
     {
         if (Item == null || Broken) return;
         Broken = true;
-        _offlineRestoreElapsed = 0f;
+        _restoreProgress = 0f;
         _reserve.AddCharge(-_reserve.Charge); // emptied by the break, not left at its pre-hit charge
         OnBroken?.Invoke();
     }

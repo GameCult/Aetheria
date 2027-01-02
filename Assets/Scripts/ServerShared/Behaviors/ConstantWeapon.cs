@@ -112,11 +112,37 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
         if (_reloading) return false;
         if (!(_data.AmmoInterval > 0f) || !float.IsFinite(_data.AmmoInterval)) return false;
         if (_ammoInterval > 0f) return true;
-        if (_data.MagazineSize > 1 && _ammo > 0) return true;
+        if (_data.MagazineSize > 1) return _ammo > 0;
         return Entity.CountItemsInCargo(_data.AmmoType.Key) > 0;
     }
 
-    public float PowerRequest(float dt) => _firing && !_reloading && MayFire && HasAmmoToFire() ? EvaluateNominalPower(_data.Energy) * dt : 0f;
+    private bool TryBeginReload()
+    {
+        if (_reloading || !_data.AmmoType.IsSet() || _data.MagazineSize <= 1) return false;
+        var cargo = Entity.FindItemInCargo(_data.AmmoType.Key);
+        if (cargo == null ||
+            !cargo.ItemsOfType.TryGetValue(_data.AmmoType.Key, out var items) ||
+            items.Count == 0 ||
+            !(items[0] is SimpleCommodity simpleCommodity))
+            return false;
+
+        cargo.Remove(simpleCommodity, 1);
+        _ammoInterval = 0f;
+        _reloading = true;
+        _reload = 1f;
+        OnReloadBegin?.Invoke();
+        return true;
+    }
+
+    public float PowerRequest(float dt)
+    {
+        if (!float.IsFinite(dt) || dt <= 0f) return 0f;
+        if (!_firing || _reloading || !MayFire || !HasAmmoToFire()) return 0f;
+        var energy = EvaluateNominalPower(_data.Energy);
+        if (!float.IsFinite(energy) || energy <= 0f) return 0f;
+        var request = energy * dt;
+        return float.IsFinite(request) ? request : 0f;
+    }
 
     // Cut 5 (docs/stats-and-power-cut.md §1.3, PowerTiers.cs): Low -- offense, same as InstantWeapon.
     public int DefaultPowerTier => PowerTiers.Low;
@@ -130,6 +156,7 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
     public override bool Execute(float dt)
     {
+        if (!float.IsFinite(dt) || dt <= 0f) return false;
         base.Execute(dt);
         if (_reloading)
         {
@@ -173,6 +200,10 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                 StopFiring();
                 return false;
             }
+
+            var firedDt = dt;
+            var ranDry = false;
+            var needsReload = false;
             if (_data.AmmoType.IsSet())
             {
                 var ammoInterval = _data.AmmoInterval;
@@ -185,13 +216,23 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
 
                 _ammoInterval -= dt / ammoInterval;
                 // An interval shorter than the step spends every round it spans.
-                // Never advance _ammoInterval before payment succeeds, and never skip firing on a paid tick.
+                // Never advance _ammoInterval before payment succeeds, and if >= 1 round (or prior carry-over) was
+                // paid before running dry, fire the paid beam slice before stopping or starting reload.
                 while (_ammoInterval < 0f)
                 {
-                    if (_data.MagazineSize > 1 && _ammo > 0)
+                    if (_data.MagazineSize > 1)
                     {
-                        _ammo--;
-                        _ammoInterval += 1f;
+                        if (_ammo > 0)
+                        {
+                            _ammo--;
+                            _ammoInterval += 1f;
+                        }
+                        else
+                        {
+                            ranDry = true;
+                            needsReload = true;
+                            break;
+                        }
                     }
                     else
                     {
@@ -202,30 +243,46 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                             items[0] is SimpleCommodity simpleCommodity)
                         {
                             cargo.Remove(simpleCommodity, 1);
-                            if (_data.MagazineSize > 1)
-                            {
-                                _ammoInterval = 0f;
-                                _reloading = true;
-                                _reload = 1f;
-                                OnReloadBegin?.Invoke();
-
-                                StopFiring();
-                                return false;
-                            }
                             _ammoInterval += 1f;
                         }
                         else
                         {
-                            _ammoInterval = 0f;
-                            StopFiring();
-                            return false;
+                            ranDry = true;
+                            break;
                         }
                     }
                 }
+
+                if (ranDry)
+                {
+                    firedDt = clamp(dt + _ammoInterval * ammoInterval, 0f, dt);
+                    _ammoInterval = 0f;
+                }
+                else if (_ammoInterval <= 1e-6f)
+                {
+                    if (_data.MagazineSize > 1 && _ammo == 0)
+                    {
+                        _ammoInterval = 0f;
+                        ranDry = true;
+                        needsReload = true;
+                    }
+                    else if (_data.MagazineSize <= 1 && Entity.CountItemsInCargo(_data.AmmoType.Key) <= 0)
+                    {
+                        _ammoInterval = 0f;
+                        ranDry = true;
+                    }
+                }
+
+                if (firedDt <= 0f)
+                {
+                    if (needsReload) TryBeginReload();
+                    StopFiring();
+                    return false;
+                }
             }
 
-            CauseWearDamage(dt);
-            AddHeat(Evaluate(_data.Heat) * dt);
+            CauseWearDamage(firedDt);
+            AddHeat(Evaluate(_data.Heat) * firedDt);
             Entity.SetSignature(this, Spectrum.Band(SpectralBand.Flash, Evaluate(_data.Visibility)), Item);
 
             // Cut 4 (docs/fire-control-cut.md): a beam is a sequence of rolls, not a continuous truth -- one
@@ -235,15 +292,12 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
             var interval = Entity.ItemManager.GameplaySettings.BeamResolveInterval;
             if (!(interval > 0f) || !float.IsFinite(interval))
             {
-                if (dt > 0f && float.IsFinite(dt))
-                {
-                    var shotId = FireControl.Fire(this, Item, Entity, Damage * dt);
-                    OnBeamShot?.Invoke(shotId);
-                }
+                var shotId = FireControl.Fire(this, Item, Entity, Damage * firedDt);
+                OnBeamShot?.Invoke(shotId);
             }
             else
             {
-                _beamTimer += dt;
+                _beamTimer += firedDt;
                 while (_beamTimer >= interval)
                 {
                     _beamTimer -= interval;
@@ -254,6 +308,19 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
                     var shotId = FireControl.Fire(this, Item, Entity, Damage * interval);
                     OnBeamShot?.Invoke(shotId);
                 }
+                if (ranDry && _beamTimer > 1e-6f)
+                {
+                    var residual = _beamTimer;
+                    _beamTimer = 0f;
+                    var shotId = FireControl.Fire(this, Item, Entity, Damage * residual);
+                    OnBeamShot?.Invoke(shotId);
+                }
+            }
+
+            if (ranDry)
+            {
+                if (needsReload) TryBeginReload();
+                StopFiring();
             }
         }
         return true;
@@ -263,11 +330,16 @@ public class ConstantWeapon : Weapon, IProgressBehavior, IEventBehavior, IPowerC
     {
         // A refused or empty beam never starts (operator ruling 2026-09-30): OnStartFiring drives the beam's visuals and
         // audio, so starting it only for Execute to stop it a tick later would flash a beam that fires nothing.
-        if (!_firing && !_reloading && !FireControl.Refuses(this, Entity) && HasAmmoToFire())
+        if (_firing || _reloading || FireControl.Refuses(this, Entity)) return;
+        if (HasAmmoToFire())
         {
             _firing = true;
             OnStartFiring?.Invoke();
+            return;
         }
+        // Empty magazine with cargo available: trigger reload directly without billing firing power or flashing VFX.
+        if (_data.AmmoType.IsSet() && _data.MagazineSize > 1 && _ammo == 0 && _ammoInterval <= 0f)
+            TryBeginReload();
     }
 
     internal override void Deactivate()

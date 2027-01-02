@@ -68,6 +68,27 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
     // full power would pump) so PumpedHeat carrying its own PowerSupply term (Cut 7's brownout curve) no longer
     // makes this tick's request depend on this tick's own grant. Execute below is unchanged: it calls the real,
     // curved Evaluate, so the actual pumping still degrades with whatever the bus actually grants.
+    private float MaxCellPumpedEnergy(float floorTemp)
+    {
+        if (Item == null || Entity.Parts == null || Item.PartIndex < 0 || Item.PartIndex >= Entity.Parts.Length)
+            return float.PositiveInfinity;
+        var part = Entity.Parts[Item.PartIndex];
+        var coords = Item.InsetShape.Coordinates;
+        if (coords.Length == 0) return float.PositiveInfinity;
+
+        var minCellHeadroom = float.PositiveInfinity;
+        for (var i = 0; i < coords.Length; i++)
+        {
+            var c = coords[i];
+            var cellTemp = part.Temperature[c.x, c.y];
+            var cellMass = part.ThermalMass[c.x, c.y];
+            if (!float.IsFinite(cellTemp) || !float.IsFinite(cellMass)) return 0f;
+            var headroom = max(0f, cellTemp - floorTemp) * max(0f, cellMass);
+            if (headroom < minCellHeadroom) minCellHeadroom = headroom;
+        }
+        return minCellHeadroom * coords.Length;
+    }
+
     public float PowerRequest(float dt)
     {
         if (!(dt > 0f) || !float.IsFinite(dt)) return 0f;
@@ -78,10 +99,16 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         if (!(pumpedHeat > 0f) || !float.IsFinite(pumpedHeat) || wasteHeat < 0f || !float.IsFinite(wasteHeat)) return 0f;
         var radTemp = float.IsFinite(RadiatorTemperature) ? max(0f, RadiatorTemperature) : 0f;
         var tempRatio = max(radTemp / itemTemperature, 1f);
-        if (tempRatio * wasteHeat > pumpedHeat) return 0f;
+        if (!float.IsFinite(tempRatio)) return 0f;
+        var wasteRate = tempRatio * wasteHeat;
+        if (!float.IsFinite(wasteRate) || wasteRate > pumpedHeat) return 0f;
+        var floorTemp = max(0f, _data.TemperatureFloor);
+        if (pumpedHeat * max(itemTemperature - floorTemp, 0f) < 0.01f) return 0f;
+        if (!(MaxCellPumpedEnergy(floorTemp) > 0f)) return 0f;
         var energyUsage = EvaluateNominalPower(_data.EnergyUsage);
         if (!(energyUsage > 0f) || !float.IsFinite(energyUsage)) return 0f;
-        return energyUsage * tempRatio * dt;
+        var request = energyUsage * tempRatio * dt;
+        return float.IsFinite(request) && request > 0f ? request : 0f;
     }
 
     // Cut 5 (docs/stats-and-power-cut.md §1.3, PowerTiers.cs): Critical -- the closest thing this game has to
@@ -101,9 +128,11 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
 
         var radTemp = float.IsFinite(RadiatorTemperature) ? max(0f, RadiatorTemperature) : 0f;
         var tempRatio = max(radTemp / itemTemperature, 1f);
+        if (!float.IsFinite(tempRatio)) return true;
 
         // Temperature ratio would cause more waste heat than pump capacity, stop executing
-        if (tempRatio * WasteHeat > PumpedHeat) return true;
+        var wasteRate = tempRatio * WasteHeat;
+        if (!float.IsFinite(wasteRate) || wasteRate > PumpedHeat) return true;
 
         var thermalMass = Evaluate(_data.ThermalMass);
         if (!(thermalMass > 0f) || !float.IsFinite(thermalMass)) return true;
@@ -120,33 +149,24 @@ public class Radiator : Behavior, IAlwaysUpdatedBehavior, IInitializableBehavior
         var pumpedHeat = PumpedHeat * max(itemTemperature - floorTemp, 0f);
         
         // Radiator temperature is below temperature floor, stop executing
-        if (pumpedHeat < 0.01f) return true;
+        if (!(pumpedHeat >= 0.01f) || !float.IsFinite(pumpedHeat)) return true;
 
-        var pumpedEnergy = pumpedHeat * dt;
-        if (Item != null && Entity.Parts != null && Item.PartIndex >= 0 && Item.PartIndex < Entity.Parts.Length)
-        {
-            var part = Entity.Parts[Item.PartIndex];
-            var coords = Item.InsetShape.Coordinates;
-            if (coords.Length > 0)
-            {
-                var minCellHeadroom = float.PositiveInfinity;
-                for (var i = 0; i < coords.Length; i++)
-                {
-                    var c = coords[i];
-                    var cellTemp = part.Temperature[c.x, c.y];
-                    var cellMass = part.ThermalMass[c.x, c.y];
-                    var headroom = max(0f, cellTemp - floorTemp) * max(0f, cellMass);
-                    if (headroom < minCellHeadroom) minCellHeadroom = headroom;
-                }
-                var maxPumpedEnergy = minCellHeadroom * coords.Length;
-                if (pumpedEnergy > maxPumpedEnergy) pumpedEnergy = maxPumpedEnergy;
-            }
-        }
-        
-        var wasteHeat = WasteHeat * tempRatio;
-        
-        AddHeat(wasteHeat * dt - pumpedEnergy);
-        RadiatorTemperature = radTemp + pumpedEnergy / thermalMass;
+        var unclampedPumpedEnergy = pumpedHeat * dt;
+        if (!(unclampedPumpedEnergy > 0f) || !float.IsFinite(unclampedPumpedEnergy)) return true;
+
+        var maxPumpedEnergy = MaxCellPumpedEnergy(floorTemp);
+        var pumpedEnergy = min(unclampedPumpedEnergy, maxPumpedEnergy);
+        if (!(pumpedEnergy > 0f) || !float.IsFinite(pumpedEnergy)) return true;
+
+        // Scale waste heat proportionally when floor-clamped so a radiator operating at reduced/zero pump headroom
+        // can never net-heat the hull while pumping 0 J.
+        var pumpScale = pumpedEnergy / unclampedPumpedEnergy;
+        var wasteEnergy = wasteRate * dt * pumpScale;
+        if (!float.IsFinite(wasteEnergy) || wasteEnergy < 0f) return true;
+
+        AddHeat(wasteEnergy - pumpedEnergy);
+        var nextRadTemp = radTemp + pumpedEnergy / thermalMass;
+        RadiatorTemperature = float.IsFinite(nextRadTemp) ? nextRadTemp : float.MaxValue;
 
         return true;
     }

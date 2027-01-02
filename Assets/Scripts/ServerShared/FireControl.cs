@@ -967,7 +967,7 @@ public static class FireControl
             // Removed first: Apply reaches damage observers (user code), and a shot left in the queue by one
             // that throws would resolve, and hurt, again on every later tick.
             shots.RemoveAt(i);
-            Apply(zone, shot);
+            Apply(zone, ref shot);
             zone.ShotResolved.OnNext(shot.Outcome);
         }
     }
@@ -1286,7 +1286,7 @@ public static class FireControl
     // contact or delayed fuse detonates only on a committed hit, at a point 12.3's own Lane/Reach machinery
     // locates. This is a default, not a ruling: a blast shot's DamageSpread is not read, and P sits on the
     // centre lane (see the fuse-point comment on the Contact/Delayed branch below).
-    private static void Apply(Zone zone, PendingShot shot)
+    private static void Apply(Zone zone, ref PendingShot shot)
     {
         // A committed shot at a ship is an act on its side (ruling ew-hostility-from-belief-ruled): the target provokes the shooter, hit or miss.
         if (shot.Target != null && shot.Source != null && shot.Target != shot.Source) shot.Target.Provoke(shot.Source);
@@ -1308,7 +1308,7 @@ public static class FireControl
         switch (shot.Fuse)
         {
             case null:
-                ApplyDirectHit(shot);
+                ApplyDirectHit(ref shot);
                 return;
             case WeaponFuse.Contact:
             case WeaponFuse.Delayed:
@@ -1349,35 +1349,33 @@ public static class FireControl
     // A), summed across every lane into one DamageHull call.
     // Cut 12.4(b): unchanged from 12.3 except that the inline penetration clip is now Reach, the shared owner
     // the delayed fuse point also reads (see "The penetrator").
-    private static void ApplyDirectHit(PendingShot shot)
+    private static void ApplyDirectHit(ref PendingShot shot)
     {
         if (!shot.Outcome.Hit) return;
 
         var target = shot.Target;
         // Single authority for direct-hit shield absorption, evaluated live in arrival order (matching DetonateAt):
-        // handles N-shot salvos arriving inside CommitHorizon without deleting volley damage, and guards null
-        // Shield if the target unequipped it mid-flight.
+        // handles N-shot salvos arriving inside CommitHorizon without deleting volley damage, guards null Shield if
+        // unequipped mid-flight, and clones ShotOutcome when shield resolution differs from commit so the
+        // ShotCommitted record remains immutable.
         var shield = target.Shield;
         var shieldActive = shield != null && (shield.Item == null || shield.Item.Active.Value);
         if (shieldActive)
         {
             if (shield.CanTakeHit(shot.DamageType, shot.Damage))
             {
-                shot.Outcome.Shielded = true;
-                shot.Outcome.ShieldBroken = false;
+                shot.Outcome = shot.Outcome.WithShieldOutcome(shielded: true, shieldBroken: false);
                 Publish(target.Capabilities, AbsorbLayer.Shield, ImpactPoint(target, shot.Outcome),
                     float3(shot.TravelDirection.x, 0, shot.TravelDirection.y), shot.Damage, shot.DamageType);
                 shield.TakeHit(shot.DamageType, shot.Damage);
                 return;
             }
-            shot.Outcome.Shielded = false;
-            shot.Outcome.ShieldBroken = !shield.Broken;
+            shot.Outcome = shot.Outcome.WithShieldOutcome(shielded: false, shieldBroken: !shield.Broken);
             shield.Break();
         }
         else
         {
-            shot.Outcome.Shielded = false;
-            shot.Outcome.ShieldBroken = false;
+            shot.Outcome = shot.Outcome.WithShieldOutcome(shielded: false, shieldBroken: false);
         }
 
         target.IncomingHit.OnNext(shot.Source);
@@ -2706,6 +2704,8 @@ public static class FireControl
 
         var rawEntries = new List<CommittedHit3D>(16);
         var rayHits = new List<MeshBvh.RayHit>(16);
+        var clusters = new List<(MeshBvh.RayHit Hit, bool HasEntry, bool HasExit)>(16);
+        var segments = new List<(MeshBvh.RayHit Entry, MeshBvh.RayHit Exit)>(8);
         var segCells = new List<(int2 Cell, float TEntry, float TExit)>(16);
 
         var bestT = float.PositiveInfinity;
@@ -2727,20 +2727,113 @@ public static class FireControl
             rayHits.Clear();
             if (pv.Bvh.RaycastAll(localOrigin, localDir, 0f, rayMaxDist, rayHits) == 0) continue;
 
-            // Collapse coincident-T double-hits (e.g. grazing a shared quad diagonal) then walk paired entry/exit
-            // lobe segments so non-convex parts never march damage across empty air gaps between disconnected lobes.
-            var uniqueCount = 0;
-            for (var i = 0; i < rayHits.Count; i++)
+            // Classify solid intervals using face winding rather than blind parity:
+            // - Shared interior walls between adjacent cells produce coincident entry + exit at the same T and keep
+            //   the ray seamlessly inside solid geometry without skipping odd interior cells or truncating fuse depth.
+            // - Exterior silhouette grazes (entry + exit while outside, or an unmatched single-triangle graze) emit a
+            //   point hit without flipping parity across air gaps between non-convex lobes.
+            // - Open zero-volume plates emit each unique-T surface hit directly.
+            clusters.Clear();
+            segments.Clear();
+            if (pv.Bvh.HasClosedVolume)
             {
-                if (uniqueCount == 0 || rayHits[i].T - rayHits[uniqueCount - 1].T > 1e-4f)
-                    rayHits[uniqueCount++] = rayHits[i];
+                var outwardFront = pv.Bvh.OutwardFrontFace;
+                var idx = 0;
+                while (idx < rayHits.Count)
+                {
+                    var first = rayHits[idx];
+                    var hasEntry = false;
+                    var hasExit = false;
+                    while (idx < rayHits.Count && rayHits[idx].T - first.T <= 1e-4f)
+                    {
+                        var isEntry = rayHits[idx].FrontFace == outwardFront;
+                        if (isEntry) hasEntry = true;
+                        else hasExit = true;
+                        idx++;
+                    }
+                    clusters.Add((first, hasEntry, hasExit));
+                }
+
+                var depth = 0;
+                MeshBvh.RayHit segStart = default;
+                for (var c = 0; c < clusters.Count; c++)
+                {
+                    var cl = clusters[c];
+                    if (cl.HasEntry && cl.HasExit)
+                    {
+                        // Inside: shared interior wall (exit cell m + enter cell m+1) -> remain seamlessly inside.
+                        // Outside: silhouette edge/vertex graze -> point hit, remain outside (never cross air gaps).
+                        if (depth == 0)
+                            segments.Add((cl.Hit, cl.Hit));
+                    }
+                    else if (cl.HasEntry)
+                    {
+                        if (depth == 0)
+                        {
+                            depth = 1;
+                            segStart = cl.Hit;
+                        }
+                        else
+                        {
+                            // Second entry while already inside: either overlapping submeshes (more pure exits ahead
+                            // than pure entries) or a prior single-triangle silhouette graze that missed its exit.
+                            var remEntries = 0;
+                            var remExits = 0;
+                            for (var k = c; k < clusters.Count; k++)
+                            {
+                                if (clusters[k].HasEntry && !clusters[k].HasExit) remEntries++;
+                                else if (!clusters[k].HasEntry && clusters[k].HasExit) remExits++;
+                            }
+                            if (remExits > remEntries)
+                            {
+                                depth++;
+                            }
+                            else
+                            {
+                                segments.Add((segStart, segStart));
+                                segStart = cl.Hit;
+                                depth = 1;
+                            }
+                        }
+                    }
+                    else if (cl.HasExit)
+                    {
+                        if (depth > 0)
+                        {
+                            depth--;
+                            if (depth == 0)
+                                segments.Add((segStart, cl.Hit));
+                        }
+                        else if (c == 0 && cl.Hit.T > 1e-4f)
+                        {
+                            // Ray originated inside the solid volume.
+                            segments.Add((new MeshBvh.RayHit(0f, localOrigin, -cl.Hit.LocalNormal, cl.Hit.TriangleIndex), cl.Hit));
+                        }
+                        else
+                        {
+                            segments.Add((cl.Hit, cl.Hit));
+                        }
+                    }
+                }
+                if (depth > 0 && clusters.Count > 0)
+                    segments.Add((segStart, clusters[clusters.Count - 1].Hit));
+            }
+            else
+            {
+                var idx = 0;
+                while (idx < rayHits.Count)
+                {
+                    var first = rayHits[idx];
+                    while (idx < rayHits.Count && rayHits[idx].T - first.T <= 1e-4f) idx++;
+                    segments.Add((first, first));
+                }
             }
 
             var face = pv.IsTwoSided && dot(localDir, pv.Frame.Normal) > 0f ? PartFace.Inner : PartFace.Outer;
-            for (var h = 0; h < uniqueCount; h += 2)
+            for (var s = 0; s < segments.Count; s++)
             {
-                var entryHit = rayHits[h];
-                var exitHit = h + 1 < uniqueCount ? rayHits[h + 1] : entryHit;
+                var entryHit = segments[s].Entry;
+                var exitHit = segments[s].Exit;
                 segCells.Clear();
                 pv.Frame.WalkSegmentCells(entryHit.LocalPoint, exitHit.LocalPoint, target.Parts[p].Shape, segCells);
 
@@ -2821,7 +2914,7 @@ public static class FireControl
             return cmp != 0 ? cmp : a.Cell.y.CompareTo(b.Cell.y);
         });
 
-        // Deduplicate (PartIndex, Cell) keeping the earliest Entry and preferring non-null DirectItem.
+        // Deduplicate (PartIndex, Cell) keeping the earliest Entry, furthest Exit, and preferring non-null DirectItem.
         var dedup = new List<CommittedHit3D>(rawEntries.Count);
         var seen = new Dictionary<(int PartIndex, int2 Cell), int>(rawEntries.Count);
         for (var i = 0; i < rawEntries.Count; i++)
@@ -2830,11 +2923,11 @@ public static class FireControl
             var key = (e.PartIndex, e.Cell);
             if (seen.TryGetValue(key, out var existingIdx))
             {
-                if (dedup[existingIdx].DirectItem == null && e.DirectItem != null)
-                {
-                    var prev = dedup[existingIdx];
-                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, max(prev.Exit, e.Exit), e.DirectItem, prev.Face);
-                }
+                var prev = dedup[existingIdx];
+                var mergedExit = max(prev.Exit, e.Exit);
+                var mergedItem = prev.DirectItem ?? e.DirectItem;
+                if (mergedExit > prev.Exit || mergedItem != prev.DirectItem)
+                    dedup[existingIdx] = new CommittedHit3D(prev.PartIndex, prev.Cell, prev.Entry, mergedExit, mergedItem, prev.Face);
                 continue;
             }
             seen[key] = dedup.Count;
@@ -3481,9 +3574,8 @@ public sealed class ShotOutcome
     public float2 BurstPoint;
     public bool HasBurstPoint;
     public bool Shielded;
-    // Cut 5, 5.2 (Soul finding 4): frozen alongside the rest of the outcome (R4) -- a shield present, active,
-    // and unable to CanTakeHit this shot is decided broken right here, so Apply performs Break() rather than
-    // deciding it, and a shield that recharges mid-flight cannot retroactively dodge it.
+    // Reflects live arrival-order shield resolution in ShotResolved (while ShotCommitted carries the commit-time
+    // forecast without being retroactively mutated when arrival diverges).
     public bool ShieldBroken;
     public int2 Cell;
     // Cut 12.2 (R4): the committed geometry, frozen alongside the rest of the outcome -- the schematic-frame
@@ -3500,6 +3592,15 @@ public sealed class ShotOutcome
     internal float3 CommittedRayDirShipLocal;
     internal CommittedHit3D[] CommittedHits;
     internal CommittedHit3D[][] CommittedLanes;
+
+    internal ShotOutcome WithShieldOutcome(bool shielded, bool shieldBroken)
+    {
+        if (Shielded == shielded && ShieldBroken == shieldBroken) return this;
+        var copy = (ShotOutcome)MemberwiseClone();
+        copy.Shielded = shielded;
+        copy.ShieldBroken = shieldBroken;
+        return copy;
+    }
 }
 
 internal readonly struct CommittedHit3D

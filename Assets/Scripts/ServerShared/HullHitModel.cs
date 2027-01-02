@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using CultMath;
@@ -179,12 +178,16 @@ public sealed class PartSchematicFrame
         var p1 = LocalPointToUV(localExit);
         var d = p1 - p0;
 
+        var isNonDegenerate = lengthsq(d) > 1e-8f;
         var startCount = results.Count;
         var coords = shape.Coordinates;
         for (var i = 0; i < coords.Length; i++)
         {
             var c = coords[i];
-            if (ClipSegmentToUnitCell(p0, d, c, out var t0, out var t1))
+            // For non-degenerate UV segments, require positive interior span so an exit wall touching an adjacent
+            // air-gap cell boundary (t0 == t1) never falsely counts that unentered neighbor cell as hit.
+            if (ClipSegmentToUnitCell(p0, d, c, out var t0, out var t1) &&
+                (!isNonDegenerate || t1 - t0 > 1e-5f))
                 results.Add((c, t0, t1));
         }
 
@@ -270,13 +273,16 @@ public sealed class MeshBvh
         public readonly float3 LocalPoint;
         public readonly float3 LocalNormal;
         public readonly int TriangleIndex;
+        // True when dot(cross(V1 - V0, V2 - V0), rayDir) < 0 (ray hits the triangle's positive-winding side).
+        public readonly bool FrontFace;
 
-        public RayHit(float t, float3 localPoint, float3 localNormal, int triangleIndex)
+        public RayHit(float t, float3 localPoint, float3 localNormal, int triangleIndex, bool frontFace = true)
         {
             T = t;
             LocalPoint = localPoint;
             LocalNormal = localNormal;
             TriangleIndex = triangleIndex;
+            FrontFace = frontFace;
         }
     }
 
@@ -297,19 +303,26 @@ public sealed class MeshBvh
     public float3 BoundsMax { get; }
     public int TriangleCount => _triangles.Length;
     public ReadOnlySpan<Triangle> Triangles => _triangles;
+    // Signed volume computed with the same cross(V1 - V0, V2 - V0) winding used by IntersectTriangle:
+    // |SignedVolume| > 1e-6 marks a closed solid volume; its sign identifies whether FrontFace is entry (> 0) or exit (< 0),
+    // automatically handling both right-handed meshes and X-mirrored GLB meshes consistently.
+    public float SignedVolume { get; }
+    public bool HasClosedVolume => MathF.Abs(SignedVolume) > 1e-6f;
+    public bool OutwardFrontFace => SignedVolume > 0f;
 
-    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax)
+    private MeshBvh(Triangle[] triangles, Node[] nodes, float3 boundsMin, float3 boundsMax, float signedVolume)
     {
         _triangles = triangles;
         _nodes = nodes;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
+        SignedVolume = signedVolume;
     }
 
     public static MeshBvh FromTriangles(Triangle[] triangles)
     {
         if (triangles == null || triangles.Length == 0)
-            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero);
+            return new MeshBvh(Array.Empty<Triangle>(), Array.Empty<Node>(), float3.zero, float3.zero, 0f);
 
         var tris = new Triangle[triangles.Length];
         Array.Copy(triangles, tris, triangles.Length);
@@ -321,7 +334,21 @@ public sealed class MeshBvh
         nodes.Add(default);
         BuildInto(tris, centroids, 0, tris.Length, nodes, 0);
         var root = nodes[0];
-        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max);
+
+        var refPt = (root.Min + root.Max) * 0.5f;
+        var vol6 = 0d;
+        for (var i = 0; i < tris.Length; i++)
+        {
+            var v0 = tris[i].V0;
+            var e1 = tris[i].V1 - v0;
+            var e2 = tris[i].V2 - v0;
+            var n = cross(e1, e2);
+            var d = v0 - refPt;
+            vol6 += (double)d.x * n.x + (double)d.y * n.y + (double)d.z * n.z;
+        }
+        var signedVolume = double.IsFinite(vol6) ? (float)(vol6 / 6.0) : 0f;
+
+        return new MeshBvh(tris, nodes.ToArray(), root.Min, root.Max, signedVolume);
     }
 
     public static MeshBvh FromBox(float3 minCorner, float3 maxCorner)
@@ -354,10 +381,13 @@ public sealed class MeshBvh
 
     public static MeshBvh FromShapeSlab(Shape shape, PartSchematicFrame frame, float halfThickness)
     {
-        var tris = new List<Triangle>(shape.Coordinates.Length * 12);
+        var tris = new List<Triangle>(shape.Coordinates.Length * 8);
         var halfU = frame.AxisU * (frame.CellSize * 0.5f);
         var halfV = frame.AxisV * (frame.CellSize * 0.5f);
         var halfN = frame.Normal * halfThickness;
+
+        static bool HasCell(Shape s, int x, int y) =>
+            x >= 0 && y >= 0 && x < s.Width && y < s.Height && s.Cells[x, y];
 
         foreach (var c in shape.Coordinates)
         {
@@ -371,12 +401,14 @@ public sealed class MeshBvh
             var p011 = center - halfU + halfV + halfN;
             var p111 = center + halfU + halfV + halfN;
 
+            // Emit only the closed outer boundary of the slab (top/bottom faces plus exposed side walls),
+            // omitting shared interior walls between adjacent occupied cells.
             tris.Add(new Triangle(p000, p010, p110)); tris.Add(new Triangle(p000, p110, p100));
             tris.Add(new Triangle(p001, p111, p011)); tris.Add(new Triangle(p001, p101, p111));
-            tris.Add(new Triangle(p000, p001, p011)); tris.Add(new Triangle(p000, p011, p010));
-            tris.Add(new Triangle(p100, p111, p101)); tris.Add(new Triangle(p100, p110, p111));
-            tris.Add(new Triangle(p000, p100, p101)); tris.Add(new Triangle(p000, p101, p001));
-            tris.Add(new Triangle(p010, p111, p110)); tris.Add(new Triangle(p010, p011, p111));
+            if (!HasCell(shape, c.x - 1, c.y)) { tris.Add(new Triangle(p000, p001, p011)); tris.Add(new Triangle(p000, p011, p010)); }
+            if (!HasCell(shape, c.x + 1, c.y)) { tris.Add(new Triangle(p100, p111, p101)); tris.Add(new Triangle(p100, p110, p111)); }
+            if (!HasCell(shape, c.x, c.y - 1)) { tris.Add(new Triangle(p000, p100, p101)); tris.Add(new Triangle(p000, p101, p001)); }
+            if (!HasCell(shape, c.x, c.y + 1)) { tris.Add(new Triangle(p010, p111, p110)); tris.Add(new Triangle(p010, p011, p111)); }
         }
         return FromTriangles(tris.ToArray());
     }
@@ -411,7 +443,8 @@ public sealed class MeshBvh
         }
     }
 
-    // Zero-allocation fast-path stack BVH raycast with ArrayPool spill fallback so no subtree is ever silently dropped.
+    // Zero-allocation stack BVH raycast. Balanced object-median BuildInto bounds tree depth to <= 30 for any
+    // .NET array (N <= 2^31 - 1), so DFS stack depth never exceeds 31 < 64.
     // localDir need NOT be normalized: passing the inverse-transformed world unit ray direction returns t directly in world metric units.
     public bool Raycast(float3 localOrigin, float3 localDir, float tMin, float tMax, out RayHit bestHit)
     {
@@ -423,9 +456,7 @@ public sealed class MeshBvh
             MathF.Abs(localDir.y) > 1e-12f ? 1f / localDir.y : float.PositiveInfinity,
             MathF.Abs(localDir.z) > 1e-12f ? 1f / localDir.z : float.PositiveInfinity);
 
-        Span<int> stackBuf = stackalloc int[64];
-        int[] rented = null;
-        Span<int> stack = stackBuf;
+        Span<int> stack = stackalloc int[64];
         var sp = 0;
         if (!IntersectAabb(localOrigin, invDir, _nodes[0].Min, _nodes[0].Max, tMin, tMax, out _))
             return false;
@@ -434,74 +465,55 @@ public sealed class MeshBvh
         var hitAny = false;
         var closest = tMax;
 
-        try
+        while (sp > 0)
         {
-            while (sp > 0)
-            {
-                var idx = stack[--sp];
-                ref readonly var node = ref _nodes[idx];
-                if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest, out _))
-                    continue;
+            var idx = stack[--sp];
+            ref readonly var node = ref _nodes[idx];
+            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, closest, out _))
+                continue;
 
-                if (node.Count > 0)
+            if (node.Count > 0)
+            {
+                var end = node.LeftOrFirst + node.Count;
+                for (var i = node.LeftOrFirst; i < end; i++)
                 {
-                    var end = node.LeftOrFirst + node.Count;
-                    for (var i = node.LeftOrFirst; i < end; i++)
+                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n, out var frontFace))
                     {
-                        if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, closest, out var t, out var n))
-                        {
-                            closest = t;
-                            hitAny = true;
-                            bestHit = new RayHit(t, localOrigin + localDir * t, n, i);
-                        }
-                    }
-                }
-                else
-                {
-                    var left = node.LeftOrFirst;
-                    var right = left + 1;
-                    var hitLeft = IntersectAabb(localOrigin, invDir, _nodes[left].Min, _nodes[left].Max, tMin, closest, out var tLeft);
-                    var hitRight = IntersectAabb(localOrigin, invDir, _nodes[right].Min, _nodes[right].Max, tMin, closest, out var tRight);
-                    if (hitLeft && hitRight)
-                    {
-                        if (sp + 2 > stack.Length)
-                        {
-                            var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
-                            stack.Slice(0, sp).CopyTo(grown);
-                            if (rented != null) ArrayPool<int>.Shared.Return(rented);
-                            rented = grown;
-                            stack = rented;
-                        }
-                        // Push far child first so the near child is popped first and tightens closest earlier.
-                        if (tLeft <= tRight)
-                        {
-                            stack[sp++] = right;
-                            stack[sp++] = left;
-                        }
-                        else
-                        {
-                            stack[sp++] = left;
-                            stack[sp++] = right;
-                        }
-                    }
-                    else if (hitLeft || hitRight)
-                    {
-                        if (sp + 1 > stack.Length)
-                        {
-                            var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
-                            stack.Slice(0, sp).CopyTo(grown);
-                            if (rented != null) ArrayPool<int>.Shared.Return(rented);
-                            rented = grown;
-                            stack = rented;
-                        }
-                        stack[sp++] = hitLeft ? left : right;
+                        closest = t;
+                        hitAny = true;
+                        bestHit = new RayHit(t, localOrigin + localDir * t, n, i, frontFace);
                     }
                 }
             }
-        }
-        finally
-        {
-            if (rented != null) ArrayPool<int>.Shared.Return(rented);
+            else
+            {
+                var left = node.LeftOrFirst;
+                var right = left + 1;
+                var hitLeft = IntersectAabb(localOrigin, invDir, _nodes[left].Min, _nodes[left].Max, tMin, closest, out var tLeft);
+                var hitRight = IntersectAabb(localOrigin, invDir, _nodes[right].Min, _nodes[right].Max, tMin, closest, out var tRight);
+                if (hitLeft && hitRight)
+                {
+                    if (sp + 2 > stack.Length)
+                        throw new InvalidOperationException("MeshBvh.Raycast traversal stack overflow.");
+                    // Push far child first so the near child is popped first and tightens closest earlier.
+                    if (tLeft <= tRight)
+                    {
+                        stack[sp++] = right;
+                        stack[sp++] = left;
+                    }
+                    else
+                    {
+                        stack[sp++] = left;
+                        stack[sp++] = right;
+                    }
+                }
+                else if (hitLeft || hitRight)
+                {
+                    if (sp + 1 > stack.Length)
+                        throw new InvalidOperationException("MeshBvh.Raycast traversal stack overflow.");
+                    stack[sp++] = hitLeft ? left : right;
+                }
+            }
         }
         return hitAny;
     }
@@ -516,51 +528,36 @@ public sealed class MeshBvh
             MathF.Abs(localDir.y) > 1e-12f ? 1f / localDir.y : float.PositiveInfinity,
             MathF.Abs(localDir.z) > 1e-12f ? 1f / localDir.z : float.PositiveInfinity);
 
-        Span<int> stackBuf = stackalloc int[64];
-        int[] rented = null;
-        Span<int> stack = stackBuf;
+        Span<int> stack = stackalloc int[64];
         var sp = 0;
         stack[sp++] = 0;
 
         var startCount = hits.Count;
-        try
+        while (sp > 0)
         {
-            while (sp > 0)
-            {
-                var idx = stack[--sp];
-                ref readonly var node = ref _nodes[idx];
-                if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax, out _))
-                    continue;
+            var idx = stack[--sp];
+            ref readonly var node = ref _nodes[idx];
+            if (!IntersectAabb(localOrigin, invDir, node.Min, node.Max, tMin, tMax, out _))
+                continue;
 
-                if (node.Count > 0)
+            if (node.Count > 0)
+            {
+                var end = node.LeftOrFirst + node.Count;
+                for (var i = node.LeftOrFirst; i < end; i++)
                 {
-                    var end = node.LeftOrFirst + node.Count;
-                    for (var i = node.LeftOrFirst; i < end; i++)
-                    {
-                        if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n))
-                            hits.Add(new RayHit(t, localOrigin + localDir * t, n, i));
-                    }
-                }
-                else
-                {
-                    var left = node.LeftOrFirst;
-                    var right = left + 1;
-                    if (sp + 2 > stack.Length)
-                    {
-                        var grown = ArrayPool<int>.Shared.Rent(stack.Length * 2);
-                        stack.Slice(0, sp).CopyTo(grown);
-                        if (rented != null) ArrayPool<int>.Shared.Return(rented);
-                        rented = grown;
-                        stack = rented;
-                    }
-                    stack[sp++] = right;
-                    stack[sp++] = left;
+                    if (IntersectTriangle(localOrigin, localDir, _triangles[i], tMin, tMax, out var t, out var n, out var frontFace))
+                        hits.Add(new RayHit(t, localOrigin + localDir * t, n, i, frontFace));
                 }
             }
-        }
-        finally
-        {
-            if (rented != null) ArrayPool<int>.Shared.Return(rented);
+            else
+            {
+                var left = node.LeftOrFirst;
+                var right = left + 1;
+                if (sp + 2 > stack.Length)
+                    throw new InvalidOperationException("MeshBvh.RaycastAll traversal stack overflow.");
+                stack[sp++] = right;
+                stack[sp++] = left;
+            }
         }
 
         var added = hits.Count - startCount;
@@ -707,10 +704,11 @@ public sealed class MeshBvh
     }
 
     // Möller–Trumbore double-sided triangle intersection (hull plates/petals may be hit from either side).
-    private static bool IntersectTriangle(float3 origin, float3 dir, in Triangle tri, float tMin, float tMax, out float t, out float3 normal)
+    private static bool IntersectTriangle(float3 origin, float3 dir, in Triangle tri, float tMin, float tMax, out float t, out float3 normal, out bool frontFace)
     {
         t = 0f;
         normal = float3.zero;
+        frontFace = true;
         var e1 = tri.V1 - tri.V0;
         var e2 = tri.V2 - tri.V0;
         var p = cross(dir, e2);
@@ -731,8 +729,10 @@ public sealed class MeshBvh
 
         var rawNormal = cross(e1, e2);
         var lenSq = dot(rawNormal, rawNormal);
+        var windingDot = dot(rawNormal, dir);
+        frontFace = windingDot < 0f;
         normal = lenSq > 1e-12f ? rawNormal / MathF.Sqrt(lenSq) : float3(0f, 1f, 0f);
-        if (dot(normal, dir) > 0f) normal = -normal;
+        if (windingDot > 0f) normal = -normal;
         return true;
     }
 }

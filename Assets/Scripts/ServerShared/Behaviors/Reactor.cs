@@ -85,20 +85,21 @@ public class Reactor : Behavior
             : 0f;
         if (share < -charge) share = -charge;
 
-        if (share > .01f)
+        var deadband = max(1e-6f, charge * 1e-5f);
+        if (share > deadband)
         {
             // Deficit: the bus already drained every capacitor it could; this is what is left. Overload power
             // always neutralizes it, at overload efficiency.
-            CurrentLoadRatio = (share + charge) / max(charge, .01f);
+            CurrentLoadRatio = (share + charge) / charge;
             var rawOverloadEfficiency = Evaluate(_data.OverloadEfficiency);
             var overloadEfficiency = float.IsFinite(rawOverloadEfficiency) ? max(MinEfficiency, rawOverloadEfficiency) : MinEfficiency;
             heat += share / overloadEfficiency;
             Draw = share;
         }
-        else if (share < -.01f)
+        else if (share < -deadband)
         {
             // Surplus the bus could not absorb into any capacitor (all full): throttle to reduce heat generation.
-            CurrentLoadRatio = (share + charge) / max(charge, .01f);
+            CurrentLoadRatio = (share + charge) / charge;
             var rawThrottle = Evaluate(_data.ThrottlingFactor);
             var throttle = float.IsFinite(rawThrottle) ? max(1f, rawThrottle) : 1f;
             heat += share / efficiency * (1f - 1f / throttle);

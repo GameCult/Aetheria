@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using static CultMath.math;
@@ -144,7 +145,9 @@ public class PowerBus
                     var tier = item.EquippableItem.PowerTier;
                     if (tier == PowerTiers.Unassigned) tier = consumer.DefaultPowerTier;
                     tier = clamp(tier, 0, PowerTiers.Count - 1);
-                    draws.Add(new Draw(item, tier, max(0f, consumer.PowerRequest(dt))));
+                    var rawReq = consumer.PowerRequest(dt);
+                    var req = float.IsFinite(rawReq) && rawReq > 0f ? rawReq : 0f;
+                    draws.Add(new Draw(item, tier, req));
                     (drawnItems ??= new HashSet<EquippedItem>()).Add(item);
                 }
                 else
@@ -154,8 +157,18 @@ public class PowerBus
             }
         }
 
-        TotalGeneration = reactors.Sum(r => r.Generation(dt));
-        TotalDemand = draws.Sum(d => d.Request);
+        var totalGen = 0d;
+        for (var i = 0; i < reactors.Count; i++)
+        {
+            var gen = reactors[i].Generation(dt);
+            if (float.IsFinite(gen) && gen > 0f) totalGen += gen;
+        }
+        TotalGeneration = totalGen <= float.MaxValue ? (float)totalGen : float.MaxValue;
+
+        var totalDem = 0d;
+        for (var i = 0; i < draws.Count; i++)
+            totalDem += draws[i].Request;
+        TotalDemand = totalDem <= float.MaxValue ? (float)totalDem : float.MaxValue;
 
         var preCapacitorNet = TotalDemand - TotalGeneration;
 
@@ -172,7 +185,7 @@ public class PowerBus
         }
 
         NetDraw = overload - unabsorbedSurplus; // exactly one of the two is ever nonzero
-        TotalGrant = TotalDemand - overload;
+        TotalGrant = max(0f, TotalDemand - overload);
         GrantRatio = TotalDemand <= 0f ? 1f : saturate(TotalGrant / TotalDemand);
 
         AllocateTiers(draws);
@@ -198,7 +211,7 @@ public class PowerBus
     // still divide proportionally -- the same property Cut 3 proved for the whole ship, now proved per tier.
     private void AllocateTiers(List<Draw> draws)
     {
-        var tierDemand = new float[PowerTiers.Count];
+        var tierDemand = new double[PowerTiers.Count];
         // F3 (docs/stats-and-power-cut.md, Soul pass 2026-09-19): demand alone cannot tell "no consumer is
         // equipped in this tier" from "a real consumer is equipped here and its own request happens to be 0 (or
         // effectively 0) this tick" -- both sum to the same tierDemand. Only the first is actually empty; the
@@ -207,7 +220,7 @@ public class PowerBus
         var tierHasConsumer = new bool[PowerTiers.Count];
         foreach (var draw in draws) { tierDemand[draw.Tier] += draw.Request; tierHasConsumer[draw.Tier] = true; }
 
-        var remaining = TotalGrant;
+        double remaining = float.IsFinite(TotalGrant) && TotalGrant > 0f ? TotalGrant : 0d;
         var ratios = TierGrantRatio;
         for (var tier = 0; tier < PowerTiers.Count; tier++)
         {
@@ -220,10 +233,10 @@ public class PowerBus
             // down to Soul's own probe at 5e-5) and leaked that tier's unsubtracted share to every lower one. A
             // consumer requesting truly nothing (demand <= 0f exactly) is trivially fully met; anything above
             // that, however tiny, is rationed like any other tier.
-            if (demand <= 0f) { ratios[tier] = 1f; continue; }
-            var grant = min(demand, remaining);
-            ratios[tier] = saturate(grant / demand);
-            remaining -= grant;
+            if (demand <= 0d) { ratios[tier] = 1f; continue; }
+            var grant = Math.Min(demand, remaining);
+            ratios[tier] = saturate((float)(grant / demand));
+            remaining = Math.Max(0d, remaining - grant);
         }
 
         foreach (var draw in draws)
@@ -239,14 +252,21 @@ public class PowerBus
         }
     }
 
+    private static float StepDownPositive(float value)
+    {
+        var bits = BitConverter.SingleToInt32Bits(value);
+        return bits > 0 ? BitConverter.Int32BitsToSingle(bits - 1) : 0f;
+    }
+
     // Draws evenly across every capacitor with charge > 0 and returns the exact total energy removed,
-    // guaranteeing PowerBus never credits phantom energy from sub-deadband capacitors.
+    // guaranteeing PowerBus never credits phantom energy from empty capacitors and never starves tiny demands.
     private static float DrainEvenly(List<Capacitor> capacitors, float amount)
     {
-        const float eps = 1e-6f;
+        if (!(amount > 0f) || !float.IsFinite(amount) || capacitors.Count == 0) return 0f;
         var totalDrawn = 0f;
         var remaining = amount;
-        while (remaining > eps)
+        var maxPasses = capacitors.Count + 4;
+        for (var pass = 0; pass < maxPasses && remaining > 0f; pass++)
         {
             var chargedCount = 0;
             for (var i = 0; i < capacitors.Count; i++)
@@ -261,15 +281,27 @@ public class PowerBus
                 if (cap.Charge <= 0f) continue;
                 var before = cap.Charge;
                 var want = min(share, before);
+                if (want <= 0f) continue;
                 cap.AddCharge(-want);
                 var actual = max(0f, before - cap.Charge);
-                passDrawn += actual;
+                if (actual <= 0f)
+                {
+                    // Sub-ULP demand against a large float32 charge: step down conservatively by 1 ULP so real
+                    // stored energy strictly decreases while still satisfying tiny demands without starvation.
+                    var ulpStep = before - StepDownPositive(before);
+                    if (ulpStep > 0f)
+                    {
+                        cap.AddCharge(-ulpStep);
+                        actual = max(0f, before - cap.Charge);
+                    }
+                }
+                passDrawn += min(want, actual);
             }
+            if (passDrawn <= 0f) break;
             totalDrawn += passDrawn;
             remaining -= passDrawn;
-            if (passDrawn <= eps) break;
         }
-        return totalDrawn;
+        return min(amount, totalDrawn);
     }
 
     // Fills every capacitor evenly up to its own capacity and returns whatever would not fit, for Reactor to
@@ -279,16 +311,17 @@ public class PowerBus
     // still holds last tick's value.
     private static float FillEvenly(List<Capacitor> capacitors, float amount)
     {
-        const float eps = 1e-6f;
+        if (!(amount > 0f) || !float.IsFinite(amount) || capacitors.Count == 0) return max(0f, amount);
         var remaining = amount;
-        while (remaining > eps)
+        var maxPasses = capacitors.Count + 4;
+        for (var pass = 0; pass < maxPasses && remaining > 0f; pass++)
         {
             var nonFullCount = 0;
             for (var i = 0; i < capacitors.Count; i++)
             {
                 var cap = capacitors[i];
                 var limit = min(cap.Capacity, cap.ResolveCapacity());
-                if (cap.Charge < limit - eps) nonFullCount++;
+                if (cap.Charge < limit) nonFullCount++;
             }
             if (nonFullCount == 0) break;
 
@@ -298,15 +331,16 @@ public class PowerBus
             {
                 var cap = capacitors[i];
                 var limit = min(cap.Capacity, cap.ResolveCapacity());
-                if (cap.Charge >= limit - eps) continue;
+                if (cap.Charge >= limit) continue;
                 var before = cap.Charge;
                 var want = min(share, limit - before);
+                if (want <= 0f) continue;
                 cap.AddCharge(want);
                 var actual = max(0f, cap.Charge - before);
                 passAdded += actual;
             }
+            if (passAdded <= 0f) break;
             remaining -= passAdded;
-            if (passAdded <= eps) break;
         }
         return max(0f, remaining);
     }

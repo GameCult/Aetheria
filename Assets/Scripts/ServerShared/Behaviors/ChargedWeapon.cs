@@ -170,6 +170,12 @@ public class ChargedWeapon : InstantWeapon
         OnStopCharging?.Invoke();
     }
 
+    // A weapon with a full input capacitor already holds 100% of its shot energy and must not be falsely blocked
+    // or aborted if a sibling Tier-Low consumer starves the tier; only true blackout with an undercharged buffer gates it.
+    private bool HasChargePower =>
+        Item == null ||
+        (Item.Active.Value && (Item.PowerSupply > 1e-4f || CanSpendActivationEnergy()));
+
     public override bool Execute(float dt)
     {
         // Refresh stats (Cooldown, ChargeTime, ChargeHeat) and step any released burst/cooldown first so
@@ -177,7 +183,7 @@ public class ChargedWeapon : InstantWeapon
         var ran = base.Execute(dt);
         if (_charging)
         {
-            if ((Item != null && Item.PowerSupply <= 1e-4f) || !(ChargeTime > 0f) || !float.IsFinite(ChargeTime))
+            if (!HasChargePower || !(ChargeTime > 0f) || !float.IsFinite(ChargeTime))
             {
                 AbortCharge();
                 UpdateStats();
@@ -186,17 +192,23 @@ public class ChargedWeapon : InstantWeapon
 
             var safeDt = dt > 0f && float.IsFinite(dt) ? dt : 0f;
             var step = safeDt / ChargeTime;
+            if (!float.IsFinite(step) || step < 0f) step = 0f;
             _charge += step;
             if (!_charged)
             {
-                AddHeat(ChargeHeat * step);
+                var chargeHeat = ChargeHeat * step;
+                if (float.IsFinite(chargeHeat) && chargeHeat > 0f)
+                    AddHeat(chargeHeat);
                 if (_charge >= 1f)
                 {
                     _charged = true;
+                    // Refresh charge-scaled BurstCount/Damage BEFORE firing OnCharged so a listener calling
+                    // Deactivate() -> Trigger() fires with the full-charge BurstCount.
+                    UpdateStats();
                     OnCharged?.Invoke();
                 }
             }
-            if (_data.FailureCharge > 1f && _charge > _data.FailureCharge)
+            if (_charging && _data.FailureCharge > 1f && _charge > _data.FailureCharge)
             {
                 _charging = false;
                 _charged = false;
@@ -219,10 +231,8 @@ public class ChargedWeapon : InstantWeapon
     {
         // CanFire holds a weapon before its burst's first round starts the cooldown, and _burstRemaining == 0 holds a
         // released burst whose Cooldown < BurstTime so a new charge cannot clobber _releaseCharge mid-burst.
-        // A refused or blacked-out weapon never starts charging: it would pay charge heat and audio for a shot Trigger drops.
-        if (!_charging && _burstRemaining == 0 && CanFire &&
-            (Item == null || (Item.Active.Value && Item.PowerSupply > 1e-4f)) &&
-            !FireControl.Refuses(this, Entity))
+        // A refused or blacked-out weapon with an undercharged buffer never starts charging.
+        if (!_charging && _burstRemaining == 0 && CanFire && HasChargePower && !FireControl.Refuses(this, Entity))
         {
             OnStartCharging?.Invoke();
             _charging = true;
